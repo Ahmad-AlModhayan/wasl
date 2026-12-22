@@ -87,7 +87,7 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// The recycle bin: files Wasl deleted or replaced, kept 30 days.
+    /// The recycle bin: files Wasl deleted or replaced, kept 30 days unless changed.
     #[command(subcommand)]
     Bin(BinCmd),
     /// Starts, stops or checks the wasld daemon.

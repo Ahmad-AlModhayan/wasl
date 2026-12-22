@@ -2,15 +2,16 @@
 
 mod common;
 
-use common::{DAY, Damaging, PAIR, Saving, Slow, SlowOpens, World, map};
+use common::{DAY, Damaging, Folding, PAIR, Saving, Slow, SlowOpens, World, map};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wasl_core::conditions::{Blocker, Conditions, DeviceState};
 use wasl_core::docs::GOOGLE_DOC;
-use wasl_core::{BlockKind, ErrorKind, RunStatus, SyncMode};
+use wasl_core::{BlockKind, ConflictPolicy, DocsFormat, ErrorKind, RunStatus, SyncMode};
 use wasl_drive::DriveError;
 use wasl_engine::{EngineConfig, HOLD_MESSAGE, MAX_LOCAL_VERSIONS, Op, STALLED, Trigger};
+use wasl_proto::{VersionRef, VersionSource};
 use wasl_store::BinSide;
 
 // ---------------------------------------------------------------- first sync and convergence
@@ -242,6 +243,267 @@ async fn restoring_a_deleted_folder_restores_what_was_deleted_with_it() {
         ]),
         w.drive_files()
     );
+}
+
+#[tokio::test]
+async fn bin_retention_setting_decides_when_local_entries_expire() {
+    let w = World::new();
+    w.write("a.txt", "v0");
+    w.sync().await;
+    w.put_drive("a.txt", "v1");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    let keep = |days: &str| {
+        w.engine
+            .store()
+            .lock()
+            .set_setting("bin_retention_days", days)
+            .unwrap()
+    };
+
+    // Longer than the default 30 days: still there on day 31, gone on day 91.
+    keep("90");
+    w.clock.advance(31 * DAY);
+    assert_eq!(0, w.engine.purge_expired_bin().await.unwrap());
+    w.clock.advance(60 * DAY);
+    assert_eq!(1, w.engine.purge_expired_bin().await.unwrap());
+
+    // Shorter than the default: gone on day 8.
+    w.put_drive("a.txt", "v2");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    keep("7");
+    w.clock.advance(8 * DAY);
+    assert_eq!(1, w.engine.purge_expired_bin().await.unwrap());
+}
+
+#[tokio::test]
+async fn an_unusable_bin_retention_value_keeps_the_default() {
+    for value in ["0", "soon", "-7"] {
+        let w = World::new();
+        w.engine
+            .store()
+            .lock()
+            .set_setting("bin_retention_days", value)
+            .unwrap();
+        w.write("a.txt", "v0");
+        w.sync().await;
+        w.put_drive("a.txt", "v1");
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+
+        w.clock.advance(29 * DAY);
+        assert_eq!(0, w.engine.purge_expired_bin().await.unwrap(), "{value}");
+        w.clock.advance(2 * DAY);
+        assert_eq!(1, w.engine.purge_expired_bin().await.unwrap(), "{value}");
+    }
+}
+
+#[tokio::test]
+async fn local_versions_kept_setting_decides_how_many_stay() {
+    for (value, kept) in [("7", 7), ("1", 1), ("0", 5), ("many", 5)] {
+        let w = World::new();
+        w.engine
+            .store()
+            .lock()
+            .set_setting("local_versions_kept", value)
+            .unwrap();
+        w.write("a.txt", "v0");
+        w.sync().await;
+        for v in 1..=9 {
+            w.put_drive("a.txt", &format!("v{v}"));
+            assert_eq!(RunStatus::Success, w.sync().await.status);
+        }
+        let stored = w.engine.store().lock().bin_versions(&w.pair_id, "a.txt").unwrap();
+        assert_eq!(kept, stored.len(), "{value}");
+        assert_eq!(kept, std::fs::read_dir(&w.env.bin).unwrap().count(), "{value}");
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_file_is_not_pushed_out_of_the_bin_by_later_versions() {
+    let w = World::new();
+    w.engine
+        .store()
+        .lock()
+        .set_setting("local_versions_kept", "1")
+        .unwrap();
+    w.write("a.txt", "deleted original");
+    // A second file, so that deleting a.txt is not the deletion of the whole folder.
+    w.write("b.txt", "stays");
+    w.sync().await;
+    assert!(w.drive.trash_path("Sync/a.txt"));
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert_eq!(None, w.read("a.txt"));
+    w.put_drive("a.txt", "v1");
+    w.sync().await;
+    w.put_drive("a.txt", "v2");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    let reasons: Vec<String> = w
+        .engine
+        .store()
+        .lock()
+        .bin_versions(&w.pair_id, "a.txt")
+        .unwrap()
+        .into_iter()
+        .map(|b| b.entry.reason)
+        .collect();
+    assert_eq!(2, reasons.len(), "{reasons:?}");
+    assert!(reasons.iter().any(|r| r == "DELETED"), "{reasons:?}");
+}
+
+/// A download that can't be swapped in must not cost the one earlier version kept.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_failed_overwrite_keeps_the_earlier_version() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let w = World::new();
+    w.engine
+        .store()
+        .lock()
+        .set_setting("local_versions_kept", "1")
+        .unwrap();
+    w.write("a.txt", "v0");
+    w.sync().await;
+    w.put_drive("a.txt", "v1");
+    w.sync().await;
+    // Shared for reading only: the file can be copied to the bin but not replaced.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(w.path("a.txt"))
+        .unwrap();
+    w.put_drive("a.txt", "v2");
+    assert_ne!(RunStatus::Success, w.sync().await.status);
+    drop(held);
+    assert_eq!(
+        1,
+        w.engine
+            .store()
+            .lock()
+            .bin_versions(&w.pair_id, "a.txt")
+            .unwrap()
+            .len()
+    );
+}
+
+/// Contents of the local bin, sorted.
+fn bin_contents(w: &World) -> Vec<String> {
+    let mut all: Vec<String> = std::fs::read_dir(&w.env.bin)
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    all.sort();
+    all
+}
+
+/// A phone folder can't copy to the bin: the old file moves there first, then the swap.
+#[tokio::test]
+async fn a_failed_overwrite_where_the_bin_cannot_copy_keeps_the_earlier_version() {
+    let w = World::new();
+    *w.env.folding.lock().unwrap() = Some(Folding { android: false });
+    w.engine
+        .store()
+        .lock()
+        .set_setting("local_versions_kept", "1")
+        .unwrap();
+    w.write("a.txt", "v0");
+    w.sync().await;
+    w.put_drive("a.txt", "v1");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+
+    w.env.failing_swaps.store(true, Ordering::SeqCst);
+    w.put_drive("a.txt", "v2");
+    assert_ne!(RunStatus::Success, w.sync().await.status);
+    assert_eq!(vec!["v0", "v1"], bin_contents(&w));
+}
+
+/// A Google file exported under a new name replaces the old export, which goes to the bin first.
+#[tokio::test]
+async fn a_failed_export_under_a_new_name_keeps_the_earlier_version() {
+    let w = World::new();
+    *w.env.folding.lock().unwrap() = Some(Folding { android: false });
+    w.engine
+        .store()
+        .lock()
+        .set_setting("local_versions_kept", "1")
+        .unwrap();
+    w.drive.put_google_doc("Sync/Report", GOOGLE_DOC);
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    w.set_pair(|p| p.docs_format = DocsFormat::Pdf);
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert_eq!(1, bin_contents(&w).len(), "the .docx export");
+
+    w.env.failing_swaps.store(true, Ordering::SeqCst);
+    w.set_pair(|p| p.docs_format = DocsFormat::Office);
+    assert_ne!(RunStatus::Success, w.sync().await.status);
+    assert_eq!(2, bin_contents(&w).len(), "both exports");
+}
+
+#[tokio::test]
+async fn a_setting_too_large_to_read_means_the_largest_not_the_default() {
+    // One past the largest number each reader holds, and far past it.
+    for days in ["9223372036854775808", "99999999999999999999"] {
+        let w = World::new();
+        w.engine
+            .store()
+            .lock()
+            .set_setting("bin_retention_days", days)
+            .unwrap();
+        w.write("a.txt", "v0");
+        w.sync().await;
+        w.put_drive("a.txt", "v1");
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+        w.clock.advance(31 * DAY);
+        assert_eq!(0, w.engine.purge_expired_bin().await.unwrap(), "{days}");
+    }
+    for kept in ["4294967296", "99999999999999999999"] {
+        let w = World::new();
+        w.engine
+            .store()
+            .lock()
+            .set_setting("local_versions_kept", kept)
+            .unwrap();
+        w.write("a.txt", "v0");
+        w.sync().await;
+        for v in 1..=8 {
+            w.put_drive("a.txt", &format!("v{v}"));
+            assert_eq!(RunStatus::Success, w.sync().await.status);
+        }
+        assert_eq!(8, bin_contents(&w).len(), "{kept}");
+    }
+}
+
+/// The losing side of a conflict exists nowhere else, so only its retention time removes it.
+#[tokio::test]
+async fn an_edit_that_lost_a_conflict_is_not_pushed_out_of_the_bin_by_later_versions() {
+    let w = World::with(|p| p.conflict_policy = ConflictPolicy::RemoteWins, None);
+    w.engine
+        .store()
+        .lock()
+        .set_setting("local_versions_kept", "1")
+        .unwrap();
+    w.write("a.txt", "base");
+    w.sync().await;
+    w.write("a.txt", "only on this device");
+    w.put_drive("a.txt", "v1");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    for v in 2..=3 {
+        w.put_drive("a.txt", &format!("v{v}"));
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+    }
+    assert_eq!(vec!["only on this device", "v2"], bin_contents(&w));
+
+    // The file's history still offers it, beside the one ordinary version kept.
+    let versions = w.engine.file_versions(&w.pair_id, "a.txt").await.unwrap();
+    let local: Vec<VersionSource> = versions
+        .entries
+        .iter()
+        .filter(|v| matches!(v.version, VersionRef::Local { .. }))
+        .map(|v| v.source)
+        .collect();
+    assert_eq!(2, local.len(), "{local:?}");
+    assert!(local.contains(&VersionSource::Conflict), "{local:?}");
+
+    w.clock.advance(31 * DAY);
+    assert_eq!(2, w.engine.purge_expired_bin().await.unwrap());
 }
 
 #[tokio::test]

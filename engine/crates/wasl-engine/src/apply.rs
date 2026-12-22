@@ -19,6 +19,27 @@ pub const BIN_RETENTION_MS: i64 = 30 * 24 * 3600 * 1000;
 /// Overwritten versions kept per file in the local bin (FR-F5).
 pub const MAX_LOCAL_VERSIONS: u32 = 5;
 
+/// A setting that counts something: a whole number above zero. One too large to hold is the largest
+/// there is, so asking to keep more never keeps less. `None` for anything else: the default applies.
+pub(crate) fn count_setting(value: &str) -> Option<u64> {
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Only digits, so the one way to fail is that the number is too large.
+    Some(digits.parse().unwrap_or(u64::MAX)).filter(|n| *n > 0)
+}
+
+/// How many earlier versions of a file the bin keeps on this device: the `local_versions_kept` setting,
+/// or [`MAX_LOCAL_VERSIONS`] when it is unset or not a [`count_setting`].
+pub(crate) fn local_versions_kept(store: &wasl_store::Store) -> wasl_store::Result<u32> {
+    Ok(store
+        .setting("local_versions_kept")?
+        .and_then(|v| count_setting(&v))
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+        .unwrap_or(MAX_LOCAL_VERSIONS))
+}
+
 /// Stops a test run at a named point (see `fault`); expands to nothing in a production build.
 #[cfg(any(test, feature = "test-support"))]
 macro_rules! kill_point {
@@ -217,6 +238,13 @@ impl Apply {
 
     /// Moves a local file to the bin and indexes it; trims old versions beyond the cap.
     pub(crate) async fn bin(&self, key: &str, rel: &str, reason: &str) -> Result<()> {
+        self.bin_untrimmed(key, rel, reason).await?;
+        self.trim_versions(key).await
+    }
+
+    /// [`Apply::bin`] without the trim, for a file that is about to be replaced: an install that
+    /// fails must not have cost an earlier version, so [`Apply::install`] trims after the swap.
+    pub(crate) async fn bin_untrimmed(&self, key: &str, rel: &str, reason: &str) -> Result<()> {
         let rel_owned = rel.to_owned();
         let Some(st) = self.fs(move |fs| fs.stat(&rel_owned)).await? else {
             return Ok(());
@@ -228,7 +256,7 @@ impl Apply {
             .map(|_| ())
     }
 
-    /// Adds a bin entry for `location` and trims old versions; returns the entry's id.
+    /// Adds a bin entry for `location`; returns the entry's id.
     async fn index_binned(
         &self,
         key: &str,
@@ -254,10 +282,15 @@ impl Apply {
             display_name: Some(name_of(rel).to_owned()),
             pair_name: Some(self.pair_name.clone()),
         };
+        self.store.lock().add_to_bin(&entry)?;
+        Ok(id)
+    }
+
+    /// Removes the earlier versions of `key` beyond the number kept.
+    async fn trim_versions(&self, key: &str) -> Result<()> {
         let excess = {
             let s = self.store.lock();
-            s.add_to_bin(&entry)?;
-            s.excess_local_versions(&self.pair_id, key, MAX_LOCAL_VERSIONS)?
+            s.excess_local_versions(&self.pair_id, key, local_versions_kept(&s)?)?
         };
         for old in excess {
             let loc = old.entry.location.clone();
@@ -265,7 +298,7 @@ impl Apply {
                 self.store.lock().remove_from_bin(&old.entry.id)?;
             }
         }
-        Ok(id)
+        Ok(())
     }
 
     /// Puts the staged file at `rel`: flushes it, copies the file it replaces to the bin (when
@@ -335,7 +368,7 @@ impl Apply {
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
                 // This file system (or this kind of item) can't copy to the bin: the old way, the
                 // bin first, then the install.
-                self.bin(key, rel, reason).await?;
+                self.bin_untrimmed(key, rel, reason).await?;
                 None
             }
             Err(e) => return Err(EngineError::from_name_io(e)),
@@ -355,6 +388,9 @@ impl Apply {
             }
         };
         kill_point!(self, AfterRename);
+        // Only now that the new file is in place: a swap that failed must not have cost an earlier
+        // version. The file is installed, so a version that can't be removed waits for the next one.
+        let _ = self.trim_versions(key).await;
         Ok(Some(installed))
     }
 

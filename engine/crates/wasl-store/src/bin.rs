@@ -108,9 +108,11 @@ impl Store {
     }
 
     /// Local bin entries for one key beyond the newest `keep` (SRS FR-F5: 5 versions per file).
+    /// The copy of a deleted file, or of an edit that lost a conflict, is not a version: it may
+    /// exist nowhere else, so only its retention time removes it.
     pub fn excess_local_versions(&self, pair_id: &str, key: &str, keep: u32) -> Result<Vec<BinEntry>> {
         let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM trash WHERE pair_id = ?1 AND key = ?2 AND side = 'local'
+            "SELECT {COLUMNS} FROM trash WHERE pair_id = ?1 AND key = ?2 AND side = 'local' AND reason NOT IN ('DELETED', 'CONFLICT')
              ORDER BY version_no DESC LIMIT -1 OFFSET ?3"
         ))?;
         let rows = stmt.query_map(params![pair_id, key, keep], from_row)?;

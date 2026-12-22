@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wasl_core::RemoteEntry;
@@ -42,6 +42,8 @@ pub struct TestEnv {
     pub slow_opens: Mutex<Option<Arc<SlowOpens>>>,
     /// Set to make the pair's folder fold case and accents on any host (see [`Folding`]).
     pub folding: Mutex<Option<Folding>>,
+    /// Set to make the swap of a new file into a folding folder fail (a phone's provider refusing).
+    pub failing_swaps: Arc<AtomicBool>,
     /// Set to make the folder refuse names as Windows does, on any host (see [`WindowsNamesFs`]).
     pub windows_names: Mutex<bool>,
     /// Set to make the folder refuse names as Windows does but say nothing of it to the mapper, so
@@ -63,6 +65,7 @@ impl Environment for TestEnv {
                 inner: fs,
                 root: self.root.clone(),
                 folding,
+                failing_swaps: self.failing_swaps.clone(),
             }));
         }
         Ok(match self.slow_opens.lock().unwrap().clone() {
@@ -158,6 +161,7 @@ impl World {
             device: Mutex::new(DeviceState::unrestricted()),
             slow_opens: Mutex::new(None),
             folding: Mutex::new(None),
+            failing_swaps: Arc::default(),
             windows_names: Mutex::new(false),
             unmapped_windows_names: Mutex::new(false),
         });
@@ -623,6 +627,7 @@ pub fn folded_fs(root: &Path, bin: &Path, folding: Folding) -> Arc<dyn LocalFs> 
         inner: Arc::new(StdFs::new(root, bin)),
         root: root.to_path_buf(),
         folding,
+        failing_swaps: Arc::default(),
     })
 }
 
@@ -641,6 +646,7 @@ struct FoldedFs {
     inner: Arc<StdFs>,
     root: PathBuf,
     folding: Folding,
+    failing_swaps: Arc<AtomicBool>,
 }
 
 impl FoldedFs {
@@ -686,6 +692,9 @@ impl LocalFs for FoldedFs {
         self.inner.staging_path(&self.resolve(rel))
     }
     fn install(&self, staged: &Path, rel: &str, mtime_ms: Option<i64>) -> std::io::Result<wasl_fs::FsEntry> {
+        if self.failing_swaps.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("the swap failed"));
+        }
         let found = self.resolve(rel);
         if self.folding.android && found != rel && self.inner.stat(&found)?.is_some() {
             // The provider keeps the other spelling and writes a numbered copy beside it.
