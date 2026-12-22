@@ -18,9 +18,10 @@ Android app) plus dependency audits; each finding was checked against the code b
 | Adversary | What they can do | What Wasl promises |
 |---|---|---|
 | Someone on the network path (café Wi-Fi, ISP) | See and alter traffic | Nothing readable or alterable: TLS 1.3 to Google (rustls, built-in roots, no way to disable checks); device links are TLS 1.3 with pinned Ed25519 keys |
-| A stranger on the same LAN | Talk to the device's port, announce fake services | Cannot sync, pair or learn the device's identity without the pairing code and the four words |
+| A stranger on the same LAN | Talk to the device's port, announce fake services | Cannot sync, or pair without the pairing code and the four words. Can learn that Wasl runs here and this device's public key and device ID: a TLS server shows its certificate before it knows who is asking. Not its name, folders or files |
+| A stranger beyond it, on the internet | Send packets to the device's port | No answer of any kind, unless a pair is set to "LAN and internet"; then the same as on the LAN (§2, device port) |
 | Google, or anyone with access to the Google account | Read and change Drive | Plain pairs: can read them (Google's encryption at rest only). **Vaults**: cannot read names or contents; tampering is detected; see §4 for what stays visible |
-| A device removed from your group | Has its old key | Cut off by every device it connects to (S1-1), and by members it never meets once they read the group files in Drive (S2-1; peer to peer only for LAN-only groups) |
+| A device removed from your group | Has its old key | Cut off by every device it connects to (S1-1), open connections included, as soon as that device knows of the removal; and by members it never meets once they read the group files in Drive (S2-1; peer to peer only for LAN-only groups) |
 | Another app on the phone / another user on the computer | Call exported components, read shared folders | Cannot read Wasl's private data, tokens or keys, or make it sync |
 | Malware running as you on the computer | Everything you can do | Out of scope for any sync app; Wasl limits what it leaves lying around (no plaintext tokens, vault content dropped on lock) |
 | An AI agent you run in a synced folder | Change files | Held until you accept in a Wasl dialog the agent cannot answer through Wasl's own channels (AGENT_CHANGES.md §5, S3-1) |
@@ -34,6 +35,13 @@ Android app) plus dependency audits; each finding was checked against the code b
 - Device links: TLS 1.3 only, Ed25519 only, the handshake signature is verified against the pinned key, no session
   resumption, trust re-checked on every request; pairing secret 160 bits, single use, 10 minutes, HMAC proofs with
   constant-time checks, four confirmation words.
+- Device port: one UDP port, open on every network interface of the device. It answers only addresses on the home network
+  (any private address: a café's Wi-Fi and a mobile carrier that hands out private addresses look the same) and on this
+  device's own Tailscale network, plus addresses this device itself is dialing. While a pair set to
+  "LAN and internet" is on (a paused one counts), it answers any address. Packets from anywhere else are dropped: no
+  certificate, no refusal, no sign that a device is there. A source address can be forged, but the answer then goes to
+  the forged address, and no connection comes of it. So pairing with a device at a public address also needs such a pair
+  on the device that shows the code.
 - Vault v2: Argon2id (64 MiB, t=3) → HKDF subkeys, AES-256-GCM chunks bound to file id and keyed chunk id, AES-SIV names
   bound to their folder, authenticated manifests, per-device rollback protection, zeroized keys.
 - Local: the daemon's IPC uses a mutual HMAC challenge over a per-start token, a first-instance named pipe that refuses
