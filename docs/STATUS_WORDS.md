@@ -1427,12 +1427,12 @@ falling back to English.
 - Fix: `review`
 - English (one): Both folders already have files. The first sync would move {count} file that is only on this device to its bin. Look at it before it starts.
 - English (other): Both folders already have files. The first sync would move {count} files that are only on this device to its bin. Look at it before it starts.
-- Arabic (zero): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى صفر ملف موجودًا على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.
+- Arabic (zero): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى صفر ملف موجود على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.
 - Arabic (one): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى ملفًا واحدًا موجودًا على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.
-- Arabic (two): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى ملفين موجودًا على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.
-- Arabic (few): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملفات موجودًا على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.
+- Arabic (two): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى ملفين موجودين على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.
+- Arabic (few): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملفات موجودةً على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.
 - Arabic (many): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملفًا موجودًا على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.
-- Arabic (other): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملف موجودًا على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.
+- Arabic (other): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملف موجود على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.
 
 ## `plan.held_first_merge_removes_drive`
 
@@ -1441,12 +1441,20 @@ falling back to English.
 - Fix: `review`
 - English (one): Both folders already have files. The first sync would move {count} file that is only on Drive to Drive's bin. Look at it before it starts.
 - English (other): Both folders already have files. The first sync would move {count} files that are only on Drive to Drive's bin. Look at it before it starts.
-- Arabic (zero): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى صفر ملف موجودًا على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.
+- Arabic (zero): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى صفر ملف موجود على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.
 - Arabic (one): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى ملفًا واحدًا موجودًا على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.
-- Arabic (two): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى ملفين موجودًا على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.
-- Arabic (few): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملفات موجودًا على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.
+- Arabic (two): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى ملفين موجودين على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.
+- Arabic (few): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملفات موجودةً على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.
 - Arabic (many): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملفًا موجودًا على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.
-- Arabic (other): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملف موجودًا على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.
+- Arabic (other): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملف موجود على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.
+
+## `refused.view_not_shown`
+
+- Note: The file system extension asked about a view that is not mounted.
+- Values: none
+- Fix: none
+- English: Wasl isn't showing this view right now. Open Wasl to see why.
+- Arabic: لا يعرض وصل هذا العرض حاليًا. افتح وصل لمعرفة السبب.
 
 # Suggested fixes
 

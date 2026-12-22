@@ -1548,21 +1548,30 @@ impl wasl_pairs::PairsEnv for DesktopPairs {
     }
 }
 
-/// A stored held plan's summary with its reason (`held`) in the asked language, worked out from
-/// its kind so a plan held by the previous release has one too.
+/// A stored held plan's summary with its reason (`held`) in the asked language. A plan the
+/// previous release held has none stored, so it is worked out from its kind, except for a mirror's
+/// first sync: its stored counts include folders, so its English reason stays the only one.
 fn held_summary(json: &str) -> Option<serde_json::Value> {
     let mut summary: serde_json::Value = serde_json::from_str(json).ok()?;
-    if let Ok(s) = serde_json::from_value::<wasl_proto::PlanSummary>(summary.clone())
-        && let Some(kind) = s.blocked_kind
-    {
-        let block = wasl_core::guards::Block {
-            kind,
-            side: s.blocked_side,
-            count: s.blocked_count,
-            percent: s.blocked_percent,
-            reason: String::new(),
-        };
-        let held = wasl_core::guards::held(&block, s.delete_local, s.delete_remote);
+    let Ok(s) = serde_json::from_value::<wasl_proto::PlanSummary>(summary.clone()) else {
+        return Some(summary);
+    };
+    let held = match (s.held, s.blocked_kind) {
+        (Some(held), _) => Some(held),
+        (None, Some(wasl_proto::BlockKind::FirstMerge)) if s.delete_local + s.delete_remote > 0 => None,
+        (None, Some(kind)) => {
+            let block = wasl_core::guards::Block {
+                kind,
+                side: s.blocked_side,
+                count: s.blocked_count,
+                percent: s.blocked_percent,
+                reason: String::new(),
+            };
+            Some(wasl_core::guards::held(&block, 0, 0))
+        }
+        (None, None) => None,
+    };
+    if let Some(held) = held {
         let lang = wasl_ipc::server::request_lang().unwrap_or(wasl_proto::words::Lang::En);
         summary["held"] = serde_json::to_value(held.in_lang(lang)).ok()?;
     }

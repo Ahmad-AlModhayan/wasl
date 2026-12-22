@@ -57,6 +57,10 @@ const STARTS: &[(&str, &str)] = &[
         "agent changes are not set up on this device",
         "refused.agent_changes_unavailable",
     ),
+    (
+        "agent undo is not set up on this device",
+        "refused.agent_changes_unavailable",
+    ),
     ("this changeset was already decided", "refused.already_decided"),
 ];
 

@@ -146,7 +146,7 @@ impl ProviderHost {
         self.get(view).ok_or_else(|| {
             RemoteError::refused(
                 ErrorKind::Locked,
-                "refused.view_not_showing",
+                "refused.view_not_shown",
                 Values::default(),
                 "Wasl isn't showing this view right now. Open Wasl to see why.",
             )
