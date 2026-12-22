@@ -329,9 +329,20 @@ impl Store {
     }
 
     /// Keeps the name of a device this one was grouped with before it was reset, to say so when
-    /// that device is dialled again. Written after [`Store::forget_all_devices`].
+    /// that device is dialled again. Not one of the rows [`Store::forget_all_devices`] clears: it
+    /// is in no list, and a second reset must not lose it.
     pub fn keep_former_device(&self, device: &str, name: &str) -> Result<()> {
         self.set_setting(&format!("former_device:{device}"), name)
+    }
+
+    /// Drops the name of `device`, which is in the group again, or with none that of all of them.
+    pub fn forget_former_devices(&self, device: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM settings WHERE key GLOB 'former_device:*'
+             AND (?1 IS NULL OR key = 'former_device:' || ?1)",
+            [device],
+        )?;
+        Ok(())
     }
 
     /// The name of `device` if this one was grouped with it before it was reset.
@@ -373,7 +384,6 @@ impl Store {
             // The names members said they go by (`peer_name:<id>`).
             "DELETE FROM settings WHERE key >= 'peer_name:' AND key < 'peer_name;'",
             "DELETE FROM settings WHERE key GLOB 'device_addresses:*'",
-            "DELETE FROM settings WHERE key GLOB 'former_device:*'",
         ] {
             tx.execute(sql, [])?;
         }

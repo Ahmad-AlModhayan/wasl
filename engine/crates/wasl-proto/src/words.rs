@@ -640,7 +640,7 @@ pub const ENTRIES: &[Entry] = &[
         Forms::single("أعيد ضبط {device}. اقرنه من جديد."),
         None,
         &[Device],
-        "A connection to one of the person's devices was refused because a device with another key answered where {device} was last reached. {device} is the old entry's name; the app offers to remove that entry and asks first.",
+        "A connection to one of the person's devices was refused because a device with another key answered at an address saved for {device}. {device} is the old entry's name; the app offers to remove that entry and asks first.",
     ),
     e(
         "folder.needs_you",

@@ -401,20 +401,19 @@ impl Devices {
             let fresh = fresh_group(&key, device_name, &group_path)?;
             // A key the old group never had: this device was reset, not removed. Its old devices
             // still list it, so their names are kept to say so when one is dialled.
-            let former = if told_removed || removed {
-                Vec::new()
+            if told_removed || removed {
+                store
+                    .lock()
+                    .forget_former_devices(None)
+                    .map_err(|e| e.to_string())?;
             } else {
-                let mut devices = group.state().devices().to_vec();
-                for d in &mut devices {
-                    let said = store.lock().setting(&peer_name_setting(&d.id));
-                    d.name = said.ok().flatten().unwrap_or(std::mem::take(&mut d.name));
+                for d in group.state().devices() {
+                    let s = store.lock();
+                    let said = s.setting(&peer_name_setting(&d.id)).ok().flatten();
+                    let _ = s.keep_former_device(&d.id.to_string(), said.as_ref().unwrap_or(&d.name));
                 }
-                devices
-            };
-            store.lock().forget_all_devices().map_err(|e| e.to_string())?;
-            for d in former {
-                let _ = store.lock().keep_former_device(&d.id.to_string(), &d.name);
             }
+            store.lock().forget_all_devices().map_err(|e| e.to_string())?;
             store
                 .lock()
                 .set_setting(REMOVED_SETTING, "")
@@ -711,10 +710,13 @@ impl Devices {
         g.insert(op.clone()).map_err(|e| e.to_string())?;
         save_group(&self.group_path, &g)?;
         drop(g);
-        self.store
-            .lock()
-            .set_device_known(&DeviceId::from_public_key(&pk).to_string(), true)
-            .map_err(|e| e.to_string())?;
+        let id = DeviceId::from_public_key(&pk).to_string();
+        let known = {
+            let s = self.store.lock();
+            let _ = s.forget_former_devices(Some(&id));
+            s.set_device_known(&id, true)
+        };
+        known.map_err(|e| e.to_string())?;
         self.announce_group(None);
         Ok(op)
     }
@@ -744,6 +746,7 @@ impl Devices {
         let first = !s.has_device_notes().unwrap_or(true);
         let mut arrived = false;
         for m in &members {
+            let _ = s.forget_former_devices(Some(&m.id.to_string()));
             if s.note_device(&m.id.to_string(), first).unwrap_or(false) && !first {
                 arrived = true;
             }
@@ -1437,11 +1440,10 @@ impl Devices {
     pub(crate) async fn dial(&self, addr: SocketAddr) -> Result<DeviceId, ConnectError> {
         // Members only, whatever pairing is open: a stranger at `addr` is refused before it sees
         // this device's certificate.
-        let link = self
-            .endpoint
-            .connect_trusting(addr, self.members_only())
-            .await
-            .map_err(|e| self.connect_error(addr, e))?;
+        let link = match self.endpoint.connect_trusting(addr, self.members_only()).await {
+            Ok(link) => link,
+            Err(e) => return Err(self.connect_error(addr, e).await),
+        };
         self.settle(link, addr)
             .await
             .ok_or_else(|| NOT_IN_GROUP.to_owned().into())
@@ -1457,10 +1459,10 @@ impl Devices {
 
     /// A refused connection as the apps get it: a version mismatch is typed, with the device's
     /// name where the group has one, and so is a key refused because a device was reset.
-    fn connect_error(&self, addr: SocketAddr, e: QuicError) -> ConnectError {
+    async fn connect_error(&self, addr: SocketAddr, e: QuicError) -> ConnectError {
         let said = e.to_string();
         match e {
-            QuicError::NotTrusted { found, .. } => match self.reset_at(addr, found) {
+            QuicError::NotTrusted { found, .. } => match self.reset_at(addr, found).await {
                 Some((side, device, name)) => {
                     ConnectError::WasReset(Box::new(DeviceWasReset::new(side, device, name, Lang::En)))
                 }
@@ -1484,26 +1486,31 @@ impl Devices {
     }
 
     /// Whether the refused key `found` at `addr` says that a device was reset, and which: a device
-    /// this one was grouped with before its own reset, or a member that is away and is known to be
-    /// at `addr`. A key the group removed is refused as ever, with no such reason.
-    fn reset_at(&self, addr: SocketAddr, found: DeviceId) -> Option<(ResetSide, String, String)> {
+    /// this one was grouped with before its own reset, or a member with no working connection
+    /// that is known to be at `addr`. A key the group removed is refused as ever, with no such reason.
+    async fn reset_at(&self, addr: SocketAddr, found: DeviceId) -> Option<(ResetSide, String, String)> {
         if found == self.key.id() || self.group_removed(&found) {
             return None;
         }
         let id = found.to_string();
-        if let Some(name) = self.store.lock().former_device(&id).ok().flatten() {
+        let former = self.store.lock().former_device(&id).ok().flatten();
+        if let Some(name) = former {
             return Some((ResetSide::This, id, name));
         }
-        let connected = self.connected();
         let seen = self.store.lock().devices_seen().unwrap_or_default();
         let last_seen = |id: &str| seen.iter().find(|(d, _)| d == id).map(|(_, at)| *at);
-        self.members()
-            .into_iter()
-            .filter(|m| m.id != self.key.id() && !connected.contains(&m.id))
-            .filter(|m| self.addresses.knows(m.id, addr))
-            .map(|m| (m.id.to_string(), m.name))
-            .max_by_key(|(id, _)| last_seen(id))
-            .map(|(id, name)| (ResetSide::Peer, id, name))
+        let mut there = self.members();
+        there.retain(|m| m.id != self.key.id() && self.addresses.knows(m.id, addr));
+        there.sort_by_key(|m| std::cmp::Reverse(last_seen(&m.id.to_string())));
+        for m in there {
+            // One that stopped without a goodbye looks connected until the link idles out.
+            let link = self.links().get(&m.id).cloned();
+            match link {
+                Some(link) if link.is_open() && link.answers(OLD_LINK_ANSWERS).await => {}
+                _ => return Some((ResetSide::Peer, m.id.to_string(), m.name)),
+            }
+        }
+        None
     }
 
     /// Keeps `link`, just made, if the device is a member, and returns the connection to use. When

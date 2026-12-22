@@ -2902,7 +2902,37 @@ async fn a_reset_device_is_named_on_both_sides_and_still_refused() {
     assert_eq!("device.peer_was_reset", err.entry.unwrap().key);
     assert_eq!(old_b.to_string(), err.was_reset.unwrap().device);
 
+    // Reset once more before it was paired again: it still knows its old devices.
+    db2.close();
+    drop(db2);
+    let b2 = Node {
+        daemon: b2,
+        root: b.root.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        data: b.data.with_file_name("data-b-reset"),
+        _dir: tempfile::tempdir().unwrap(),
+    };
+    let twice = restart_copy(&b2, "data-b-again");
+    let b3 = Daemon::open(config(twice, Arc::new(MemorySecrets::default()), "Desktop")).unwrap();
+    let db3 = b3.devices.clone().unwrap();
+    assert!(matches!(
+        db3.connect(addr_a).await,
+        Err(ConnectError::WasReset(_))
+    ));
+    // In a group with it again, that is over.
+    db3.add_member(da.public_key(), "Laptop", 3).unwrap();
+    assert_eq!(None, b3.store.lock().former_device(&da.id().to_string()).unwrap());
+
     // The old entry removed, there is no device to call reset.
+    let key = wasl_net::DeviceKey::from_seed(&[87; 32]);
+    let other = loop {
+        match wasl_net::Endpoint::bind(addr_b, &key, Arc::new(|_: &[u8; 32]| true)) {
+            Ok(ep) => break ep,
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    };
+    other.serve(Arc::new(Nothing));
+    assert!(matches!(da.connect(addr_b).await, Err(ConnectError::WasReset(_))));
     da.remove_member(old_b).unwrap();
     assert!(matches!(da.connect(addr_b).await, Err(ConnectError::Failed(_))));
 }

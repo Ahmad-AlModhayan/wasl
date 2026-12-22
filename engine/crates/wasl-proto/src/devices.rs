@@ -406,7 +406,7 @@ impl DeviceNeedsUpdate {
 pub enum ResetSide {
     /// This device: it has a new key, and the other one knows only its old one.
     This,
-    /// The other device: where it was last reached, a device with another key answered.
+    /// The other device: a device with another key answered at an address saved for it.
     Peer,
 }
 
@@ -422,8 +422,8 @@ impl ResetSide {
 
 /// A device that couldn't be connected because one of the two was reset and has a new key: the
 /// key was refused, and this names the likely reason (docs/STATUS_WORDS.md,
-/// `device.this_was_reset` and `device.peer_was_reset`). It is read from the address the device
-/// was last reached at, so another device that took that address reads the same: an app offers to
+/// `device.this_was_reset` and `device.peer_was_reset`). It is read from the addresses saved for
+/// the device, so another device that took that address reads the same: an app offers to
 /// remove the old entry and asks first, and never removes or trusts anything by this alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
