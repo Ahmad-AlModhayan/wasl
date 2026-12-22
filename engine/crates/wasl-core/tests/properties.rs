@@ -493,7 +493,7 @@ proptest! {
     })]
 
     /// The export of a Google Doc never lands on a real file, whether the plan holds it or only
-    /// knows its name is taken.
+    /// knows its name is taken, nor on another export.
     #[test]
     fn exports_never_take_a_name(
         held in proptest::array::uniform6(holds()),
@@ -537,8 +537,10 @@ proptest! {
         }
         wasl_core::identity::hold_same_titles(&mut input);
         let plan = Planner::new(config(mode, policy, true)).plan_with(&input, |_| "m".to_owned());
+        let mut exported = std::collections::BTreeSet::new();
         for a in &plan.actions {
             if let Action::Export { key, local_rel, .. } = a {
+                prop_assert!(exported.insert(name_key(local_rel)), "two exports land on {local_rel}");
                 prop_assert!(!real.contains(&name_key(local_rel)), "{key} is exported onto {local_rel}");
             }
         }

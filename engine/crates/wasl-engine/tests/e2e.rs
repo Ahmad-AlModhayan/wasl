@@ -2941,3 +2941,201 @@ async fn a_google_doc_never_takes_the_name_of_a_synced_file_that_is_held_back() 
         w.local_files()
     );
 }
+
+/// The two Google Docs of the next tests, exported where neither meets the other or the real file.
+const TWO_DOCS: [(&str, &str); 2] = [
+    ("Report", "Report (Google Doc).docx"),
+    ("Report (Google Doc)", "Report (Google Doc) (Google Doc).docx"),
+];
+
+fn a_real_file_and_two_docs() -> World {
+    let w = World::new();
+    w.put_drive("Report.docx", "real");
+    for (title, _) in TWO_DOCS {
+        w.drive.put_google_doc(&format!("Sync/{title}"), GOOGLE_DOC);
+    }
+    w
+}
+
+/// Syncs three times: each Doc has a file of its own here, and Drive gets no new file.
+async fn each_doc_keeps_a_file_of_its_own(w: &World) {
+    let drive = w.drive_files();
+    for run in 1..=3 {
+        let r = w.sync_from_preview().await;
+        assert_eq!(RunStatus::Success, r.status, "{run}: {:?}", r.message);
+        assert_eq!(drive, w.drive_files(), "{run}: Drive has what it had");
+        let mut here = w.local_files();
+        assert_eq!(Some("real".to_owned()), here.remove("Report.docx"), "{run}");
+        for (title, name) in TWO_DOCS {
+            let id = w.drive.id_of(&format!("Sync/{title}")).unwrap();
+            let got = here.remove(name).unwrap_or_default();
+            assert!(
+                got.starts_with(&format!("export of {id} ")),
+                "{run}: {name}: {got}"
+            );
+        }
+        assert!(here.is_empty(), "{run}: {here:?}");
+    }
+}
+
+/// `Report` can't be exported to `Report.docx`, a real file's name, so it takes the name the other
+/// Doc would have had. That one takes another in the same run.
+#[tokio::test]
+async fn two_google_docs_exported_in_one_run_never_share_a_name() {
+    each_doc_keeps_a_file_of_its_own(&a_real_file_and_two_docs()).await;
+}
+
+/// Writes one export at `rel` and gives each Doc of `rows` (title, the row's local name) a row of it,
+/// as a pair of an earlier version had.
+fn share_an_export(w: &World, rel: &str, rows: &[(&str, &str)]) {
+    w.write(rel, "one of the exports");
+    let at = std::fs::metadata(w.path(rel)).unwrap().modified().unwrap();
+    let at = at.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    for (title, local_rel) in rows {
+        let mut row = export_row(title, local_rel, "h");
+        row.remote_id = w.drive.id_of(&format!("Sync/{title}"));
+        row.local_size = "one of the exports".len() as u64;
+        row.local_mtime = at;
+        w.engine.store().lock().put_baseline(&w.pair_id, &row).unwrap();
+    }
+}
+
+/// A pair where an earlier version already exported both to one name: they part, and the shared file
+/// is not left behind to be uploaded as a new one.
+#[tokio::test]
+async fn two_google_docs_that_already_share_a_name_part() {
+    let w = a_real_file_and_two_docs();
+    w.write("Report.docx", "real");
+    let shared = TWO_DOCS[0].1;
+    share_an_export(&w, shared, &TWO_DOCS.map(|(title, _)| (title, shared)));
+    each_doc_keeps_a_file_of_its_own(&w).await;
+}
+
+/// The same whichever of the two has the shared name as its plain one, and when their rows spell it in
+/// two ways: each Doc ends with a file of its own, nothing is left over and Drive gets nothing.
+#[tokio::test]
+async fn two_google_docs_that_share_any_name_part() {
+    let shared = "Report (Google Doc).docx";
+    for (real, a, b) in [
+        ("report.docx", ("Report (Google Doc)", shared), ("report", shared)),
+        (
+            "other.txt",
+            ("Report", "Report.docx"),
+            ("Report.docx", "Report.docx"),
+        ),
+        (
+            "Report.docx",
+            ("Report", shared),
+            ("report (google doc)", "report (google doc).docx"),
+        ),
+    ] {
+        let at = format!("{a:?} and {b:?}");
+        let w = World::new();
+        w.put_drive(real, "real");
+        w.write(real, "real");
+        for (title, _) in [a, b] {
+            w.drive.put_google_doc(&format!("Sync/{title}"), GOOGLE_DOC);
+        }
+        share_an_export(&w, b.1, &[a, b]);
+        let drive = w.drive_files();
+        for run in 1..=3 {
+            let r = w.sync_from_preview().await;
+            assert_eq!(RunStatus::Success, r.status, "{at}, {run}: {:?}", r.message);
+            assert_eq!(drive, w.drive_files(), "{at}, {run}: Drive has what it had");
+        }
+        let mut here = w.local_files();
+        assert_eq!(Some("real".to_owned()), here.remove(real), "{at}");
+        assert_eq!(2, here.len(), "{at}: {here:?}");
+        for (title, _) in [a, b] {
+            let export = format!("export of {} ", w.drive.id_of(&format!("Sync/{title}")).unwrap());
+            assert!(here.values().any(|c| c.starts_with(&export)), "{at}: {here:?}");
+        }
+    }
+}
+
+/// Two exports share a file and the Google Doc of one is gone, or a real file took its place: the file
+/// is still the export of the other.
+#[tokio::test]
+async fn a_shared_export_stays_when_one_of_its_google_docs_goes() {
+    for (gone, replaced) in [(0, false), (1, false), (0, true), (1, true)] {
+        let at = format!("{} gone, replaced: {replaced}", TWO_DOCS[gone].0);
+        let w = a_real_file_and_two_docs();
+        w.write("Report.docx", "real");
+        let shared = TWO_DOCS[0].1;
+        share_an_export(&w, shared, &TWO_DOCS.map(|(title, _)| (title, shared)));
+        assert!(w.drive.trash_path(&format!("Sync/{}", TWO_DOCS[gone].0)));
+        if replaced {
+            w.put_drive(TWO_DOCS[gone].0, "a real file");
+        }
+        let left = w.drive.id_of(&format!("Sync/{}", TWO_DOCS[1 - gone].0)).unwrap();
+        for run in 1..=3 {
+            let r = w.sync_from_preview().await;
+            assert_eq!(RunStatus::Success, r.status, "{at}, {run}: {:?}", r.message);
+            let got = w.read(shared).unwrap_or_default();
+            assert!(
+                got.starts_with(&format!("export of {left} ")),
+                "{at}, {run}: {got}"
+            );
+        }
+        assert_eq!(
+            2 + usize::from(replaced),
+            w.local_files().len(),
+            "{at}: {:?}",
+            w.local_files()
+        );
+        assert_eq!(None, w.drive_files().get(shared), "{at}");
+    }
+}
+
+/// An export edited here that then moves to another name. With the old name free the edited file
+/// stays as a file of its own, in a mirror until the next sync; when a real file takes that name it
+/// goes to the recycle bin. A new spelling of the same name is no move. The run says which.
+#[tokio::test]
+async fn the_warning_for_an_edited_export_that_moves_says_where_it_goes() {
+    for (case, line_has) in [
+        ("format", "it stays there as a file of its own"),
+        ("mirror", "the next sync moves the edited copy to the recycle bin"),
+        (
+            "real file",
+            "goes to the recycle bin if another file takes that name here",
+        ),
+        (
+            "respelled",
+            "the edited copy goes to the recycle bin and the Drive version is exported again",
+        ),
+    ] {
+        let w = World::new();
+        w.write("other.txt", "o");
+        w.put_drive("other.txt", "o");
+        w.drive.put_google_doc("Sync/Report", GOOGLE_DOC);
+        assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+        w.write("Report.docx", "edited here");
+        match case {
+            "real file" => {
+                w.put_drive("Report.docx", "real");
+            }
+            "respelled" => assert!(w.drive.move_path("Sync/Report", "Sync/report")),
+            _ => w.set_pair(|p| p.docs_format = wasl_core::DocsFormat::Pdf),
+        }
+        if case == "mirror" {
+            w.set_pair(|p| p.method = SyncMode::DownloadMirror);
+        }
+        let r = w.sync_from_preview().await;
+        assert_eq!(RunStatus::Success, r.status, "{case}: {:?}", r.message);
+        let said = said(&w, &r);
+        let line = said.lines().find(|l| l.contains("was modified on the device"));
+        let line = line.unwrap_or_default();
+        assert!(
+            line.contains("'Report.docx'") && line.contains(line_has),
+            "{case}: {said}"
+        );
+        let edited = w.local_files().values().any(|c| c == "edited here");
+        assert_eq!(matches!(case, "format" | "mirror"), edited, "{case}");
+        if case == "mirror" {
+            assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+            assert_eq!(None, w.read("Report.docx"));
+        }
+        let binned = w.engine.store().lock().bin_entries(None).unwrap().len();
+        assert_eq!(usize::from(case != "format"), binned, "{case}");
+    }
+}
