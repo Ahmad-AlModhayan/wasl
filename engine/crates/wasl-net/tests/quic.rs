@@ -358,3 +358,25 @@ async fn a_device_removed_while_connected_loses_its_connection() {
         "the open connection no longer answers"
     );
 }
+
+/// Closing frees the port at once, also while a dial nobody answers is still winding down (quinn
+/// keeps such a connection for seconds) and while the closed endpoint is still held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_endpoint_gives_its_port_back() {
+    let key = DeviceKey::generate().unwrap();
+    let endpoint = Arc::new(Endpoint::bind(loopback(), &key, trusting(&[])).unwrap());
+    let addr = endpoint.local_addr().unwrap();
+    let silent = std::net::UdpSocket::bind(loopback()).unwrap();
+    let (dialer, to) = (endpoint.clone(), silent.local_addr().unwrap());
+    let dial = tokio::spawn(async move { dialer.connect(to, None).await.is_err() });
+    let mut hello = [0; 2048];
+    let _silent = tokio::task::spawn_blocking(move || silent.recv(&mut hello).map(|_| silent))
+        .await
+        .unwrap()
+        .unwrap();
+    endpoint.close();
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    std::net::UdpSocket::bind(addr).unwrap();
+    assert!(dial.await.unwrap());
+    drop(endpoint);
+}

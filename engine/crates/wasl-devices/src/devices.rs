@@ -496,12 +496,13 @@ impl Devices {
     /// in `lang` when the one it wanted was in use.
     pub fn port(&self, lang: Lang) -> DevicePort {
         let chosen = chosen_port(&self.store).unwrap_or(self.port.configured);
+        let listening = self.local_addr().map_or(0, |a| a.port());
         DevicePort::new(
-            self.local_addr().map_or(0, |a| a.port()),
+            listening,
             chosen,
-            DEFAULT_PORT,
+            self.port.configured,
             self.port.taken,
-            chosen != self.port.tried,
+            chosen != self.port.tried && chosen != listening,
             lang,
         )
     }

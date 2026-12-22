@@ -267,11 +267,7 @@ impl Endpoint {
     /// itself; see [`crate::stun`].
     pub async fn stun(&self, server: SocketAddr, cfg: &StunConfig) -> Result<SocketAddr, StunError> {
         let tx = stun::new_transaction();
-        let socket = self
-            .socket
-            .inner()
-            .ok_or_else(|| StunError::Io(std::io::ErrorKind::NotConnected.into()))?;
-        let mut wire = EndpointWire::new(socket, &self.mux, tx)?;
+        let mut wire = EndpointWire::new(self.socket.clone(), &self.mux, tx)?;
         stun::transact(&mut wire, server, tx, cfg).await
     }
 

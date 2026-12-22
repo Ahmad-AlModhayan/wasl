@@ -206,6 +206,9 @@ async fn a_restart_keeps_the_port_and_a_taken_one_falls_back() {
     let p = db.port(Lang::En);
     assert!(p.taken && p.listening != port && p.chosen == port && !p.restart_needed);
     assert_eq!("device.port_taken", p.words.unwrap().key);
+    // Choosing the port it already fell back to needs no restart.
+    db.set_port(Some(p.listening)).unwrap();
+    assert!(!db.port(Lang::En).restart_needed);
     join(&a, &b).await;
 
     // Closed with a connection open and still held by its owner, the port is free again.

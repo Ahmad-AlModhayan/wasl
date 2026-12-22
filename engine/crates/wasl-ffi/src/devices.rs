@@ -134,14 +134,23 @@ impl WaslDevices {
             discover: init.discover,
             nets: wasl_net::Nets::system(),
         };
-        let (devices, mut notified) = Devices::open(
-            std::path::Path::new(&init.data_dir),
-            &KeyStoreBridge(key_store),
-            engine.engine.store().clone(),
-            open,
-            &init.device_name,
-            &cfg,
-        )
+        // On a thread of its own: it may wait a moment for the port, and an app may open its
+        // devices from its main thread.
+        let store = engine.engine.store().clone();
+        let device_name = init.device_name.clone();
+        let data_dir = init.data_dir.clone();
+        let (devices, mut notified) = tokio::task::spawn_blocking(move || {
+            Devices::open(
+                std::path::Path::new(&data_dir),
+                &KeyStoreBridge(key_store),
+                store,
+                open,
+                &device_name,
+                &cfg,
+            )
+        })
+        .await
+        .map_err(other)?
         .map_err(other)?;
         // The phone's Drive call and device call take one lock per pair (wasl#20).
         devices.set_pair_locks(engine.engine.pair_locks());

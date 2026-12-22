@@ -1267,7 +1267,9 @@ async fn device_port(port: Option<&str>, json: bool) -> R<u8> {
                 "default" => None,
                 n => Some(
                     n.parse()
-                        .map_err(|_| Fail::new(USAGE, t!(BadPort, i18n::clean(n))))?,
+                        .ok()
+                        .filter(|p: &u16| *p >= 1024)
+                        .ok_or_else(|| Fail::new(USAGE, t!(BadPort, i18n::clean(n))))?,
                 ),
             };
             c.set_device_port(port, words::lang()).await?

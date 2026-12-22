@@ -514,13 +514,25 @@ pub(crate) struct MuxSocket {
     mux: Arc<Mux>,
 }
 
-/// The poller of a released socket: always writable, as sending does nothing.
+/// Waits until the real socket is writable. quinn keeps a poller for as long as its connection
+/// takes to drain, seconds for a dial nobody answered, so this one holds the real socket only
+/// while it waits. After [`MuxSocket::release`] it is always writable, as sending does nothing.
 #[derive(Debug)]
-struct Released;
+struct MuxPoller {
+    socket: Arc<MuxSocket>,
+    waiting: Option<Pin<Box<dyn UdpPoller>>>,
+}
 
-impl UdpPoller for Released {
-    fn poll_writable(self: Pin<&mut Self>, _: &mut Context) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+impl UdpPoller for MuxPoller {
+    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        let Some(inner) = self.socket.inner() else {
+            self.waiting = None;
+            return Poll::Ready(Ok(()));
+        };
+        let poller = self.waiting.get_or_insert_with(|| inner.create_io_poller());
+        let ready = ready!(poller.as_mut().poll_writable(cx));
+        self.waiting = None;
+        Poll::Ready(ready)
     }
 }
 
@@ -550,10 +562,10 @@ impl MuxSocket {
 
 impl AsyncUdpSocket for MuxSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        match self.inner() {
-            Some(s) => s.create_io_poller(),
-            None => Box::pin(Released),
-        }
+        Box::pin(MuxPoller {
+            socket: self,
+            waiting: None,
+        })
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
