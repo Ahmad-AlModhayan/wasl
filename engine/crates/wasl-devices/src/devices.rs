@@ -1504,7 +1504,12 @@ impl Devices {
         for link in &links {
             match link.shared().await {
                 Ok(shared) if shared.contains(&share) => synced_with += 1,
-                Ok(_) => continue,
+                Ok(_) => {
+                    if let Err(e) = sync.not_shared_by(link.peer()) {
+                        failures.push(format!("{}: {e}", link.peer()));
+                    }
+                    continue;
+                }
                 Err(_) => {
                     self.links().remove(&link.peer());
                     continue;

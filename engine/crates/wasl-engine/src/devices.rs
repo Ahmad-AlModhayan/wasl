@@ -234,21 +234,39 @@ impl DeviceSync {
         Ok(Index::starting_after(me, start))
     }
 
-    /// How far `link`'s device has been read: 0 when that was another index of it. A device on an
-    /// earlier release counts from 0 again when it accepts the same share again. The index a mark
-    /// was read from always has an entry at the mark or after it, unless that was a deletion old
-    /// enough to be dropped; reading from the start once more does no harm then.
+    /// How far `link`'s device has been read: 0 when that was another index of it, or this one
+    /// before its database was restored. A device on an earlier release counts from 0 again when it
+    /// accepts the same share again. The index a mark was read from always has an entry at the mark
+    /// or after it, unless that was a deletion old enough to be dropped; reading from the start once
+    /// more does no harm then.
     async fn read_so_far(&self, link: &dyn PeerLink) -> Result<u64> {
         let peer = link.peer().to_string();
         let since = self.store.lock().peer_since(&self.pair.id, &peer)?;
-        if since == 0 || since >= OLD_INDEX_LIMIT {
-            return Ok(since);
+        if since == 0 {
+            return Ok(0);
         }
         let last = link
             .changes_since(self.share, since - 1, 1)
             .await
             .map_err(peer_error)?;
-        Ok(if last.entries.is_empty() { 0 } else { since })
+        if !last.entries.is_empty() {
+            return Ok(since);
+        }
+        // Saved now, not when the pull ends: one that leaves something for later keeps the mark it
+        // began with, and the new index may have grown past the old mark by the next.
+        self.store.lock().set_peer_since(&self.pair.id, &peer, 0)?;
+        Ok(0)
+    }
+
+    /// `peer` answers that it doesn't share this folder now. On an earlier release it may be about
+    /// to accept it again and count from 0, so it is read from the start if it does. The indexes of
+    /// this release need no such care, and are read on from where they were.
+    pub fn not_shared_by(&self, peer: DeviceId) -> Result<()> {
+        let (s, peer) = (self.store.lock(), peer.to_string());
+        if (1..OLD_INDEX_LIMIT).contains(&s.peer_since(&self.pair.id, &peer)?) {
+            s.set_peer_since(&self.pair.id, &peer, 0)?;
+        }
+        Ok(())
     }
 
     /// Records what changed on disk since the last scan.

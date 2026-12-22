@@ -122,9 +122,12 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
   pair was removed) starts its `seq` above every number this device used before, and counts its
   changes under a short ID of its own. Peers remember how far they read by pair and device, so they
   read the new index from its first change, whatever release they run, and a file in it that has
-  the name of an earlier one is a conflict, not an older version. An earlier release starts at 0
-  again: a peer that finds nothing at or after the point it had read to reads that device from the
-  start. It can still miss changes when the new count passed that point before it asked.
+  the name of an earlier one is a conflict, not an older version.
+- **A device on an earlier release** starts at 0 again when it accepts a share again. A peer reads it
+  from the start when it finds nothing at or after the point it had read to, or was told meanwhile
+  that the device doesn't share the pair. Two things stay as they were until that device is updated:
+  changes are missed if its new count passed that point before the peer asked at all, and its own
+  file with the name of an earlier one is taken for the older version (its content goes to the bin).
 - **A local change** (scan finds size/mtime/hash differs from the index, FR-C1) increments this
   index's counter in the key's vv. A deletion keeps a tombstone (`deleted: true`) with its vv
   for 90 days, so a delete propagates instead of being undone by a peer that still has the file.
