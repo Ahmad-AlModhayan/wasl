@@ -130,28 +130,45 @@ fn home_network(on: &Interface, all: &[Interface]) -> bool {
     same.all(|i| home(i) || (i.ip().is_ipv6() && on.ip().is_ipv4()))
 }
 
-/// mDNS announcing and browsing on home networks alone. Runs its own background thread until [`Lan::shutdown`] or drop.
+/// [`home_network`] for each interface asked about, among those `lister` gives at that moment. When
+/// it gives none the answer is no.
+fn home_networks(
+    lister: impl Fn() -> std::io::Result<Vec<Interface>> + Send + Sync,
+) -> impl Fn(&Interface) -> bool + Send + Sync {
+    let seen: Mutex<Option<(Instant, Vec<Interface>)>> = Mutex::new(None);
+    move |on| {
+        let mut seen = seen.lock().unwrap_or_else(|p| p.into_inner());
+        // One look serves the questions of one round, which come at once. No longer: an address
+        // that came after the look would not count.
+        if seen
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= Duration::from_millis(100))
+        {
+            *seen = lister().ok().map(|all| (Instant::now(), all));
+        }
+        seen.as_ref().is_some_and(|(_, all)| home_network(on, all))
+    }
+}
+
+/// mDNS announcing and browsing on home networks alone. Runs its own background thread until
+/// [`Lan::shutdown`] or drop.
 pub struct Lan {
     daemon: ServiceDaemon,
 }
 
 impl Lan {
     pub fn new() -> Result<Self, DiscoverError> {
+        Self::listing(if_addrs::get_if_addrs)
+    }
+
+    fn listing(
+        lister: impl Fn() -> std::io::Result<Vec<Interface>> + Send + Sync + 'static,
+    ) -> Result<Self, DiscoverError> {
         let daemon = ServiceDaemon::new().map_err(mdns_error)?;
         // Before anything is announced. The daemon asks again about every interface each 5 s
         // (`mdns_sd::IP_CHECK_INTERVAL_IN_SECS_DEFAULT`), so this follows the networks.
-        let seen: Mutex<Option<(Instant, Vec<Interface>)>> = Mutex::new(None);
-        let elsewhere = IfPredicate::new(move |on| {
-            let mut seen = seen.lock().unwrap_or_else(|p| p.into_inner());
-            // One look serves all the questions of one round.
-            if seen
-                .as_ref()
-                .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
-            {
-                *seen = if_addrs::get_if_addrs().ok().map(|all| (Instant::now(), all));
-            }
-            !seen.as_ref().is_some_and(|(_, all)| home_network(on, all))
-        });
+        let home = home_networks(lister);
+        let elsewhere = IfPredicate::new(move |on| !home(on));
         daemon
             .disable_interface(IfKind::Predicate(elsewhere))
             .map_err(mdns_error)?;
@@ -208,7 +225,12 @@ impl Lan {
         })
     }
 
-    pub fn shutdown(self) {
+    pub fn shutdown(self) {}
+}
+
+impl Drop for Lan {
+    fn drop(&mut self) {
+        // The daemon's thread does not end by itself, and would go on answering.
         let _ = self.daemon.shutdown();
     }
 }
@@ -532,7 +554,48 @@ mod tests {
         let mut alias = iface("eth0:1", &["203.0.113.7/24"]);
         let eth0 = iface("eth0", &["192.168.1.20/24"]);
         alias[0].index = eth0[0].index;
-        assert_eq!(discovers_on(&[eth0, alias]), [""; 0]);
+        assert_eq!(discovers_on(&[eth0.clone(), alias]), [""; 0]);
+        // And one numbered apart, under the same name.
+        let mut apart = iface("eth0", &["203.0.113.7/24"]);
+        apart[0].index = Some(1);
+        assert_eq!(discovers_on(&[eth0, apart]), [""; 0]);
+    }
+
+    #[test]
+    fn the_interfaces_are_looked_at_again() {
+        let now = std::sync::Arc::new(Mutex::new(iface("Wi-Fi", &["192.168.1.20/24", "fe80::20/64"])));
+        let list = now.clone();
+        let home = home_networks(move || Ok(list.lock().unwrap().clone()));
+        let all = now.lock().unwrap().clone();
+        assert!(home(&all[0]) && home(&all[1]));
+        now.lock().unwrap().extend(iface("Wi-Fi", &["2001:db8::20/64"]));
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(home(&all[0]) && !home(&all[1]), "a public IPv6 address came");
+        *now.lock().unwrap() = iface("Wi-Fi", &["203.0.113.7/24"]);
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(!home(&all[0]) && !home(&all[1]), "another network");
+        let unknown = home_networks(|| Err(std::io::ErrorKind::Other.into()));
+        assert!(!unknown(&all[0]));
+    }
+
+    /// Whether the mDNS daemon announces on any interface while the system lists these.
+    fn announces(lister: impl Fn() -> std::io::Result<Vec<Interface>> + Send + Sync + 'static) -> bool {
+        let lan = Lan::listing(lister).unwrap();
+        let events = lan.daemon.monitor().unwrap();
+        lan.announce(Token::random(), 4000).unwrap();
+        let end = Instant::now() + Duration::from_secs(4);
+        while let Ok(event) = events.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            if matches!(event, mdns_sd::DaemonEvent::Announce(..)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn nothing_is_announced_where_no_network_is_a_home_network() {
+        assert!(announces(if_addrs::get_if_addrs));
+        assert!(!announces(|| Err(std::io::ErrorKind::Other.into())));
     }
 
     #[test]
