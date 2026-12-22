@@ -222,7 +222,7 @@ async fn a_restart_keeps_the_port_and_a_taken_one_falls_back() {
 #[tokio::test(flavor = "multi_thread")]
 async fn devices_dropped_without_closing_free_their_port() {
     let dir = tempfile::tempdir().unwrap();
-    let store = wasl_store::Store::open(&dir.path().join("wasl.db")).unwrap();
+    let store = wasl_store::Store::open(dir.path().join("wasl.db")).unwrap();
     let cfg = DeviceConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         discover: false,
