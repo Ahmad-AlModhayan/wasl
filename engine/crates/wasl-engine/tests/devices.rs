@@ -1722,6 +1722,61 @@ async fn a_file_moved_while_its_folder_was_renamed_is_not_fetched_again() {
     }
 }
 
+/// A renamed the folder and moved `a.txt` out of it; B has pulled nothing of that.
+fn renamed_and_moved_out() -> (Device, Device) {
+    let (a, b) = folder_renamed_on_a("Docs", "docs", Device::new(2));
+    std::fs::create_dir(a.root.join("out")).unwrap();
+    std::fs::rename(a.root.join("docs/a.txt"), a.root.join("out/a.txt")).unwrap();
+    std::fs::rename(a.root.join("docs/sub"), a.root.join("out/sub")).unwrap();
+    let rt = tokio::runtime::Handle::current();
+    tokio::task::block_in_place(|| rt.block_on(a.sync.scan())).unwrap();
+    (a, b)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_moved_out_of_a_renamed_folder_stays_moved_wherever_the_pull_stops() {
+    for_each_stop_of_a_pull(renamed_and_moved_out, |at, a, b, at_stop| {
+        assert!(at_stop.values().any(|v| *v == noise(300_000, 5)), "{at}");
+        assert_eq!(
+            vec!["other.txt", "out/a.txt", "out/sub/b.txt"],
+            names_of(a),
+            "{at}"
+        );
+        assert_eq!(a.files(), b.files(), "{at}");
+        assert_eq!(dirs(a), dirs(b), "{at}");
+    })
+    .await;
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moved_file_that_is_open_here_is_deleted_at_a_later_pull() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (a, b) = renamed_and_moved_out();
+    // The folder's rename is done, then a pull is stopped before the deletion.
+    std::fs::rename(b.root.join("Docs"), b.root.join("docs")).unwrap();
+    let hash = blake3::hash(&noise(300_000, 5)).to_hex().to_string();
+    let put_off = serde_json::json!({ "docs/a.txt": hash }).to_string();
+    b.store
+        .lock()
+        .set_setting("put_off_deletions:p", &put_off)
+        .unwrap();
+    // Open for reading, which lets others read and nobody delete.
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(b.root.join("docs/a.txt"))
+        .unwrap();
+    let r = b.pull_from(&a).await;
+    assert!(r.deferred > 0, "{r:?}");
+    assert!(b.root.join("docs/a.txt").exists());
+    drop(open);
+    b.pull_from(&a).await;
+    assert!(!b.root.join("docs/a.txt").exists());
+    a.pull_from(&b).await;
+    assert!(!a.root.join("docs/a.txt").exists());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn two_spellings_inside_a_renamed_folder_are_still_reported() {
     // Accents, so that both files exist on a disk that folds only case. macOS folds these too.
@@ -1739,6 +1794,7 @@ async fn two_spellings_inside_a_renamed_folder_are_still_reported() {
     let mut last = PullReport::default();
     for _ in 0..2 {
         last = b.pull_from(&a).await;
+        assert_eq!(2, last.clashes.len(), "both names are reported: {last:?}");
         assert!(b.holds(b"one") && b.holds(b"two"), "{last:?}");
     }
     assert!(

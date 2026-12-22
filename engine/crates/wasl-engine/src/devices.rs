@@ -476,6 +476,16 @@ impl DeviceSync {
         }
         report.refused.sort();
         report.refused.dedup();
+        // A file that could not be deleted yet (it is open) is tried again, with its folder.
+        let theirs: HashMap<&str, &Version> = remote.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let mut left = self.put_off(&index, &theirs);
+        let files: Vec<String> = left
+            .iter()
+            .filter(|(_, hash)| !hash.is_empty())
+            .map(|(k, _)| k.clone())
+            .collect();
+        left.retain(|k, hash| !hash.is_empty() || files.iter().any(|f| above(f).any(|dir| dir == k)));
+        self.save_put_off(&left)?;
         {
             let mut s = self.store.lock();
             s.save_index(&self.pair.id, &index, Some(&changed), &[])?;
@@ -556,7 +566,6 @@ impl DeviceSync {
             above(key).find(|dir| left.contains(*dir))
         }
         let mut renamed: HashMap<String, String> = HashMap::new(); // old key to new key
-        let mut deletions: Vec<Step> = Vec::new();
         let mut clashing: HashSet<String> = HashSet::new(); // name keys
         let mut waiting: HashSet<String> = HashSet::new(); // name keys
         for (nk, spellings) in &names {
@@ -605,9 +614,8 @@ impl DeviceSync {
                         .follow_rename(link, index, (old, new), &peer, changed, report)
                         .await
                     {
-                        Follow::Done { moved, delete } => {
+                        Follow::Done(moved) => {
                             renamed.extend(moved);
-                            deletions.extend(delete);
                             continue;
                         }
                         // Something in it changed since the scan, or is open: the steps would
@@ -635,7 +643,20 @@ impl DeviceSync {
         report.clashes.dedup();
         if !changed.is_empty() {
             steps = plan_with(index, remote, self.mode);
-            steps.extend(deletions);
+        }
+        // Moved along to be deleted now that the file steps can copy them, in this pull or in one
+        // that was stopped. Where the peer has news of its own under the name, that decides.
+        for key in self.put_off(index, theirs).into_keys() {
+            if let Some(mine) = index.get(&key)
+                && !steps.iter().any(|s| step_key(s) == key)
+            {
+                let mut vv = mine.vv.clone();
+                if let Some(t) = theirs.get(key.as_str()) {
+                    vv.merge(&t.vv);
+                }
+                let version = self.tombstone(mine, vv.ticked(self.me));
+                steps.push(Step::Take { key, version });
+            }
         }
         // A key is held when its name, or a folder above it, clashes or waits.
         let stays_out = |nk: &str| clashing.contains(nk) || waiting.contains(nk);
@@ -650,6 +671,48 @@ impl DeviceSync {
         steps
     }
 
+    /// The deletions put off by a followed rename that still stand: the item is here with the
+    /// content it had, and the peer has nothing under its name.
+    fn put_off(&self, index: &Index, theirs: &HashMap<&str, &Version>) -> BTreeMap<String, String> {
+        let saved = self.store.lock().setting(&self.put_off_key()).ok().flatten();
+        let mut all: BTreeMap<String, String> = saved
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        all.retain(|k, hash| {
+            index
+                .get(k)
+                .is_some_and(|v| !v.deleted && v.hash.as_deref().unwrap_or("") == hash)
+                && theirs.get(k.as_str()).is_none_or(|t| t.deleted)
+        });
+        all
+    }
+
+    fn save_put_off(&self, all: &BTreeMap<String, String>) -> Result<()> {
+        let json = serde_json::to_string(all).map_err(|e| EngineError::Other(e.to_string()))?;
+        let (key, s) = (self.put_off_key(), self.store.lock());
+        if all.is_empty() && s.setting(&key)?.is_none() {
+            return Ok(());
+        }
+        Ok(s.set_setting(&key, &json)?)
+    }
+
+    fn put_off_key(&self) -> String {
+        format!("put_off_deletions:{}", self.pair.id)
+    }
+
+    /// The deletion of `v`, made now by this device.
+    fn tombstone(&self, v: &Version, vv: VersionVector) -> Version {
+        Version {
+            is_dir: v.is_dir,
+            deleted: true,
+            hash: None,
+            size: 0,
+            mtime: self.clock.now_ms().max(v.mtime),
+            vv,
+            author: self.me,
+        }
+    }
+
     /// Renames the local file or folder `old` to `new` (the same name, spelled as the peer now
     /// spells it) in place, and moves the index entries and chunks of everything in it along:
     /// nothing is binned, fetched or sent again because of the rename. In a folder:
@@ -657,6 +720,7 @@ impl DeviceSync {
     /// - An item the peer deleted, unchanged here, is deleted first, so it does not come back. If
     ///   the peer still has its content under another name (it was moved, not deleted), it moves
     ///   along and is deleted after the file steps, which can then copy it instead of fetching it.
+    ///   That is written down before the rename, so a stop does not turn it into a new file.
     /// - An item changed here, or one the peer never saw, moves along with its content. It is a
     ///   new version under the new name, as if this device had made the rename. It does not
     ///   descend from what the peer has there: the peer may have changed the file as well as
@@ -749,8 +813,24 @@ impl DeviceSync {
                     _ => format!("{dir}/{}", name_of(k)),
                 }
             };
-            // A pull cut short may not have read the new name yet: nothing is deleted then.
-            if unchanged(k, e) && !peer_has(&dest, e) && !peer.truncated {
+            // Under the old name the peer still has a version this device has not seen.
+            if theirs.get(k.as_str()).is_some_and(|t| {
+                !t.deleted
+                    && !matches!(
+                        e.version.vv.compare(&t.vv),
+                        Causality::Dominates | Causality::Equal
+                    )
+            }) {
+                return Follow::Later;
+            }
+            // A pull cut short may not have read the new name yet, and one of two spellings may
+            // be the one the peer has: nothing is deleted then. A file the peer did delete can
+            // come back that way.
+            if unchanged(k, e)
+                && !peer_has(&dest, e)
+                && !peer.truncated
+                && spellings[&name_key(&self.lp(k))] == 1
+            {
                 dropped.insert(k);
             }
             to.insert(k, dest);
@@ -785,6 +865,15 @@ impl DeviceSync {
             dropped.remove(k);
             holds.extend(parent_of(k));
         }
+        if !later.is_empty() {
+            let mut all = self.put_off(index, theirs);
+            for (k, e) in moving.iter().filter(|(k, _)| later.contains(k.as_str())) {
+                all.insert(to[k.as_str()].clone(), e.version.hash.clone().unwrap_or_default());
+            }
+            if self.save_put_off(&all).is_err() {
+                return Follow::Later;
+            }
+        }
         let gone_already = |k: &str| dropped.contains(k) && !later.contains(k);
         let mut last = None;
         for (k, _) in moving.iter().rev() {
@@ -804,8 +893,6 @@ impl DeviceSync {
         if last.is_some_and(|apply| apply.before_record().is_err()) {
             return Follow::Later;
         }
-        let now = self.clock.now_ms();
-        let mut delete = Vec::new();
         for (from, e) in &moving {
             if gone_already(from) {
                 continue;
@@ -814,21 +901,6 @@ impl DeviceSync {
             let base = index.get(dest).map(|v| v.vv.clone()).unwrap_or_default();
             let (there, gone) = (theirs.get(dest.as_str()), theirs.get(from.as_str()));
             let same = unchanged(from, e);
-            let tombstone = |vv: VersionVector| Version {
-                is_dir: e.version.is_dir,
-                deleted: true,
-                hash: None,
-                size: 0,
-                mtime: now.max(e.version.mtime),
-                vv,
-                author: self.me,
-            };
-            if later.contains(from.as_str()) {
-                delete.push(Step::Take {
-                    key: dest.clone(),
-                    version: tombstone(base.ticked(self.me)),
-                });
-            }
             let version = match there {
                 Some(t) if same && t.same_content(&e.version) => (*t).clone(),
                 // Only what the peer changed besides: its version is taken over this one.
@@ -853,7 +925,7 @@ impl DeviceSync {
             }
             let tomb = match gone {
                 Some(t) if same => (*t).clone(),
-                _ => tombstone(seen.ticked(self.me)),
+                _ => self.tombstone(&e.version, seen.ticked(self.me)),
             };
             record(index, dest, version, e.local_size, e.local_mtime);
             record(index, from, tomb, 0, 0);
@@ -864,7 +936,7 @@ impl DeviceSync {
             .iter()
             .map(|(k, _)| (k.clone(), to[k.as_str()].clone()))
             .collect();
-        Follow::Done { moved, delete }
+        Follow::Done(moved)
     }
 
     /// The chunk list of the file at `from` now belongs to `to`.
@@ -1251,11 +1323,8 @@ impl<'a> PeerPage<'a> {
 
 /// How following a peer's rename by case or accents ended ([`DeviceSync::follow_rename`]).
 enum Follow {
-    /// Renamed: each old key with its new one, and the deletions left for after the file steps.
-    Done {
-        moved: Vec<(String, String)>,
-        delete: Vec<Step>,
-    },
+    /// Renamed: each old key with its new one.
+    Done(Vec<(String, String)>),
     /// Not now: nothing under the name may be touched in this pull.
     Later,
     /// This folder cannot rename the item in place.
