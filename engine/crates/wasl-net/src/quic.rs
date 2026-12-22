@@ -60,6 +60,8 @@ const KEEP_ALIVE: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest wait for one answer; a full-size chunk over a slow link fits well within it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a closing endpoint keeps its port to say goodbye.
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 const CLOSE_VERSION: u32 = 1;
 const CLOSE_PROTOCOL: u32 = 2;
 const CLOSE_UNTRUSTED: u32 = 3;
@@ -113,7 +115,7 @@ impl From<QuicError> for PeerError {
 /// Must be created inside a Tokio runtime.
 pub struct Endpoint {
     endpoint: quinn::Endpoint,
-    socket: Arc<dyn quinn::AsyncUdpSocket>,
+    socket: Arc<MuxSocket>,
     mux: Arc<Mux>,
     id: DeviceId,
     cert: CertificateDer<'static>,
@@ -136,14 +138,15 @@ impl Endpoint {
         let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
         let udp = std::net::UdpSocket::bind(addr).map_err(QuicError::Bind)?;
         let inner = runtime.wrap_udp_socket(udp).map_err(QuicError::Bind)?;
-        let (socket, mux) = MuxSocket::new(inner.clone());
+        let (socket, mux) = MuxSocket::new(inner).map_err(QuicError::Bind)?;
         let mut config = quinn::EndpointConfig::default();
         config.grease_quic_bit(false);
-        let endpoint = quinn::Endpoint::new_with_abstract_socket(config, Some(server), socket, runtime)
-            .map_err(QuicError::Bind)?;
+        let endpoint =
+            quinn::Endpoint::new_with_abstract_socket(config, Some(server), socket.clone(), runtime)
+                .map_err(QuicError::Bind)?;
         Ok(Self {
             endpoint,
-            socket: inner,
+            socket,
             mux,
             id: key.id(),
             cert,
@@ -264,13 +267,27 @@ impl Endpoint {
     /// itself; see [`crate::stun`].
     pub async fn stun(&self, server: SocketAddr, cfg: &StunConfig) -> Result<SocketAddr, StunError> {
         let tx = stun::new_transaction();
-        let mut wire = EndpointWire::new(self.socket.clone(), &self.mux, tx)?;
+        let socket = self
+            .socket
+            .inner()
+            .ok_or_else(|| StunError::Io(std::io::ErrorKind::NotConnected.into()))?;
+        let mut wire = EndpointWire::new(socket, &self.mux, tx)?;
         stun::transact(&mut wire, server, tx, cfg).await
     }
 
-    /// Closes every connection and stops serving.
+    /// Closes every connection, stops serving and, once the peers have been told, frees the port.
     pub fn close(&self) {
         self.endpoint.close(VarInt::from_u32(0), b"closing");
+        let socket = self.socket.clone();
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            socket.release();
+            return;
+        };
+        let endpoint = self.endpoint.clone();
+        rt.spawn(async move {
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, endpoint.wait_idle()).await;
+            socket.release();
+        });
     }
 }
 

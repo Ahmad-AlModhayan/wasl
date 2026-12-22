@@ -225,6 +225,10 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   ("Can't reach <device> from this network") and accepts a typed address (Tailscale/WireGuard IP, a
   self-hosted `AGPL-3.0-only` relay, or an optional Kahf Managed Relay / Blind-Cache endpoint).
 - Reach `lan` never contacts STUN, Drive rendezvous or any internet address (FR-N11).
+- **The port**: a device listens on UDP port 29275, or the one its person chose
+  (`wasl device port`), so saved addresses and firewall rules outlive a restart. When another
+  program holds that port, the device takes a free one until its next start and says so
+  (`device.port_taken`).
 - **Tailscale counts as the home network** (`wasl-net::nets`): a pair with reach `lan` also syncs over
   a link to an address in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, on both ends, but only while this
   device has Tailscale's own adapter up and reaches that address through it. Mobile carriers use the same IPv4 range for their customers,

@@ -601,6 +601,16 @@ pub const ENTRIES: &[Entry] = &[
         "Catch-all for a pairing that ended for a reason the catalogue doesn't name (the other device went quiet, the network broke).",
     ),
     e(
+        "device.port_taken",
+        Forms::single(
+            "Another app is using Wasl's port, so Wasl is using a different one until it starts again.",
+        ),
+        Forms::single("يستخدم تطبيق آخر منفذ وصل، لذلك يستخدم وصل منفذًا آخر حتى يبدأ من جديد."),
+        None,
+        &[],
+        "Beside the port in advanced device settings: the port this device listens on was in use when Wasl started. Devices still find each other; only a firewall rule or an address typed with the usual port may not reach this one.",
+    ),
+    e(
         "device.this_needs_update",
         Forms::single("This device needs an update to sync with {device}. Update Wasl on this device."),
         Forms::single("يحتاج هذا الجهاز إلى تحديث للمزامنة مع {device}. حدّث وصل على هذا الجهاز."),

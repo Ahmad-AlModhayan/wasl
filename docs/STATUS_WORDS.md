@@ -310,6 +310,14 @@ falling back to English.
 - English: Pairing didn't work. Make a new code and try again.
 - Arabic: لم ينجح الاقتران. أنشئ رمزًا جديدًا وحاول مجددًا.
 
+## `device.port_taken`
+
+- Note: Beside the port in advanced device settings: the port this device listens on was in use when Wasl started. Devices still find each other; only a firewall rule or an address typed with the usual port may not reach this one.
+- Values: none
+- Fix: none
+- English: Another app is using Wasl's port, so Wasl is using a different one until it starts again.
+- Arabic: يستخدم تطبيق آخر منفذ وصل، لذلك يستخدم وصل منفذًا آخر حتى يبدأ من جديد.
+
 ## `device.this_needs_update`
 
 - Note: A connection to another device was refused because this device's Wasl is too old for it. {device} is the other device's name, or its ID when this device has no name for it.

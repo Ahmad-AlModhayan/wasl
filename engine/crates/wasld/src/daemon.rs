@@ -1105,6 +1105,13 @@ impl Daemon {
                 create,
             } => ok(self.resolve_drive_path(&account, &path, create).await?),
             Request::Devices => ok(self.devices_info()),
+            Request::DevicePort { lang } => ok(self.devices_or_off()?.port(lang)),
+            Request::SetDevicePort { port, lang } => {
+                let d = self.devices_or_off()?;
+                d.set_port(port).map_err(invalid)?;
+                self.emit(Event::Changed);
+                ok(d.port(lang))
+            }
             Request::RemoveDevice { id } => {
                 let d = self.devices_or_off()?;
                 let id =

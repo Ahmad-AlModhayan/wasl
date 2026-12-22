@@ -12,7 +12,8 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use wasl_devices::{
-    DeviceConfig, Devices, DevicesInfo, OfferInfo, PairSharing, Pairing, PairingStatus, ReachPolicy,
+    DEFAULT_PORT, DeviceConfig, DevicePort, Devices, DevicesInfo, OfferInfo, PairSharing, Pairing,
+    PairingStatus, ReachPolicy,
 };
 use wasl_engine::RunOutcome;
 use wasl_net::{IdentityError, KeyStore};
@@ -85,7 +86,8 @@ pub struct DevicesInit {
     /// The app's private files folder (the group file lives here).
     pub data_dir: String,
     pub device_name: String,
-    /// The UDP port to listen on; 0 picks one.
+    /// The UDP port to listen on. 0: the usual one (`WaslDevices.port`), or with `bind_address` a
+    /// free one. A port saved with `WaslDevices.set_port` goes first.
     pub port: u16,
     /// The address to listen on; `None` is every interface (tests use 127.0.0.1).
     pub bind_address: Option<String>,
@@ -124,7 +126,10 @@ impl WaslDevices {
         let cfg = DeviceConfig {
             listen: match &init.bind_address {
                 Some(ip) => SocketAddr::new(ip.parse().map_err(other)?, init.port),
-                None => SocketAddr::from(([0, 0, 0, 0], init.port)),
+                None => SocketAddr::from((
+                    [0, 0, 0, 0],
+                    if init.port == 0 { DEFAULT_PORT } else { init.port },
+                )),
             },
             discover: init.discover,
             nets: wasl_net::Nets::system(),
@@ -211,6 +216,19 @@ impl WaslDevices {
             listen: d.local_addr().ok().map(|a| a.to_string()),
             devices: d.device_infos(),
         }
+    }
+
+    /// The port this phone listens on, for the advanced settings.
+    pub fn port(&self, lang: wasl_proto::Lang) -> DevicePort {
+        let _rt = self.rt.enter();
+        self.devices.port(lang)
+    }
+
+    /// Saves the port to listen on (`None`: the usual one). It takes effect the next time the
+    /// phone's devices are opened.
+    pub fn set_port(&self, port: Option<u16>) -> Result<(), WaslError> {
+        let _rt = self.rt.enter();
+        self.devices.set_port(port).map_err(other)
     }
 
     /// Opens a pairing code (shown as a QR) for a new device.

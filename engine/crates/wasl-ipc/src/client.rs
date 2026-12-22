@@ -4,9 +4,9 @@ use crate::auth::{self, ClientProof, DaemonProof, Hello, Opening, Token, Welcome
 use crate::paths::Paths;
 use crate::proto::VersionRange;
 use crate::proto::{
-    AcceptConfirmation, Account, Behind, DaemonStatus, DevicesInfo, DriveFolder, ErrorKind, Event, Frame,
-    IgnoreExplanation, NewVault, NewView, OfferInfo, PairSharing, PairingStatus, Passphrase, RemoteError,
-    Request, VaultFolder, VaultInfo, VaultUpgrade, View, ViewsInfo,
+    AcceptConfirmation, Account, Behind, DaemonStatus, DevicePort, DevicesInfo, DriveFolder, ErrorKind,
+    Event, Frame, IgnoreExplanation, NewVault, NewView, OfferInfo, PairSharing, PairingStatus, Passphrase,
+    RemoteError, Request, VaultFolder, VaultInfo, VaultUpgrade, View, ViewsInfo,
 };
 use crate::transport::{self, LineWriter};
 use serde::de::DeserializeOwned;
@@ -488,6 +488,14 @@ impl Client {
     }
     pub async fn devices(&self) -> Result<DevicesInfo, ClientError> {
         self.call(Request::Devices).await
+    }
+    /// The port this computer listens on for its other devices.
+    pub async fn device_port(&self, lang: Lang) -> Result<DevicePort, ClientError> {
+        self.call(Request::DevicePort { lang }).await
+    }
+    /// Chooses that port from the daemon's next start (`None`: the usual one).
+    pub async fn set_device_port(&self, port: Option<u16>, lang: Lang) -> Result<DevicePort, ClientError> {
+        self.call(Request::SetDevicePort { port, lang }).await
     }
     pub async fn remove_device(&self, id: &str) -> Result<(), ClientError> {
         self.call(Request::RemoveDevice { id: id.into() }).await

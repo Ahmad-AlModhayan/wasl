@@ -347,6 +347,13 @@ pub enum DeviceCmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Shows the port other devices reach this computer on, or chooses one ("default" for the
+    /// usual one). A new port is used from Wasl's next start.
+    Port {
+        port: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Connects to one of your devices at an address (host:port), e.g. over Tailscale.
     Connect { address: String },
     /// Adds a new device: shows a code to enter on it (both must be on the same network).

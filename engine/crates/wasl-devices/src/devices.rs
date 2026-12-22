@@ -48,7 +48,7 @@ use wasl_proto::{
 };
 use wasl_store::{NewOffer, OfferState, Pair, RunStats, SharedStore};
 
-use crate::status::{DeviceInfo, LinkPath, OfferInfo, OfferStatus, PairSharing};
+use crate::status::{DeviceInfo, DevicePort, LinkPath, OfferInfo, OfferStatus, PairSharing};
 
 /// An offer this device no longer has from that device: withdrawn, or the device left the group.
 pub const NO_LONGER_OFFERED: &str =
@@ -89,6 +89,18 @@ pub const NOT_SHARED: &str = "This pair isn't shared with any device yet.";
 /// A run that found no device to sync with: none connected that has this folder (#148).
 pub const NO_PEER: &str =
     "No device that syncs this folder is connected. Add a device, or offer this folder to one.";
+
+/// The UDP port a device listens on unless its person chose another: the same after every start,
+/// so an address another device saved, or a firewall rule, keeps working. Below the ports systems
+/// hand out on their own.
+pub const DEFAULT_PORT: u16 = 29275;
+/// The store setting with the port the person chose.
+const PORT_SETTING: &str = "device_port";
+/// How long a start waits for a port in use: the endpoint this app just closed still holds it for
+/// a moment.
+const PORT_WAIT: Duration = Duration::from_secs(1);
+/// The ports a person can choose start here; those below belong to the system's services.
+pub const MIN_PORT: u16 = 1024;
 
 /// How often connected members compare groups even when nobody says theirs changed.
 pub const GROUP_EVERY: Duration = Duration::from_secs(60);
@@ -156,7 +168,8 @@ impl Drop for RunningPlace<'_> {
 /// How device sync runs in this daemon.
 #[derive(Debug, Clone)]
 pub struct DeviceConfig {
-    /// Where the endpoint listens; port 0 picks a free one.
+    /// Where the endpoint listens; port 0 picks a free one. A port the person chose
+    /// ([`Devices::set_port`]) goes before this one, and a port in use falls back to a free one.
     pub listen: SocketAddr,
     /// Announce and look for devices on the LAN (off in tests).
     pub discover: bool,
@@ -167,11 +180,52 @@ pub struct DeviceConfig {
 impl Default for DeviceConfig {
     fn default() -> Self {
         Self {
-            listen: SocketAddr::from(([0, 0, 0, 0], 0)),
+            listen: SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)),
             discover: true,
             nets: Nets::system(),
         }
     }
+}
+
+/// How this start chose its port.
+#[derive(Debug, Clone, Copy)]
+struct StartPort {
+    configured: u16,
+    tried: u16,
+    taken: bool,
+}
+
+/// Opens the endpoint at `listen`, or at a free port when that one stays in use. Returns whether
+/// it was in use.
+fn bind(listen: SocketAddr, key: &DeviceKey, trust: &Trust) -> Result<(Endpoint, bool), QuicError> {
+    let start = std::time::Instant::now();
+    loop {
+        match Endpoint::bind(listen, key, trust.clone()) {
+            // Windows answers "access denied" for a port another program holds alone or the
+            // system set aside.
+            Err(QuicError::Bind(e))
+                if listen.port() != 0
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                    ) =>
+            {
+                if e.kind() == std::io::ErrorKind::AddrInUse && start.elapsed() < PORT_WAIT {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                let any = SocketAddr::new(listen.ip(), 0);
+                return Endpoint::bind(any, key, trust.clone()).map(|e| (e, true));
+            }
+            other => return other.map(|e| (e, false)),
+        }
+    }
+}
+
+/// The port the person chose, if any.
+fn chosen_port(store: &SharedStore) -> Option<u16> {
+    let saved = store.lock().setting(PORT_SETTING).ok().flatten()?;
+    saved.parse().ok().filter(|p| *p >= MIN_PORT)
 }
 
 /// This device in its group.
@@ -186,6 +240,9 @@ pub struct Devices {
     throttle: Mutex<SignerThrottle>,
     endpoint: Endpoint,
     nets: Nets,
+    /// The port asked for in [`DeviceConfig::listen`], the one this start tried, and whether that
+    /// one was in use.
+    port: StartPort,
     links: Mutex<HashMap<DeviceId, QuicLink>>,
     /// How each link was made (kept with the link it describes).
     paths: Mutex<HashMap<DeviceId, LinkPath>>,
@@ -273,7 +330,14 @@ impl Devices {
                 && (g.lock().unwrap_or_else(|p| p.into_inner()).state().trusts_key(pk)
                     || open.lock().unwrap_or_else(|p| p.into_inner()).is_some())
         });
-        let endpoint = Endpoint::bind(cfg.listen, &key, trust).map_err(|e| e.to_string())?;
+        let tried = chosen_port(&store).unwrap_or(cfg.listen.port());
+        let listen = SocketAddr::new(cfg.listen.ip(), tried);
+        let (endpoint, taken) = bind(listen, &key, &trust).map_err(|e| e.to_string())?;
+        let port = StartPort {
+            configured: cfg.listen.port(),
+            tried,
+            taken,
+        };
         let (tx, rx) = mpsc::unbounded_channel();
         let (group_tx, group_rx) = mpsc::unbounded_channel();
         let folders = open_folder.clone();
@@ -300,6 +364,7 @@ impl Devices {
             throttle: Mutex::new(SignerThrottle::default()),
             endpoint,
             nets: cfg.nets.clone(),
+            port,
             links: Mutex::new(HashMap::new()),
             paths: Mutex::new(HashMap::new()),
             store,
@@ -425,6 +490,31 @@ impl Devices {
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.endpoint.local_addr()
+    }
+
+    /// The port this device listens on and the one it will use at its next start, with the words
+    /// in `lang` when the one it wanted was in use.
+    pub fn port(&self, lang: Lang) -> DevicePort {
+        let chosen = chosen_port(&self.store).unwrap_or(self.port.configured);
+        DevicePort::new(
+            self.local_addr().map_or(0, |a| a.port()),
+            chosen,
+            DEFAULT_PORT,
+            self.port.taken,
+            chosen != self.port.tried,
+            lang,
+        )
+    }
+
+    /// Saves the port to listen on from the next start (`None`: the usual one).
+    pub fn set_port(&self, port: Option<u16>) -> Result<(), String> {
+        let s = self.store.lock();
+        match port {
+            Some(p) if p < MIN_PORT => return Err(format!("Choose a port from {MIN_PORT} to 65535.")),
+            Some(p) => s.set_setting(PORT_SETTING, &p.to_string()),
+            None => s.remove_setting(PORT_SETTING),
+        }
+        .map_err(|e| e.to_string())
     }
 
     /// The group's members.
