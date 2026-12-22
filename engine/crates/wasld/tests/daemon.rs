@@ -2192,9 +2192,12 @@ async fn a_pair_patch_changes_only_the_fields_it_names() {
     c.create_pair(p).await.unwrap();
     c.set_paused("p1", true, Some("by test".into())).await.unwrap();
 
-    c.patch_pair("p1", serde_json::json!({"name": "Renamed", "interval_minutes": 30}))
-        .await
-        .unwrap();
+    c.patch_pair(
+        "p1",
+        serde_json::json!({"name": "Renamed", "interval_minutes": 30}),
+    )
+    .await
+    .unwrap();
     let after = c.pair("p1").await.unwrap().unwrap();
     assert_eq!(("Renamed", 30), (after.name.as_str(), after.interval_minutes));
     assert_eq!(vec!["*.log".to_string()], after.exclude_patterns);
@@ -2276,7 +2279,10 @@ async fn a_bin_that_changed_since_it_was_shown_is_not_emptied() {
         panic!("not a refusal: {refused}")
     };
     let entry = remote.entry.as_ref().expect("the refusal has words");
-    assert_eq!(("refused.bin_changed", Some(2)), (entry.key.as_str(), entry.values.count));
+    assert_eq!(
+        ("refused.bin_changed", Some(2)),
+        (entry.key.as_str(), entry.values.count)
+    );
     assert_eq!(2, c.bin_entries(None).await.unwrap().len(), "nothing is deleted");
 
     assert_eq!(2, c.empty_bin_expecting(2).await.unwrap());
@@ -2290,10 +2296,7 @@ async fn suggested_folders_are_the_persons_own_that_a_new_pair_could_take() {
     let d = start(&g, true).await;
     let c = Client::connect(&d.paths).await.unwrap();
     let names = |found: Vec<wasl_ipc::SuggestedFolder>| {
-        found
-            .into_iter()
-            .map(|f| (f.kind, f.name))
-            .collect::<Vec<_>>()
+        found.into_iter().map(|f| (f.kind, f.name)).collect::<Vec<_>>()
     };
     use wasl_ipc::SuggestedKind::{Desktop, Documents, Pictures};
     // `Music` isn't there, so it isn't suggested.
@@ -2316,5 +2319,51 @@ async fn suggested_folders_are_the_persons_own_that_a_new_pair_could_take() {
         ],
         names(left)
     );
+    c.shutdown().await.unwrap();
+}
+
+/// A folder move waits for Drive to say whether the new folder is a vault. Pausing another pair
+/// doesn't wait behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pausing_a_pair_does_not_wait_for_another_pairs_edit() {
+    let g = google().await;
+    let asked = Arc::new(Mutex::new(false));
+    let seen = asked.clone();
+    // The new folder's first answer takes a while.
+    Mock::given(method("GET"))
+        .and(path("/drive/v3/files/SLOWDIR"))
+        .respond_with(move |_: &Request| {
+            *seen.lock().unwrap() = true;
+            json(r#"{"id":"SLOWDIR","name":"Slow","mimeType":"application/vnd.google-apps.folder"}"#.into())
+                .set_delay(Duration::from_secs(15))
+        })
+        .mount(&g.server)
+        .await;
+    let d = start(&g, true).await;
+    let second = d.root.with_file_name("Second");
+    std::fs::create_dir_all(&second).unwrap();
+    let c = Client::connect(&d.paths).await.unwrap();
+    c.create_pair(pair(&d.root)).await.unwrap();
+    let mut other = pair(&second);
+    other.id = "p2".into();
+    other.drive_folder_id = Some("B".into());
+    c.create_pair(other).await.unwrap();
+
+    let mover = Client::connect(&d.paths).await.unwrap();
+    let moving = tokio::spawn(async move {
+        mover
+            .patch_pair("p1", serde_json::json!({"drive_folder_id": "SLOWDIR"}))
+            .await
+    });
+    while !*asked.lock().unwrap() {
+        assert!(!moving.is_finished(), "the move never asked Drive");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    c.set_paused("p2", true, None).await.unwrap();
+    assert!(
+        !moving.is_finished(),
+        "the pause waited for the other pair's move"
+    );
+    moving.abort();
     c.shutdown().await.unwrap();
 }

@@ -71,8 +71,9 @@ pub struct Daemon {
     /// The pair rules, shared with the phone (ADR-0001).
     pairs: wasl_pairs::Pairs,
     user_folders: Vec<(SuggestedKind, PathBuf)>,
-    /// Held while a pair is read and saved again, so a patch keeps what another edit just wrote.
-    edits: tokio::sync::Mutex<()>,
+    /// One lock per pair, held while it is read and saved again, so a patch keeps what another
+    /// edit just wrote. Per pair: a folder move waits on Drive, and another pair's Pause must not.
+    edits: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The agent accept waiting for the person's confirmation, if any (one at a time).
     confirming: Arc<Mutex<Option<Pending>>>,
     /// How long each changeset waits before its next confirmation (after a refusal).
@@ -245,7 +246,7 @@ impl Daemon {
             own_dirs,
             pairs,
             user_folders: cfg.user_folders.unwrap_or_else(crate::suggest::user_folders),
-            edits: tokio::sync::Mutex::new(()),
+            edits: Mutex::new(HashMap::new()),
             confirming: Arc::new(Mutex::new(None)),
             cooldowns: Mutex::new(Cooldowns::default()),
             unnamed_logged: Mutex::default(),
@@ -504,6 +505,18 @@ impl Daemon {
             .collect()
     }
 
+    /// Waits for, and holds, the right to edit the pair ([`Daemon::edits`]).
+    async fn editing(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self
+            .edits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(id.to_owned())
+            .or_default()
+            .clone();
+        lock.lock_owned().await
+    }
+
     pub fn status(&self, lang: Lang) -> Result<DaemonStatus, RemoteError> {
         let pairs = self.pairs()?;
         let devices = self
@@ -728,15 +741,20 @@ impl Daemon {
             }
             Request::PatchPair { id, changes, lang } => {
                 let lang = lang.unwrap_or(Lang::En);
-                let _edit = self.edits.lock().await;
-                let pair = self.store.lock().get_pair(&id).map_err(store_err)?.ok_or_else(|| {
-                    RemoteError::refused(
-                        ErrorKind::NotFound,
-                        "refused.no_pair",
-                        Values::default(),
-                        format!("No pair {id}"),
-                    )
-                })?;
+                let _edit = self.editing(&id).await;
+                let pair = self
+                    .store
+                    .lock()
+                    .get_pair(&id)
+                    .map_err(store_err)?
+                    .ok_or_else(|| {
+                        RemoteError::refused(
+                            ErrorKind::NotFound,
+                            "refused.no_pair",
+                            Values::default(),
+                            format!("No pair {id}"),
+                        )
+                    })?;
                 self.pairs
                     .update(e, patched(&pair, changes)?)
                     .await
@@ -745,7 +763,7 @@ impl Daemon {
                 ok(())
             }
             Request::UpdatePair { pair, lang } => {
-                let _edit = self.edits.lock().await;
+                let _edit = self.editing(&pair.id).await;
                 // The same pair rules and the same save as the phone's (ADR-0001, wasl#12).
                 let lang = lang.unwrap_or(Lang::En);
                 self.pairs
@@ -764,7 +782,11 @@ impl Daemon {
                 ok(())
             }
             Request::SetPaused { id, paused, reason } => {
-                let _edit = self.edits.lock().await;
+                // A sync stops at once, whatever edit of the pair is still under way.
+                if paused {
+                    e.cancel(&id);
+                }
+                let _edit = self.editing(&id).await;
                 if paused {
                     e.cancel(&id);
                 }
@@ -1221,6 +1243,7 @@ impl Daemon {
                 Err(err)
             }
             Request::SharePair { id, share } => {
+                let _edit = self.editing(&id).await;
                 self.devices_or_off()?;
                 // Without a code, a pair already shared keeps its code: a new one would cut off
                 // the devices using it.
@@ -1278,6 +1301,7 @@ impl Daemon {
             }
             Request::ShareCode { id } => ok(self.store.lock().share_id(&id).map_err(store_err)?),
             Request::UnsharePair { id } => {
+                let _edit = self.editing(&id).await;
                 let s = self.store.lock();
                 let pair = s.get_pair(&id).map_err(store_err)?.ok_or_else(|| {
                     RemoteError::refused(
@@ -1301,6 +1325,7 @@ impl Daemon {
                 None => ok(Option::<wasl_ipc::PairSharing>::None),
             },
             Request::ShareWith { id, all, devices } => {
+                let _edit = self.editing(&id).await;
                 let d = self.devices_or_off()?;
                 let ids = devices
                     .iter()
@@ -1558,7 +1583,9 @@ fn held_summary(json: &str) -> Option<serde_json::Value> {
 fn patched(pair: &Pair, changes: serde_json::Value) -> Result<Pair, RemoteError> {
     let invalid = |why: String| RemoteError::new(ErrorKind::Invalid, why);
     let serde_json::Value::Object(changes) = changes else {
-        return Err(invalid("The changes to a pair are an object of its fields".into()));
+        return Err(invalid(
+            "The changes to a pair are an object of its fields".into(),
+        ));
     };
     let mut fields = serde_json::to_value(pair).map_err(|e| invalid(e.to_string()))?;
     for (name, value) in changes {

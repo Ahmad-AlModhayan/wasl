@@ -33,7 +33,8 @@ pub(crate) fn folders(
         .filter_map(|(kind, path)| {
             let (path, name) = (path.to_str()?, path.file_name()?.to_str()?);
             // Only the folder is being asked about: a devices-only pair needs nothing else to pass.
-            let mut pair = Pair::new("suggested", name, path);
+            // An id no client gives a pair: the rules skip the pair of the same id.
+            let mut pair = Pair::new("\u{1}suggested", name, path);
             pair.route = wasl_core::Route::Devices;
             pairs.check(&pair).ok()?;
             Some(SuggestedFolder {

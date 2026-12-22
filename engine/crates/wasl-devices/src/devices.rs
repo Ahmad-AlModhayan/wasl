@@ -1708,7 +1708,10 @@ impl Devices {
                 Some(s) => s,
                 None => {
                     return (
-                        outcome(RunStatus::Failed, Some("This pair's device share is damaged.".into())),
+                        outcome(
+                            RunStatus::Failed,
+                            Some("This pair's device share is damaged.".into()),
+                        ),
                         0,
                     );
                 }
