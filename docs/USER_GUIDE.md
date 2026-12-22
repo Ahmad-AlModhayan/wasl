@@ -1,65 +1,97 @@
-# Drive Sync — user guide
+# Wasl user guide
+
+Wasl keeps folders on your devices in sync with Google Drive, with your other devices, or both. The Android, Windows
+and Mac apps are free.
 
 ## First run
-1. Install the APK (see SETUP.md), open the app, follow the onboarding: All files access, notifications, battery optimization exemption, optional location (only for Wi-Fi name rules), then **Add Google account**.
-2. The app indexes your Drive once. Large accounts take a minute; you can create pairs meanwhile.
 
-## Folder pairs
-A pair links one device folder with one Drive folder and a **method**:
+On Android, open the app and follow the setup: allow All files access and notifications, and turn off battery
+optimization for Wasl. Location is optional. Wasl needs it only for rules that name Wi-Fi networks.
+
+On a computer, open Wasl after installing it.
+
+To sync with Google Drive, add your Google account. Syncing only between your own devices needs no Google account.
+
+## Add a device
+
+1. On the first device, open **Devices** (on Android it is under **Settings**) and choose **Add a device**.
+2. On the other device, choose **Join a device**. Scan the code or enter it.
+3. Both devices show four words. Confirm only if they are the same, in the same order.
+
+## Add a folder
+
+Wasl calls a synced folder a **folder pair**.
+
+1. Choose **New pair** on Android, or **Add folder pair** on a computer.
+2. Choose the folder and where it syncs: a Drive folder, your devices, or both.
+3. For a Drive folder, choose a method:
+
 | Method | Use it for |
 |---|---|
-| Two-way | Working folders you edit on both sides |
-| Upload only | Camera/photo backup, recordings, exports |
-| Upload then delete | Moving files off the phone |
-| Upload mirror | Drive must always equal the phone folder |
-| Download only | Reference material you want offline |
-| Download then delete | Inbox-style hand-off from Drive to phone |
-| Download mirror | Phone folder must always equal Drive |
+| Two-way | Folders you edit on both sides |
+| Upload only | Photo backup, recordings, exports |
+| Upload then delete | Moving files off this device |
+| Upload mirror | Drive always matches this folder |
+| Download only | Files you want offline |
+| Download then delete | Moving files from Drive to this device |
+| Download mirror | This folder always matches Drive |
 
-Each pair has its own conditions (Wi-Fi, metered, roaming, VPN, charging, battery floor, Wi-Fi allow/deny lists), include/exclude patterns, subfolder exclusions (Selective sync), size limit, conflict policy, deletion propagation, Google Docs export format, optional encryption vault, interval override and instant sync.
+4. Check the preview and start the sync. A new pair moves nothing before that.
 
-**Google Docs, Sheets and Slides** are exported to Office files (or PDF): the Doc `Report` becomes `Report.docx`. They are copies Wasl never uploads back. When a real file already has that name, on Drive or on the device, the real file keeps it and the export is named after its kind: `Report (Google Doc).docx`, `Budget (Google Sheet).xlsx`, `Deck (Google Slides).pptx`. If that name is taken too, Wasl adds a number: `Report (Google Doc 2).docx`.
+Mirror and "then delete" methods remove files. Read the preview first.
 
-**Preview (dry run)** shows exactly what a run would do before it does it. Use it after creating a pair and after big reorganisations.
+## Folder settings
 
-## Safety features
-- **Conflict copies**: when both sides changed, the device copy is renamed "name (conflicted copy from <device>, <date>).ext" and both are kept. Conflicts are listed under Problems until you mark them resolved.
-- **Recycle bin**: anything the sync deletes or overwrites on the device goes to the app's recycle bin first (Home → menu → Recycle bin) and is purged after the retention period. Deletions on Drive go to Drive's own trash.
-- **Mass-delete guard**: a run that would delete a large share of a folder is blocked until you approve it once from the pair screen or the Problems screen.
-- **Versions**: any file in a pair or in the Drive browser has a Versions screen (Drive revisions) with restore and keep-forever.
+Each pair can have rules for when it runs (Wi-Fi, metered network, roaming, charging, battery level), which files it
+takes (patterns, subfolders, size), and what to do in a conflict.
+
+Google Docs, Sheets and Slides are saved as Office files or PDF. These copies are never uploaded back.
+
+## Keeping your files safe
+
+- **Conflicts:** when a file changed on both sides, the default is to keep both. One gets a name like
+  `report (conflicted copy from Pixel, 2026-09-30 14-03).docx`. Look under **Problems**.
+- **Recycle bin:** a file that a sync removes or replaces on your device goes to Wasl's recycle bin first. It stays
+  there for the time you set. Files removed on Drive go to Drive's own bin.
+- **Large deletions:** if a sync would delete many files, it stops and asks you first.
+- **Versions:** on Android, a file in Drive has a **Versions** screen where you can restore an older one.
+
+## Status
+
+Each pair shows whether it is up to date, syncing, waiting, paused or needs you, and what to do. On Android, a
+notification shows the same while a pair is on. From a terminal, `wasl status` prints it.
+
+## Encryption vaults (Android: Settings → Vaults)
+
+A vault is a Drive folder whose file names and contents are encrypted on your device before upload. Create it with a
+passphrase, then create a pair on an **empty** Drive folder and choose the vault. If you lose the passphrase, the data
+is lost. There is no recovery. See [ENCRYPTION.md](ENCRYPTION.md).
+
+## More on Android
+
+- **Instant sync** (Settings): picks up changes on the phone within seconds. Without it, pairs run on a schedule.
+- **Drive in the Files app:** Wasl appears as a location. You can also browse Drive from **Settings → Browse Drive**.
+- **Backup and restore** (Settings): saves your pairs and settings to Drive or to a file.
 
 ## AI agents (computer)
-When an AI agent (Claude Code, Gemini CLI or any command-line agent) changes files in a synced folder, Wasl keeps those changes **on this computer only**, labelled with the agent's name, until you decide. Drive and your other devices keep the earlier versions meanwhile. The tray shows "Needs you" and the app's **Agent changes** screen lists each changeset with its files and a line-by-line view of what changed.
 
-- **Accept** sends the agent's work everywhere at once.
-- **Revert** puts every file back exactly as it was before the session. The agent's versions go to the recycle bin, so even a revert can be undone. A file you changed yourself after the agent finished is left alone and reported.
-- **Connect Claude Code** from the Agent changes screen (Copy hooks, then paste into `~/.claude/settings.json`): each request you give Claude becomes one changeset, and every file Claude edits is copied first.
-- **Other agents**: start them through Wasl in the folder they should work in, e.g. `wasl agent run --as gemini -- gemini`.
-- From a terminal: `wasl agent list`, `wasl agent show <id> --diff`, `wasl agent accept <id>`, `wasl agent revert <id>`. Accepting asks you first and is refused inside an agent's own shell.
-- An agent that crashed leaves its session "Working": use **End session** (or `wasl agent end <id>`) and decide as usual.
-- The op-log, every actor's changesets, read-only: `wasl oplog list [--actor agent:claude-code] [--status staged] [--since 7d] [--pair Work] [--limit 100]` and `wasl oplog show <id>`. Add `--json` for the format other tools read (ADR-0002).
+Connect an AI agent to Wasl and its changes in a synced folder stay **on this computer** until you decide. Connect
+Claude Code from the **Agent changes** screen. Start any other command-line agent through Wasl, in the folder it
+should work in:
 
-Details: AGENT_CHANGES.md.
+```sh
+wasl agent run --as gemini -- gemini
+```
 
-## Instant sync
-Settings → Instant sync keeps a small foreground watcher running. Local changes are picked up within seconds; Drive-side changes within the remote poll interval. Turn it off to rely on the periodic schedule only.
+Then, under **Agent changes**, look at each file and choose:
 
-## Status notification
-While any pair is turned on, one silent notification says what Drive Sync is doing: which pair is syncing and how far along, or that it is waiting for changes and when the next check is, or that something is paused or needs you. It stays: swiped away or cleared, it comes straight back.
+- **Accept:** the changes sync everywhere.
+- **Revert:** the files go back to how they were. The agent's versions go to the recycle bin. A file you changed
+  after the agent finished is left alone.
 
-A run that stops making progress for 15 minutes (a connection that hangs, a call that never answers) is abandoned and tried again, so a pair never sits on "Syncing" for hours. A run Android stops part way, or one that failed, is picked up by the next check; everything synced before the stop stays synced. A change made while its pair is syncing gets one more run right after.
-
-## Pair status
-Every pair says, on its Home row and on its own screen, what it is doing: up to date, syncing, waiting, paused, or needs you. This device shows "No network", "Can't reach Drive" or "Sign in again" when it can't sync, each with what to do. Below that is one line for each other end the pair uses: Drive, if the pair syncs through Drive, and each other device, if it syncs with devices. A device line says whether it is online and how it is connected, or when it was last seen, or why Wasl is waiting for it. It also says whether your changes have reached that device, or how many are still waiting for it. Inside a pair, each file and folder is marked Synced, Waiting, Conflict or Held (kept back while an AI agent works). `wasl status` prints the same lines, and a table of your other devices (Online, Syncing, Last seen 5 minutes ago, Can't reach). A folder shared only with devices says which device it is waiting for. `wasl status --json` gives the same states with stable keys, for scripts and agents.
-
-## Drive in the Files app
-Home → menu → Browse Drive, or open the system Files app: Drive Sync appears as a location. Files stream on open without downloading; pin files or folders for offline use.
-
-## Encryption vaults
-Home → menu → Vaults. Create a vault with a passphrase, then create a pair with "Encrypt with vault" and an **empty** Drive folder. Names and contents are encrypted on the phone before upload; see ENCRYPTION.md to decrypt on a computer. Losing the passphrase loses the data.
-
-## Backup and restore
-Home → menu → Backup & restore backs up pair definitions and settings to Drive app data (daily when enabled) or to a file. On a new phone: install, add the account, then Restore.
+Wasl does not hold changes from an agent that is not connected this way. See [AGENT_CHANGES.md](AGENT_CHANGES.md).
 
 ## If something does not sync
-Open Diagnostics: it checks permissions, battery optimization, the background jobs, vendor autostart restrictions and Drive connectivity, and offers a fix for each. Problems lists errors with the fix in plain words.
+
+Look under **Problems**. On Android, **Settings → Diagnostics** checks permissions, battery settings, background work
+and the connection to Drive.

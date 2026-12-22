@@ -1,4 +1,4 @@
-//! A preview's progress and stopping it (the owner's phone, 2026-10-30: a 33 s LifeOS preview
+//! A preview's progress and stopping it (seen on a phone, 2026-10-30: a 33 s preview
 //! showed only "Comparing" and a clock, and leaving the screen did not stop the work).
 
 mod common;
@@ -115,7 +115,7 @@ async fn the_newest_preview_of_a_pair_is_the_one_reported() {
     );
 }
 
-/// A first preview reads every file both sides have (5.3 GB for the owner's LifeOS): leaving the
+/// A first preview reads every file both sides have (5.3 GB for one real folder): leaving the
 /// screen stops those reads between files, not after the last one.
 #[tokio::test]
 async fn a_dropped_preview_stops_reading_files() {
