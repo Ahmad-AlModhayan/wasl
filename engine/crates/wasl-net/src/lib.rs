@@ -16,6 +16,7 @@ pub mod discover;
 pub mod group;
 pub mod holepunch;
 pub mod identity;
+pub mod nets;
 pub mod pairing;
 pub mod peer;
 pub mod portmap;
@@ -29,6 +30,7 @@ mod base32;
 
 pub use group::{Change, Group, GroupDevice, GroupError, GroupOp, GroupOps, OpId};
 pub use identity::{DeviceId, DeviceKey, IdentityError, KeyStore, MemoryKeyStore};
+pub use nets::{NetKind, Nets};
 pub use pairing::{
     AbortReason, CodeError, CodeKind, Invitation, JoinCode, Message, PairError, PairedPeer, PairingCode,
     Role, Session, ShortCode, State,

@@ -127,6 +127,7 @@ impl WaslDevices {
                 None => SocketAddr::from(([0, 0, 0, 0], init.port)),
             },
             discover: init.discover,
+            nets: wasl_net::Nets::system(),
         };
         let (devices, mut notified) = Devices::open(
             std::path::Path::new(&init.data_dir),

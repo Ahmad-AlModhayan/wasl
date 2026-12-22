@@ -1214,6 +1214,7 @@ async fn device_list(json: bool) -> R<u8> {
             let (words, tone) = device_words(ds);
             let how = match d.path.filter(|_| d.connected) {
                 Some(wasl_ipc::LinkPath::Lan) => format!(" ({})", t!(PathLan)),
+                Some(wasl_ipc::LinkPath::Private) => format!(" ({})", t!(PathPrivate)),
                 Some(wasl_ipc::LinkPath::Direct) => format!(" ({})", t!(PathDirect)),
                 Some(wasl_ipc::LinkPath::Punched) => format!(" ({})", t!(PathPunched)),
                 None => String::new(),
@@ -1222,6 +1223,7 @@ async fn device_list(json: bool) -> R<u8> {
         } else if d.connected {
             let how = match d.path {
                 Some(wasl_ipc::LinkPath::Lan) => t!(PathLan),
+                Some(wasl_ipc::LinkPath::Private) => t!(PathPrivate),
                 Some(wasl_ipc::LinkPath::Direct) => t!(PathDirect),
                 Some(wasl_ipc::LinkPath::Punched) => t!(PathPunched),
                 None => String::new(),

@@ -1364,6 +1364,7 @@ async fn the_op_log_is_read_through_the_daemon() {
     let devices = wasl_devices::DeviceConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         discover: false,
+        ..Default::default()
     };
     let d = start_full(&g, true, None, Some(devices)).await;
     let c = Client::connect(&d.paths).await.unwrap();

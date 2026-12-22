@@ -82,6 +82,7 @@ pub fn config(paths: &Paths) -> Result<DaemonConfig, String> {
         devices: Some(wasl_devices::DeviceConfig {
             listen,
             discover: false,
+            ..Default::default()
         }),
         // macOS: the File Provider socket sits in Wasl.app's group container, shared with the
         // real install; a test daemon must not take it.
