@@ -208,6 +208,50 @@ pub struct DevicesInfo {
     pub devices: Vec<DeviceInfo>,
 }
 
+/// The UDP port this device listens on for its other devices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct DevicePort {
+    /// The port it listens on now.
+    pub listening: u16,
+    /// The port it uses from the next start: the one the person chose, or the usual one.
+    pub chosen: u16,
+    /// The port used when the person chose none.
+    pub default_port: u16,
+    /// The port it wanted was in use when it started, so it listens on a free one until its next
+    /// start. False again once the person chooses that one.
+    pub taken: bool,
+    /// `chosen` changed after this start and takes effect at the next one.
+    pub restart_needed: bool,
+    /// What to tell the person while `taken` (`device.port_taken`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<Rendered>,
+}
+
+impl DevicePort {
+    pub fn new(
+        listening: u16,
+        chosen: u16,
+        default_port: u16,
+        taken: bool,
+        restart_needed: bool,
+        lang: Lang,
+    ) -> Self {
+        let words = taken.then(|| {
+            let none = Values::default();
+            words::render("device.port_taken", &none, lang, None, &[], &mut |_| {})
+        });
+        DevicePort {
+            listening,
+            chosen,
+            default_port,
+            taken,
+            restart_needed,
+            words,
+        }
+    }
+}
+
 /// Which side of a refused device connection has to update Wasl: the two share no protocol
 /// version (wasl#34), so one of them is too old for the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

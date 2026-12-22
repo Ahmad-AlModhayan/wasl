@@ -20,9 +20,10 @@
 //! is not greased, so QUIC packets never look like STUN (RFC 9443).
 
 use std::fmt;
-use std::net::SocketAddr;
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -60,6 +61,8 @@ const KEEP_ALIVE: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest wait for one answer; a full-size chunk over a slow link fits well within it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a closing endpoint keeps its port to say goodbye.
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 const CLOSE_VERSION: u32 = 1;
 const CLOSE_PROTOCOL: u32 = 2;
 const CLOSE_UNTRUSTED: u32 = 3;
@@ -108,12 +111,55 @@ impl From<QuicError> for PeerError {
     }
 }
 
+/// Opens the UDP socket at `addr`.
+///
+/// Windows opens a port on every address (`0.0.0.0`) also while another program holds it on one of
+/// them, and that program then gets all that is sent there. Other systems refuse. So on Windows the
+/// port is opened on each address first, and those are let go once the real socket is open.
+/// (`SO_EXCLUSIVEADDRUSE` would do it in one step, but needs unsafe code here.)
+fn open_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    let _held = if cfg!(windows) && addr.ip().is_unspecified() && addr.port() != 0 {
+        hold_each(addr)?
+    } else {
+        Vec::new()
+    };
+    UdpSocket::bind(addr)
+}
+
+/// The port of `every` opened on each address of this computer; an error if one is in use.
+fn hold_each(every: SocketAddr) -> std::io::Result<Vec<UdpSocket>> {
+    let loopback: IpAddr = match every {
+        SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+        SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+    };
+    let mut ips = vec![loopback];
+    for i in if_addrs::get_if_addrs().unwrap_or_default() {
+        if i.ip().is_ipv4() == every.is_ipv4() && !ips.contains(&i.ip()) {
+            ips.push(i.ip());
+        }
+    }
+    let mut held = Vec::new();
+    for ip in ips {
+        match UdpSocket::bind(SocketAddr::new(ip, every.port())) {
+            Ok(s) => held.push(s),
+            Err(e) if matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) => {
+                return Err(e);
+            }
+            // An address that is gone or not ready: nothing can be sent there either.
+            Err(_) => {}
+        }
+    }
+    Ok(held)
+}
+
 /// A device's QUIC endpoint: serves its [`PeerService`] and connects to peers.
 ///
 /// Must be created inside a Tokio runtime.
 pub struct Endpoint {
     endpoint: quinn::Endpoint,
-    socket: Arc<dyn quinn::AsyncUdpSocket>,
+    socket: Arc<MuxSocket>,
+    /// [`Endpoint::close`] was called.
+    closed: AtomicBool,
     mux: Arc<Mux>,
     id: DeviceId,
     cert: CertificateDer<'static>,
@@ -134,16 +180,18 @@ impl Endpoint {
         let (cert, private) = certificate(key)?;
         let server = server_config(cert.clone(), private.clone_key(), Verifier::new(trust.clone()))?;
         let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
-        let udp = std::net::UdpSocket::bind(addr).map_err(QuicError::Bind)?;
+        let udp = open_udp(addr).map_err(QuicError::Bind)?;
         let inner = runtime.wrap_udp_socket(udp).map_err(QuicError::Bind)?;
-        let (socket, mux) = MuxSocket::new(inner.clone());
+        let (socket, mux) = MuxSocket::new(inner).map_err(QuicError::Bind)?;
         let mut config = quinn::EndpointConfig::default();
         config.grease_quic_bit(false);
-        let endpoint = quinn::Endpoint::new_with_abstract_socket(config, Some(server), socket, runtime)
-            .map_err(QuicError::Bind)?;
+        let endpoint =
+            quinn::Endpoint::new_with_abstract_socket(config, Some(server), socket.clone(), runtime)
+                .map_err(QuicError::Bind)?;
         Ok(Self {
             endpoint,
-            socket: inner,
+            socket,
+            closed: AtomicBool::new(false),
             mux,
             id: key.id(),
             cert,
@@ -268,9 +316,23 @@ impl Endpoint {
         stun::transact(&mut wire, server, tx, cfg).await
     }
 
-    /// Closes every connection and stops serving.
+    /// Closes every connection, stops serving and, once the peers have been told, frees the port.
+    /// A second call does nothing, so it never cuts the goodbye of the first one short.
     pub fn close(&self) {
+        if self.closed.swap(true, Ordering::Relaxed) {
+            return;
+        }
         self.endpoint.close(VarInt::from_u32(0), b"closing");
+        let socket = self.socket.clone();
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            socket.release();
+            return;
+        };
+        let endpoint = self.endpoint.clone();
+        rt.spawn(async move {
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, endpoint.wait_idle()).await;
+            socket.release();
+        });
     }
 }
 

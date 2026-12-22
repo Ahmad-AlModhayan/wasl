@@ -7,7 +7,8 @@ use wasl_proto::{
     OverallStatus, Pair, Progress, RunOutcome, SignInCause, Trigger, VersionRef,
 };
 pub use wasl_proto::{
-    DeviceInfo, DevicesInfo, LinkPath, OfferInfo, OfferStatus, PairSharing, PairingStage, PairingStatus, View,
+    DeviceInfo, DevicePort, DevicesInfo, LinkPath, OfferInfo, OfferStatus, PairSharing, PairingStage,
+    PairingStatus, View,
 };
 
 /// The most changesets one [`Request::OplogList`] answer holds, and its `limit` when a request
@@ -206,6 +207,16 @@ pub enum Request {
     },
     /// This computer as a device and the devices in its group.
     Devices,
+    /// The port this computer listens on for its other devices ([`DevicePort`]).
+    DevicePort {
+        lang: Lang,
+    },
+    /// Chooses that port from the daemon's next start (`None`: the usual one). Answers like
+    /// [`Request::DevicePort`].
+    SetDevicePort {
+        port: Option<u16>,
+        lang: Lang,
+    },
     /// Removes a device from the group: its key is never trusted again.
     RemoveDevice {
         id: String,

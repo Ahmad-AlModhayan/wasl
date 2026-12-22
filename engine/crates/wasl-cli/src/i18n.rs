@@ -441,6 +441,8 @@ messages! {
     PathPrivate => "over Tailscale", "عبر Tailscale";
     PathDirect => "over the internet", "عبر الإنترنت";
     PathPunched => "over the internet, through both routers", "عبر الإنترنت، من خلال الموجّهين";
+    BadPort => "Not a port: {0}. Give a number from 1024 to 65535, or \"default\".", "ليس منفذًا: {0}. اكتب رقمًا من 1024 إلى 65535، أو \"default\".";
+    PortNextStart => "Wasl uses port {0} from its next start.", "يستخدم وصل المنفذ {0} من بدايته التالية.";
     ListeningOn => "Other devices reach this computer on port {0}.", "تصل الأجهزة الأخرى إلى هذا الحاسوب على المنفذ {0}.";
     OnlyThisDevice => "No other device yet. Add one with: wasl device add",
         "لا يوجد جهاز آخر بعد. أضف جهازًا بالأمر: wasl device add";

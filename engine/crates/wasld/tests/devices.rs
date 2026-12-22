@@ -185,6 +185,83 @@ async fn a_pair_kept_to_the_lan_syncs_over_tailscale_while_its_adapter_is_up() {
     }
 }
 
+/// A loopback port nothing uses now.
+fn free_port() -> u16 {
+    let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    s.local_addr().unwrap().port()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_keeps_the_port_and_a_taken_one_falls_back() {
+    let port = free_port();
+    let listen = |c: &mut DeviceConfig| c.listen.set_port(port);
+    let a = node_with("Laptop", listen);
+    let da = a.daemon.devices.clone().unwrap();
+    assert_eq!(port, da.local_addr().unwrap().port());
+    assert!(!da.port(Lang::En).taken);
+
+    // Another device on the same port: it gets a free one, says so, and still connects.
+    let b = node_with("Desktop", listen);
+    let db = b.daemon.devices.clone().unwrap();
+    let p = db.port(Lang::En);
+    assert!(p.taken && p.listening != port && p.chosen == port && !p.restart_needed);
+    assert_eq!("device.port_taken", p.words.unwrap().key);
+    // Choosing the port it already fell back to needs no restart.
+    db.set_port(Some(p.listening)).unwrap();
+    let kept = db.port(Lang::En);
+    assert!(!kept.restart_needed && !kept.taken && kept.words.is_none());
+    join(&a, &b).await;
+
+    // Closed with a connection open and still held by its owner, the port is free again.
+    da.close();
+    let again = node_with("Laptop again", listen);
+    let p = again.daemon.devices.as_ref().unwrap().port(Lang::En);
+    assert_eq!((port, false, None), (p.listening, p.taken, p.words));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_dropped_without_closing_free_their_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = wasl_store::Store::open(dir.path().join("wasl.db")).unwrap();
+    let cfg = DeviceConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        discover: false,
+        ..DeviceConfig::default()
+    };
+    let (devices, _news) = wasl_devices::Devices::open(
+        dir.path(),
+        &wasl_net::MemoryKeyStore::default(),
+        wasl_store::SharedStore::new(store),
+        Arc::new(|_| Err(wasl_engine::EngineError::Cancelled)),
+        "Phone",
+        &cfg,
+    )
+    .unwrap();
+    let addr = devices.local_addr().unwrap();
+    drop(devices);
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    std::net::UdpSocket::bind(addr).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chosen_port_is_used_from_the_next_start() {
+    let port = free_port();
+    let n = node("Laptop");
+    let set = |port| wasl_ipc::Request::SetDevicePort { port, lang: Lang::En };
+    let ask = async |r| -> wasl_ipc::DevicePort {
+        serde_json::from_value(n.daemon.handle(r).await.unwrap()).unwrap()
+    };
+    assert!(n.daemon.handle(set(Some(80))).await.is_err());
+    let p = ask(set(Some(port))).await;
+    assert!(p.restart_needed && p.chosen == port && p.listening != port);
+    let data = restart_copy(&n, "restarted");
+    let d = Daemon::open(config(data, n.secrets.clone(), "Laptop")).unwrap();
+    let p = d.devices.as_ref().unwrap().port(Lang::En);
+    assert_eq!((port, port, false), (p.listening, p.chosen, p.restart_needed));
+    let p = ask(set(None)).await;
+    assert!(!p.restart_needed);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stranger_at_a_tailscale_address_is_refused() {
     let a = node_with("Phone", |c| c.nets = at("100.101.2.3", true));

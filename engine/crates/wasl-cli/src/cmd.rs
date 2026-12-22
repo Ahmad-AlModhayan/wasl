@@ -190,6 +190,7 @@ pub async fn run(cmd: Cmd) -> R<u8> {
         Cmd::Service(ServiceCmd::Status) => service_status(),
         Cmd::Device(DeviceCmd::List { json }) => device_list(json).await,
         Cmd::Device(DeviceCmd::Remove { device, yes }) => device_remove(&device, yes).await,
+        Cmd::Device(DeviceCmd::Port { port, json }) => device_port(port.as_deref(), json).await,
         Cmd::Device(DeviceCmd::Connect { address }) => device_connect(&address).await,
         Cmd::Device(DeviceCmd::Add { yes, json }) => device_pair(None, &[], yes, json).await,
         Cmd::Device(DeviceCmd::Join {
@@ -1253,6 +1254,36 @@ async fn device_list(json: bool) -> R<u8> {
     }
     for (name, by) in arrivals {
         println!("{}", t!(DeviceArrived, by, name));
+    }
+    Ok(OK)
+}
+
+async fn device_port(port: Option<&str>, json: bool) -> R<u8> {
+    let c = connect().await?;
+    let p = match port {
+        None => c.device_port(words::lang()).await?,
+        Some(p) => {
+            let port = match p {
+                "default" => None,
+                n => Some(
+                    n.parse()
+                        .ok()
+                        .filter(|p: &u16| *p >= 1024)
+                        .ok_or_else(|| Fail::new(USAGE, t!(BadPort, i18n::clean(n))))?,
+                ),
+            };
+            c.set_device_port(port, words::lang()).await?
+        }
+    };
+    if json {
+        return print_json(&p);
+    }
+    println!("{}", t!(ListeningOn, p.listening));
+    if let Some(w) = &p.words {
+        println!("{}", w.text);
+    }
+    if p.restart_needed {
+        println!("{}", t!(PortNextStart, p.chosen));
     }
     Ok(OK)
 }
