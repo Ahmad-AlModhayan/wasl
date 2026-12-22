@@ -1236,6 +1236,7 @@ pub struct DeviceService {
     on_notify: Arc<dyn Fn(DeviceId, String, u64) + Send + Sync>,
     /// Where the request being answered came from (`None`: in process, or not known).
     remote: Option<SocketAddr>,
+    nets: wasl_net::Nets,
 }
 
 impl DeviceService {
@@ -1251,7 +1252,14 @@ impl DeviceService {
             local_fs: Arc::new(local_fs),
             on_notify: Arc::new(on_notify),
             remote: None,
+            nets: wasl_net::Nets::system(),
         }
+    }
+
+    /// The same service, telling home and Tailscale addresses apart from others with `nets`.
+    pub fn with_nets(mut self, nets: wasl_net::Nets) -> Self {
+        self.nets = nets;
+        self
     }
 
     /// The same service answering a request that came from `remote`.
@@ -1261,6 +1269,7 @@ impl DeviceService {
             local_fs: self.local_fs.clone(),
             on_notify: self.on_notify.clone(),
             remote: Some(remote),
+            nets: self.nets.clone(),
         }
     }
 
@@ -1269,9 +1278,13 @@ impl DeviceService {
     /// served only to a device on its list, or, when it is shared with all devices, to a member
     /// known on this device: a member another device added stays "new" here and gets nothing until
     /// its person keeps it. The check uses the peer the transport authenticated, on every request.
-    /// A pair whose reach is the LAN is never served to a request from beyond it (security review
-    /// 2026-10, FR-N11).
+    /// A pair whose reach is the LAN is never served to a request from beyond it and this device's
+    /// Tailscale network (security review 2026-10, FR-N11).
     fn pair(&self, share: ShareId, peer: DeviceId) -> PeerResult<Pair> {
+        // Asked before the store is locked: it may look at the network interfaces.
+        let beyond = self
+            .remote
+            .is_some_and(|a| self.nets.kind(a.ip()) == wasl_net::NetKind::Public);
         let s = self.store.lock();
         let remote = |e: wasl_store::StoreError| PeerError::Remote(e.to_string());
         let id = s
@@ -1285,11 +1298,7 @@ impl DeviceService {
         if !s.share_allows(&id, &peer.to_string()).map_err(remote)? {
             return Err(PeerError::NotShared);
         }
-        if pair.reach == wasl_core::Reach::Lan
-            && self
-                .remote
-                .is_some_and(|a| !wasl_net::rendezvous::is_lan_ip(a.ip()))
-        {
+        if pair.reach == wasl_core::Reach::Lan && beyond {
             return Err(PeerError::NotShared);
         }
         Ok(pair)

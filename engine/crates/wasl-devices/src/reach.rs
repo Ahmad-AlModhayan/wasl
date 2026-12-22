@@ -249,7 +249,7 @@ pub async fn run(
         {
             for (_, link) in answered {
                 if let Ok((link, candidate)) = link {
-                    devices.adopt_link(link, path_of(candidate.via));
+                    devices.adopt_link(link, path_of(&devices, &candidate));
                 }
             }
         }
@@ -272,17 +272,17 @@ pub async fn run(
                 )
                 .await
                 {
-                    devices.adopt_link(link, path_of(candidate.via));
+                    devices.adopt_link(link, path_of(&devices, &candidate));
                 }
             }
         }
     }
 }
 
-fn path_of(via: holepunch::Via) -> crate::status::LinkPath {
+fn path_of(devices: &Devices, candidate: &holepunch::Candidate) -> crate::status::LinkPath {
     use crate::status::LinkPath;
-    match via {
-        holepunch::Via::Lan => LinkPath::Lan,
+    match candidate.via {
+        holepunch::Via::Lan => devices.path_to(candidate.addr),
         holepunch::Via::Ipv6 | holepunch::Via::Mapped => LinkPath::Direct,
         holepunch::Via::Punch => LinkPath::Punched,
     }

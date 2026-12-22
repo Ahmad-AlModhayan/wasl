@@ -438,6 +438,7 @@ messages! {
     Connected => "connected", "متصل";
     NotConnected => "not connected", "غير متصل";
     PathLan => "same network", "الشبكة نفسها";
+    PathPrivate => "over Tailscale", "عبر Tailscale";
     PathDirect => "over the internet", "عبر الإنترنت";
     PathPunched => "over the internet, through both routers", "عبر الإنترنت، من خلال الموجّهين";
     ListeningOn => "Other devices reach this computer on port {0}.", "تصل الأجهزة الأخرى إلى هذا الحاسوب على المنفذ {0}.";

@@ -139,7 +139,7 @@ Priority: **M** must, **S** should, **C** could. Milestones refer to PRD §8.
 | FR-N8 | When no direct path exists or devices are rarely online together: route `drive_and_devices` continues through Drive with no user action; route `devices` waits, shows "Can't reach <device> from this network", and accepts a user-supplied address (Tailscale/WireGuard IP, a self-hosted `AGPL-3.0-only` relay URL, or an optional Kahf Managed Relay / Blind-Cache endpoint) | M | |
 | FR-N9 | Chunked transfer between devices: files above 16 MB are split by FastCDC (1 MB min, 4 MB average, 16 MB max); the receiver requests only chunks it does not have (from any version of any file in the pair); chunks verified by BLAKE3; resume at chunk granularity | M | 1 MB change in a 10 GB file moves < 32 MB |
 | FR-N10 | Files are written to a temporary file in the target folder and atomically renamed after verification | M | Kill mid-transfer leaves no partial target file |
-| FR-N11 | Reach `lan` never attempts rendezvous, STUN or any internet connection for that pair | M | Packet capture test |
+| FR-N11 | Reach `lan` never attempts rendezvous, STUN or any internet connection for that pair; a link over this device's own Tailscale network is allowed | M | Packet capture test |
 | FR-N12 | Android joins device sync while the app is open, while charging on Wi-Fi (if enabled), and during a user-started foreground session; outside those, Android pairs with route `devices` show "Waiting for <device>" | M | |
 
 ### 3.7 Safety

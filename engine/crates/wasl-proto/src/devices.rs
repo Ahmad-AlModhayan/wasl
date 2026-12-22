@@ -53,6 +53,7 @@ pub struct PairingStatus {
 
 /// One device of the group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "DeviceInfoWire", into = "DeviceInfoWire")]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct DeviceInfo {
     /// `WASL-XXXX-…`.
@@ -65,13 +66,70 @@ pub struct DeviceInfo {
     /// Unix seconds.
     pub added_at: u64,
     /// The device that added it (`WASL-…`); `None` for the device that started the group.
-    #[serde(default)]
     pub added_by: Option<String>,
     /// Known on this device (docs/INTRODUCTIONS.md §3.1). A member another device added is new
     /// until its person keeps it here; until then it gets no folder from this device. Absent from
     /// an older daemon, which knows every member.
-    #[serde(default = "yes")]
     pub known: bool,
+}
+
+/// [`DeviceInfo`] as JSON. The clients of earlier releases don't know [`LinkPath::Private`] and
+/// would refuse the whole answer, so it travels as `"path": "direct"` with
+/// `"private_network": true` beside it.
+#[derive(Serialize, Deserialize)]
+struct DeviceInfoWire {
+    id: String,
+    name: String,
+    this_device: bool,
+    connected: bool,
+    path: Option<LinkPath>,
+    #[serde(default)]
+    private_network: bool,
+    added_at: u64,
+    #[serde(default)]
+    added_by: Option<String>,
+    #[serde(default = "yes")]
+    known: bool,
+}
+
+impl From<DeviceInfo> for DeviceInfoWire {
+    fn from(d: DeviceInfo) -> Self {
+        let private_network = d.path == Some(LinkPath::Private);
+        Self {
+            id: d.id,
+            name: d.name,
+            this_device: d.this_device,
+            connected: d.connected,
+            path: if private_network {
+                Some(LinkPath::Direct)
+            } else {
+                d.path
+            },
+            private_network,
+            added_at: d.added_at,
+            added_by: d.added_by,
+            known: d.known,
+        }
+    }
+}
+
+impl From<DeviceInfoWire> for DeviceInfo {
+    fn from(w: DeviceInfoWire) -> Self {
+        Self {
+            id: w.id,
+            name: w.name,
+            this_device: w.this_device,
+            connected: w.connected,
+            path: if w.private_network {
+                Some(LinkPath::Private)
+            } else {
+                w.path
+            },
+            added_at: w.added_at,
+            added_by: w.added_by,
+            known: w.known,
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -131,6 +189,9 @@ pub struct PairSharing {
 pub enum LinkPath {
     /// On the same local network.
     Lan,
+    /// Over the private network this device and the other one share (Tailscale). A pair kept to
+    /// the home network syncs over it.
+    Private,
     /// Straight to a public, IPv6 or mapped address (or a typed one).
     Direct,
     /// Through a hole punched in both routers.
@@ -264,5 +325,27 @@ mod tests {
             (en.behind, &en.device, &en.words.key, &en.words.values),
             (ar.behind, &ar.device, &ar.words.key, &ar.words.values)
         );
+    }
+
+    #[test]
+    fn a_tailscale_path_reads_as_direct_to_an_earlier_client() {
+        let info = DeviceInfo {
+            id: "WASL-A".into(),
+            name: "Desktop".into(),
+            this_device: false,
+            connected: true,
+            path: Some(LinkPath::Private),
+            added_at: 1,
+            added_by: None,
+            known: true,
+        };
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!("direct", json["path"]);
+        assert_eq!(true, json["private_network"]);
+        assert_eq!(info, serde_json::from_value(json).unwrap());
+        // And an earlier daemon's answer still reads.
+        let old = r#"{"id":"WASL-A","name":"Desktop","this_device":false,"connected":true,"path":"lan","added_at":1}"#;
+        let old: DeviceInfo = serde_json::from_str(old).unwrap();
+        assert_eq!((Some(LinkPath::Lan), true), (old.path, old.known));
     }
 }

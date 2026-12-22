@@ -51,6 +51,7 @@ fn config(data: PathBuf, secrets: Arc<MemorySecrets>, name: &str) -> DaemonConfi
         devices: Some(DeviceConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             discover: false,
+            ..DeviceConfig::default()
         }),
         view_backend: None,
         view_refresh: Duration::from_secs(300),
@@ -58,12 +59,19 @@ fn config(data: PathBuf, secrets: Arc<MemorySecrets>, name: &str) -> DaemonConfi
 }
 
 fn node(name: &str) -> Node {
+    node_with(name, |_| {})
+}
+
+/// A node whose devices run as `change` sets them up.
+fn node_with(name: &str, change: impl FnOnce(&mut DeviceConfig)) -> Node {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("Shared");
     std::fs::create_dir_all(&root).unwrap();
     let data = dir.path().join("data");
     let secrets = Arc::new(MemorySecrets::default());
-    let daemon = Daemon::open(config(data.clone(), secrets.clone(), name)).unwrap();
+    let mut cfg = config(data.clone(), secrets.clone(), name);
+    change(cfg.devices.as_mut().unwrap());
+    let daemon = Daemon::open(cfg).unwrap();
     let mut pair = Pair::new("p", "Shared", root.to_str().unwrap());
     pair.route = Route::Devices;
     daemon.store.lock().create_pair(&pair).unwrap();
@@ -114,6 +122,12 @@ fn restart_copy(n: &Node, name: &str) -> PathBuf {
 /// A and B in one group, connected both ways.
 async fn pair_up() -> (Node, Node) {
     let (a, b) = (node("Laptop"), node("Desktop"));
+    join(&a, &b).await;
+    (a, b)
+}
+
+/// Puts B in A's group and connects the two both ways.
+async fn join(a: &Node, b: &Node) {
     let (da, db) = (
         a.daemon.devices.clone().unwrap(),
         b.daemon.devices.clone().unwrap(),
@@ -123,7 +137,67 @@ async fn pair_up() -> (Node, Node) {
     assert_eq!(da.members(), db.members());
     assert_eq!(db.id(), da.connect(db.local_addr().unwrap()).await.unwrap());
     assert_eq!(da.id(), db.connect(da.local_addr().unwrap()).await.unwrap());
-    (a, b)
+}
+
+/// The networks of a device that reaches the loopback interface's peers at `ip`, with
+/// Tailscale's adapter up or not there.
+fn at(ip: &str, tailscale: bool) -> wasl_net::Nets {
+    let adapter = ["100.64.0.1", "fd7a:115c:a1e0::1"].map(|ip| wasl_net::nets::Interface {
+        name: "tun0".into(),
+        ip: ip.parse().unwrap(),
+        up: true,
+    });
+    let route = adapter.clone().map(|a| a.ip);
+    wasl_net::Nets::new(
+        Arc::new(move || Ok(if tailscale { adapter.to_vec() } else { Vec::new() })),
+        Arc::new(move |to| route.into_iter().find(|a| a.is_ipv4() == to.is_ipv4())),
+    )
+    .with_loopback_as(ip.parse().unwrap())
+}
+
+/// Whether B's file reaches A when each sees the other at a Tailscale address, with Tailscale's
+/// adapter up on each or not. The pair is kept to the home network, on both.
+async fn syncs_over_tailscale(ip: &str, on_a: bool, on_b: bool) -> bool {
+    let a = node_with("Phone", |c| c.nets = at(ip, on_a));
+    let b = node_with("Desktop", |c| c.nets = at(ip, on_b));
+    join(&a, &b).await;
+    let path = if on_a {
+        wasl_devices::LinkPath::Private
+    } else {
+        wasl_devices::LinkPath::Direct
+    };
+    let da = a.daemon.devices.clone().unwrap();
+    let db = b.daemon.devices.clone().unwrap();
+    assert_eq!(Some(path), da.path_of(&db.id()));
+    std::fs::write(b.root.join("song.txt"), b"x").unwrap();
+    b.daemon.run("p", Trigger::Manual).await;
+    a.daemon.run("p", Trigger::Manual).await;
+    a.root.join("song.txt").exists()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_kept_to_the_lan_syncs_over_tailscale_while_its_adapter_is_up() {
+    for ip in ["100.101.2.3", "fd7a:115c:a1e0::2"] {
+        assert!(syncs_over_tailscale(ip, true, true).await, "{ip}");
+        // Without the adapter the address could be anyone's, whichever end lacks it.
+        assert!(!syncs_over_tailscale(ip, false, true).await, "{ip}");
+        assert!(!syncs_over_tailscale(ip, true, false).await, "{ip}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stranger_at_a_tailscale_address_is_refused() {
+    let a = node_with("Phone", |c| c.nets = at("100.101.2.3", true));
+    let stranger = node_with("Desktop", |c| c.nets = at("100.101.2.3", true));
+    let da = a.daemon.devices.clone().unwrap();
+    let ds = stranger.daemon.devices.clone().unwrap();
+    assert!(da.connect(ds.local_addr().unwrap()).await.is_err());
+    // Nor when it dials: this device's key is pinned the same way at every address.
+    let link = ds
+        .endpoint()
+        .connect_trusting(da.local_addr().unwrap(), Arc::new(|_| true))
+        .await;
+    assert!(link.is_err(), "a stranger got a link");
 }
 
 #[tokio::test(flavor = "multi_thread")]

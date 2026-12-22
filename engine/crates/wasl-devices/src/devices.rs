@@ -39,10 +39,9 @@ use wasl_fs::LocalFs;
 use wasl_net::compress;
 use wasl_net::discover::{Lan, Token};
 use wasl_net::group::{Screened, SignerThrottle};
-use wasl_net::rendezvous::is_lan_ip;
 use wasl_net::{
-    DeviceId, DeviceKey, Endpoint, GroupOp, GroupOps, IndexPage, KeyStore, OpId, PairReply, PairRound,
-    PeerError, PeerLink, PeerResult, PeerService, QuicError, QuicLink, ShareId, Trust,
+    DeviceId, DeviceKey, Endpoint, GroupOp, GroupOps, IndexPage, KeyStore, NetKind, Nets, OpId, PairReply,
+    PairRound, PeerError, PeerLink, PeerResult, PeerService, QuicError, QuicLink, ShareId, Trust,
 };
 use wasl_proto::{
     DeviceFacts, DeviceNeedsUpdate, DeviceStatus, FolderPeer, FolderStatus, Lang, UpdateSide, device_status,
@@ -161,6 +160,8 @@ pub struct DeviceConfig {
     pub listen: SocketAddr,
     /// Announce and look for devices on the LAN (off in tests).
     pub discover: bool,
+    /// The networks this device is on.
+    pub nets: Nets,
 }
 
 impl Default for DeviceConfig {
@@ -168,6 +169,7 @@ impl Default for DeviceConfig {
         Self {
             listen: SocketAddr::from(([0, 0, 0, 0], 0)),
             discover: true,
+            nets: Nets::system(),
         }
     }
 }
@@ -183,6 +185,7 @@ pub struct Devices {
     /// How fast each signer's operations are taken in (S2-2).
     throttle: Mutex<SignerThrottle>,
     endpoint: Endpoint,
+    nets: Nets,
     links: Mutex<HashMap<DeviceId, QuicLink>>,
     /// How each link was made (kept with the link it describes).
     paths: Mutex<HashMap<DeviceId, LinkPath>>,
@@ -211,7 +214,8 @@ pub fn compression_level(path: LinkPath, metered: bool) -> u8 {
     match (path, metered) {
         (_, true) => compress::LEVEL_METERED,
         (LinkPath::Lan, false) => compress::LEVEL_LAN,
-        (LinkPath::Direct | LinkPath::Punched, false) => compress::LEVEL_INTERNET,
+        // Tailscale may cross the internet to reach a device at home.
+        (LinkPath::Private | LinkPath::Direct | LinkPath::Punched, false) => compress::LEVEL_INTERNET,
     }
 }
 
@@ -273,15 +277,16 @@ impl Devices {
         let (tx, rx) = mpsc::unbounded_channel();
         let (group_tx, group_rx) = mpsc::unbounded_channel();
         let folders = open_folder.clone();
-        let service = Arc::new(DeviceService::new(
+        let service = DeviceService::new(
             store.clone(),
             move |p| folders(p),
             move |_, pair_id, _| {
                 let _ = tx.send(pair_id);
             },
-        ));
+        )
+        .with_nets(cfg.nets.clone());
         endpoint.serve(Arc::new(Gate {
-            inner: service,
+            inner: Arc::new(service),
             group: group.clone(),
             pairing: pairing.clone(),
             group_changed: group_tx,
@@ -294,6 +299,7 @@ impl Devices {
             group_path,
             throttle: Mutex::new(SignerThrottle::default()),
             endpoint,
+            nets: cfg.nets.clone(),
             links: Mutex::new(HashMap::new()),
             paths: Mutex::new(HashMap::new()),
             store,
@@ -1051,6 +1057,15 @@ impl Devices {
         link.set_compression(compression_level(path, self.metered.load(Ordering::Relaxed)));
     }
 
+    /// How a connection made straight to `addr` reaches it.
+    pub(crate) fn path_to(&self, addr: SocketAddr) -> LinkPath {
+        match self.nets.kind(addr.ip()) {
+            NetKind::Home => LinkPath::Lan,
+            NetKind::Private => LinkPath::Private,
+            NetKind::Public => LinkPath::Direct,
+        }
+    }
+
     /// How the connection to `id` was made, while it is connected.
     pub fn path_of(&self, id: &DeviceId) -> Option<LinkPath> {
         if !self.links().contains_key(id) {
@@ -1073,11 +1088,7 @@ impl Devices {
             .connect_trusting(addr, self.members_only())
             .await
             .map_err(|e| self.connect_error(e))?;
-        let path = if is_lan_ip(addr.ip()) {
-            LinkPath::Lan
-        } else {
-            LinkPath::Direct
-        };
+        let path = self.path_to(addr);
         if !self.keep_link(&link, path) {
             return Err(NOT_IN_GROUP.to_owned().into());
         }
@@ -1164,9 +1175,12 @@ impl Devices {
         None
     }
 
-    /// Whether `link` stays on the local network: made to a LAN address, and kept as a LAN link.
+    /// Whether `link` stays on the home network or this device's Tailscale network: made to such
+    /// an address, as things stand now, and not through a hole punched in a router. What a pair
+    /// that isn't allowed on the internet may use.
     fn on_lan(&self, link: &QuicLink) -> bool {
-        is_lan_ip(link.remote_addr().ip()) && self.path_of(&link.peer()) == Some(LinkPath::Lan)
+        self.nets.kind(link.remote_addr().ip()) != NetKind::Public
+            && !matches!(self.path_of(&link.peer()), None | Some(LinkPath::Punched))
     }
 
     /// Devices connected now.

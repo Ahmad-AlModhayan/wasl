@@ -225,6 +225,12 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   ("Can't reach <device> from this network") and accepts a typed address (Tailscale/WireGuard IP, a
   self-hosted `AGPL-3.0-only` relay, or an optional Kahf Managed Relay / Blind-Cache endpoint).
 - Reach `lan` never contacts STUN, Drive rendezvous or any internet address (FR-N11).
+- **Tailscale counts as the home network** (`wasl-net::nets`): a pair with reach `lan` also syncs over
+  a link to an address in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, on both ends, but only while this
+  device has Tailscale's own adapter up and reaches that address through it. Mobile carriers use the same IPv4 range for their customers,
+  so otherwise such an address is treated as the internet. The adapter is known by an address in
+  Tailscale's IPv6 range or by its name; a Tailscale network without IPv6 is not recognised on
+  Android and macOS. Tailscale itself may carry the traffic across the internet, encrypted. Keys are pinned the same way on every link.
 
 ### 7.1 Where each device stands (`wasl-proto::status`, `wasl-devices::Devices::device_statuses`)
 
