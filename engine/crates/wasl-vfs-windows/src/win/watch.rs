@@ -23,12 +23,14 @@ pub struct Watcher {
     reader: Option<JoinHandle<()>>,
     worker: Option<JoinHandle<()>>,
     tx: Option<mpsc::Sender<PathBuf>>,
+    shared: Arc<Shared>,
     cancel: Option<cf::Cancel>,
 }
 
 impl Watcher {
     pub fn start(shared: Arc<Shared>) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
+        shared.stopping.store(false, Ordering::Release);
         let (tx, rx) = mpsc::channel::<PathBuf>();
         let worker = {
             let shared = shared.clone();
@@ -40,6 +42,9 @@ impl Watcher {
                         let mut batch: BTreeSet<PathBuf> = BTreeSet::from([first]);
                         batch.extend(rx.try_iter());
                         for p in batch {
+                            if shared.stopping() {
+                                return;
+                            }
                             shared.apply_pin_state(&p);
                         }
                     }
@@ -48,6 +53,7 @@ impl Watcher {
         // The reader opens the watch itself (Windows ends a thread's pending requests with the
         // thread) and says when changes are being recorded.
         let (ready, opened) = mpsc::sync_channel(1);
+        let owner = shared.clone();
         let reader = {
             let (stop, tx) = (stop.clone(), tx.clone());
             thread::Builder::new()
@@ -65,8 +71,8 @@ impl Watcher {
                     let mut lost = false;
                     while !stop.load(Ordering::Acquire) {
                         match changes.wait() {
-                            Ok((_, 0)) => {
-                                // Too many changes at once: look at everything.
+                            // Too many changes at once, or some lost: look at everything.
+                            Ok((_, n)) if n == 0 || lost => {
                                 let _ = tx.send(shared.root.clone());
                             }
                             Ok((buf, n)) => {
@@ -80,9 +86,9 @@ impl Watcher {
                                 }
                                 if !lost {
                                     shared.problem(format!("watching pin states: {e}"));
+                                    let _ = tx.send(shared.root.clone());
                                 }
                                 thread::sleep(Duration::from_millis(200));
-                                let _ = tx.send(shared.root.clone());
                                 lost = true;
                                 continue;
                             }
@@ -96,6 +102,7 @@ impl Watcher {
             reader: Some(reader),
             worker: Some(worker),
             tx: Some(tx),
+            shared: owner,
             cancel: None,
         };
         let gone = || std::io::Error::other("the watching thread ended");
@@ -110,9 +117,10 @@ impl Watcher {
         }
     }
 
-    /// Stops both threads; waits for the worker to finish what it is doing.
+    /// Stops both threads. A pin being fetched and those still queued are given up.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.shared.stopping.store(true, Ordering::Release);
         if let Some(reader) = self.reader.take() {
             // The reader sits in a wait for changes; cancel it until it notices.
             let deadline = Instant::now() + Duration::from_secs(5);

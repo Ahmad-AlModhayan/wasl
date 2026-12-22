@@ -577,6 +577,8 @@ fn a_file_freed_in_a_pinned_folder_stays_freed() {
     let tree = Tree::new([
         file("dir/keep.bin", "keep", "1", MIB, T0),
         file("dir/free.bin", "free", "1", MIB, T0),
+        file("z0.bin", "z0", "1", MIB, T0),
+        file("z1.bin", "z1", "1", MIB, T0),
     ]);
     fx.root().sync(&tree).unwrap();
     fx.root().pin("dir").unwrap();
@@ -585,13 +587,41 @@ fn a_file_freed_in_a_pinned_folder_stays_freed() {
     fx.start();
     fx.root().sync(&tree).unwrap();
     fx.root().dehydrate("dir/free.bin").unwrap();
-    for _ in 0..2 {
+    for last in ["z0.bin", "z1.bin"] {
         fx.stop();
         fx.start();
         fx.root().sync(&tree).unwrap();
-        std::thread::sleep(Duration::from_millis(500));
+        // Pinned after the sync, and acted on after whatever the sync asked for.
+        attrib("+P", &fx.p(last));
+        fx.wait_until("the last pin", || fx.on_disk(last) == MIB);
         assert_eq!((MIB, 0), (fx.on_disk("dir/keep.bin"), fx.on_disk("dir/free.bin")));
     }
+}
+
+/// Wasl can be stopped while pinned files are being fetched; they are fetched after the next start.
+#[test]
+fn stopping_does_not_wait_for_pinned_files() {
+    // At 8 Mbit/s the four files take half a minute.
+    let slow = FakeSource {
+        mbit: Some(8),
+        ..FakeSource::default()
+    };
+    let mut fx = Fixture::new("slow", slow);
+    let names = ["a.bin", "b.bin", "c.bin", "d.bin"];
+    let tree = Tree::new(names.map(|n| file(n, n, "1", 8 * MIB, T0)));
+    fx.root().sync(&tree).unwrap();
+    for n in names {
+        attrib("+P", &fx.p(n));
+    }
+    fx.wait_until("the first fetch", || fx.requests() > 0);
+    let t = Instant::now();
+    fx.stop();
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+
+    fx.start();
+    fx.root().sync(&tree).unwrap();
+    let before = fx.requests();
+    fx.wait_until("a fetch after the start", || fx.requests() > before);
 }
 
 /// A pin that could not be carried out (offline, say) is tried again by the next sync.
