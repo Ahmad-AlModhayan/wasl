@@ -28,12 +28,17 @@ struct Env {
     fs: Arc<StdFs>,
     remote: Arc<MemoryRemote>,
     state: Mutex<DeviceState>,
+    /// Runs once when a Drive run begins: what the person does meanwhile.
+    during_drive: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl Environment for Env {
     fn local_fs(&self, _: &Pair) -> wasl_engine::Result<Arc<dyn LocalFs>> {
         Ok(self.fs.clone())
     }
     fn remote(&self, _: &Pair) -> wasl_engine::Result<Arc<dyn Remote>> {
+        if let Some(act) = self.during_drive.lock().unwrap().take() {
+            act();
+        }
         Ok(self.remote.clone())
     }
     fn device_state(&self) -> DeviceState {
@@ -45,7 +50,7 @@ impl Environment for Env {
 struct Node {
     store: SharedStore,
     pairs: Pairs,
-    engine: Engine,
+    engine: Arc<Engine>,
     devices: Arc<Devices>,
     env: Arc<Env>,
     root: PathBuf,
@@ -59,18 +64,21 @@ fn node(name: &str, route: Route) -> Node {
     std::fs::create_dir(&data).unwrap();
     let store = SharedStore::new(Store::open_in_memory().unwrap());
     let fs = Arc::new(StdFs::new(&root, dir.path().join("bin")));
+    let remote = Arc::new(MemoryRemote::new());
+    let folder = remote.mkdirs("Shared");
     let env = Arc::new(Env {
         fs: fs.clone(),
-        remote: Arc::new(MemoryRemote::new()),
+        remote,
         state: Mutex::new(DeviceState::unrestricted()),
+        during_drive: Mutex::new(None),
     });
-    let engine = Engine::new(
+    let engine = Arc::new(Engine::new(
         store.clone(),
         env.clone(),
         Arc::new(SystemClock),
         EngineConfig::default(),
         None,
-    );
+    ));
     let (devices, _) = Devices::open(
         &data,
         &MemoryKeyStore::default(),
@@ -89,7 +97,7 @@ fn node(name: &str, route: Route) -> Node {
     pair.route = route;
     if route != Route::Devices {
         pair.account_id = Some("me@example.com".into());
-        pair.drive_folder_id = Some("folder".into());
+        pair.drive_folder_id = Some(folder);
     }
     store.lock().create_pair(&pair).unwrap();
     store.lock().set_share_id("p", &SHARE.to_hex()).unwrap();
@@ -236,20 +244,51 @@ async fn a_devices_pair_waits_while_this_device_takes_no_part() {
     a.change(|p| p.status.hold_for_preview = true);
     let r = a.run_with_devices_closed(Trigger::Preview).await;
     assert_eq!((RunStatus::Skipped, Some(DEVICES_OFF)), said(&r));
-    assert!(
-        a.store
-            .lock()
-            .get_pair("p")
-            .unwrap()
-            .unwrap()
-            .status
-            .hold_for_preview
-    );
+    let st = a.store.lock().get_pair("p").unwrap().unwrap().status;
+    assert!(st.hold_for_preview && !st.approve_once, "{st:?}");
 
     let both = node("Phone", Route::DriveAndDevices);
     let r = both.run_with_devices_closed(Trigger::Manual).await;
     assert_eq!((RunStatus::Success, None), said(&r), "Drive goes on alone");
     assert!(!r.waits_for_devices);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_the_drive_part_stops_the_run() {
+    let a = node("Phone", Route::DriveAndDevices);
+    let _peer = with_a_peer(&a).await;
+    let engine = a.engine.clone();
+    *a.env.during_drive.lock().unwrap() = Some(Box::new(move || engine.cancel("p")));
+    let r = a.run(Trigger::Manual).await;
+    assert_eq!(RunStatus::Cancelled, r.outcome.status, "{r:?}");
+    assert!(!a.has("theirs.txt"), "the devices part went on: {r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_turned_off_or_taken_off_its_devices_during_the_drive_part_goes_no_further() {
+    let changes: [fn(&SharedStore); 2] = [
+        |s| {
+            let s = s.lock();
+            let mut p = s.get_pair("p").unwrap().unwrap();
+            p.enabled = false;
+            s.update_pair(&p).unwrap();
+        },
+        |s| {
+            let s = s.lock();
+            let mut p = s.get_pair("p").unwrap().unwrap();
+            p.route = Route::Drive;
+            s.update_pair(&p).unwrap();
+        },
+    ];
+    for (n, change) in changes.into_iter().enumerate() {
+        let a = node("Phone", Route::DriveAndDevices);
+        let _peer = with_a_peer(&a).await;
+        let store = a.store.clone();
+        *a.env.during_drive.lock().unwrap() = Some(Box::new(move || change(&store)));
+        let r = a.run(Trigger::Manual).await;
+        assert_eq!(RunStatus::Success, r.outcome.status, "{n}: {r:?}");
+        assert!(!a.has("theirs.txt"), "{n}: {r:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

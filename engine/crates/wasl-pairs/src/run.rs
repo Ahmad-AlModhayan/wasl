@@ -61,8 +61,12 @@ impl Pairs {
         let Some(devices) = devices else {
             return PairRun::drive(drive);
         };
-        // Read again: Drive may have run for hours, and the pair may have been paused, held or
-        // unshared since.
+        // Stop, or a pause during the Drive part, stops the whole run.
+        if drive.status == RunStatus::Cancelled {
+            return PairRun::drive(drive);
+        }
+        // Read again: Drive may have run for hours, and the pair may have been turned off, moved
+        // or unshared since.
         let pair = self.store.lock().get_pair(pair_id).ok().flatten();
         let Some(pair) = pair.filter(|p| p.route == Route::DriveAndDevices && stopped(p, trigger).is_none())
         else {
