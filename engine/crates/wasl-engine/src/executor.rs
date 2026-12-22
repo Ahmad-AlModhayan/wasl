@@ -554,8 +554,8 @@ impl Executor {
             if md5.eq_ignore_ascii_case(&hash.md5) {
                 break info;
             }
-            // Drive has other bytes than the ones hashed. Read the file again to tell why (the
-            // owner's phone, 2026-10-29: two .xlsx files stopped the run with nothing the user could do).
+            // Drive has other bytes than the ones hashed. Read the file again to tell why
+            // (seen on a phone, 2026-10-29: two .xlsx files stopped the run with nothing the user could do).
             let rel = local.rel.clone();
             let (now, h) = self
                 .fs(move |fs| match fs.stat(&rel)? {

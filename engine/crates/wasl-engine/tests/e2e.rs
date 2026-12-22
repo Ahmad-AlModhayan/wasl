@@ -686,7 +686,7 @@ async fn a_run_that_stops_moving_is_abandoned() {
     assert!(!w.engine.is_running(&w.pair_id));
 }
 
-/// E2E 2026-10, the owner's phone: a run stuck in a step that never looked at the stop flag kept
+/// E2E 2026-10, on a phone: a run stuck in a step that never looked at the stop flag kept
 /// "Syncing" for 40 minutes; Stop, Pause and the 15-minute watchdog all only raised the flag.
 /// Stopping now ends the run whatever step it is in.
 #[tokio::test]
@@ -719,8 +719,8 @@ async fn stop_ends_a_run_stuck_while_listing_drive() {
     assert!(!w.engine.is_running(&w.pair_id));
 }
 
-/// A first sync compares every file both sides have by content, in one go (5.3 GB for the owner's
-/// LifeOS). Stop used to end the run but leave those reads going until the last file.
+/// A first sync compares every file both sides have by content, in one go (5.3 GB for one real
+/// folder). Stop used to end the run but leave those reads going until the last file.
 #[tokio::test]
 async fn stop_ends_a_runs_content_check_between_files() {
     let w = Arc::new(World::new());
@@ -781,7 +781,7 @@ async fn a_run_stuck_while_listing_drive_is_abandoned() {
     );
 }
 
-/// The owner's phone, 2026-10-29: previewing a 12,000-file folder already on Drive hashed every
+/// On a phone, 2026-10-29: previewing a 12,000-file folder already on Drive hashed every
 /// file, and the sync started from the preview hashed them all again. A file whose size and time
 /// are unchanged since the preview is not read again.
 #[tokio::test]
@@ -809,7 +809,7 @@ async fn the_sync_after_a_preview_reuses_its_hashes() {
     );
 }
 
-/// The owner's phone, 2026-10-29: two .xlsx files stopped a run with "Drive reported md5 … but the
+/// On a phone, 2026-10-29: two .xlsx files stopped a run with "Drive reported md5 … but the
 /// device file hashes to …", which left the user nothing to do.
 #[tokio::test]
 async fn a_file_saved_just_before_its_upload_syncs_without_an_error() {
@@ -933,7 +933,7 @@ async fn a_file_deleted_while_uploading_is_reported_as_deleted() {
     assert_eq!(0, next.summary.unwrap().uploads, "nothing is uploaded again");
 }
 
-/// The owner's phone, 2026-10-29: a scheduled run stayed "Syncing" for two hours. Android stopped
+/// On a phone, 2026-10-29: a scheduled run stayed "Syncing" for two hours. Android stopped
 /// the worker, which drops the engine's future mid-run; nothing closed the run or freed the pair,
 /// so every later sync of it was skipped as already running until the app was killed.
 #[tokio::test]

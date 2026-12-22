@@ -330,7 +330,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
-    /// A first preview hashes every file in one call (5.3 GB for the owner's LifeOS): stopping
+    /// A first preview hashes every file in one call (5.3 GB for one real folder): stopping
     /// must not wait for all of them.
     #[test]
     fn hashing_stops_between_files_once_asked() {
