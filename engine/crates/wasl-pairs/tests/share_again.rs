@@ -231,27 +231,87 @@ async fn a_file_named_like_one_deleted_before_is_not_deleted_again() {
     );
 }
 
-/// The accepting device runs the previous release, whose new indexes count from 0 again.
+/// How far the desktop had read the first pair of a laptop on the previous release.
+const OLD_MARK: u64 = 14;
+
+impl Node {
+    fn set_mark(&self, of: &Node, since: u64) {
+        let peer = of.devices.id().to_string();
+        self.store.lock().set_peer_since("a", &peer, since).unwrap();
+    }
+
+    /// [`Node::accept`] and start, as the previous release does it: its new index counts from 0.
+    async fn accept_and_start_like_the_previous_release(&self, from: &Node, folder: &Path) {
+        self.accept(from, "b2", folder).await;
+        let index = Index::new(self.devices.id().short_id());
+        self.store.lock().save_index("b2", &index, None, &[]).unwrap();
+        self.sync("b2", Trigger::Preview).await;
+    }
+
+    async fn sync_whatever_comes(&self, id: &str) -> RunOutcome {
+        let pair = self.store.lock().get_pair(id).unwrap().unwrap();
+        self.devices.sync_pair(&pair, Trigger::Manual).await
+    }
+}
+
+/// `None`: the laptop ran this release and was set back to the previous one, so the mark is one of
+/// this release's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_file_arrives_from_a_device_that_counts_from_zero_again() {
+    for mark in [Some(OLD_MARK), None] {
+        let (a, here, b) = removed_after_a_while().await;
+        if let Some(mark) = mark {
+            a.set_mark(&b, mark);
+        }
+        let second = b.folder("Second");
+        write(&second, "new.txt", "new here");
+        b.accept_and_start_like_the_previous_release(&a, &second).await;
+        a.sync("a", Trigger::Manual).await;
+        assert_eq!(Some("new here"), read(&here, "new.txt").as_deref(), "{mark:?}");
+        // Read to its end, it is read on from there: not from the start at every run.
+        let end = a.mark(&b);
+        assert!(end > 0 && end < OLD_MARK, "{end}");
+        a.sync("a", Trigger::Manual).await;
+        assert_eq!(end, a.mark(&b));
+    }
+}
+
+/// The first reading of the new folder leaves a file for later, and the new count passes the old
+/// mark before the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_left_for_later_still_arrives_from_a_device_that_counts_from_zero_again() {
     let (a, here, b) = removed_after_a_while().await;
-    let laptop = b.devices.id();
-    // How far the desktop had read the previous release's index of the first pair.
-    let old = |s: &SharedStore| s.lock().set_peer_since("a", &laptop.to_string(), 14).unwrap();
-    old(&a.store);
+    a.set_mark(&b, OLD_MARK);
     let second = b.folder("Second");
     write(&second, "new.txt", "new here");
-    b.accept(&a, "b2", &second).await;
-    b.store
-        .lock()
-        .save_index("b2", &Index::new(laptop.short_id()), None, &[])
-        .unwrap();
-    b.sync("b2", Trigger::Preview).await;
+    b.accept_and_start_like_the_previous_release(&a, &second).await;
+    let aside = b.dir.path().join("aside.txt");
+    std::fs::rename(second.join("new.txt"), &aside).unwrap(); // can't be sent now
+    a.sync_whatever_comes("a").await;
+    assert_eq!(None, read(&here, "new.txt"));
+    std::fs::rename(&aside, second.join("new.txt")).unwrap();
+    for n in 0..60 {
+        write(&second, &format!("photo-{n:02}.txt"), &format!("photo {n}"));
+    }
+    b.sync("b2", Trigger::Manual).await;
     a.sync("a", Trigger::Manual).await;
+    assert_eq!(Some("photo 59"), read(&here, "photo-59.txt").as_deref());
     assert_eq!(Some("new here"), read(&here, "new.txt").as_deref());
-    // Read to its end, it is read on from there: not from the start at every run.
-    let end = a.mark(&b);
-    assert!(end > 0 && end < 14, "{end}");
+}
+
+/// The desktop syncs while the laptop has no pair for the share: whatever the laptop's new count,
+/// it is read from the start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_seen_without_the_share_is_read_from_the_start() {
+    let (a, here, b) = removed_after_a_while().await;
+    a.set_mark(&b, OLD_MARK);
+    a.sync_whatever_comes("a").await;
+    let second = b.folder("Second");
+    for n in 0..60 {
+        write(&second, &format!("photo-{n:02}.txt"), &format!("photo {n}"));
+    }
+    b.accept_and_start_like_the_previous_release(&a, &second).await;
     a.sync("a", Trigger::Manual).await;
-    assert_eq!(end, a.mark(&b));
+    let arrived = (0..60).filter(|n| here.join(format!("photo-{n:02}.txt")).exists());
+    assert_eq!(60, arrived.count());
 }
