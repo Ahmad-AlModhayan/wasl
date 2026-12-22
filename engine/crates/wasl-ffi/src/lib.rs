@@ -758,6 +758,19 @@ impl WaslEngine {
         outcome
     }
 
+    /// Runs the pair once across its route, as the desktop does (`wasl_pairs::Pairs::run`): through
+    /// Drive, with the devices this phone is connected to while a `WaslDevices` is open, or both,
+    /// as one result. Replaces `sync`, then `WaslDevices::sync_pair`, then merging the two.
+    pub async fn run_pair(&self, id: String, trigger: Trigger) -> PairRun {
+        let devices = self.devices();
+        let run = self
+            .pairs
+            .run(&self.engine, devices.as_deref(), &id, trigger)
+            .await;
+        self.touched();
+        run.into()
+    }
+
     /// Runs every enabled pair in turn; returns each outcome.
     pub async fn sync_all(&self, trigger: Trigger) -> Result<Vec<RunOutcome>, WaslError> {
         let ids: Vec<String> = self
@@ -1076,6 +1089,30 @@ impl WaslEngine {
 
     pub fn set_setting(&self, key: String, value: String) -> Result<(), WaslError> {
         Ok(self.engine.store().lock().set_setting(&key, &value)?)
+    }
+}
+
+/// How a pair's run ended across its route ([`WaslEngine::run_pair`]).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PairRun {
+    /// The one result the person sees: Drive's for a pair that syncs with both, partial when Drive
+    /// succeeded and the devices part didn't, with both messages in English.
+    pub outcome: RunOutcome,
+    /// What each part said, apart, so the app can word them in the person's language.
+    pub drive_message: Option<String>,
+    pub devices_message: Option<String>,
+    /// The pair syncs only with devices and this phone takes no part in device sync now: it waits.
+    pub waits_for_devices: bool,
+}
+
+impl From<wasl_pairs::PairRun> for PairRun {
+    fn from(r: wasl_pairs::PairRun) -> PairRun {
+        PairRun {
+            outcome: r.outcome,
+            drive_message: r.drive_message,
+            devices_message: r.devices_message,
+            waits_for_devices: r.waits_for_devices,
+        }
     }
 }
 

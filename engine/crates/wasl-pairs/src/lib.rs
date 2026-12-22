@@ -11,6 +11,9 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod offers;
+mod run;
+
+pub use run::{DEVICES_OFF, PairRun};
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;

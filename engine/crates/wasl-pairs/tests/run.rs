@@ -1,0 +1,280 @@
+//! Running a pair across its route (ADR-0001), the same for every app: Drive, devices, or both, and
+//! the one result the person sees.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use wasl_core::conditions::{Blocker, DeviceState};
+use wasl_core::{Route, RunStatus};
+use wasl_devices::{DeviceConfig, Devices, NOT_SHARED};
+use wasl_engine::{
+    Engine, EngineConfig, Environment, HOLD_MESSAGE, MemoryRemote, Remote, SystemClock, Trigger,
+};
+use wasl_fs::{LocalFs, StdFs};
+use wasl_net::{MemoryKeyStore, ShareId};
+use wasl_pairs::{DEVICES_OFF, PairRun, Pairs, PairsEnv};
+use wasl_store::{Pair, SharedStore, Store};
+
+const SHARE: ShareId = ShareId([7; 16]);
+
+struct NoRules;
+#[async_trait::async_trait]
+impl PairsEnv for NoRules {
+    fn own_dirs(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+}
+
+struct Env {
+    fs: Arc<StdFs>,
+    remote: Arc<MemoryRemote>,
+    state: Mutex<DeviceState>,
+}
+impl Environment for Env {
+    fn local_fs(&self, _: &Pair) -> wasl_engine::Result<Arc<dyn LocalFs>> {
+        Ok(self.fs.clone())
+    }
+    fn remote(&self, _: &Pair) -> wasl_engine::Result<Arc<dyn Remote>> {
+        Ok(self.remote.clone())
+    }
+    fn device_state(&self) -> DeviceState {
+        self.state.lock().unwrap().clone()
+    }
+}
+
+/// A device with one pair, "p", shared under [`SHARE`].
+struct Node {
+    store: SharedStore,
+    pairs: Pairs,
+    engine: Engine,
+    devices: Arc<Devices>,
+    env: Arc<Env>,
+    root: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+fn node(name: &str, route: Route) -> Node {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, data) = (dir.path().join("Shared"), dir.path().join("data"));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    let store = SharedStore::new(Store::open_in_memory().unwrap());
+    let fs = Arc::new(StdFs::new(&root, dir.path().join("bin")));
+    let env = Arc::new(Env {
+        fs: fs.clone(),
+        remote: Arc::new(MemoryRemote::new()),
+        state: Mutex::new(DeviceState::unrestricted()),
+    });
+    let engine = Engine::new(
+        store.clone(),
+        env.clone(),
+        Arc::new(SystemClock),
+        EngineConfig::default(),
+        None,
+    );
+    let (devices, _) = Devices::open(
+        &data,
+        &MemoryKeyStore::default(),
+        store.clone(),
+        Arc::new(move |_| Ok(fs.clone() as Arc<dyn LocalFs>)),
+        name,
+        &DeviceConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            discover: false,
+            ..DeviceConfig::default()
+        },
+    )
+    .unwrap();
+    devices.set_pair_locks(engine.pair_locks());
+    let mut pair = Pair::new("p", "Shared", root.to_str().unwrap());
+    pair.route = route;
+    if route != Route::Devices {
+        pair.account_id = Some("me@example.com".into());
+        pair.drive_folder_id = Some("folder".into());
+    }
+    store.lock().create_pair(&pair).unwrap();
+    store.lock().set_share_id("p", &SHARE.to_hex()).unwrap();
+    Node {
+        pairs: Pairs::new(store.clone(), Arc::new(NoRules)),
+        store,
+        engine,
+        devices,
+        env,
+        root,
+        _dir: dir,
+    }
+}
+
+/// `here`, connected to another device that has "theirs.txt" in the same shared folder.
+async fn with_a_peer(here: &Node) -> Node {
+    let peer = node("Laptop", Route::Devices);
+    std::fs::write(peer.root.join("theirs.txt"), b"from the laptop").unwrap();
+    let (a, b) = (&here.devices, &peer.devices);
+    a.add_member(b.public_key(), "Laptop", 1).unwrap();
+    b.join(&a.group_ops(), &a.public_key()).unwrap();
+    a.connect(b.local_addr().unwrap()).await.unwrap();
+    b.connect(a.local_addr().unwrap()).await.unwrap();
+    peer.run(Trigger::Manual).await; // indexes its file
+    peer
+}
+
+impl Node {
+    async fn run(&self, trigger: Trigger) -> PairRun {
+        self.pairs
+            .run(&self.engine, Some(&self.devices), "p", trigger)
+            .await
+    }
+
+    async fn run_with_devices_closed(&self, trigger: Trigger) -> PairRun {
+        self.pairs.run(&self.engine, None, "p", trigger).await
+    }
+
+    fn change(&self, f: impl FnOnce(&mut Pair)) {
+        let s = self.store.lock();
+        let mut pair = s.get_pair("p").unwrap().unwrap();
+        f(&mut pair);
+        s.update_pair(&pair).unwrap();
+        s.set_pair_status("p", &pair.status).unwrap();
+    }
+
+    fn has(&self, name: &str) -> bool {
+        Path::new(&self.root).join(name).exists()
+    }
+}
+
+fn said(r: &PairRun) -> (RunStatus, Option<&str>) {
+    (r.outcome.status, r.outcome.message.as_deref())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_parts_run_and_succeed_as_one_result() {
+    let a = node("Phone", Route::DriveAndDevices);
+    let _peer = with_a_peer(&a).await;
+    std::fs::write(a.root.join("mine.txt"), b"mine").unwrap();
+    let r = a.run(Trigger::Manual).await;
+    assert_eq!(RunStatus::Success, r.outcome.status, "{r:?}");
+    assert_eq!(
+        Some(1),
+        r.outcome.summary.as_ref().map(|s| s.uploads),
+        "Drive's plan"
+    );
+    assert!(!r.outcome.run_id.is_empty(), "Drive's run");
+    assert!(a.has("theirs.txt"), "the devices part ran too: {r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_devices_failure_makes_drives_success_partial() {
+    let a = node("Phone", Route::DriveAndDevices);
+    a.store.lock().set_share_id("p", "damaged").unwrap();
+    let r = a.run(Trigger::Manual).await;
+    assert_eq!(RunStatus::Partial, r.outcome.status, "{r:?}");
+    let devices = r.devices_message.as_deref().expect("why the devices part failed");
+    assert!(devices.contains("damaged"), "{devices}");
+    assert_eq!(None, r.drive_message);
+    assert_eq!(
+        Some(format!("Devices: {devices}")),
+        r.outcome.message,
+        "the person sees why"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_part_that_waits_does_not_hold_the_devices_back() {
+    let a = node("Phone", Route::DriveAndDevices);
+    let _peer = with_a_peer(&a).await;
+    a.change(|p| p.conditions.require_charging = true);
+    a.env.state.lock().unwrap().charging = false;
+    let r = a.run(Trigger::Schedule).await;
+    assert_eq!(RunStatus::Skipped, r.outcome.status, "Drive's answer: {r:?}");
+    assert_eq!(
+        Some(Blocker::WaitingForCharger),
+        r.outcome.blocker,
+        "and what it waits for"
+    );
+    assert!(a.has("theirs.txt"), "the devices part succeeded: {r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_pair_waits_on_its_whole_route_and_says_so_once() {
+    for route in [Route::Drive, Route::DriveAndDevices, Route::Devices] {
+        let a = node("Phone", route);
+        let _peer = with_a_peer(&a).await;
+        a.change(|p| p.status.hold_for_preview = true);
+        for r in [
+            a.run(Trigger::Manual).await,
+            a.run_with_devices_closed(Trigger::Manual).await,
+        ] {
+            assert_eq!((RunStatus::Skipped, Some(HOLD_MESSAGE)), said(&r), "{route:?}");
+            assert!(!r.waits_for_devices, "{route:?}: it waits for the person");
+        }
+        assert!(!a.has("theirs.txt"), "{route:?}: nothing before the preview");
+        let r = a.run(Trigger::Preview).await;
+        assert_eq!(RunStatus::Success, r.outcome.status, "{route:?}: {r:?}");
+        assert_eq!(route != Route::Drive, a.has("theirs.txt"), "{route:?}");
+        let st = a.store.lock().get_pair("p").unwrap().unwrap().status;
+        assert!(!st.hold_for_preview && !st.approve_once, "{route:?}: {st:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unshared_devices_pair_keeps_its_hold() {
+    let a = node("Phone", Route::Devices);
+    a.store.lock().remove_share_id("p").unwrap();
+    a.change(|p| p.status.hold_for_preview = true);
+    let r = a.run(Trigger::Preview).await;
+    assert_eq!((RunStatus::Skipped, Some(NOT_SHARED)), said(&r));
+    let st = a.store.lock().get_pair("p").unwrap().unwrap().status;
+    assert!(st.hold_for_preview && !st.approve_once, "{st:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_devices_pair_waits_while_this_device_takes_no_part() {
+    let a = node("Phone", Route::Devices);
+    let r = a.run_with_devices_closed(Trigger::Manual).await;
+    assert_eq!((RunStatus::Skipped, Some(DEVICES_OFF)), said(&r));
+    assert!(r.waits_for_devices);
+    // Started from the preview meanwhile: the hold is still there for when it can run.
+    a.change(|p| p.status.hold_for_preview = true);
+    let r = a.run_with_devices_closed(Trigger::Preview).await;
+    assert_eq!((RunStatus::Skipped, Some(DEVICES_OFF)), said(&r));
+    assert!(
+        a.store
+            .lock()
+            .get_pair("p")
+            .unwrap()
+            .unwrap()
+            .status
+            .hold_for_preview
+    );
+
+    let both = node("Phone", Route::DriveAndDevices);
+    let r = both.run_with_devices_closed(Trigger::Manual).await;
+    assert_eq!((RunStatus::Success, None), said(&r), "Drive goes on alone");
+    assert!(!r.waits_for_devices);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pausing_and_turning_off_stop_the_devices_part_as_they_stop_drive() {
+    for route in [Route::DriveAndDevices, Route::Devices] {
+        let a = node("Phone", route);
+        let _peer = with_a_peer(&a).await;
+        a.change(|p| p.enabled = false);
+        assert_eq!(
+            (RunStatus::Skipped, Some("Turned off")),
+            said(&a.run(Trigger::Manual).await)
+        );
+        a.change(|p| {
+            p.enabled = true;
+            p.paused = true;
+            p.pause_reason = Some("On a trip".into());
+        });
+        assert_eq!(
+            (RunStatus::Skipped, Some("On a trip")),
+            said(&a.run(Trigger::Schedule).await)
+        );
+        assert!(!a.has("theirs.txt"), "{route:?}");
+        // "Sync now" runs a paused pair, on its whole route.
+        let r = a.run(Trigger::Manual).await;
+        assert_eq!(RunStatus::Success, r.outcome.status, "{route:?}: {r:?}");
+        assert!(a.has("theirs.txt"), "{route:?}");
+    }
+}

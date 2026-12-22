@@ -171,16 +171,19 @@ impl WaslEngine {
     /// when this phone takes part in its device group.
     pub(crate) fn statuses(&self, lang: Lang) -> Result<Vec<FolderStatus>, WaslError> {
         let list = self.engine.folder_statuses(lang, &free_bytes, &mut |_| {})?;
-        let devices = self
-            .devices
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .and_then(Weak::upgrade);
-        Ok(match devices {
+        Ok(match self.devices() {
             Some(d) => d.with_peers(list, lang),
             None => list,
         })
+    }
+
+    /// This phone in the group, while it takes part.
+    pub(crate) fn devices(&self) -> Option<Arc<Devices>> {
+        self.devices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
     }
 
     pub(crate) fn set_devices(&self, devices: Option<Arc<Devices>>) {
