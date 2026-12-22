@@ -325,10 +325,12 @@ async fn a_deleted_file_is_not_pushed_out_of_the_bin_by_later_versions() {
         .set_setting("local_versions_kept", "1")
         .unwrap();
     w.write("a.txt", "deleted original");
+    // A second file, so that deleting a.txt is not the deletion of the whole folder.
+    w.write("b.txt", "stays");
     w.sync().await;
-    let id = w.drive.id_of("Sync/a.txt").unwrap();
-    wasl_engine::Remote::trash(&*w.drive, &id).await.unwrap();
-    w.sync().await;
+    assert!(w.drive.trash_path("Sync/a.txt"));
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert_eq!(None, w.read("a.txt"));
     w.put_drive("a.txt", "v1");
     w.sync().await;
     w.put_drive("a.txt", "v2");
