@@ -278,7 +278,8 @@ fn admitting(store: &SharedStore, nets: &Nets) -> Admit {
     let (store, nets) = (store.clone(), nets.clone());
     let internet: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
     Arc::new(move |from: SocketAddr| {
-        if nets.kind(from.ip()) != NetKind::Public {
+        // Not known yet counts as beyond both networks; QUIC sends a first packet again.
+        if matches!(nets.kind_known(from.ip()), Some(NetKind::Home | NetKind::Private)) {
             return true;
         }
         let mut known = internet.lock().unwrap_or_else(|p| p.into_inner());
@@ -1175,6 +1176,7 @@ impl Devices {
         }
         let connected = self.connected();
         let mut missing = self.members();
+        self.addresses.expect(&missing);
         missing.retain(|m| m.id != self.id() && !connected.contains(&m.id));
         let ids: Vec<DeviceId> = missing.iter().map(|m| m.id).collect();
         if missing.is_empty() {

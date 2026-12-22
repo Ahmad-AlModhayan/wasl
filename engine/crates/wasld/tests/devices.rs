@@ -132,7 +132,7 @@ async fn join(a: &Node, b: &Node) {
         a.daemon.devices.clone().unwrap(),
         b.daemon.devices.clone().unwrap(),
     );
-    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    da.add_member(db.public_key(), &db.name(), 1).unwrap();
     db.join(&da.group_ops(), &da.public_key()).unwrap();
     assert_eq!(da.members(), db.members());
     assert_eq!(db.id(), da.connect(db.local_addr().unwrap()).await.unwrap());
@@ -278,13 +278,58 @@ async fn a_strangers_packet_never_waits_for_the_store() {
     });
     holding.recv().unwrap();
     assert!(!answers_a_scan(&a).await);
-    // Takes the endpoint's own lock.
-    let da = a.daemon.devices.clone().unwrap();
-    let asked = tokio::task::spawn_blocking(move || da.local_addr().unwrap());
-    let asked = tokio::time::timeout(Duration::from_secs(3), asked).await;
+    let took = endpoint_lock(&a);
     let _ = release.send(());
     holder.join().unwrap();
-    assert!(asked.is_ok(), "the endpoint was held up by the store");
+    assert!(took < Duration::from_secs(3), "held up by the store: {took:?}");
+}
+
+/// How long `n`'s endpoint takes to give its own lock. By the system's clock, on this thread: a
+/// blocked endpoint can hold up the runtime's timers too.
+fn endpoint_lock(n: &Node) -> Duration {
+    let start = std::time::Instant::now();
+    n.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    start.elapsed()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_strangers_packet_never_waits_for_a_route() {
+    // Tailscale is up, and the sender's address is in its range but reached another way.
+    let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = lookups.clone();
+    let adapter = wasl_net::nets::Interface {
+        name: "Tailscale".into(),
+        ip: "100.64.0.1".parse().unwrap(),
+        up: true,
+        broadcast: None,
+    };
+    let a = node_with("Desktop", |c| {
+        c.nets = wasl_net::Nets::new(
+            Arc::new(move || Ok(vec![adapter.clone()])),
+            Arc::new(move |_| {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(300));
+                None
+            }),
+        )
+        .with_loopback_as("100.64.0.9".parse().unwrap());
+    });
+    let to = a.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    let from = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let start = std::time::Instant::now();
+    let mut longest = Duration::ZERO;
+    while start.elapsed() < Duration::from_secs(1) {
+        for _ in 0..50 {
+            from.send_to(&[0xc0; 60], to).unwrap();
+        }
+        longest = longest.max(endpoint_lock(&a));
+    }
+    let lookups = lookups.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        longest < Duration::from_millis(250),
+        "held up by a lookup: {longest:?}"
+    );
+    assert!((1..=2).contains(&lookups), "{lookups} lookups");
 }
 
 /// Two devices on the internet that meet through their offers and dial each other at once.

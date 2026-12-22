@@ -244,7 +244,11 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   dropped at the socket, before QUIC sees it, unless an enabled pair shared with devices has reach
   `lan_and_internet` (a paused one counts). QUIC would answer some packets before there is a
   connection to refuse. Changing a pair's reach takes effect within two seconds for new
-  connections. One already open from outside ends within 30 seconds of silence; one this device made
+  connections, or within about eleven if the database is busy just then. For an address in Tailscale's range the
+  system is asked for the route, away from the packet path, at most 32 times a second; until the
+  answer is there the packet is dropped, and QUIC sends it again. Saved addresses of members and addresses let in
+  before do not count towards the 32, so a flood of forged senders does not shut them out. An answer is asked for again after 2 seconds and
+  kept for 10 at most. One already open from outside ends within 30 seconds of silence; one this device made
   itself stays until either end closes it, and carries no files of a home-only pair. Answers from a device
   this one dials and from the STUN servers it asks are let in.
 - **Saved addresses** (`wasl-devices::addresses`): on every link, and every minute, each device sends

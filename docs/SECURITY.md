@@ -37,9 +37,10 @@ Android app) plus dependency audits; each finding was checked against the code b
   constant-time checks, four confirmation words.
 - Device port: one UDP port, open on every network interface of the device. It answers only addresses on the home network
   (any private address: a café's Wi-Fi and a mobile carrier that hands out private addresses look the same) and on this
-  device's own Tailscale network, plus addresses this device itself is dialing. While a pair set to
+  device's own Tailscale network, plus addresses this device itself is dialing or still connected to. While a pair set to
   "LAN and internet" is on (a paused one counts), it answers any address. Packets from anywhere else are dropped: no
-  certificate, no refusal, no sign that a device is there. A source address can be forged, but the answer then goes to
+  packet comes back, so no certificate and no refusal. (A closed port usually answers "unreachable", so a scanner can
+  still tell that something holds this one.) A source address can be forged, but the answer then goes to
   the forged address, and no connection comes of it. So pairing with a device at a public address also needs such a pair
   on the device that shows the code.
 - Vault v2: Argon2id (64 MiB, t=3) → HKDF subkeys, AES-256-GCM chunks bound to file id and keyed chunk id, AES-SIV names
