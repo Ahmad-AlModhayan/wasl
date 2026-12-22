@@ -64,11 +64,16 @@ for now) never renames in place; the device keeps its spelling under Drive's key
 - Lower casing is Unicode's default lower case, not the exact tables of NTFS or APFS. The rare
   names those tables fold differently (some Turkish, Greek and Georgian letters) may still meet as
   two names on one device.
-- Device-to-device sync applies the rule in every pull (`wasl-engine::devices`, #173): a file
-  the peer renamed to another spelling of the same name in one folder is renamed in place here;
-  a name held twice (on this device, in what the peer sent, or one spelling on each side that
+- Device-to-device sync applies the rule in every pull (`wasl-engine::devices`, #173): a file or
+  folder the peer renamed to another spelling of the same name in one folder is renamed in place
+  here, with everything in it. What was changed or made in it here moves along as a new version
+  under the new name; if the peer has another content there, that is an ordinary conflict, so one
+  of the two stays as a conflict copy. The peer's version does not say whether it only renamed the
+  file, so the copy can be the file as it was before the edit. The device that made the rename
+  waits for the other one to follow and reports no clash meanwhile. If something in the folder
+  cannot be moved yet (it changed since the scan, or is open), the whole folder waits for the next
+  pull. A name held twice (on this device, in what the peer sent, or one spelling on each side that
   is not such a rename) is a clash, and every key with that name, and everything under it, stays
-  out of the pull and is named in the run's message until one is renamed. A folder renamed that
-  way still waits (#190).
+  out of the pull and is named in the run's message until one is renamed.
 - Reversing this means a migration: baselines written under Drive's spelling with a different
   local name would need to be re-read.

@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use wasl_chunk::{ChunkList, ChunkLocation, ChunkParams, ChunkSource, Hash, plan_fetch};
 use wasl_core::names::{NameRules, to_local_name_with};
-use wasl_core::nway::{ConflictMode, Index, Scanned, Step, Version, plan_with};
-use wasl_core::vv::ShortId;
+use wasl_core::nway::{ConflictMode, Index, IndexEntry, Scanned, Step, Version, plan_with};
+use wasl_core::vv::{Causality, ShortId};
 use wasl_fs::LocalFs;
 use wasl_ignore::IgnoreRules;
 use wasl_net::{DeviceId, IndexPage, Offer, PeerError, PeerLink, PeerResult, PeerService, ShareId};
@@ -408,10 +408,9 @@ impl DeviceSync {
             })
             .collect();
         let mut index = self.load_index()?;
-        let steps = plan_with(&index, &remote, self.mode);
         let mut changed: Vec<String> = Vec::new();
         let steps = self
-            .same_names(&mut index, steps, &mut changed, &mut report)
+            .same_names(link, &mut index, &remote, &mut changed, &mut report)
             .await;
         // A rename in place that was stopped is the end of the run, not a step that failed: the
         // steps after it must not run on a disk the process has left.
@@ -488,22 +487,29 @@ impl DeviceSync {
         Ok(report)
     }
 
-    /// Applies the name rule (ADR-0004, #173) to a pull's steps, on this device's names and the
-    /// peer's alike:
-    /// - A file the peer renamed to another spelling of the same name (`Foo.txt` to `foo.txt`, NFD
-    ///   to NFC, in one folder) is renamed here in place, so nothing is binned or fetched.
-    /// - A name held twice is a **name clash**: two spellings live here, two live in what the peer
-    ///   sent, or one each that are not a rename. Every key with that name, and everything under
-    ///   it, stays out of this pull (and is read again at the next) until one of them is renamed;
-    ///   the spellings are listed in [`PullReport::clashes`].
+    /// The steps that bring `index` up to date with `remote`, under the name rule (ADR-0004), on
+    /// this device's names and the peer's alike:
+    /// - A file or folder the peer renamed to another spelling of the same name (`Foo.txt` to
+    ///   `foo.txt`, NFD to NFC, in one folder) is renamed here in place ([`Self::follow_rename`]),
+    ///   with what was changed in it here.
+    /// - One **this** device renamed that way, and the peer changed under its old name meanwhile,
+    ///   waits: the peer follows the rename at its own next pull, and its change then arrives
+    ///   under the new name.
+    /// - A name held twice otherwise is a **name clash**: two spellings live here, two live in
+    ///   what the peer sent, or one each that are not a rename. Every key with that name, and
+    ///   everything under it, stays out of this pull (and is read again at the next) until one of
+    ///   them is renamed; the spellings are listed in [`PullReport::clashes`].
     async fn same_names(
         &self,
+        link: &dyn PeerLink,
         index: &mut Index,
-        steps: Vec<Step>,
+        remote: &[(String, Version)],
         changed: &mut Vec<String>,
         report: &mut PullReport,
     ) -> Vec<Step> {
         use wasl_core::identity::name_key;
+        let mut steps = plan_with(index, remote, self.mode);
+        let theirs: HashMap<&str, &Version> = remote.iter().map(|(k, v)| (k.as_str(), v)).collect();
         // Every live name on either side, by name key: (spelling, on the peer's side).
         let mut names: BTreeMap<String, BTreeSet<(String, bool)>> = BTreeMap::new();
         // Keyed by the local name (mapped as this disk needs): two keys that the disk would give
@@ -514,13 +520,6 @@ impl DeviceSync {
                 names.entry(local_key(k)).or_default().insert((k.clone(), false));
             }
         }
-        let gone: HashMap<&str, &Version> = steps
-            .iter()
-            .filter_map(|s| match s {
-                Step::Take { key, version } if version.deleted => Some((key.as_str(), version)),
-                _ => None,
-            })
-            .collect();
         for s in &steps {
             let (key, v) = match s {
                 Step::Take { key, version } => (key, version),
@@ -534,163 +533,288 @@ impl DeviceSync {
                     .insert((key.clone(), true));
             }
         }
-        let live: HashMap<&str, &Version> = steps
+        // Folders renamed here that way (the old spelling a tombstone, another one live), unless
+        // the peer has since brought the old spelling back.
+        let left: HashSet<String> = index
+            .entries
             .iter()
-            .filter_map(|s| match s {
-                Step::Take { key, version } if !version.deleted => Some((key.as_str(), version)),
-                _ => None,
+            .filter(|(k, e)| {
+                e.version.deleted
+                    && e.version.is_dir
+                    && names.get(&local_key(k)).is_some_and(|n| {
+                        n.iter()
+                            .any(|(o, p)| !p && o != *k && index.get(o).is_some_and(|v| v.is_dir))
+                    })
+                    && theirs
+                        .get(k.as_str())
+                        .is_none_or(|t| t.deleted || e.version.vv.compare(&t.vv) != Causality::DominatedBy)
             })
+            .map(|(k, _)| k.clone())
             .collect();
+        fn left_above<'a>(left: &HashSet<String>, key: &'a str) -> Option<&'a str> {
+            above(key).find(|dir| left.contains(*dir))
+        }
         let mut renamed: HashSet<String> = HashSet::new();
-        let mut clashing: BTreeSet<String> = BTreeSet::new(); // name keys
+        let mut clashing: HashSet<String> = HashSet::new(); // name keys
+        let mut waiting: HashSet<String> = HashSet::new(); // name keys
         for (nk, spellings) in &names {
-            let keys: BTreeSet<&str> = spellings.iter().map(|(k, _)| k.as_str()).collect();
-            if keys.len() < 2 {
+            if above(nk).any(|dir| waiting.contains(dir)) {
                 continue;
             }
-            let here: Vec<&str> = spellings
-                .iter()
-                .filter(|(_, p)| !p)
-                .map(|(k, _)| k.as_str())
-                .collect();
-            let theirs: Vec<&str> = spellings
-                .iter()
-                .filter(|(_, p)| *p)
-                .map(|(k, _)| k.as_str())
-                .collect();
-            // The peer renamed our one spelling to its one new spelling: a rename, not a clash.
-            if let ([old], [new]) = (here.as_slice(), theirs.as_slice())
-                && old != new
-                && let Some(tomb) = gone.get(old)
-            {
-                let is_file = index.get(old).is_some_and(|v| !v.is_dir);
-                // If the rename can't be made, the steps run as usual and wait where the item
-                // isn't as indexed.
-                if parent_of(old) == parent_of(new) {
-                    if is_file {
-                        if self.rename_in_place(index, old, new, tomb).await {
-                            renamed.insert((*old).to_owned());
-                            changed.extend([(*old).to_owned(), (*new).to_owned()]);
-                        }
-                    } else if live.get(new).is_some_and(|v| v.is_dir)
-                        && let Some(moved) = self.rename_dir_in_place(index, old, new, &gone, &live).await
-                    {
-                        // The folder and everything in it: their old keys take the peer's
-                        // tombstones, their new keys are already as the peer has them.
-                        for (from, to) in moved {
-                            renamed.insert(from.clone());
-                            changed.extend([from, to]);
-                        }
-                    }
+            let side = |peer: bool| -> Vec<&str> {
+                spellings
+                    .iter()
+                    .filter(|(_, p)| *p == peer)
+                    .map(|(k, _)| k.as_str())
+                    .collect()
+            };
+            let (here, there) = (side(false), side(true));
+            let keys: BTreeSet<&str> = here.iter().chain(&there).copied().collect();
+            if keys.len() < 2 {
+                // New on the peer, in a folder renamed here: taken under the old name it would
+                // make that folder again on a disk that keeps the two spellings apart.
+                if here.is_empty()
+                    && let Some(dir) = left_above(&left, there[0])
+                    && !matches!(self.fs.stat(&self.lp(dir)), Ok(Some(_)))
+                {
+                    waiting.insert(nk.clone());
                 }
                 continue;
+            }
+            if let ([old], [new]) = (here.as_slice(), there.as_slice()) {
+                let (old, new) = (*old, *new);
+                if renamed.contains(old) {
+                    continue;
+                }
+                let gone = theirs.get(old).filter(|t| t.deleted);
+                let how = gone.zip(index.get(old)).map(|(t, mine)| mine.vv.compare(&t.vv));
+                let peer_renamed = how.is_some_and(|c| c != Causality::Dominates);
+                let we_renamed = left_above(&left, new).is_some()
+                    || index.get(new).zip(theirs.get(new)).is_some_and(|(mine, t)| {
+                        mine.deleted && mine.vv.compare(&t.vv) == Causality::Concurrent
+                    });
+                let one_folder = parent_of(old) == parent_of(new);
+                let to_file =
+                    index.get(old).is_some_and(|v| v.is_dir) && theirs.get(new).is_some_and(|v| !v.is_dir);
+                // Each side renamed to the name the other left: one of the two follows, the same
+                // one on both.
+                if peer_renamed && one_folder && !to_file && (!we_renamed || new > old) {
+                    match self
+                        .follow_rename(link, index, (old, new), remote, changed, report)
+                        .await
+                    {
+                        Follow::Done(moved) => {
+                            renamed.extend(moved);
+                            continue;
+                        }
+                        // Something in it changed since the scan, or is open: the steps would
+                        // take the folder apart, so all of it waits for the next pull.
+                        Follow::Later => {
+                            waiting.insert(nk.clone());
+                            continue;
+                        }
+                        // The steps run as usual and wait where the item isn't as indexed.
+                        Follow::CannotTell => {}
+                    }
+                } else if we_renamed {
+                    waiting.insert(nk.clone());
+                    continue;
+                }
+                if peer_renamed && how != Some(Causality::Concurrent) {
+                    continue;
+                }
             }
             clashing.insert(nk.clone());
             report.clashes.extend(keys.iter().map(|k| (*k).to_owned()));
         }
         report.clashes.sort();
         report.clashes.dedup();
-        // A key is held when its name, or a folder above it, clashes.
-        let held = |key: &str| {
-            !clashing.is_empty()
-                && (clashing.contains(&local_key(key))
-                    || key
-                        .match_indices('/')
-                        .any(|(i, _)| clashing.contains(&local_key(&key[..i]))))
-        };
-        let mut kept = Vec::with_capacity(steps.len());
-        for s in steps {
-            let key = step_key(&s);
-            if renamed.contains(key) {
-                continue;
-            }
-            if held(key) {
-                report.deferred += 1;
-                continue;
-            }
-            kept.push(s);
+        if !changed.is_empty() {
+            steps = plan_with(index, remote, self.mode);
         }
-        kept
+        // A key is held when its name, or a folder above it, clashes or waits.
+        let stays_out = |nk: &str| clashing.contains(nk) || waiting.contains(nk);
+        if !clashing.is_empty() || !waiting.is_empty() {
+            steps.retain(|s| {
+                let nk = local_key(step_key(s));
+                let out = stays_out(&nk) || above(&nk).any(stays_out);
+                report.deferred += usize::from(out);
+                !out
+            });
+        }
+        steps
     }
 
-    /// Renames the unchanged local file `old` to `new` (the same name, spelled as the peer now
-    /// spells it) and moves its index entry and chunks with it; `old` takes the peer's tombstone.
-    async fn rename_in_place(&self, index: &mut Index, old: &str, new: &str, gone: &Version) -> bool {
-        let Some(entry) = index.entries.get(old).cloned() else {
-            return false;
-        };
-        if !self.clean(index, old).unwrap_or(false) {
-            return false;
-        }
-        let apply = self.apply_for(index, &[old]);
-        if self.lp(old) != self.lp(new)
-            && !matches!(apply.rename(&self.lp(old), &self.lp(new)).await, Ok(true))
-            || apply.before_record().is_err()
-        {
-            return false;
-        }
-        record(index, new, entry.version, entry.local_size, entry.local_mtime);
-        record(index, old, gone.clone(), 0, 0);
-        self.move_chunks(old, new);
-        true
-    }
-
-    /// Renames the unchanged local folder `old` to `new` (the same name, spelled as the peer now
-    /// spells it) in one rename, and moves the index entries and chunks of everything in it
-    /// along: nothing is binned, fetched or sent again because of it. Every item in the folder
-    /// must be as indexed, have a tombstone from the peer under its old name and a live entry
-    /// under its new one; otherwise nothing
-    /// is renamed and the steps wait as before. Returns the (old key, new key) pairs moved.
-    async fn rename_dir_in_place(
+    /// Renames the local file or folder `old` to `new` (the same name, spelled as the peer now
+    /// spells it) in place, and moves the index entries and chunks of everything in it along:
+    /// nothing is binned, fetched or sent again because of the rename. In a folder:
+    /// - An item the peer also renamed that way takes the peer's spelling with it.
+    /// - An item the peer deleted, unchanged here, is deleted first, so it does not come back.
+    /// - An item changed here, or one the peer never saw, moves along with its content. It is a
+    ///   new version under the new name, as if this device had made the rename. It does not
+    ///   descend from what the peer has there: the peer may have changed the file as well as
+    ///   renamed it, so the usual conflict rule decides and neither content is lost.
+    ///
+    /// Items inside are renamed before the folder that holds them, so a stop in between leaves
+    /// spellings that the next pull recognizes. [`Follow::Later`]: something is not as indexed, or
+    /// the disk refused; what was done until then is recorded.
+    async fn follow_rename(
         &self,
+        link: &dyn PeerLink,
         index: &mut Index,
-        old: &str,
-        new: &str,
-        gone: &HashMap<&str, &Version>,
-        live: &HashMap<&str, &Version>,
-    ) -> Option<Vec<(String, String)>> {
+        (old, new): (&str, &str),
+        remote: &[(String, Version)],
+        changed: &mut Vec<String>,
+        report: &mut PullReport,
+    ) -> Follow {
+        use wasl_core::identity::name_key;
+        if self.lp(old) != self.lp(new)
+            && !matches!(self.fs.stat(&self.lp(new)), Ok(None))
+            && !self
+                .fs
+                .is_same_file(&self.lp(old), &self.lp(new))
+                .unwrap_or(false)
+        {
+            // Something else is at the new name, or the folder cannot say whether it is this item.
+            return Follow::CannotTell;
+        }
+        let theirs: HashMap<&str, &Version> = remote.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let mut spelled: HashMap<String, Vec<&str>> = HashMap::new();
+        for (k, _) in remote.iter().filter(|(_, v)| !v.deleted) {
+            spelled.entry(name_key(&self.lp(k))).or_default().push(k);
+        }
         let under = format!("{old}/");
-        let moving: Vec<String> = index
+        // Parents before what they hold.
+        let moving: Vec<(String, IndexEntry)> = index
             .entries
             .iter()
             .filter(|(k, e)| (k.as_str() == old || k.starts_with(&under)) && !e.version.deleted)
-            .map(|(k, _)| k.clone())
+            .map(|(k, e)| (k.clone(), e.clone()))
             .collect();
-        if moving.is_empty() {
-            return None;
-        }
-        for k in &moving {
-            // The peer must have both halves of the rename: the old name gone and the new one
-            // there, as the same kind of item. Otherwise it deleted this item while renaming
-            // the folder, and moving it along would bring it back.
-            let to = format!("{new}{}", &k[old.len()..]);
-            let same_kind = live
-                .get(to.as_str())
-                .zip(index.get(k))
-                .is_some_and(|(l, mine)| l.is_dir == mine.is_dir);
-            if !gone.contains_key(k.as_str()) || !same_kind || !self.clean(index, k).unwrap_or(false) {
-                return None;
+        let mut to: HashMap<&str, String> = HashMap::new();
+        let mut dropped: HashSet<&str> = HashSet::new();
+        // Unchanged here since the version the peer gave the old name up from.
+        let unchanged = |k: &str, e: &IndexEntry| {
+            theirs.get(k).is_some_and(|t| {
+                t.deleted
+                    && matches!(
+                        e.version.vv.compare(&t.vv),
+                        Causality::DominatedBy | Causality::Equal
+                    )
+            })
+        };
+        let peer_has = |k: &str, e: &IndexEntry| {
+            theirs
+                .get(k)
+                .is_some_and(|t| !t.deleted && t.is_dir == e.version.is_dir)
+        };
+        for (k, e) in &moving {
+            if !self.clean(index, k).unwrap_or(false) {
+                return Follow::Later;
             }
-        }
-        let keys: Vec<&str> = moving.iter().map(String::as_str).collect();
-        let apply = self.apply_for(index, &keys[..1.min(keys.len())]);
-        if self.lp(old) != self.lp(new)
-            && !matches!(apply.rename(&self.lp(old), &self.lp(new)).await, Ok(true))
-            || apply.before_record().is_err()
-        {
-            return None;
-        }
-        let mut moved = Vec::with_capacity(moving.len());
-        for from in moving {
-            let to = format!("{new}{}", &from[old.len()..]);
-            if let Some(e) = index.entries.get(&from).cloned() {
-                record(index, &to, e.version, e.local_size, e.local_mtime);
-                record(index, &from, gone[from.as_str()].clone(), 0, 0);
-                self.move_chunks(&from, &to);
+            let dest = if k == old {
+                new.to_owned()
+            } else {
+                let dir = parent_of(k)
+                    .and_then(|p| to.get(p).cloned())
+                    .unwrap_or_else(|| format!("{new}{}", &k[old.len()..k.len() - name_of(k).len() - 1]));
+                let theirs_here: Vec<&str> = spelled
+                    .get(&name_key(&self.lp(k)))
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|t| parent_of(t) == Some(&dir))
+                    .collect();
+                match theirs_here.as_slice() {
+                    [one] => (*one).to_owned(),
+                    _ => format!("{dir}/{}", name_of(k)),
+                }
+            };
+            if unchanged(k, e) && !peer_has(&dest, e) {
+                dropped.insert(k);
             }
-            moved.push((from, to));
+            to.insert(k, dest);
         }
-        Some(moved)
+        // Deletions first, deepest first. A folder that still holds something moves along.
+        let mut holds: HashSet<&str> = HashSet::new();
+        for (k, e) in moving.iter().rev() {
+            let k = k.as_str();
+            if dropped.contains(k) && !(e.version.is_dir && holds.contains(k)) {
+                let gone = theirs[k].clone();
+                match self.take(link, index, k, &gone, report).await {
+                    Ok(()) => {
+                        changed.push(k.to_owned());
+                        continue;
+                    }
+                    Err(_) if e.version.is_dir && !self.killed() => {}
+                    Err(_) => return Follow::Later,
+                }
+            }
+            dropped.remove(k);
+            holds.extend(parent_of(k));
+        }
+        let mut last = None;
+        for (k, _) in moving.iter().rev() {
+            if dropped.contains(k.as_str()) {
+                continue;
+            }
+            let name = name_of(&to[k.as_str()]);
+            let there = parent_of(k).map_or_else(|| name.to_owned(), |p| format!("{p}/{name}"));
+            let apply = self.apply_for(index, &[k.as_str()]);
+            if self.lp(k) != self.lp(&there)
+                && !matches!(apply.rename(&self.lp(k), &self.lp(&there)).await, Ok(true))
+            {
+                return Follow::Later;
+            }
+            last = Some(apply);
+        }
+        if last.is_some_and(|apply| apply.before_record().is_err()) {
+            return Follow::Later;
+        }
+        let now = self.clock.now_ms();
+        for (from, e) in &moving {
+            if dropped.contains(from.as_str()) {
+                continue;
+            }
+            let dest = &to[from.as_str()];
+            let base = index.get(dest).map(|v| v.vv.clone()).unwrap_or_default();
+            let (there, gone) = (theirs.get(dest.as_str()), theirs.get(from.as_str()));
+            let same = unchanged(from, e);
+            let version = match there {
+                Some(t) if same && t.same_content(&e.version) => (*t).clone(),
+                // Only what the peer changed besides: its version is taken over this one.
+                Some(t) if same && !t.deleted => Version {
+                    vv: base,
+                    ..e.version.clone()
+                },
+                _ => Version {
+                    vv: base.ticked(self.me),
+                    author: self.me,
+                    ..e.version.clone()
+                },
+            };
+            let mut seen = e.version.vv.clone();
+            if let Some(t) = gone {
+                seen.merge(&t.vv);
+            }
+            let tomb = match gone {
+                Some(t) if same => (*t).clone(),
+                _ => Version {
+                    is_dir: e.version.is_dir,
+                    deleted: true,
+                    hash: None,
+                    size: 0,
+                    mtime: now.max(e.version.mtime),
+                    vv: seen.ticked(self.me),
+                    author: self.me,
+                },
+            };
+            record(index, dest, version, e.local_size, e.local_mtime);
+            record(index, from, tomb, 0, 0);
+            self.move_chunks(from, dest);
+            changed.extend([from.clone(), dest.clone()]);
+        }
+        Follow::Done(moving.into_iter().map(|(k, _)| k).collect())
     }
 
     /// The chunk list of the file at `from` now belongs to `to`.
@@ -1048,6 +1172,16 @@ impl DeviceSync {
     }
 }
 
+/// How following a peer's rename by case or accents ended ([`DeviceSync::follow_rename`]).
+enum Follow {
+    /// Renamed: these old keys are done with.
+    Done(Vec<String>),
+    /// Not now: nothing under the name may be touched in this pull.
+    Later,
+    /// This folder cannot rename the item in place.
+    CannotTell,
+}
+
 /// A step not applied: `Later` is read again at the next pull (a local file changed since the
 /// scan, the peer was unreachable); `Never` was the peer's mistake and is skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1143,6 +1277,11 @@ fn step_order(s: &Step) -> (u8, i64, String) {
 
 fn name_of(rel: &str) -> &str {
     rel.rsplit_once('/').map_or(rel, |(_, n)| n)
+}
+
+/// The folders above `rel`, outermost first.
+fn above(rel: &str) -> impl Iterator<Item = &str> {
+    rel.match_indices('/').map(|(i, _)| &rel[..i])
 }
 
 fn parent_of(rel: &str) -> Option<&str> {
