@@ -367,6 +367,7 @@ impl Handler for Fake {
                         message: format!("run {run_id}"),
                         needs_update: None,
                         pair_rule: None,
+                        entry: None,
                     });
                 }
                 ok(wasl_proto::run_items(
@@ -387,6 +388,7 @@ impl Handler for Fake {
                     .unwrap_or_else(|| "boom".into()),
                 needs_update: None,
                 pair_rule: None,
+                entry: None,
             }),
             Request::Devices if self.devices_fail.load(std::sync::atomic::Ordering::SeqCst) => {
                 Err(RemoteError {
@@ -394,6 +396,7 @@ impl Handler for Fake {
                     message: "the device list can't be read".into(),
                     needs_update: None,
                     pair_rule: None,
+                    entry: None,
                 })
             }
             Request::Devices => ok(wasl_ipc::DevicesInfo {
@@ -497,6 +500,7 @@ impl Handler for Fake {
                         message: "Wrong passphrase for this vault.".into(),
                         needs_update: None,
                         pair_rule: None,
+                        entry: None,
                     })
                 }
             }
@@ -545,6 +549,7 @@ impl Handler for Fake {
                     message: words.text.clone(),
                     needs_update: None,
                     pair_rule: Some(Box::new(words)),
+                    entry: None,
                 })
             }
             Request::CreatePair { pair, .. } => {
@@ -610,6 +615,7 @@ impl Handler for Fake {
                     message: format!("{path} isn't in a view. See: wasl view list"),
                     needs_update: None,
                     pair_rule: None,
+                    entry: None,
                 })
             }
             Request::PinPath { path } => {
@@ -659,6 +665,7 @@ impl Handler for Fake {
                         message: format!("changeset {id}"),
                         needs_update: None,
                         pair_rule: None,
+                        entry: None,
                     });
                 }
                 ok(oplog_page(true))
@@ -679,12 +686,14 @@ impl Handler for Fake {
                     wasl_proto::Lang::En,
                 ))),
                 pair_rule: None,
+                entry: None,
             }),
             _ => Err(RemoteError {
                 kind: ErrorKind::Unsupported,
                 message: "not in this test".into(),
                 needs_update: None,
                 pair_rule: None,
+                entry: None,
             }),
         }
     }

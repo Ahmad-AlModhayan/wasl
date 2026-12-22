@@ -722,6 +722,608 @@ falling back to English.
 - English: Lost the connection to Wasl. Try again.
 - Arabic: انقطع الاتصال بوصل. حاول مجددًا.
 
+## `refused.path_not_full`
+
+- Note: A command was given a relative path.
+- Values: file
+- Fix: none
+- English: {file} is not a full path. Give the whole path, starting from the drive or the root.
+- Arabic: {file} ليس مسارًا كاملًا. اكتب المسار كله بدءًا من القرص أو الجذر.
+
+## `refused.path_not_synced`
+
+- Note: A command about a file that is outside every synced folder.
+- Values: file
+- Fix: none
+- English: {file} is not in a folder Wasl syncs.
+- Arabic: {file} ليس في مجلد يزامنه وصل.
+
+## `refused.devices_off`
+
+- Note: A device command while device sync is off.
+- Values: none
+- Fix: none
+- English: Device sync is off on this computer.
+- Arabic: المزامنة بين الأجهزة متوقفة على هذا الحاسوب.
+
+## `refused.bad_share_code`
+
+- Note: Joining a folder with a code that cannot be read.
+- Values: none
+- Fix: none
+- English: That is not a share code. Copy the whole code and try again.
+- Arabic: هذا ليس رمز مشاركة. انسخ الرمز كاملًا ثم أعد المحاولة.
+
+## `refused.share_code_damaged`
+
+- Note: The stored code of a shared folder cannot be read.
+- Values: none
+- Fix: none
+- English: This folder's share code is damaged. Stop sharing it and share it again.
+- Arabic: رمز مشاركة هذا المجلد تالف. أوقف مشاركته ثم شاركه من جديد.
+
+## `refused.share_in_use`
+
+- Note: Accepting or joining a share this computer already has.
+- Values: none
+- Fix: none
+- English: A folder on this computer already syncs that share. Open it to change how it syncs.
+- Arabic: يوجد على هذا الحاسوب مجلد يزامن هذه المشاركة بالفعل. افتحه لتغيير طريقة مزامنته.
+
+## `refused.cant_use_folder`
+
+- Note: The folder picked for an accepted offer cannot be made.
+- Values: folder
+- Fix: none
+- English: Wasl can't use {folder}. Choose another folder.
+- Arabic: لا يستطيع وصل استخدام {folder}. اختر مجلدًا آخر.
+
+## `refused.no_drive_folder_named`
+
+- Note: A Drive path that names a missing folder. `{file}` is the missing name, `{folder}` the folder searched.
+- Values: file, folder
+- Fix: none
+- English: There is no folder named {file} in {folder} on Drive.
+- Arabic: لا يوجد مجلد باسم {file} داخل {folder} على Drive.
+
+## `refused.no_session`
+
+- Note: Ending an agent session without naming it.
+- Values: none
+- Fix: none
+- English: Say which session to end.
+- Arabic: حدّد الجلسة التي تريد إنهاءها.
+
+## `refused.agent_cant_accept`
+
+- Note: An agent tried to accept its own changes.
+- Values: none
+- Fix: none
+- English: Agents can't accept changes. Accept them in the Wasl app or in your own terminal.
+- Arabic: لا يستطيع الوكلاء قبول التغييرات. اقبلها من تطبيق وصل أو من طرفيتك.
+
+## `refused.needs_app`
+
+- Note: Accept was asked for and no app can show the confirmation.
+- Values: none
+- Fix: none
+- English: Accepting an agent's changes needs the Wasl app, which shows the confirmation. Install or open it, then accept again.
+- Arabic: قبول تغييرات الوكيل يحتاج إلى تطبيق وصل الذي يعرض التأكيد. ثبّته أو افتحه ثم اقبل من جديد.
+
+## `refused.confirm_waiting`
+
+- Note: Only one confirmation waits at a time.
+- Values: none
+- Fix: none
+- English: Another agent's changes are waiting for you to confirm in the Wasl app. Answer that first.
+- Arabic: تغييرات وكيل آخر تنتظر تأكيدك في تطبيق وصل. أجب عليها أولًا.
+
+## `refused.confirm_cooling`
+
+- Note: Asking again too soon after a refused confirmation.
+- Values: none
+- Fix: none
+- English: A confirmation was just refused. Wait a moment before asking again.
+- Arabic: رُفض تأكيد قبل قليل. انتظر لحظة ثم أعد الطلب.
+
+## `refused.account_has_views`
+
+- Note: Removing a Google account that views still use.
+- Values: none
+- Fix: none
+- English: This account still has views. Remove them first.
+- Arabic: ما زالت لهذا الحساب عروض. أزلها أولًا.
+
+## `refused.account_has_pairs`
+
+- Note: Removing a Google account that synced folders still use.
+- Values: none
+- Fix: none
+- English: This account still has synced folders. Remove them first.
+- Arabic: ما زالت لهذا الحساب مجلدات متزامنة. أزلها أولًا.
+
+## `refused.bad_device_id`
+
+- Note: A command naming a device with an unreadable ID.
+- Values: none
+- Fix: none
+- English: That is not a device ID.
+- Arabic: هذا ليس معرّف جهاز.
+
+## `refused.remove_self`
+
+- Note: Trying to remove this computer from the group on itself.
+- Values: none
+- Fix: none
+- English: To remove this computer, remove it from another of your devices.
+- Arabic: لإزالة هذا الحاسوب، أزله من جهاز آخر من أجهزتك.
+
+## `refused.address_not_found`
+
+- Note: Connecting to an address that cannot be resolved. `{device}` is the address typed.
+- Values: device
+- Fix: none
+- English: Can't find {device}. Check the address and that both devices are on the same network.
+- Arabic: تعذّر العثور على {device}. تحقق من العنوان ومن أن الجهازين على الشبكة نفسها.
+
+## `refused.group_unreachable`
+
+- Note: Connecting by address found no device of the group. `{device}` is the address typed.
+- Values: device
+- Fix: none
+- English: Couldn't reach a device of your group at {device}. Check that Wasl is open there and both are on the same network.
+- Arabic: تعذّر الوصول إلى جهاز من مجموعتك على {device}. تأكد أن وصل مفتوح هناك وأن الجهازين على الشبكة نفسها.
+
+## `refused.not_group_member`
+
+- Note: A command naming a device that is not in the group.
+- Values: none
+- Fix: none
+- English: That device is not in your group. Add it first.
+- Arabic: هذا الجهاز ليس في مجموعتك. أضفه أولًا.
+
+## `refused.no_pair`
+
+- Note: A command naming a folder pair that does not exist.
+- Values: none
+- Fix: none
+- English: That synced folder is not on this computer.
+- Arabic: هذا المجلد المتزامن غير موجود على هذا الحاسوب.
+
+## `refused.no_view`
+
+- Note: A command naming a view that does not exist.
+- Values: none
+- Fix: none
+- English: That view is not on this computer.
+- Arabic: هذا العرض غير موجود على هذا الحاسوب.
+
+## `refused.view_needs_name`
+
+- Note: Creating a view without a name.
+- Values: none
+- Fix: none
+- English: A view needs a name.
+- Arabic: يحتاج العرض إلى اسم.
+
+## `refused.view_needs_folder`
+
+- Note: Creating a view without choosing where it comes from.
+- Values: none
+- Fix: none
+- English: Choose a Google account and a Drive folder.
+- Arabic: اختر حساب Google ومجلدًا على Drive.
+
+## `refused.view_whole_drive`
+
+- Note: Creating a view of a whole drive.
+- Values: none
+- Fix: none
+- English: A view can't be a whole drive. Choose a folder in it.
+- Arabic: لا يمكن أن يكون العرض قرصًا كاملًا. اختر مجلدًا داخله.
+
+## `refused.view_folder_unusable`
+
+- Note: The folder picked for a view cannot be used.
+- Values: folder
+- Fix: none
+- English: Wasl can't use {folder} for this view. Choose another folder.
+- Arabic: لا يستطيع وصل استخدام {folder} لهذا العرض. اختر مجلدًا آخر.
+
+## `refused.view_cache`
+
+- Note: The local cache of a view fails to open.
+- Values: none
+- Fix: `retry`
+- English: The view's cache can't be opened. Check the free space on this computer and try again.
+- Arabic: تعذّر فتح ذاكرة العرض المؤقتة. تحقق من المساحة المتاحة على هذا الحاسوب وأعد المحاولة.
+
+## `refused.view_off`
+
+- Note: A command on a view that is turned off. `{folder}` is the view name.
+- Values: folder
+- Fix: none
+- English: {folder} is turned off. Turn it on first.
+- Arabic: {folder} متوقف. شغّله أولًا.
+
+## `refused.not_in_view`
+
+- Note: A file asked for that the view does not hold.
+- Values: file
+- Fix: none
+- English: {file} isn't in this view on Drive.
+- Arabic: {file} غير موجود في هذا العرض على Drive.
+
+## `refused.already_watched`
+
+- Note: Watching a folder twice.
+- Values: folder
+- Fix: none
+- English: {folder} is watched already.
+- Arabic: {folder} مراقَب بالفعل.
+
+## `refused.bad_ignore_pattern`
+
+- Note: An ignore rule that cannot be read. `{file}` is the pattern.
+- Values: file
+- Fix: none
+- English: {file} is not an ignore pattern. Fix it and try again.
+- Arabic: {file} ليس نمط تجاهل صالحًا. صحّحه وأعد المحاولة.
+
+## `refused.no_watch`
+
+- Note: A command naming a watched folder that does not exist.
+- Values: none
+- Fix: none
+- English: That watched folder is not on this computer.
+- Arabic: هذا المجلد المراقَب غير موجود على هذا الحاسوب.
+
+## `refused.session_not_open`
+
+- Note: A command on a session that has ended or never started.
+- Values: none
+- Fix: none
+- English: That agent session is not open.
+- Arabic: جلسة الوكيل هذه غير مفتوحة.
+
+## `vault.unknown`
+
+- Note: A command naming a vault this computer does not know.
+- Values: none
+- Fix: none
+- English: This computer doesn't have that vault.
+- Arabic: هذه الخزنة غير موجودة على هذا الحاسوب.
+
+## `vault.needs_name`
+
+- Note: Creating a vault without a name.
+- Values: none
+- Fix: none
+- English: A vault needs a name.
+- Arabic: تحتاج الخزنة إلى اسم.
+
+## `vault.bad_name`
+
+- Note: Creating a vault with a name that is not a folder name.
+- Values: none
+- Fix: none
+- English: A vault's name can't contain / or \.
+- Arabic: لا يمكن أن يحتوي اسم الخزنة على / أو \.
+
+## `vault.passphrase_missing`
+
+- Note: An empty passphrase.
+- Values: none
+- Fix: none
+- English: Type the vault's passphrase.
+- Arabic: اكتب عبارة مرور الخزنة.
+
+## `vault.wrong_passphrase`
+
+- Note: Unlocking with the wrong passphrase.
+- Values: none
+- Fix: `unlock_vault`
+- English: Wrong passphrase for this vault. Type it again.
+- Arabic: عبارة المرور غير صحيحة لهذه الخزنة. اكتبها من جديد.
+
+## `vault.damaged`
+
+- Note: The vault manifest cannot be used.
+- Values: none
+- Fix: none
+- English: This vault's vault.json is damaged or can't be read, so Wasl didn't open it. Restore vault.json from Drive's version history.
+- Arabic: ملف vault.json لهذه الخزنة تالف أو لا يمكن قراءته، فلم يفتحها وصل. استعد الملف من سجل الإصدارات في Drive.
+
+## `vault.not_a_vault`
+
+- Note: A plain folder where a vault is expected.
+- Values: folder
+- Fix: none
+- English: {folder} isn't a vault: it has no vault.json. Choose a vault's folder.
+- Arabic: {folder} ليس خزنة، إذ لا يحتوي على vault.json. اختر مجلد خزنة.
+
+## `vault.not_kept_unlocked`
+
+- Note: The system keychain refused the vault key. `{folder}` is the vault name.
+- Values: folder
+- Fix: `unlock_vault`
+- English: {folder} can't be kept unlocked on this computer. Check the system keychain and unlock it again.
+- Arabic: تعذّر إبقاء {folder} مفتوحة على هذا الحاسوب. تحقق من سلسلة مفاتيح النظام ثم افتحها من جديد.
+
+## `vault.locked`
+
+- Note: Something needed the vault keys while it is locked.
+- Values: none
+- Fix: `unlock_vault`
+- English: This vault is locked. Unlock it with its passphrase.
+- Arabic: هذه الخزنة مقفلة. افتحها بعبارة مرورها.
+
+## `vault.keys_damaged`
+
+- Note: The keychain holds something that is not the vault keys.
+- Values: none
+- Fix: `unlock_vault`
+- English: This vault's keys on this computer can't be used. Lock the vault and unlock it again.
+- Arabic: تعذّر استخدام مفاتيح هذه الخزنة على هذا الحاسوب. اقفلها ثم افتحها من جديد.
+
+## `vault.check_failed`
+
+- Note: Drive did not answer while checking for a vault.
+- Values: folder
+- Fix: `retry`
+- English: Wasl couldn't check whether {folder} on Drive is an encrypted vault, so it stopped there. Try again when Drive can be reached.
+- Arabic: تعذّر على وصل التحقق مما إذا كان {folder} على Drive خزنة مشفّرة، فتوقف هنا. أعد المحاولة عند الوصول إلى Drive.
+
+## `vault.folder_unknown`
+
+- Note: A vault whose Drive folder was never recorded. `{folder}` is the vault name.
+- Values: folder
+- Fix: none
+- English: Wasl doesn't know where {folder} is on Drive. Unlock it from its folder first.
+- Arabic: لا يعرف وصل مكان {folder} على Drive. افتحها من مجلدها أولًا.
+
+## `vault.upgrade_same_folder`
+
+- Note: Upgrading a vault into itself.
+- Values: none
+- Fix: none
+- English: The upgraded vault needs a new Drive folder, not the vault's own.
+- Arabic: تحتاج الخزنة المُرقّاة إلى مجلد جديد على Drive غير مجلدها.
+
+## `vault.unlock_first`
+
+- Note: Upgrading a locked vault. `{folder}` is the vault name.
+- Values: folder
+- Fix: `unlock_vault`
+- English: Unlock {folder} on this computer before upgrading it.
+- Arabic: افتح {folder} على هذا الحاسوب قبل ترقيتها.
+
+## `vault.folder_not_empty`
+
+- Note: The folder for a new or upgraded vault is in use.
+- Values: folder
+- Fix: none
+- English: {folder} already holds files. Choose an empty folder for the vault.
+- Arabic: {folder} يحتوي على ملفات بالفعل. اختر مجلدًا فارغًا للخزنة.
+
+## `pair.already_open`
+
+- Note: Starting a second pairing.
+- Values: none
+- Fix: none
+- English: A pairing is already open. Finish or cancel it first.
+- Arabic: توجد عملية إضافة جهاز مفتوحة. أكملها أو ألغها أولًا.
+
+## `pair.no_network`
+
+- Note: Adding a device while offline.
+- Values: none
+- Fix: `retry`
+- English: This computer has no network address other devices could reach. Connect it to a network and try again.
+- Arabic: ليس لهذا الحاسوب عنوان شبكة تستطيع الأجهزة الأخرى الوصول إليه. صِله بشبكة وأعد المحاولة.
+
+## `pair.bad_address`
+
+- Note: A typed address that cannot be read. `{device}` is what was typed.
+- Values: device
+- Fix: none
+- English: {device} is not an address like 192.168.1.5:4242.
+- Arabic: {device} ليس عنوانًا على صورة 192.168.1.5:4242.
+
+## `plan.held_delete_drive`
+
+- Note: A first look at a held sync: it would delete `{count}` files on Drive.
+- Values: count
+- Fix: `review`
+- English (one): This sync would delete {count} file on Drive, so Wasl stopped to ask. Drive keeps it until you decide.
+- English (other): This sync would delete {count} files on Drive, so Wasl stopped to ask. Drive keeps them until you decide.
+- Arabic (zero): لن تحذف هذه المزامنة أي ملف على Drive، لكن وصل توقف ليسألك.
+- Arabic (one): ستحذف هذه المزامنة ملفًا واحدًا على Drive، فتوقف وصل ليسألك. يبقى الملف على Drive حتى تقرر.
+- Arabic (two): ستحذف هذه المزامنة ملفين على Drive، فتوقف وصل ليسألك. يبقيان على Drive حتى تقرر.
+- Arabic (few): ستحذف هذه المزامنة {count} ملفات على Drive، فتوقف وصل ليسألك. تبقى على Drive حتى تقرر.
+- Arabic (many): ستحذف هذه المزامنة {count} ملفًا على Drive، فتوقف وصل ليسألك. تبقى على Drive حتى تقرر.
+- Arabic (other): ستحذف هذه المزامنة {count} ملف على Drive، فتوقف وصل ليسألك. تبقى على Drive حتى تقرر.
+
+## `plan.held_delete_device`
+
+- Note: A held sync that would delete `{count}` files on this device.
+- Values: count
+- Fix: `review`
+- English (one): This sync would delete {count} file on this device, so Wasl stopped to ask. This device keeps it until you decide.
+- English (other): This sync would delete {count} files on this device, so Wasl stopped to ask. This device keeps them until you decide.
+- Arabic (zero): لن تحذف هذه المزامنة أي ملف على هذا الجهاز، لكن وصل توقف ليسألك.
+- Arabic (one): ستحذف هذه المزامنة ملفًا واحدًا على هذا الجهاز، فتوقف وصل ليسألك. يبقى الملف على الجهاز حتى تقرر.
+- Arabic (two): ستحذف هذه المزامنة ملفين على هذا الجهاز، فتوقف وصل ليسألك. يبقيان على الجهاز حتى تقرر.
+- Arabic (few): ستحذف هذه المزامنة {count} ملفات على هذا الجهاز، فتوقف وصل ليسألك. تبقى على الجهاز حتى تقرر.
+- Arabic (many): ستحذف هذه المزامنة {count} ملفًا على هذا الجهاز، فتوقف وصل ليسألك. تبقى على الجهاز حتى تقرر.
+- Arabic (other): ستحذف هذه المزامنة {count} ملف على هذا الجهاز، فتوقف وصل ليسألك. تبقى على الجهاز حتى تقرر.
+
+## `plan.held_empty_folder`
+
+- Note: A held sync: the local folder is empty.
+- Values: none
+- Fix: `review`
+- English: The folder on this device is empty but was synced before, so Wasl won't empty Drive to match it. Look at the changes first.
+- Arabic: المجلد على هذا الجهاز فارغ مع أنه زومن من قبل، لذلك لن يُفرغ وصل Drive ليطابقه. راجع التغييرات أولًا.
+
+## `plan.held_empty_drive`
+
+- Note: A held sync: the Drive folder is empty.
+- Values: none
+- Fix: `review`
+- English: The Drive folder is empty but was synced before, so Wasl won't empty this device's folder to match it. Look at the changes first.
+- Arabic: مجلد Drive فارغ مع أنه زومن من قبل، لذلك لن يُفرغ وصل مجلد هذا الجهاز ليطابقه. راجع التغييرات أولًا.
+
+## `plan.held_first_merge`
+
+- Note: A held first sync of two folders that both have files.
+- Values: none
+- Fix: `review`
+- English: Both folders already have files. Look at what the first sync will do before it starts.
+- Arabic: في المجلدين ملفات بالفعل. راجع ما ستفعله المزامنة الأولى قبل أن تبدأ.
+
+## `vault.passphrase_short`
+
+- Note: A new vault with a passphrase that is too short. `{count}` is the minimum.
+- Values: count
+- Fix: none
+- English (one): A vault's passphrase needs at least {count} character. Choose a longer one.
+- English (other): A vault's passphrase needs at least {count} characters. Choose a longer one.
+- Arabic (zero): يجب ألا تكون عبارة مرور الخزنة فارغة. اختر عبارة أطول.
+- Arabic (one): تحتاج عبارة مرور الخزنة إلى حرف واحد على الأقل. اختر عبارة أطول.
+- Arabic (two): تحتاج عبارة مرور الخزنة إلى حرفين على الأقل. اختر عبارة أطول.
+- Arabic (few): تحتاج عبارة مرور الخزنة إلى {count} أحرف على الأقل. اختر عبارة أطول.
+- Arabic (many): تحتاج عبارة مرور الخزنة إلى {count} حرفًا على الأقل. اختر عبارة أطول.
+- Arabic (other): تحتاج عبارة مرور الخزنة إلى {count} حرف على الأقل. اختر عبارة أطول.
+
+## `refused.offer_gone`
+
+- Note: Accepting or declining an offer that is gone.
+- Values: none
+- Fix: none
+- English: That device no longer offers this folder. Ask on that device to share it with this one again.
+- Arabic: لم يعد ذلك الجهاز يعرض هذا المجلد. اطلب منه أن يشاركه مع هذا الجهاز من جديد.
+
+## `refused.not_shared`
+
+- Note: A sharing command on a folder that is shared with no device.
+- Values: none
+- Fix: none
+- English: This folder isn't shared with any device yet.
+- Arabic: هذا المجلد غير مشارك مع أي جهاز بعد.
+
+## `refused.already_syncs_here`
+
+- Note: Declining an offer for a folder that already syncs here.
+- Values: none
+- Fix: none
+- English: That folder already syncs here. Remove it here to stop it.
+- Arabic: هذا المجلد يُزامَن هنا بالفعل. أزله من هنا لإيقافه.
+
+## `refused.pick_other_devices`
+
+- Note: Sharing a folder with this device itself.
+- Values: none
+- Fix: none
+- English: A folder is always on this device. Pick other devices.
+- Arabic: المجلد موجود على هذا الجهاز دائمًا. اختر أجهزة أخرى.
+
+## `refused.share_first`
+
+- Note: A sharing command before the folder is shared.
+- Values: none
+- Fix: none
+- English: Share this folder with your devices first.
+- Arabic: شارك هذا المجلد مع أجهزتك أولًا.
+
+## `refused.group_not_ready`
+
+- Note: Joining a group before it has added this computer.
+- Values: none
+- Fix: `retry`
+- English: That group doesn't list this computer yet. Try again in a moment.
+- Arabic: هذه المجموعة لا تضم هذا الحاسوب بعد. أعد المحاولة بعد لحظة.
+
+## `pair.none_waiting`
+
+- Note: Confirming when no pairing is open.
+- Values: none
+- Fix: none
+- English: No pairing is waiting for you.
+- Arabic: لا توجد عملية إضافة جهاز تنتظرك.
+
+## `refused.watch_whole_disk`
+
+- Note: Watching a whole disk.
+- Values: folder
+- Fix: none
+- English: {folder} is the top of a disk. Watch the folders an agent works in instead.
+- Arabic: {folder} هو أعلى القرص. راقب المجلدات التي يعمل فيها الوكيل بدلًا منه.
+
+## `refused.not_a_folder`
+
+- Note: Watching something that is not a folder.
+- Values: folder
+- Fix: none
+- English: {folder} is not a folder.
+- Arabic: {folder} ليس مجلدًا.
+
+## `refused.views_unsupported`
+
+- Note: Views are not supported on this system.
+- Values: none
+- Fix: none
+- English: This computer can't show views.
+- Arabic: لا يستطيع هذا الحاسوب عرض العروض.
+
+## `refused.view_overlaps`
+
+- Note: A view folder that overlaps a synced folder or another view. `{other}` is its name.
+- Values: folder, other
+- Fix: none
+- English: {folder} is in or around {other}, which Wasl already uses. A view needs a folder of its own.
+- Arabic: {folder} داخل {other} أو حوله، ووصل يستخدمه بالفعل. يحتاج العرض إلى مجلد خاص به.
+
+## `refused.view_not_empty`
+
+- Note: The folder picked for a view holds files.
+- Values: folder
+- Fix: none
+- English: {folder} isn't empty. Choose a new or empty folder for the view.
+- Arabic: {folder} ليس فارغًا. اختر مجلدًا جديدًا أو فارغًا للعرض.
+
+## `refused.not_waiting`
+
+- Note: Accepting a changeset that is not held.
+- Values: none
+- Fix: none
+- English: Only changes that wait for you can be accepted. The agent session has to end first.
+- Arabic: لا يمكن قبول إلا التغييرات التي تنتظرك. يجب أن تنتهي جلسة الوكيل أولًا.
+
+## `vault.already_a_vault`
+
+- Note: Creating a vault where one already is.
+- Values: folder
+- Fix: none
+- English: {folder} already holds a vault. Unlock it instead.
+- Arabic: {folder} يحتوي على خزنة بالفعل. افتحها بدلًا من ذلك.
+
+## `vault.already_newest`
+
+- Note: Upgrading a vault that needs none. `{folder}` is the vault name.
+- Values: folder
+- Fix: none
+- English: {folder} is already in the newest format.
+- Arabic: {folder} بأحدث صيغة بالفعل.
+
+## `vault.holds_other_vault`
+
+- Note: The folder for an upgraded vault holds a different vault.
+- Values: folder
+- Fix: none
+- English: {folder} already holds another vault. Choose a new or empty folder.
+- Arabic: {folder} يحتوي على خزنة أخرى بالفعل. اختر مجلدًا جديدًا أو فارغًا.
+
 # Suggested fixes
 
 The words of each `fix` a run item or a status carries (`fix_words` on a run item). The fix

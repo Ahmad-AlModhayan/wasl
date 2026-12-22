@@ -1067,7 +1067,9 @@ impl<'a> Ctx<'a> {
             .count() as u32;
 
         let blocked = block.is_some();
+        let held = block.as_ref().map(guards::held);
         let summary = PlanSummary {
+            held,
             uploads: n.uploads,
             upload_bytes: n.upload_bytes,
             downloads: n.downloads,

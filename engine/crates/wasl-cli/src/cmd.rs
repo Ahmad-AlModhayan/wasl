@@ -100,7 +100,13 @@ impl From<ClientError> for Fail {
                     ErrorKind::Invalid | ErrorKind::Unsupported => USAGE,
                     _ => GENERAL,
                 };
-                Fail::said(code, words::say(r.kind.key(), &none, Some(&r.message)))
+                // The daemon's typed reason, worded here in the CLI's language from its key and
+                // values; an older daemon sends none and the kind words it.
+                let (key, values) = match &r.entry {
+                    Some(e) => (e.key.as_str(), e.values.clone()),
+                    None => (r.kind.key(), none),
+                };
+                Fail::said(code, words::say(key, &values, Some(&r.message)))
             }
         }
     }
@@ -1015,7 +1021,13 @@ async fn pair_preview(reference: &str, limit: usize, start: bool) -> R<u8> {
         println!(
             "{}",
             paint(
-                &t!(PreviewBlocked, s.blocked_reason.clone().unwrap_or_default()),
+                &t!(
+                    PreviewBlocked,
+                    match &s.held {
+                        Some(h) => words::say(&h.key, &h.values, None).text,
+                        None => s.blocked_reason.clone().unwrap_or_default(),
+                    }
+                ),
                 Tone::Bad
             )
         );

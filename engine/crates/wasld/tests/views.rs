@@ -20,6 +20,7 @@ impl ViewRemotes for Drive {
                 message: wasld::views::VAULT_LOCKED.into(),
                 needs_update: None,
                 pair_rule: None,
+                entry: None,
             });
         }
         Ok(ViewRemote::plain(self.0.clone()))

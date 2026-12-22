@@ -9,6 +9,16 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast};
+use wasl_proto::words::Lang;
+
+tokio::task_local! {
+    static REQUEST_LANG: Option<Lang>;
+}
+
+/// The language the request being handled asked its answer's words in.
+pub fn request_lang() -> Option<Lang> {
+    REQUEST_LANG.try_with(|l| *l).ok().flatten()
+}
 
 /// Answers requests. `Subscribe` is handled by the server itself.
 #[async_trait::async_trait]
@@ -141,7 +151,7 @@ async fn connection<H: Handler>(
 
     let writer = Arc::new(Mutex::new(writer));
     while let Some(frame) = reader.read::<Frame>().await? {
-        let Frame::Request { id, request } = frame else {
+        let Frame::Request { id, request, lang } = frame else {
             continue;
         };
         if let Request::Subscribe { status_lang } = *request {
@@ -197,9 +207,12 @@ async fn connection<H: Handler>(
         let handler = handler.clone();
         let w = writer.clone();
         tokio::spawn(async move {
-            let frame = match handler.handle(*request).await {
+            let frame = match REQUEST_LANG.scope(lang, handler.handle(*request)).await {
                 Ok(ok) => Frame::Ok { id, ok },
-                Err(err) => Frame::Err { id, err },
+                Err(err) => Frame::Err {
+                    id,
+                    err: err.worded(lang),
+                },
             };
             let _ = w.lock().await.write(&frame).await;
         });

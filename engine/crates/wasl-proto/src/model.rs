@@ -367,6 +367,11 @@ pub struct PlanSummary {
     pub blocked_side: Option<BlockSide>,
     pub blocked_percent: u32,
     pub blocked_count: u32,
+    /// Why the plan is held, as the catalogue's entry (`plan.held_*`); `blocked_reason` is the
+    /// older English. None for a plan that isn't held, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub held: Option<crate::words::Rendered>,
     /// Files the method removes from the sending side once they arrived: every upload of "upload
     /// then delete" (to this device's bin) and every download of "download then delete" (to
     /// Drive's bin). Not counted in `delete_*`, so the mass-delete guard does not stop them.

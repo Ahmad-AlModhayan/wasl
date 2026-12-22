@@ -61,9 +61,17 @@ pub struct Client {
     pub daemon_version: String,
     /// The protocol version this connection speaks: the highest the client and the daemon share.
     pub protocol: u32,
+    /// The language requests ask their answers' words in.
+    lang: Option<Lang>,
 }
 
 impl Client {
+    /// Asks every later request's words (a failure's entry, a held plan's reason) in `lang`.
+    pub fn with_lang(mut self, lang: Lang) -> Client {
+        self.lang = Some(lang);
+        self
+    }
+
     pub async fn connect(paths: &Paths) -> Result<Client, ClientError> {
         Client::connect_with_range(paths, VersionRange::CURRENT).await
     }
@@ -138,6 +146,7 @@ impl Client {
             events: Mutex::new(Some(rx)),
             daemon_version: welcome.version,
             protocol,
+            lang: None,
         })
     }
 
@@ -152,6 +161,7 @@ impl Client {
             .write(&Frame::Request {
                 id,
                 request: Box::new(request),
+                lang: self.lang,
             })
             .await?;
         let value = rx

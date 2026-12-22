@@ -17,6 +17,7 @@ use wasl_ipc::{
     ErrorKind, Handler, Paths, ProviderChanges, ProviderContent, ProviderItem, ProviderListing, RemoteError,
     Request, ok,
 };
+use wasl_proto::words::Values;
 use wasl_vfs::{Hydrator, Node, Tree};
 
 /// How much of a file is read through the hydrator at once while its content is written out.
@@ -50,12 +51,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn err(kind: ErrorKind, message: impl Into<String>) -> RemoteError {
-    RemoteError {
-        kind,
-        message: message.into(),
-        needs_update: None,
-        pair_rule: None,
-    }
+    RemoteError::new(kind, message)
 }
 
 impl ProviderHost {
@@ -266,8 +262,14 @@ impl ProviderHost {
         let len = len.unwrap_or(file.size).min(file.size - offset);
         let dir = self.fetch_dir();
         sweep(&dir);
-        let path = new_content_file(&dir, view)
-            .map_err(|e| err(ErrorKind::Other, format!("{}: {e}", dir.display())))?;
+        let path = new_content_file(&dir, view).map_err(|e| {
+            RemoteError::refused(
+                ErrorKind::Other,
+                "refused.view_cache",
+                Values::default(),
+                format!("{}: {e}", dir.display()),
+            )
+        })?;
         let written = async {
             let io = |e: std::io::Error| err(ErrorKind::Other, e.to_string());
             let mut out = std::fs::File::create(&path).map_err(io)?;
@@ -296,7 +298,12 @@ impl ProviderHost {
 }
 
 fn not_found(id: &str) -> RemoteError {
-    err(ErrorKind::NotFound, format!("{id} isn't in this view on Drive"))
+    RemoteError::refused(
+        ErrorKind::NotFound,
+        "refused.not_in_view",
+        Values::default().file(id),
+        format!("{id} isn't in this view on Drive"),
+    )
 }
 
 fn vfs_err(e: wasl_vfs::VfsError) -> RemoteError {

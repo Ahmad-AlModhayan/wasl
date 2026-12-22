@@ -1306,6 +1306,22 @@ async fn vaults_unlock_and_lock_through_the_daemon() {
         .unwrap_err();
     assert_eq!(Some(ErrorKind::Invalid), wrong.kind());
     assert!(wrong.to_string().contains("Wrong passphrase"), "{wrong}");
+    // The refusal arrives typed, and in the language the connection asks for.
+    let arabic = Client::connect(&d.paths)
+        .await
+        .unwrap()
+        .with_lang(wasl_proto::words::Lang::Ar);
+    let wrong = arabic
+        .unlock_vault("vault-1", wasl_ipc::Passphrase::new("not it"))
+        .await
+        .unwrap_err();
+    let wasl_ipc::ClientError::Remote(wrong) = wrong else {
+        panic!("{wrong}");
+    };
+    let entry = wrong.entry.expect("every refusal carries its entry");
+    assert_eq!("vault.wrong_passphrase", entry.key);
+    assert!(entry.text.starts_with("عبارة المرور"), "{}", entry.text);
+    assert!(wrong.message.starts_with("Wrong passphrase"));
     assert_eq!(
         None,
         d.vault_keys.get("vault-1"),

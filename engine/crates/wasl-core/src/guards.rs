@@ -2,6 +2,7 @@
 
 use crate::model::{BlockKind, BlockSide};
 use serde::{Deserialize, Serialize};
+use wasl_proto::words::{Lang, Rendered, Values, render};
 
 /// The percentage rule only applies to batches of at least this many files, so deleting one file
 /// from a small folder doesn't stop the sync.
@@ -59,6 +60,19 @@ pub fn pct(n: u32, total: u32) -> u32 {
     } else {
         (u64::from(n) * 100 / u64::from(total)) as u32
     }
+}
+
+/// Why `block` holds a plan, from the catalogue, in English.
+pub fn held(block: &Block) -> Rendered {
+    let key = match (block.kind, block.side) {
+        (BlockKind::Deletions, Some(BlockSide::Device)) => "plan.held_delete_device",
+        (BlockKind::Deletions, _) => "plan.held_delete_drive",
+        (BlockKind::Wipe, Some(BlockSide::Device)) => "plan.held_empty_drive",
+        (BlockKind::Wipe, _) => "plan.held_empty_folder",
+        (BlockKind::FirstMerge, _) => "plan.held_first_merge",
+    };
+    let values = Values::default().count(u64::from(block.count));
+    render(key, &values, Lang::En, None, &[], &mut |_| {})
 }
 
 /// The guard that stops this plan, if any. Later rules take precedence, as in 1.1.4: a wipe beats
