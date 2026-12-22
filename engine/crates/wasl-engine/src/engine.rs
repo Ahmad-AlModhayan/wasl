@@ -1036,39 +1036,20 @@ impl Engine {
             .partition(|d| listed_keys.contains(d.as_str()));
         // Unless a file synced in such a folder isn't in the listed one: it may be in the one left out,
         // and would read as deleted on Drive. The folder waits, as a clash does.
-        // A one-way pair that never deletes keeps going: nothing here is lost by it.
-        let deletes = matches!(
-            pair.method,
-            wasl_core::SyncMode::TwoWay
-                | wasl_core::SyncMode::UploadMirror
-                | wasl_core::SyncMode::DownloadMirror
-        );
-        let (unsure, exact_dups) = if !deletes {
-            (Vec::new(), exact_dups)
-        } else {
-            let baseline = self.store.lock().load_baseline(&pair.id)?;
-            split_unsure(exact_dups, &baseline, &listing.entries)
+        // A pair that never deletes keeps going: nothing here is lost by it.
+        let deletes = match pair.method {
+            wasl_core::SyncMode::TwoWay => pair.propagate_deletions,
+            wasl_core::SyncMode::UploadMirror | wasl_core::SyncMode::DownloadMirror => true,
+            _ => false,
         };
-        if !unsure.is_empty() {
-            notes.push(format!(
-                "{} folder(s) weren't synced: Drive has another item with the same name in the same place, and files this device synced aren't in the one Drive lists (one may be back from Drive's bin). Nothing in them changed on either side. On Drive, rename one of them, or move everything into one and remove the other, and the next sync picks them up: {}",
-                unsure.len(),
-                unsure.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
-            ));
-            drive_clashes.extend(unsure.iter().cloned());
-        }
-        if !exact_dups.is_empty() {
-            notes.push(format!(
-                "{} Drive item(s) weren't synced: another item in the same Drive folder has the same name, which Drive allows but a device folder doesn't. Rename or remove one of each on Drive and the next sync picks it up: {}",
-                exact_dups.len(),
-                exact_dups
-                    .iter()
-                    .take(5)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
+        let synced = if deletes && !exact_dups.is_empty() {
+            self.store.lock().load_baseline(&pair.id)?
+        } else {
+            BTreeMap::new()
+        };
+        // The ignore rules are known after the scan; until then every synced file counts.
+        let mut waiting = drive_clashes.clone();
+        waiting.extend(split_unsure(&exact_dups, &synced, &listing.entries, |_, _| true).0);
         if !listing.shortcuts.is_empty() {
             infos.push(format!(
                 "Drive shortcuts aren't synced ({}). To sync what one points to, pair that folder itself: {}",
@@ -1085,7 +1066,7 @@ impl Engine {
 
         if follow_renames {
             infos.extend(
-                self.follow_drive_renames(pair, &local, &listing.entries, &drive_clashes)
+                self.follow_drive_renames(pair, &local, &listing.entries, &waiting)
                     .await?,
             );
         }
@@ -1183,6 +1164,36 @@ impl Engine {
         }
         let rules = scan.rules;
         let unreadable = scan.unreadable;
+        // A file the pair no longer syncs keeps its row and is never deleted, so it holds nothing up.
+        let (unsure, exact_dups) = split_unsure(&exact_dups, &synced, &listing.entries, |k, b| {
+            !rules.is_ignored(k, false) && (pair.docs_export || b.export_mime.is_none())
+        });
+        if !unsure.is_empty() {
+            notes.push(format!(
+                "{} folder(s) weren't synced: Drive has another item with the same name in the same place, and files this device synced aren't in the one Drive lists (one may be back from Drive's bin). Nothing in them changed on either side. {}, and the next sync picks them up: {}",
+                unsure.len(),
+                // An encrypted file can only be read in the folder it was written to.
+                if pair.vault_id.is_some() {
+                    "On Drive, move the one that came back to the bin again. Don't move files from one to the other: this pair is encrypted, and a file can't be read in another folder"
+                } else {
+                    "On Drive, rename one of them, or move everything into one and remove the other"
+                },
+                unsure.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            ));
+            drive_clashes.extend(unsure.iter().cloned());
+        }
+        if !exact_dups.is_empty() {
+            notes.push(format!(
+                "{} Drive item(s) weren't synced: another item in the same Drive folder has the same name, which Drive allows but a device folder doesn't. Rename or remove one of each on Drive and the next sync picks it up: {}",
+                exact_dups.len(),
+                exact_dups
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         let input = input
             .without_ignored(|k, d| rules.is_ignored(k, d))
             .without_ignored(|k, _| {
@@ -1195,18 +1206,16 @@ impl Engine {
         // One name, one item (docs/adr/0004): the same file spelled two ways is one key, a name held
         // twice on one side stays out of the plan.
         let mut checked = wasl_core::identity::check_names(input, &drive_clashes);
-        // Those have a note of their own, and so does a synced file moved into one of them on Drive.
-        if !unsure.is_empty() {
-            let in_them = |k: &str| unsure.iter().any(|f| same_name_or_under(k, f));
-            let baseline = self.store.lock().load_baseline(&pair.id)?;
-            checked.clashes.retain(|c| {
-                let id = baseline.get(c).and_then(|b| b.remote_id.as_ref());
-                !in_them(c)
-                    && !listing
-                        .entries
-                        .iter()
-                        .any(|e| Some(&e.id) == id && in_them(&e.key))
-            });
+        // Those have a note of their own.
+        checked
+            .clashes
+            .retain(|c| !unsure.iter().any(|f| c == f || c.starts_with(&format!("{f}/"))));
+        if !checked.moved_in.is_empty() {
+            notes.push(format!(
+                "{} file(s) moved into a folder that isn't syncing now wait with it, so the other side keeps them where they were: {}",
+                checked.moved_in.len(),
+                checked.moved_in.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            ));
         }
         let input = checked.input;
         if follow_renames && !checked.rekeyed.is_empty() {
@@ -1684,20 +1693,23 @@ pub const GOOGLE_ANY_SIZE: &str = "A Google file is exported whatever its size."
 /// back from Drive's bin, or files may be on their way from one to the other. Folders alone hold no
 /// content and don't count.
 fn split_unsure(
-    dups: Vec<String>,
+    dups: &[String],
     baseline: &BTreeMap<String, wasl_core::BaselineEntry>,
     listed: &[RemoteEntry],
+    syncs: impl Fn(&str, &wasl_core::BaselineEntry) -> bool,
 ) -> (Vec<String>, Vec<String>) {
     if dups.is_empty() {
-        return (Vec::new(), dups);
+        return (Vec::new(), Vec::new());
     }
-    let ids: std::collections::HashSet<&str> = listed.iter().map(|e| e.id.as_str()).collect();
+    let ids: HashSet<&str> = listed.iter().map(|e| e.id.as_str()).collect();
     let unlisted: Vec<&str> = baseline
-        .values()
-        .filter(|b| !b.is_dir && b.remote_id.as_deref().is_some_and(|id| !ids.contains(id)))
-        .map(|b| b.key.as_str())
+        .iter()
+        .filter(|(k, b)| {
+            !b.is_dir && b.remote_id.as_deref().is_some_and(|id| !ids.contains(id)) && syncs(k, b)
+        })
+        .map(|(k, _)| k.as_str())
         .collect();
-    let (mut unsure, rest): (Vec<String>, Vec<String>) = dups.into_iter().partition(|dup| {
+    let (mut unsure, rest): (Vec<String>, Vec<String>) = dups.iter().cloned().partition(|dup| {
         unlisted
             .iter()
             .any(|k| !same_name(k, dup) && same_name_or_under(k, dup))
