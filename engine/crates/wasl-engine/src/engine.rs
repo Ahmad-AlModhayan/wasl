@@ -104,7 +104,7 @@ impl Drop for PreviewGuard<'_> {
 }
 
 /// Frees the pair when its run ends, and closes the run when the caller drops it midway: Android
-/// stops a sync worker by dropping its call (the owner's phone, 2026-10-29: a run stayed "Syncing"
+/// stops a sync worker by dropping its call (seen on a phone, 2026-10-29: a run stayed "Syncing"
 /// for two hours and every later sync of the pair was skipped as already running).
 struct RunGuard<'a> {
     engine: &'a Engine,
@@ -1285,7 +1285,7 @@ impl Engine {
                 unreadable.iter().take(5).cloned().collect::<Vec<_>>().join("; ")
             ));
         }
-        // Where a slow comparison spent its time, in the run's log (the owner's phone, 2026-10-29:
+        // Where a slow comparison spent its time, in the run's log (seen on a phone, 2026-10-29:
         // a 12,000-file preview took minutes and nothing showed which step).
         let total = started.elapsed();
         infos.push(format!(
