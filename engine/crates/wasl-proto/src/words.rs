@@ -1113,6 +1113,22 @@ pub const ENTRIES: &[Entry] = &[
         "A device command while device sync is off.",
     ),
     e(
+        "refused.device_name_empty",
+        Forms::single("Type a name for this device."),
+        Forms::single("اكتب اسمًا لهذا الجهاز."),
+        None,
+        &[],
+        "Naming this computer or phone with nothing in the name.",
+    ),
+    e(
+        "refused.device_name_long",
+        Forms::single("That name is too long. Type a shorter one."),
+        Forms::single("هذا الاسم طويل. اكتب اسمًا أقصر."),
+        None,
+        &[],
+        "Naming this computer or phone with more than a device name can hold.",
+    ),
+    e(
         "refused.bad_share_code",
         Forms::single("That is not a share code. Copy the whole code and try again."),
         Forms::single("هذا ليس رمز مشاركة. انسخ الرمز كاملًا ثم أعد المحاولة."),

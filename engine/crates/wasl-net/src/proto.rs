@@ -186,6 +186,10 @@ pub enum Request {
     /// that predates offers cannot decode this and answers with a protocol error, which the asker
     /// reads as no offers.
     Offers,
+    /// The name the asker goes by now, answered with the answering device's
+    /// ([`Response::Name`]): the group keeps the name a device was added under. A device that
+    /// predates this cannot decode it and answers with a protocol error.
+    Name(String),
 }
 
 /// The answer to a [`Request`].
@@ -208,6 +212,8 @@ pub enum Response {
     /// The answer to [`Request::Offers`]: at most [`MAX_OFFERS`], names of at most
     /// [`MAX_OFFER_NAME_BYTES`].
     Offers(Vec<Offer>),
+    /// The answer to [`Request::Name`], at most [`MAX_PAIR_NAME_BYTES`].
+    Name(String),
     Error(PeerError),
 }
 
@@ -226,6 +232,9 @@ impl Request {
             }
             Request::Group { heads } if heads.len() > MAX_GROUP_HEADS => {
                 Err(ProtoError::Limit(format!("{} group heads", heads.len())))
+            }
+            Request::Name(name) if name.len() > MAX_PAIR_NAME_BYTES => {
+                Err(ProtoError::Limit("device name too long".into()))
             }
             _ => Ok(()),
         }
@@ -252,6 +261,9 @@ impl Response {
             }
             Response::Group(ops) if ops.len() > MAX_OPS => {
                 Err(ProtoError::Limit(format!("{} group operations", ops.len())))
+            }
+            Response::Name(name) if name.len() > MAX_PAIR_NAME_BYTES => {
+                Err(ProtoError::Limit("device name too long".into()))
             }
             Response::Offers(offers) if offers.len() > MAX_OFFERS => {
                 Err(ProtoError::Limit(format!("{} offers", offers.len())))

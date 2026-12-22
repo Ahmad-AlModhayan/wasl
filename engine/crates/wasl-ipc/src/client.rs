@@ -15,6 +15,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Mutex, mpsc, oneshot};
+use wasl_proto::devices::DeviceName;
 use wasl_proto::{
     BinEntry, Changeset, ChangesetDetails, ConflictChoice, ConflictDetails, ConflictRecord, ConflictUndo,
     DeletionReview, FileVersions, JournalReport, Lang, OplogFilter, OplogPage, Pair, Preview, RestoreResult,
@@ -498,6 +499,14 @@ impl Client {
     }
     pub async fn devices(&self) -> Result<DevicesInfo, ClientError> {
         self.call(Request::Devices).await
+    }
+    /// The name this computer goes by, with device sync on or off.
+    pub async fn device_name(&self) -> Result<DeviceName, ClientError> {
+        self.call(Request::DeviceName).await
+    }
+    /// Chooses that name; devices already paired learn it.
+    pub async fn set_device_name(&self, name: &str) -> Result<DeviceName, ClientError> {
+        self.call(Request::SetDeviceName { name: name.into() }).await
     }
     /// The port this computer listens on for its other devices.
     pub async fn device_port(&self, lang: Lang) -> Result<DevicePort, ClientError> {

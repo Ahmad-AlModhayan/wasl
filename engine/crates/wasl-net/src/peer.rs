@@ -197,6 +197,11 @@ pub trait PeerService: Send + Sync {
         Vec::new()
     }
 
+    /// Hears the name `peer` goes by and answers with this device's.
+    async fn name(&self, _peer: DeviceId, _theirs: String) -> PeerResult<String> {
+        Err(PeerError::Protocol("this device doesn't exchange names".into()))
+    }
+
     /// The service to answer one request that came from `remote`, when it depends on where the
     /// request came from (`None`: this one). A pair kept to the LAN is refused to a connection
     /// from beyond it this way (security review 2026-10, FR-N11).

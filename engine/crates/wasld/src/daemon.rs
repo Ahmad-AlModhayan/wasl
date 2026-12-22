@@ -17,6 +17,7 @@ use wasl_ipc::{
     AcceptConfirmation, Account, DaemonStatus, DriveFolder, ErrorKind, Event, IgnoreExplanation,
     PROTOCOL_VERSION, PairState, PeerState, RemoteError, Request, ok,
 };
+use wasl_proto::devices::{DeviceName, NameRefused, typed_name};
 use wasl_proto::words::Values;
 use wasl_proto::{FolderStatus, Lang, overall_status};
 use wasl_store::{Pair, SharedStore, Store};
@@ -142,7 +143,6 @@ impl Daemon {
             let ev = events.clone();
             Arc::new(wasl_devices::Pairing::new(
                 d.clone(),
-                &cfg.device_name,
                 Arc::new(move || {
                     if let Some(tx) = ev.get() {
                         let _ = tx.send(Event::Changed);
@@ -367,6 +367,37 @@ impl Daemon {
             drive_id: new.drive_id.clone(),
             remote_path: new.remote_path.clone(),
         })
+    }
+
+    /// This computer's name, with device sync on or off.
+    fn device_name(&self) -> Result<DeviceName, RemoteError> {
+        let chosen = self
+            .store
+            .lock()
+            .setting(wasl_devices::NAME_SETTING)
+            .map_err(store_err)?
+            .is_some();
+        let name = self.engine.device_name().map_err(engine_err)?;
+        Ok(DeviceName { name, chosen })
+    }
+
+    fn set_device_name(&self, typed: &str) -> Result<DeviceName, RemoteError> {
+        let name = typed_name(typed).map_err(|refused| {
+            let message = match refused {
+                NameRefused::Empty => "The device name is empty.",
+                NameRefused::TooLong => "The device name is too long.",
+            };
+            RemoteError::refused(ErrorKind::Invalid, refused.key(), Values::default(), message)
+        })?;
+        self.store
+            .lock()
+            .set_setting(wasl_devices::NAME_SETTING, &name)
+            .map_err(store_err)?;
+        match &self.devices {
+            Some(d) => d.name_changed(),
+            None => self.emit(Event::Changed),
+        }
+        self.device_name()
     }
 
     fn pairing_or_off(&self) -> Result<&Arc<wasl_devices::Pairing>, RemoteError> {
@@ -1062,6 +1093,8 @@ impl Daemon {
                 create,
             } => ok(self.resolve_drive_path(&account, &path, create).await?),
             Request::Devices => ok(self.devices_info()),
+            Request::DeviceName => ok(self.device_name()?),
+            Request::SetDeviceName { name } => ok(self.set_device_name(&name)?),
             Request::DevicePort { lang } => ok(self.devices_or_off()?.port(lang)),
             Request::SetDevicePort { port, lang } => {
                 let d = self.devices_or_off()?;
@@ -1356,6 +1389,11 @@ impl Daemon {
                 ok(())
             }
             Request::Setting { key } => ok(self.store.lock().setting(&key).map_err(store_err)?),
+            // The device name keeps its own rules, whichever way it is set.
+            Request::SetSetting { key, value } if key == wasl_devices::NAME_SETTING => {
+                self.set_device_name(&value)?;
+                ok(())
+            }
             Request::SetSetting { key, value } => {
                 self.store.lock().set_setting(&key, &value).map_err(store_err)?;
                 self.emit(Event::Changed);

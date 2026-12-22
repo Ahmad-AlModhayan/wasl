@@ -404,6 +404,15 @@ impl QuicLink {
         self.conn.close(VarInt::from_u32(0), b"closing");
     }
 
+    /// Tells the peer the name this device goes by and returns the peer's. A peer from before
+    /// this answers with a protocol error and keeps serving.
+    pub async fn exchange_names(&self, mine: &str) -> PeerResult<String> {
+        match self.request(&Request::Name(mine.to_owned())).await? {
+            Response::Name(theirs) => Ok(theirs),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     /// One request and its answer, bounded: a peer whose connection stays alive (keep-alives keep it
     /// from idling out) but that never answers must not hold a sync forever (perf audit 2026-10-29).
     async fn request(&self, req: &Request) -> PeerResult<Response> {
@@ -439,6 +448,7 @@ fn unexpected(resp: &Response) -> PeerError {
         Response::Pair(_) => "Pair",
         Response::Group(_) => "Group",
         Response::Offers(_) => "Offers",
+        Response::Name(_) => "Name",
         Response::Error(_) => "Error",
     };
     PeerError::Protocol(format!("unexpected {name} response"))
@@ -736,6 +746,7 @@ async fn answer(service: &dyn PeerService, peer: DeviceId, req: Request, squeeze
             service.group_changed(peer).await;
             Ok(Response::Notified)
         }
+        Request::Name(theirs) => service.name(peer, theirs).await.map(Response::Name),
         Request::Offers => {
             let mut offers = service.offers(peer).await;
             offers.truncate(MAX_OFFERS);

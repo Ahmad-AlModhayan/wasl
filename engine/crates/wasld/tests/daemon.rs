@@ -2092,3 +2092,46 @@ async fn once_the_policy_gives_up_the_folder_needs_you_once_and_is_not_retried()
     let s = folder(&c, "p1").await;
     assert_eq!((FolderState::Synced, 0), (s.state, s.needs_you.len()));
 }
+
+/// This computer has a name of its own while device sync is off: what a person types, trimmed,
+/// with Arabic and emoji kept, and refused in words when there is nothing in it or too much.
+#[tokio::test(flavor = "multi_thread")]
+async fn this_computer_is_named_while_device_sync_is_off() {
+    use wasl_proto::words::Lang;
+    let g = google().await;
+    let d = start(&g, false).await;
+    let c = Client::connect(&d.paths).await.unwrap();
+    let first = c.device_name().await.unwrap();
+    assert_eq!(("Test PC", false), (first.name.as_str(), first.chosen));
+
+    let named = c.set_device_name("  حاسوب المكتب 👩‍💻 \n").await.unwrap();
+    assert_eq!(("حاسوب المكتب 👩‍💻", true), (named.name.as_str(), named.chosen));
+    assert_eq!(named, c.device_name().await.unwrap());
+
+    let ar = Client::connect(&d.paths).await.unwrap().with_lang(Lang::Ar);
+    for (typed, key) in [
+        (" \u{200F}\u{200D} ".to_string(), "refused.device_name_empty"),
+        ("x".repeat(65), "refused.device_name_long"),
+    ] {
+        let wasl_ipc::ClientError::Remote(e) = ar.set_device_name(&typed).await.unwrap_err() else {
+            panic!("{key}: not a refusal")
+        };
+        let entry = e.entry.expect("worded");
+        assert_eq!(key, entry.key);
+        assert!(
+            entry.text.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)),
+            "{}",
+            entry.text
+        );
+    }
+    assert_eq!(
+        named,
+        c.device_name().await.unwrap(),
+        "a refused name changes nothing"
+    );
+
+    // The generic setting keeps the same rule.
+    assert!(c.set_setting("device_name", "  ").await.is_err());
+    c.set_setting("device_name", " Desk ").await.unwrap();
+    assert_eq!(Some("Desk".into()), c.setting("device_name").await.unwrap());
+}

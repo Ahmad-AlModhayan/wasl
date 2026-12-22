@@ -45,6 +45,7 @@ use wasl_net::{
 };
 use wasl_proto::{
     DeviceFacts, DeviceNeedsUpdate, DeviceStatus, FolderPeer, FolderStatus, Lang, UpdateSide, device_status,
+    devices::{UNNAMED_DEVICE, fit_name},
 };
 use wasl_store::{NewOffer, OfferState, Pair, RunStats, SharedStore};
 
@@ -115,19 +116,43 @@ pub const MAX_OFFERS_KEPT: usize = 256;
 /// Is told when what the screens show about devices changed on its own (an arrival, an offer).
 pub type OnChange = Arc<dyn Fn() + Send + Sync>;
 
+/// The setting with the name the person gave this device.
+pub const NAME_SETTING: &str = "device_name";
+
+/// The setting with the name a member last said it has, since the group's name for it is the one
+/// it was added under.
+fn peer_name_setting(id: &DeviceId) -> String {
+    format!("peer_name:{id}")
+}
+
+/// This device's name: the one its person chose, else `default`.
+fn own_name(store: &SharedStore, default: &str) -> String {
+    let chosen = store.lock().setting(NAME_SETTING).ok().flatten();
+    chosen
+        .and_then(|n| fit_name(&n))
+        .or_else(|| fit_name(default))
+        .unwrap_or_else(|| UNNAMED_DEVICE.into())
+}
+
+/// Keeps the name `peer` says it has. True if it is news.
+fn note_peer_name(store: &SharedStore, peer: DeviceId, said: &str) -> bool {
+    let Some(name) = fit_name(said) else { return false };
+    let key = peer_name_setting(&peer);
+    let s = store.lock();
+    if s.setting(&key).ok().flatten().as_deref() == Some(name.as_str()) {
+        return false;
+    }
+    s.set_setting(&key, &name).is_ok()
+}
+
 /// Bidi controls: they could make a name read as another (security review 2026-10).
 fn is_bidi(c: char) -> bool {
     matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
-/// A device name as shown and kept: no control or bidi characters, at most 64 of them, not blank.
+/// A device name as shown and kept: see [`fit_name`].
 pub fn clean_name(n: &str) -> Option<String> {
-    let n: String = n
-        .chars()
-        .filter(|c| !c.is_control() && !is_bidi(*c))
-        .take(64)
-        .collect();
-    (!n.trim().is_empty()).then_some(n)
+    fit_name(n)
 }
 
 /// An offered folder's name as shown and kept: cleaned like a device name, at most 128 bytes.
@@ -233,6 +258,10 @@ pub struct Devices {
     /// This value, for the tasks that watch links (they must not keep the devices alive).
     me: Weak<Devices>,
     key: DeviceKey,
+    /// The name the system gives this device, used until its person chooses one.
+    default_name: String,
+    /// The runtime this opened on: a rename comes from threads outside it.
+    rt: tokio::runtime::Handle,
     pairing: PairingHost,
     group: Arc<Mutex<GroupOps>>,
     group_path: PathBuf,
@@ -259,8 +288,8 @@ pub struct Devices {
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// This device is on a metered network (mobile data): ask peers to compress harder.
     metered: AtomicBool,
-    /// Told when arrivals or offers change (see [`Devices::on_change`]).
-    on_change: Mutex<Option<OnChange>>,
+    /// Told when arrivals, offers or names change (see [`Devices::on_change`]).
+    on_change: Arc<Mutex<Option<OnChange>>>,
 }
 
 /// The store setting set when a member of the group refused this device's key as removed.
@@ -287,7 +316,10 @@ impl Devices {
         device_name: &str,
         cfg: &DeviceConfig,
     ) -> Result<(Arc<Devices>, mpsc::UnboundedReceiver<String>), String> {
+        let rt = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
         let mut key = DeviceKey::load_or_create(key_store).map_err(|e| e.to_string())?;
+        let default_name = device_name;
+        let device_name = &own_name(&store, default_name);
         let group_path = data_dir.join("group.json");
         let group = match load_group(&group_path)? {
             Some(g) => g,
@@ -340,6 +372,7 @@ impl Devices {
         };
         let (tx, rx) = mpsc::unbounded_channel();
         let (group_tx, group_rx) = mpsc::unbounded_channel();
+        let on_change: Arc<Mutex<Option<OnChange>>> = Arc::new(Mutex::new(None));
         let folders = open_folder.clone();
         let service = DeviceService::new(
             store.clone(),
@@ -354,10 +387,15 @@ impl Devices {
             group: group.clone(),
             pairing: pairing.clone(),
             group_changed: group_tx,
+            store: store.clone(),
+            default_name: default_name.to_owned(),
+            on_change: on_change.clone(),
         }));
         let devices = Arc::new_cyclic(|me| Devices {
             me: me.clone(),
             key,
+            default_name: default_name.to_owned(),
+            rt,
             pairing,
             group,
             group_path,
@@ -376,7 +414,7 @@ impl Devices {
             lan: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             metered: AtomicBool::new(false),
-            on_change: Mutex::new(None),
+            on_change,
         });
         devices.note_members();
         let exchange = tokio::spawn(exchange_groups(Arc::downgrade(&devices), group_rx));
@@ -518,9 +556,51 @@ impl Devices {
         .map_err(|e| e.to_string())
     }
 
-    /// The group's members.
+    /// This device's name: the one its person chose, else the system's.
+    pub fn name(&self) -> String {
+        own_name(&self.store, &self.default_name)
+    }
+
+    /// Tells connected members this device's new name, and the apps that it changed. A member
+    /// this device holds no connection to asks for it at its next exchange.
+    pub fn name_changed(&self) {
+        let mine = self.name();
+        for link in self.links().values() {
+            let (link, mine, me) = (link.clone(), mine.clone(), self.me.clone());
+            self.rt.spawn(async move {
+                let answer = link.exchange_names(&mine).await;
+                if let (Ok(theirs), Some(d)) = (answer, me.upgrade())
+                    && note_peer_name(&d.store, link.peer(), &theirs)
+                {
+                    d.changed();
+                }
+            });
+        }
+        self.changed();
+    }
+
+    /// The group's members, each under the name it goes by now: the group keeps the name it was
+    /// added under, which a signed operation can't change.
     pub fn members(&self) -> Vec<wasl_net::GroupDevice> {
-        self.group().state().devices().to_vec()
+        let mut members = self.group().state().devices().to_vec();
+        let me = self.key.id();
+        for m in &mut members {
+            let now = if m.id == me {
+                Some(self.name())
+            } else {
+                let said = self
+                    .store
+                    .lock()
+                    .setting(&peer_name_setting(&m.id))
+                    .ok()
+                    .flatten();
+                said.and_then(|n| fit_name(&n))
+            };
+            if let Some(now) = now {
+                m.name = now;
+            }
+        }
+        members
     }
 
     /// Every group operation, to hand to a device joining or to another member.
@@ -996,6 +1076,13 @@ impl Devices {
             self.receive_ops(&ops)?
         };
         let _ = self.fetch_offers(link).await;
+        // A device from before names were exchanged can't read this and answers with an error:
+        // it keeps the name the group has for it.
+        if let Ok(theirs) = link.exchange_names(&self.name()).await
+            && note_peer_name(&self.store, link.peer(), &theirs)
+        {
+            self.changed();
+        }
         Ok(changed)
     }
 
@@ -1621,6 +1708,9 @@ struct Gate {
     pairing: PairingHost,
     /// Members that said their group changed, to ask for the news.
     group_changed: mpsc::UnboundedSender<DeviceId>,
+    store: SharedStore,
+    default_name: String,
+    on_change: Arc<Mutex<Option<OnChange>>>,
 }
 
 impl Gate {
@@ -1713,12 +1803,28 @@ impl PeerService for Gate {
         self.inner.offers(peer).await
     }
 
+    async fn name(&self, peer: DeviceId, theirs: String) -> PeerResult<String> {
+        if !self.member(peer) {
+            return Err(PeerError::NotShared);
+        }
+        if note_peer_name(&self.store, peer, &theirs) {
+            let told = self.on_change.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(told) = told {
+                told();
+            }
+        }
+        Ok(own_name(&self.store, &self.default_name))
+    }
+
     fn for_remote(&self, remote: SocketAddr) -> Option<Arc<dyn PeerService>> {
         Some(Arc::new(Gate {
             inner: Arc::new(self.inner.from_remote(remote)),
             group: self.group.clone(),
             pairing: self.pairing.clone(),
             group_changed: self.group_changed.clone(),
+            store: self.store.clone(),
+            default_name: self.default_name.clone(),
+            on_change: self.on_change.clone(),
         }))
     }
 }
@@ -1767,7 +1873,8 @@ fn fresh_group(key: &DeviceKey, device_name: &str, path: &Path) -> Result<GroupO
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let (g, _) = GroupOps::create(key, device_name, now).map_err(|e| e.to_string())?;
+    let name = fit_name(device_name).unwrap_or_else(|| UNNAMED_DEVICE.into());
+    let (g, _) = GroupOps::create(key, &name, now).map_err(|e| e.to_string())?;
     save_group(path, &g)?;
     Ok(g)
 }
@@ -1807,6 +1914,16 @@ mod tests {
         assert_eq!(Some("evil.exe".into()), clean_name("\u{202E}evil.exe\u{2066}"));
         assert_eq!(None, clean_name("\u{200F} \n"));
         assert_eq!(64, clean_name(&"x".repeat(100)).unwrap().chars().count());
+    }
+
+    /// The group takes a name of at most 128 bytes: a computer or phone named with many emoji
+    /// still starts its group.
+    #[test]
+    fn a_long_device_name_still_starts_a_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = DeviceKey::generate().unwrap();
+        let name = "🎵".repeat(40);
+        fresh_group(&key, &name, &dir.path().join("group.json")).unwrap();
     }
 
     #[test]
