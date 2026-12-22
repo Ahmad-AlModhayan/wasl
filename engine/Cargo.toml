@@ -74,7 +74,7 @@ rpassword = "7"
 # the device protocol, so every peer must cut identically.
 fastcdc = "=3.2.1"
 # Device identity and group signatures (docs/DEVICE_SYNC.md §2–3).
-ed25519-dalek = { version = "2.2", features = ["rand_core", "zeroize"] }
+ed25519-dalek = { version = "3", features = ["rand_core", "zeroize"] }
 # Device transport and discovery (docs/DEVICE_SYNC.md §6–7). The ring provider everywhere: aws-lc-rs
 # needs cmake/NASM, which the Android cross-build does not have.
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
