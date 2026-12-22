@@ -18,7 +18,7 @@ This page describes the code in this repository: the engine, the desktop daemon,
 
 - On a computer, `wasld` owns the engine and the database. It runs one per user. The CLI and any app are clients of it.
 - On a phone, the engine runs inside the app's own process, through `libwasl`.
-- The engine decides what to sync. Apps give it file access, access tokens and device state, and show what it reports.
+- The engine decides what changes in files. Apps give it file access, access tokens and device state, and show what it reports.
 
 ## Crates
 
@@ -27,7 +27,7 @@ The workspace is in `engine/crates/`.
 | Layer | Crate | What it does |
 |---|---|---|
 | Shared types | `wasl-proto` | Data types, constants, and the catalogue of status and error words |
-| Pure logic | `wasl-core` | Three-way planner, version vectors, safety guards, name identity. No I/O, clock or randomness |
+| Rules and formats | `wasl-core` | Three-way planner, version vectors, safety guards, name identity. No I/O, clock or randomness |
 | | `wasl-ignore` | Include and exclude rules, `.waslignore`, presets |
 | | `wasl-crypto` | Vault formats v1 and v2 |
 | | `wasl-chunk` | Content-defined chunking and file assembly |
@@ -73,7 +73,7 @@ The command line does not open the database. It asks `wasld`.
 
 ## The two sync pipelines
 
-`wasld` picks by route. A pair with both routes runs Drive first, then devices, and reports one result.
+The route picks the pipeline. On a computer, `wasld` reads it, runs Drive first and then devices, and reports one result. On a phone, the app reads the route, runs each pipeline and joins the results.
 
 ### Drive
 
@@ -93,16 +93,16 @@ A vault pair uses the same pipeline. Its remote encrypts names and contents with
 
 Devices find each other in these ways:
 
-- mDNS on the local network.
+- mDNS and a UDP broadcast on the local network.
 - Signed records in the Drive app-data folder, with STUN, gateway port mapping (PCP, NAT-PMP) and hole punching to reach across the internet.
 
 Each synced folder has a reach: the home network only, or the home network and the internet. A home-only folder also syncs over the person's own Tailscale network.
 
-Only devices in the signed group can complete a connection.
+Only devices in the signed group can sync. While a pairing code is open, another device can connect, but only to pair.
 
 ## The shared apply step
 
-Both pipelines change local files through `wasl-engine`'s apply module. New content is written and flushed before it takes the file's name. The old copy goes to the bin after the swap, never before. A file that changed after the plan was made is left alone until the next run.
+Both pipelines change local files through `wasl-engine`'s apply module. New content is written and flushed before it takes the file's name. Before a file is replaced, the old one is copied to the bin, or moved there where copying is not possible. A file that changed after the plan was made is left alone until the next run.
 
 ## The daemon
 
@@ -123,11 +123,13 @@ Both pipelines change local files through `wasl-engine`'s apply module. New cont
 | Interface | What the app supplies |
 |---|---|
 | `TokenSource` | Drive access tokens |
-| `Platform` | Device state, Storage Access Framework file access, vault access |
+| `Platform` | Device state and vault access |
+| `SafBridge` | File access through the Storage Access Framework |
+| `VaultLocks` | Telling the engine when vaults lock, for files on demand |
 | `DeviceKeyStore` | Where the device key is kept |
 | `ProgressSink`, `StatusSink`, `DeviceEvents` | Updates for the screen |
 
-The app passes the paths for the database, the bin and staged downloads. Scheduling background work is the app's job. No sync decision is made outside the engine.
+The app passes the paths for the database, the bin and staged downloads. Scheduling background work is the app's job. What happens to each file is decided inside the engine.
 
 ## Further reading
 
