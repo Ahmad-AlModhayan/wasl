@@ -271,63 +271,13 @@ impl Daemon {
             .take()
     }
 
-    /// Runs one pair and tells the clients: with Drive, with devices, or both, by its route.
+    /// Runs one pair across its route (`Pairs::run`) and tells the clients.
     pub async fn run(&self, pair_id: &str, trigger: Trigger) -> wasl_engine::RunOutcome {
-        let pair = self.store.lock().get_pair(pair_id).ok().flatten();
-        let route = pair.as_ref().map_or(wasl_core::Route::Drive, |p| p.route);
-        let mut outcome = match route {
-            wasl_core::Route::Devices => wasl_engine::RunOutcome {
-                run_id: String::new(),
-                status: wasl_core::RunStatus::Skipped,
-                message: Some("Device sync is off on this computer.".into()),
-                summary: None,
-                error_kind: None,
-                blocker: None,
-            },
-            _ => self.engine.sync(pair_id, trigger).await,
-        };
-        // A new pair synced with devices only (an accepted offer, docs/INTRODUCTIONS.md §3.3)
-        // waits like any new pair: nothing moves until the person starts it from the preview.
-        if route == wasl_core::Route::Devices
-            && let Some(p) = &pair
-            && p.status.hold_for_preview
-        {
-            if trigger != Trigger::Preview {
-                outcome.message = Some(wasl_engine::HOLD_MESSAGE.into());
-                self.emit(Event::Changed);
-                return outcome;
-            }
-            // The preview lifts the hold only once the pair is shared: an unshared pair has
-            // nothing to preview, and lifting it then would let the first run after sharing
-            // move files with no preview (#94). `Devices::sync_pair` keeps the same rule for
-            // callers that reach it directly; this check also covers device sync turned off.
-            let s = self.store.lock();
-            if s.share_id(&p.id).ok().flatten().is_none() {
-                drop(s);
-                outcome.message = Some(wasl_devices::NOT_SHARED.into());
-                self.emit(Event::RunFinished {
-                    pair_id: pair_id.to_owned(),
-                    outcome: outcome.clone(),
-                });
-                self.emit(Event::Changed);
-                return outcome;
-            }
-            let mut st = p.status.clone();
-            st.hold_for_preview = false;
-            let _ = s.set_pair_status(&p.id, &st);
-        }
-        if route != wasl_core::Route::Drive
-            && let (Some(devices), Some(pair)) = (&self.devices, &pair)
-            && pair.enabled
-            && !pair.paused
-        {
-            let with_devices = devices.sync_pair(pair, trigger).await;
-            outcome = if route == wasl_core::Route::Devices {
-                with_devices
-            } else {
-                merge_outcomes(outcome, with_devices)
-            };
-        }
+        let outcome = self
+            .pairs
+            .run(&self.engine, self.devices.as_deref(), pair_id, trigger)
+            .await
+            .outcome;
         self.emit(Event::RunFinished {
             pair_id: pair_id.to_owned(),
             outcome: outcome.clone(),
@@ -1421,26 +1371,6 @@ impl Daemon {
             }
         }
     }
-}
-
-/// The tray's one state (FR-B5), most urgent first.
-/// Drive's outcome, with the device part's message added and a device failure counted as partial.
-fn merge_outcomes(
-    drive: wasl_engine::RunOutcome,
-    devices: wasl_engine::RunOutcome,
-) -> wasl_engine::RunOutcome {
-    use wasl_core::RunStatus::*;
-    let mut out = drive;
-    if matches!(devices.status, Failed | Partial) && matches!(out.status, Success) {
-        out.status = Partial;
-    }
-    if let Some(m) = devices.message {
-        out.message = Some(match out.message.take() {
-            Some(d) => format!("{d} Devices: {m}"),
-            None => format!("Devices: {m}"),
-        });
-    }
-    out
 }
 
 /// What waits for the person outside any folder's own status: agent changes held for a decision, and

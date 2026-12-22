@@ -501,7 +501,7 @@ impl WaslDevices {
         joined
     }
 
-    /// Syncs a pair with the connected devices (its Drive part runs through `WaslEngine::sync`).
+    /// Syncs a pair with the connected devices only; `WaslEngine::run_pair` runs its whole route.
     pub async fn sync_pair(&self, pair_id: String) -> Result<RunOutcome, WaslError> {
         let pair = self
             .engine
