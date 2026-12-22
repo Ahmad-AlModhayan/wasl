@@ -23,9 +23,10 @@ const FRESH: Duration = Duration::from_secs(2);
 
 /// How long an answer kept for [`Nets::kind_known`] counts while it is being asked for again.
 const STALE: Duration = Duration::from_secs(10);
-/// Most lookups of unexpected addresses [`Nets::kind_known`] starts in a second, and most that wait:
-/// whoever forges the senders of packets can name a new address in each.
-const LOOKUPS_PER_SECOND: usize = 32;
+/// Most lookups of new addresses [`Nets::kind_known`] starts in a second, and most that wait; the
+/// same again for addresses let in before. Whoever forges the senders of packets can name a new
+/// address in each. One takes about 0.1 ms, so this is a tenth of one core at most for each kind.
+const LOOKUPS_PER_SECOND: usize = 1_000;
 
 /// Where an address is, seen from this device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,15 +117,66 @@ pub struct Nets {
 #[derive(Default)]
 struct Known {
     kinds: HashMap<IpAddr, (std::time::Instant, NetKind)>,
-    /// Addresses to look up, the first of them now.
-    asked: VecDeque<IpAddr>,
+    /// When answers too old to use were last dropped.
+    pruned: Option<std::time::Instant>,
+    /// `expected` addresses to look up: before all others, and without a limit.
+    first: VecDeque<IpAddr>,
+    /// Addresses let in before, to look up again: before new ones, so that a flood of new ones does
+    /// not shut out a device that is connected.
+    again: Limited,
+    new: Limited,
+    /// What is in `again` and `new`.
+    waiting: HashSet<IpAddr>,
     /// A thread is looking them up.
     looking: bool,
-    /// When the lookups of the last second were asked for, without those of `expected` addresses
-    /// and of addresses let in before.
-    recent: VecDeque<std::time::Instant>,
+    /// The one it is at.
+    at: Option<IpAddr>,
     /// Where this device's other devices may be: looked up whatever else is asked.
     expected: HashSet<IpAddr>,
+}
+
+/// Addresses to look up, at most [`LOOKUPS_PER_SECOND`].
+#[derive(Default)]
+struct Limited {
+    asked: VecDeque<IpAddr>,
+    /// When those of the last second were asked for.
+    recent: VecDeque<std::time::Instant>,
+}
+
+impl Limited {
+    /// Whether there was room for `ip`.
+    fn ask(&mut self, ip: IpAddr, now: std::time::Instant) -> bool {
+        while self
+            .recent
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= Duration::from_secs(1))
+        {
+            self.recent.pop_front();
+        }
+        let room = self.recent.len().max(self.asked.len()) < LOOKUPS_PER_SECOND;
+        if room {
+            self.recent.push_back(now);
+            self.asked.push_back(ip);
+        }
+        room
+    }
+}
+
+impl Known {
+    /// The next address to look up.
+    fn next(&mut self) -> Option<IpAddr> {
+        let next = self.first.pop_front();
+        self.at = next.or_else(|| {
+            let ip = self
+                .again
+                .asked
+                .pop_front()
+                .or_else(|| self.new.asked.pop_front())?;
+            self.waiting.remove(&ip);
+            Some(ip)
+        });
+        self.at
+    }
 }
 
 /// The interfaces, Tailscale's adapter's addresses among them, and when they were looked up.
@@ -199,7 +251,11 @@ impl Nets {
             };
             let now = std::time::Instant::now();
             let mut known = self.known();
-            known.kinds.retain(|_, (at, _)| now - *at < STALE);
+            // Not each time: a flood fills this with thousands.
+            if known.pruned.is_none_or(|at| now - at >= Duration::from_secs(1)) {
+                known.kinds.retain(|_, (at, _)| now - *at < STALE);
+                known.pruned = Some(now);
+            }
             known.kinds.insert(ip, (now, kind));
             kind
         } else if is_lan_ip(ip) {
@@ -226,8 +282,12 @@ impl Nets {
         let last = known.kinds.get(&ip).copied();
         let last = last.filter(|(at, _)| now - *at < STALE);
         if last.is_none_or(|(at, _)| now - at >= FRESH) {
-            let first = known.expected.contains(&ip) || last.is_some_and(|(_, k)| k == NetKind::Private);
-            self.look_up(&mut known, ip, first, now);
+            self.look_up(
+                &mut known,
+                ip,
+                last.is_some_and(|(_, k)| k == NetKind::Private),
+                now,
+            );
         }
         last.map(|(_, kind)| kind)
     }
@@ -239,25 +299,22 @@ impl Nets {
         self.known().expected = ips.filter(|ip| in_tailscale_range(*ip)).collect();
     }
 
-    /// Has `ip` looked up on a thread of its own: `first`, or in its turn and within
-    /// [`LOOKUPS_PER_SECOND`].
-    fn look_up(&self, known: &mut Known, ip: IpAddr, first: bool, now: std::time::Instant) {
-        if first {
-            if known.asked.front() == Some(&ip) {
+    /// Has `ip` looked up on a thread of its own, in its turn and within its limit ([`Known`]).
+    fn look_up(&self, known: &mut Known, ip: IpAddr, let_in: bool, now: std::time::Instant) {
+        if known.at == Some(ip) {
+            return;
+        }
+        if known.expected.contains(&ip) {
+            if known.first.contains(&ip) {
                 return;
             }
-            known.asked.retain(|a| *a != ip);
-            // The one at the front is being looked up.
-            let next = known.asked.len().min(1);
-            known.asked.insert(next, ip);
+            known.first.push_back(ip);
         } else {
-            known.recent.retain(|t| now - *t < Duration::from_secs(1));
-            let full = known.recent.len().max(known.asked.len()) >= LOOKUPS_PER_SECOND;
-            if full || known.asked.contains(&ip) {
+            let queue = if let_in { &mut known.again } else { &mut known.new };
+            if known.waiting.contains(&ip) || !queue.ask(ip, now) {
                 return;
             }
-            known.recent.push_back(now);
-            known.asked.push_back(ip);
+            known.waiting.insert(ip);
         }
         if known.looking {
             return;
@@ -268,19 +325,21 @@ impl Nets {
             loop {
                 let ip = {
                     let mut known = nets.known();
-                    let Some(ip) = known.asked.front().copied() else {
+                    let Some(ip) = known.next() else {
                         known.looking = false;
                         return;
                     };
                     ip
                 };
                 nets.kind(ip);
-                nets.known().asked.pop_front();
             }
         });
         known.looking = started.is_ok();
         if !known.looking {
-            known.asked.clear();
+            known.first.clear();
+            known.again.asked.clear();
+            known.new.asked.clear();
+            known.waiting.clear();
         }
     }
 
@@ -661,10 +720,48 @@ mod tests {
             if n.kind_known(saved) == Some(NetKind::Private) {
                 let_in.get_or_insert(start.elapsed());
             }
-            assert!(n.known().asked.len() <= LOOKUPS_PER_SECOND + 2);
+            assert!(n.known().waiting.len() <= 2 * LOOKUPS_PER_SECOND);
         }
         assert!(let_in.is_some_and(|t| t < Duration::from_secs(1)), "{let_in:?}");
         assert!(age(&n) < FRESH + Duration::from_secs(1), "asked again meanwhile");
+    }
+
+    /// Where the system sends the whole range through Tailscale, every forged address in it is one
+    /// that was let in.
+    #[test]
+    fn addresses_let_in_before_are_looked_up_within_a_limit_too() {
+        let up = iface("Tailscale", "100.101.2.3", true);
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = lookups.clone();
+        let n = Nets::new(
+            Arc::new(move || Ok(vec![up.clone()])),
+            Arc::new(move |_| {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some("100.101.2.3".parse().unwrap())
+            }),
+        );
+        let saved: IpAddr = "100.64.0.1".parse().unwrap();
+        n.expect([saved]);
+        let forged = (0..20_000u16).map(|i| {
+            let [a, b] = i.to_be_bytes();
+            IpAddr::from(Ipv4Addr::new(100, 70, a, b))
+        });
+        let before = std::time::Instant::now() - FRESH;
+        for ip in forged.clone().chain([saved]) {
+            n.known().kinds.insert(ip, (before, NetKind::Private));
+        }
+        let start = std::time::Instant::now();
+        for ip in forged {
+            assert_eq!(Some(NetKind::Private), n.kind_known(ip), "still let in meanwhile");
+        }
+        n.kind_known(saved);
+        let took = start.elapsed();
+        std::thread::sleep(Duration::from_millis(500));
+        let most = LOOKUPS_PER_SECOND * (1 + usize::try_from(took.as_secs()).unwrap());
+        let lookups = lookups.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(lookups <= most + 1, "{lookups} lookups in {took:?}");
+        let at = n.known().kinds[&saved].0;
+        assert!(at > before, "the saved one is looked up all the same");
     }
 
     #[test]
