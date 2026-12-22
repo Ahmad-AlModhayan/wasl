@@ -42,8 +42,8 @@ use wasl_net::compress;
 use wasl_net::discover::{Lan, Token};
 use wasl_net::group::{Screened, SignerThrottle};
 use wasl_net::{
-    DeviceId, DeviceKey, Endpoint, GroupOp, GroupOps, IndexPage, KeyStore, NetKind, Nets, OpId, PairReply,
-    PairRound, PeerError, PeerLink, PeerResult, PeerService, QuicError, QuicLink, ShareId, Trust,
+    Admit, DeviceId, DeviceKey, Endpoint, GroupOp, GroupOps, IndexPage, KeyStore, NetKind, Nets, OpId,
+    PairReply, PairRound, PeerError, PeerLink, PeerResult, PeerService, QuicError, QuicLink, ShareId, Trust,
 };
 use wasl_proto::{
     DeviceFacts, DeviceNeedsUpdate, DeviceStatus, FolderPeer, FolderStatus, Lang, UpdateSide, device_status,
@@ -116,6 +116,10 @@ pub const DISCOVERY_DIALS: usize = 4;
 const REDIAL_STAGGER: Duration = Duration::from_millis(250);
 /// How long the first exchange over a connection made to a saved address may take.
 const FIRST_EXCHANGE: Duration = Duration::from_secs(10);
+/// How long the answer to "may a pair use the internet" is reused: strangers' packets ask it.
+const INTERNET_FRESH: Duration = Duration::from_secs(1);
+/// How long a yes to it still counts while the store is busy.
+const INTERNET_STALE: Duration = Duration::from_secs(10);
 /// The least time between two rounds of dialing saved addresses.
 const REDIAL_GAP: Duration = Duration::from_secs(1);
 /// How long a connection to a device that has just been reached again gets to show that it still
@@ -234,10 +238,15 @@ struct StartPort {
 
 /// Opens the endpoint at `listen`, or at a free port when that one stays in use. Returns whether
 /// it was in use.
-fn bind(listen: SocketAddr, key: &DeviceKey, trust: &Trust) -> Result<(Endpoint, bool), QuicError> {
+fn bind(
+    listen: SocketAddr,
+    key: &DeviceKey,
+    trust: &Trust,
+    admit: &Admit,
+) -> Result<(Endpoint, bool), QuicError> {
     let start = std::time::Instant::now();
     loop {
-        match Endpoint::bind(listen, key, trust.clone()) {
+        match Endpoint::bind_admitting(listen, key, trust.clone(), Some(admit.clone())) {
             // Windows answers "access denied" for a port another program holds alone or the
             // system set aside.
             Err(QuicError::Bind(e))
@@ -252,11 +261,39 @@ fn bind(listen: SocketAddr, key: &DeviceKey, trust: &Trust) -> Result<(Endpoint,
                     continue;
                 }
                 let any = SocketAddr::new(listen.ip(), 0);
-                return Endpoint::bind(any, key, trust.clone()).map(|e| (e, true));
+                return Endpoint::bind_admitting(any, key, trust.clone(), Some(admit.clone()))
+                    .map(|e| (e, true));
             }
             other => return other.map(|e| (e, false)),
         }
     }
+}
+
+/// Whom the endpoint listens to: the home network and this device's Tailscale network, and anyone
+/// only while a pair may use the internet (a paused one is still served, so it counts).
+///
+/// Asked for each packet with the endpoint locked, so it never waits for the store: whoever holds
+/// the store may be waiting for the endpoint. A packet dropped meanwhile is sent again.
+fn admitting(store: &SharedStore, nets: &Nets) -> Admit {
+    let (store, nets) = (store.clone(), nets.clone());
+    let internet: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+    Arc::new(move |from: SocketAddr| {
+        // Not known yet counts as beyond both networks; QUIC sends a first packet again.
+        if matches!(nets.kind_known(from.ip()), Some(NetKind::Home | NetKind::Private)) {
+            return true;
+        }
+        let mut known = internet.lock().unwrap_or_else(|p| p.into_inner());
+        let last = known.map(|(at, answer)| (at.elapsed(), answer));
+        if let Some((_, answer)) = last.filter(|(age, _)| *age < INTERNET_FRESH) {
+            return answer;
+        }
+        let Some(store) = store.try_lock() else {
+            return last.is_some_and(|(age, answer)| answer && age < INTERNET_STALE);
+        };
+        let answer = crate::reach::uses_internet(&store, true);
+        *known = Some((std::time::Instant::now(), answer));
+        answer
+    })
 }
 
 /// The port the person chose, if any.
@@ -369,8 +406,8 @@ impl Devices {
         let me = key.public();
         // Members only, and never this device's own key from elsewhere. While a pairing code is
         // open any key may connect, but the gate below lets a non-member do nothing but pair,
-        // and trust is asked again before every request, so a stranger is cut off as soon as
-        // the code closes.
+        // and trust is asked again before every request, so a stranger is cut off at its
+        // next request once the code closes.
         let trust: Trust = Arc::new(move |pk: &[u8; 32]| {
             *pk != me
                 && (g.lock().unwrap_or_else(|p| p.into_inner()).state().trusts_key(pk)
@@ -378,7 +415,8 @@ impl Devices {
         });
         let tried = chosen_port(&store).unwrap_or(cfg.listen.port());
         let listen = SocketAddr::new(cfg.listen.ip(), tried);
-        let (endpoint, taken) = bind(listen, &key, &trust).map_err(|e| e.to_string())?;
+        let (endpoint, taken) =
+            bind(listen, &key, &trust, &admitting(&store, &cfg.nets)).map_err(|e| e.to_string())?;
         let port = StartPort {
             configured: cfg.listen.port(),
             tried,
@@ -1013,9 +1051,7 @@ impl Devices {
             let op = g.remove_device(id, &self.key).map_err(|e| e.to_string())?;
             g.insert(op.clone()).map_err(|e| e.to_string())?;
             // Closed while the group is locked, as in `receive_ops`, and before a save that may fail.
-            if let Some(link) = self.links().remove(&id) {
-                link.close();
-            }
+            self.close_untrusted(&g);
             save_group(&self.group_path, &g)?;
             op
         };
@@ -1064,6 +1100,10 @@ impl Devices {
             // group is unlocked: no one sees a device untrusted but still connected. And before
             // the save, so a failed save leaves no such link open either.
             self.close_untrusted(&g);
+            // A device whose adding no longer counts, its adder being removed, is on no list of
+            // removed devices, but was a member.
+            self.endpoint
+                .close_accepted(|id| before.device(id).is_none() || g.state().device(id).is_some());
         }
         if g.heads() != heads {
             // New operations, counting or waiting for their parents: kept across restarts.
@@ -1136,12 +1176,13 @@ impl Devices {
         }
         let connected = self.connected();
         let mut missing = self.members();
+        self.addresses.expect(&missing);
         missing.retain(|m| m.id != self.id() && !connected.contains(&m.id));
         let ids: Vec<DeviceId> = missing.iter().map(|m| m.id).collect();
         if missing.is_empty() {
             return self.addresses.next_round(&ids);
         }
-        let internet = crate::reach::uses_internet(&self.store.lock());
+        let internet = crate::reach::uses_internet(&self.store.lock(), false);
         let metered = self.metered.load(Ordering::Relaxed);
         let round = missing.into_iter().filter_map(|m| {
             let addrs = self
@@ -1237,6 +1278,8 @@ impl Devices {
             let mut g = self.group();
             *g = joined;
             self.close_untrusted(&g);
+            // Members of the group this device left, which the new one never heard of.
+            self.endpoint.close_accepted(|id| g.state().device(id).is_some());
         }
         self.forget_strangers_addresses();
         self.store
@@ -1261,11 +1304,14 @@ impl Devices {
         self.close_untrusted(&self.group());
     }
 
-    /// [`Self::drop_untrusted`] with the group already locked. Locks are taken group first, then
-    /// links.
+    /// [`Self::drop_untrusted`] with the group already locked, for connections in both directions:
+    /// a removed device is cut off now, not at its next request. One that came for a pairing code
+    /// and was never a member is refused at its next request instead: the answer that says why the
+    /// pairing ended may still be on its way to it. Locks are taken group first, then links.
     fn close_untrusted(&self, g: &GroupOps) {
         let mut members: HashSet<DeviceId> = g.state().devices().iter().map(|d| d.id).collect();
-        if !members.contains(&self.key.id()) {
+        let here = members.contains(&self.key.id());
+        if !here {
             members.clear();
         }
         self.links().retain(|id, link| {
@@ -1275,6 +1321,9 @@ impl Devices {
             }
             keep
         });
+        let removed = g.state().removed();
+        self.endpoint
+            .close_accepted(|id| here && (members.contains(id) || !removed.contains(id)));
     }
 
     /// Whether `pk` belongs to a member of the group.

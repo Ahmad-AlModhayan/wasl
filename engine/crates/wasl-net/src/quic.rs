@@ -19,11 +19,12 @@
 //! public address STUN reports is the one peers reach QUIC at (see [`crate::stun`]). The QUIC bit
 //! is not greased, so QUIC packets never look like STUN (RFC 9443).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -48,7 +49,7 @@ use crate::proto::{
     self, Behind, Hello, MAX_ADDRESSES, MAX_FRAME_BYTES, MAX_REQUEST_BYTES, ProtoError, Request, Response,
     VersionRange,
 };
-use crate::stun::{self, EndpointWire, Mux, MuxSocket, StunConfig, StunError};
+use crate::stun::{self, Admit, Dialing, EndpointWire, Mux, MuxSocket, StunConfig, StunError};
 
 /// The TLS application protocol name.
 pub const ALPN: &[u8] = b"wasl/1";
@@ -79,6 +80,38 @@ const ED25519_SPKI_PREFIX: [u8; 12] = [
 
 /// Decides whether a peer's Ed25519 public key may connect, e.g. `move |pk| group.trusts_key(pk)`.
 pub type Trust = Arc<dyn Fn(&[u8; 32]) -> bool + Send + Sync>;
+
+/// The open connections other devices made to this one, by the device each proved to be.
+#[derive(Default)]
+struct Accepted {
+    next: AtomicU64,
+    open: Mutex<HashMap<u64, (DeviceId, Connection)>>,
+}
+
+impl Accepted {
+    fn open(&self) -> std::sync::MutexGuard<'_, HashMap<u64, (DeviceId, Connection)>> {
+        self.open.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn add(self: &Arc<Self>, peer: DeviceId, conn: &Connection) -> AcceptedPlace {
+        let n = self.next.fetch_add(1, Ordering::Relaxed);
+        self.open().insert(n, (peer, conn.clone()));
+        AcceptedPlace(self.clone(), n)
+    }
+}
+
+/// A connection's place in [`Accepted`], freed when its serving ends.
+struct AcceptedPlace(Arc<Accepted>, u64);
+
+impl Drop for AcceptedPlace {
+    fn drop(&mut self) {
+        self.0.open().remove(&self.1);
+    }
+}
+
+fn close_untrusted(conn: &Connection) {
+    conn.close(VarInt::from_u32(CLOSE_UNTRUSTED), b"no longer trusted");
+}
 
 /// Why the transport could not start or reach a peer.
 #[derive(Debug, thiserror::Error)]
@@ -166,6 +199,9 @@ pub struct Endpoint {
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
     trust: Trust,
+    admit: Option<Admit>,
+    /// Connections other devices opened to this one.
+    accepted: Arc<Accepted>,
     /// The most work this device does to compress a chunk it sends (lowered on battery).
     compression_cap: Arc<AtomicU8>,
     /// Compressions running for peers; see [`compress::MAX_PARALLEL`].
@@ -178,12 +214,25 @@ impl Endpoint {
     /// Opens a UDP socket at `addr` (port 0 picks one) for the device `key`, accepting peers that
     /// `trust` accepts.
     pub fn bind(addr: SocketAddr, key: &DeviceKey, trust: Trust) -> Result<Self, QuicError> {
+        Self::bind_admitting(addr, key, trust, None)
+    }
+
+    /// [`Endpoint::bind`], listening only to addresses `admit` lets in and to those this device
+    /// dials. Anyone else gets no packet back, so cannot tell that a device is here, let alone
+    /// which one: the TLS handshake would show them its certificate. Asked again as a connection
+    /// goes on, with the endpoint locked: it must not wait for another lock that can be held for long.
+    pub fn bind_admitting(
+        addr: SocketAddr,
+        key: &DeviceKey,
+        trust: Trust,
+        admit: Option<Admit>,
+    ) -> Result<Self, QuicError> {
         let (cert, private) = certificate(key)?;
         let server = server_config(cert.clone(), private.clone_key(), Verifier::new(trust.clone()))?;
         let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
         let udp = open_udp(addr).map_err(QuicError::Bind)?;
         let inner = runtime.wrap_udp_socket(udp).map_err(QuicError::Bind)?;
-        let (socket, mux) = MuxSocket::new(inner).map_err(QuicError::Bind)?;
+        let (socket, mux) = MuxSocket::new(inner, admit.clone()).map_err(QuicError::Bind)?;
         let mut config = quinn::EndpointConfig::default();
         config.grease_quic_bit(false);
         let endpoint =
@@ -198,6 +247,8 @@ impl Endpoint {
             cert,
             key: private,
             trust,
+            admit,
+            accepted: Arc::default(),
             compression_cap: Arc::new(AtomicU8::new(compress::MAX_LEVEL)),
             compress_slots: Arc::new(tokio::sync::Semaphore::new(compress::MAX_PARALLEL)),
             versions: VersionRange::CURRENT,
@@ -236,18 +287,37 @@ impl Endpoint {
         let cap = self.compression_cap.clone();
         let slots = self.compress_slots.clone();
         let versions = self.versions;
+        let admit = self.admit.clone();
+        let accepted = self.accepted.clone();
         tokio::spawn(async move {
             while let Some(incoming) = endpoint.accept().await {
+                // The socket lets in the addresses this device dials too; a connection from one of
+                // those is still refused.
+                if admit.as_ref().is_some_and(|a| !a(incoming.remote_address())) {
+                    // No answer, not even a refusal.
+                    incoming.ignore();
+                    continue;
+                }
                 tokio::spawn(serve_connection(
                     incoming,
                     service.clone(),
                     trust.clone(),
+                    accepted.clone(),
                     cap.clone(),
                     slots.clone(),
                     versions,
                 ));
             }
         });
+    }
+
+    /// Closes the connections devices `keep` turns down have open to this one, at once.
+    pub fn close_accepted(&self, keep: impl Fn(&DeviceId) -> bool) {
+        for (peer, conn) in self.accepted.open().values() {
+            if !keep(peer) {
+                close_untrusted(conn);
+            }
+        }
     }
 
     /// Connects to the device at `addr`. With `expected`, any other device is refused during the
@@ -276,6 +346,9 @@ impl Endpoint {
                 Arc::new(move |pk: &[u8; 32]| DeviceId::from_public_key(pk) == id && trust(pk)) as Trust
             }
         };
+        // Its answers are let in, wherever it is: the person here, or a pair on the internet, asked
+        // for it.
+        let dialing = self.socket.dialing(addr);
         let config = client_config(self.cert.clone(), self.key.clone_key(), Verifier::new(trust))?;
         let conn = self
             .endpoint
@@ -297,6 +370,7 @@ impl Endpoint {
                 conn,
                 peer,
                 version,
+                _dialing: Arc::new(dialing),
                 level: Arc::new(AtomicU8::new(compress::LEVEL_INTERNET)),
                 stats: Arc::new(WireStats::default()),
             }),
@@ -356,6 +430,8 @@ pub struct QuicLink {
     /// The zstd level asked for chunks (0: raw only). Set from the path: see [`compress`].
     level: Arc<AtomicU8>,
     stats: Arc<WireStats>,
+    /// Lets this peer's packets in while the link lives.
+    _dialing: Arc<Dialing>,
 }
 
 /// Chunk bytes received on a link: as used, and as they travelled.
@@ -639,12 +715,13 @@ async fn hello(conn: &Connection, ours: VersionRange, peer: DeviceId) -> Result<
 }
 
 /// The server side of one connection: the hello, then one task per request stream.
-/// Trust is asked again before every request, so a device removed from the group loses an open
-/// connection at its next request, not only at its next handshake.
+/// Trust is asked again before every request, so a device removed from the group is not served on
+/// an open connection either; [`Endpoint::close_accepted`] ends it without waiting for a request.
 async fn serve_connection(
     incoming: quinn::Incoming,
     service: Arc<dyn PeerService>,
     trust: Trust,
+    accepted: Arc<Accepted>,
     cap: Arc<AtomicU8>,
     slots: Arc<tokio::sync::Semaphore>,
     versions: VersionRange,
@@ -657,6 +734,13 @@ async fn serve_connection(
         return;
     };
     let peer = DeviceId::from_public_key(&pk);
+    let _place = accepted.add(peer, &conn);
+    // Asked once more now that the connection can be found: a device removed during its handshake
+    // is either refused here or closed by [`Endpoint::close_accepted`].
+    if !trust(&pk) {
+        close_untrusted(&conn);
+        return;
+    }
     match tokio::time::timeout(HELLO_TIMEOUT, answer_hello(&conn, versions)).await {
         Ok(Ok(true)) => {}
         Ok(Ok(false)) => {
@@ -672,7 +756,7 @@ async fn serve_connection(
     }
     while let Ok((send, recv)) = conn.accept_bi().await {
         if !trust(&pk) {
-            conn.close(VarInt::from_u32(CLOSE_UNTRUSTED), b"no longer trusted");
+            close_untrusted(&conn);
             return;
         }
         let level_cap = cap.load(Ordering::Relaxed);

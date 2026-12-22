@@ -240,6 +240,14 @@ impl AddressBook {
         self.news.notify_one();
     }
 
+    /// Tells [`Nets`] where `members` may send from, so their packets are let in whatever else
+    /// comes in.
+    pub(crate) fn expect(&self, members: &[wasl_net::GroupDevice]) {
+        let saved = members.iter().map(|m| self.load(m.id));
+        let ips = saved.flat_map(|s| s.shared.into_iter().chain(s.worked).chain(s.typed));
+        self.nets.expect(ips.map(|a| a.ip()));
+    }
+
     /// Whether this device is on any network. One it was not on before starts every wait over.
     pub(crate) fn on_a_network(&self) -> bool {
         let Some(now) = self.nets.joined() else {
