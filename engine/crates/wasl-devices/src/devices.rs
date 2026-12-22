@@ -501,7 +501,7 @@ impl Devices {
             listening,
             chosen,
             self.port.configured,
-            self.port.taken,
+            self.port.taken && chosen != listening,
             chosen != self.port.tried && chosen != listening,
             lang,
         )
@@ -1618,6 +1618,14 @@ impl Devices {
             lan.shutdown();
         }
         self.endpoint.close();
+    }
+}
+
+/// Devices nobody holds any more stop listening, also when nobody closed them: the endpoint's accept
+/// loop would keep the port otherwise (an app that gave up on opening them is one such case).
+impl Drop for Devices {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

@@ -218,7 +218,8 @@ pub struct DevicePort {
     pub chosen: u16,
     /// The port used when the person chose none.
     pub default_port: u16,
-    /// The port it wanted was in use when it started, so it listens on a free one.
+    /// The port it wanted was in use when it started, so it listens on a free one until its next
+    /// start. False again once the person chooses that one.
     pub taken: bool,
     /// `chosen` changed after this start and takes effect at the next one.
     pub restart_needed: bool,

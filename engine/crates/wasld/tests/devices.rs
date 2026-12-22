@@ -208,7 +208,8 @@ async fn a_restart_keeps_the_port_and_a_taken_one_falls_back() {
     assert_eq!("device.port_taken", p.words.unwrap().key);
     // Choosing the port it already fell back to needs no restart.
     db.set_port(Some(p.listening)).unwrap();
-    assert!(!db.port(Lang::En).restart_needed);
+    let kept = db.port(Lang::En);
+    assert!(!kept.restart_needed && !kept.taken && kept.words.is_none());
     join(&a, &b).await;
 
     // Closed with a connection open and still held by its owner, the port is free again.
@@ -216,6 +217,30 @@ async fn a_restart_keeps_the_port_and_a_taken_one_falls_back() {
     let again = node_with("Laptop again", listen);
     let p = again.daemon.devices.as_ref().unwrap().port(Lang::En);
     assert_eq!((port, false, None), (p.listening, p.taken, p.words));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_dropped_without_closing_free_their_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = wasl_store::Store::open(&dir.path().join("wasl.db")).unwrap();
+    let cfg = DeviceConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        discover: false,
+        ..DeviceConfig::default()
+    };
+    let (devices, _news) = wasl_devices::Devices::open(
+        dir.path(),
+        &wasl_net::MemoryKeyStore::default(),
+        wasl_store::SharedStore::new(store),
+        Arc::new(|_| Err(wasl_engine::EngineError::Cancelled)),
+        "Phone",
+        &cfg,
+    )
+    .unwrap();
+    let addr = devices.local_addr().unwrap();
+    drop(devices);
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    std::net::UdpSocket::bind(addr).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
