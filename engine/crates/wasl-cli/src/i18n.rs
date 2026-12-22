@@ -443,7 +443,7 @@ messages! {
     PathPunched => "over the internet, through both routers", "عبر الإنترنت، من خلال الموجّهين";
     BadPort => "Not a port: {0}. Give a number from 1024 to 65535, or \"default\".", "ليس منفذًا: {0}. اكتب رقمًا من 1024 إلى 65535، أو \"default\".";
     PortNextStart => "Wasl uses port {0} from its next start.", "يستخدم وصل المنفذ {0} من بدايته التالية.";
-    DeviceNamed => "Your other devices see this computer as {0}.", "تظهر أجهزتك الأخرى هذا الحاسوب باسم {0}.";
+    DeviceNamed => "This computer is named {0}.", "اسم هذا الحاسوب {0}.";
     ListeningOn => "Other devices reach this computer on port {0}.", "تصل الأجهزة الأخرى إلى هذا الحاسوب على المنفذ {0}.";
     OnlyThisDevice => "No other device yet. Add one with: wasl device add",
         "لا يوجد جهاز آخر بعد. أضف جهازًا بالأمر: wasl device add";
@@ -460,6 +460,7 @@ messages! {
     PairWaitingOther => "Waiting for the other device to confirm…", "بانتظار تأكيد الجهاز الآخر…";
     PairDone => "Paired with {0}. Share a folder with it: wasl pair share <pair>",
         "تم الإقران مع {0}. شارك مجلدًا معه: wasl pair share <الربط>";
+    AmbiguousDevice => "More than one device is named {0}; use its id:\n{1}", "أكثر من جهاز باسم {0}؛ استخدم المعرّف:\n{1}";
     NoSuchDevice => "No device {0} in your group. See: wasl device list",
         "لا يوجد جهاز {0} في مجموعتك. راجع: wasl device list";
     RemoveDeviceWhat => "Remove {0} ({1}) from your devices? It will never sync with them again; pairing it again gives it a new identity.",

@@ -2331,3 +2331,12 @@ async fn names_travel_both_ways_over_one_connection() {
     da.exchange_groups().await;
     assert_eq!("Kitchen", name_of(&a, &b));
 }
+
+/// A system that says no name: the daemon and the device list give the same stand-in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computer_with_no_name_has_one_name_everywhere() {
+    let n = node(" ");
+    let named = n.daemon.handle(wasl_ipc::Request::DeviceName).await.unwrap();
+    let devices = n.daemon.devices.as_ref().unwrap();
+    assert_eq!(devices.name(), named["name"].as_str().unwrap());
+}

@@ -202,6 +202,8 @@ pub enum LinkPath {
 pub const MAX_DEVICE_NAME_CHARS: usize = 64;
 /// Longest device name, in bytes: what the group holds (docs/DEVICE_SYNC.md §3).
 pub const MAX_DEVICE_NAME_BYTES: usize = 128;
+/// The name of a device whose system gives none.
+pub const UNNAMED_DEVICE: &str = "Wasl device";
 
 /// This device's own name, known with device sync on or off.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,9 +238,18 @@ fn visible_name(name: &str) -> Option<String> {
     let bidi = |c| matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
     let name: String = name.chars().filter(|c| !c.is_control() && !bidi(*c)).collect();
     let name = name.trim();
-    // Joiners stay inside a name (emoji, Arabic), but alone they are not one.
-    let unseen =
-        |c: char| c.is_whitespace() || matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}');
+    // Joiners and selectors stay inside a name (emoji, Arabic); alone, they and the blank
+    // letters and symbols show nothing.
+    let unseen = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\u{00AD}' | '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+                    | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{2064}'
+                    | '\u{2800}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}'
+                    | '\u{E0000}'..='\u{E0FFF}'
+            )
+    };
     (!name.chars().all(unseen)).then(|| name.to_owned())
 }
 
@@ -475,6 +486,22 @@ mod name_tests {
         for typed in ["", "   ", "\u{200F}\n", "\u{200D}\u{200B} \u{FEFF}"] {
             assert_eq!(Err(NameRefused::Empty), typed_name(typed), "{typed:?}");
         }
+    }
+
+    #[test]
+    fn blank_looking_characters_alone_are_not_a_name() {
+        for typed in [
+            "\u{3164}",
+            "\u{2800}",
+            "\u{00AD}\u{034F}",
+            "\u{180E}",
+            "\u{FE0F}",
+            "\u{FFA0}",
+            "\u{E0041}",
+        ] {
+            assert_eq!(Err(NameRefused::Empty), typed_name(typed), "{typed:?}");
+        }
+        assert_eq!(Ok("❤\u{FE0F}".into()), typed_name("❤\u{FE0F}"));
     }
 
     #[test]

@@ -45,7 +45,7 @@ use wasl_net::{
 };
 use wasl_proto::{
     DeviceFacts, DeviceNeedsUpdate, DeviceStatus, FolderPeer, FolderStatus, Lang, UpdateSide, device_status,
-    devices::fit_name,
+    devices::{UNNAMED_DEVICE, fit_name},
 };
 use wasl_store::{NewOffer, OfferState, Pair, RunStats, SharedStore};
 
@@ -118,8 +118,6 @@ pub type OnChange = Arc<dyn Fn() + Send + Sync>;
 
 /// The setting with the name the person gave this device.
 pub const NAME_SETTING: &str = "device_name";
-/// Before a device name is known to anyone: nothing the system said could be shown.
-const UNNAMED: &str = "Wasl device";
 
 /// The setting with the name a member last said it has, since the group's name for it is the one
 /// it was added under.
@@ -133,7 +131,7 @@ fn own_name(store: &SharedStore, default: &str) -> String {
     chosen
         .and_then(|n| fit_name(&n))
         .or_else(|| fit_name(default))
-        .unwrap_or_else(|| UNNAMED.into())
+        .unwrap_or_else(|| UNNAMED_DEVICE.into())
 }
 
 /// Keeps the name `peer` says it has. True if it is news.
@@ -1875,7 +1873,7 @@ fn fresh_group(key: &DeviceKey, device_name: &str, path: &Path) -> Result<GroupO
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let name = fit_name(device_name).unwrap_or_else(|| UNNAMED.into());
+    let name = fit_name(device_name).unwrap_or_else(|| UNNAMED_DEVICE.into());
     let (g, _) = GroupOps::create(key, &name, now).map_err(|e| e.to_string())?;
     save_group(path, &g)?;
     Ok(g)

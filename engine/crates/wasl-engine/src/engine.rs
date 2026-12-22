@@ -21,7 +21,7 @@ use wasl_core::{
 use wasl_fs::LocalFs;
 use wasl_ignore::legacy::PathFilter;
 use wasl_ignore::{IgnoreRules, Preset};
-use wasl_proto::devices::fit_name;
+use wasl_proto::devices::{UNNAMED_DEVICE, fit_name};
 use wasl_store::{BinSide, EventLevel, Pair, PairStatus, RunEvent, RunStats, SharedStore, Store};
 
 /// What the platform provides.
@@ -246,7 +246,7 @@ impl Engine {
         Ok(chosen
             .and_then(|n| fit_name(&n))
             .or_else(|| fit_name(&self.config.device_name))
-            .unwrap_or_else(|| self.config.device_name.clone()))
+            .unwrap_or_else(|| UNNAMED_DEVICE.into()))
     }
 
     pub fn new(

@@ -309,6 +309,7 @@ impl Store {
             "DELETE FROM pair_share_devices WHERE device_id = ?1",
             "DELETE FROM received_offers WHERE from_device = ?1",
             "DELETE FROM peer_progress WHERE peer = ?1",
+            "DELETE FROM settings WHERE key = 'peer_name:' || ?1",
         ] {
             tx.execute(sql, [device])?;
         }
@@ -326,6 +327,8 @@ impl Store {
             "DELETE FROM pair_share_devices",
             "DELETE FROM received_offers",
             "DELETE FROM peer_progress",
+            // The names members said they go by (`peer_name:<id>`).
+            "DELETE FROM settings WHERE key >= 'peer_name:' AND key < 'peer_name;'",
         ] {
             tx.execute(sql, [])?;
         }

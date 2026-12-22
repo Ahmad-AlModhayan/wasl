@@ -1323,12 +1323,27 @@ async fn device_port(port: Option<&str>, json: bool) -> R<u8> {
     Ok(OK)
 }
 
-/// A device of the group by ID (any case) or exact name.
+/// A device of the group by ID (any case), else by exact name. A device chooses its own name, so
+/// two can have the same one: then only the ID says which.
 fn find_device<'a>(info: &'a wasl_ipc::DevicesInfo, reference: &str) -> R<&'a wasl_ipc::DeviceInfo> {
-    info.devices
-        .iter()
-        .find(|d| d.id.eq_ignore_ascii_case(reference) || d.name == reference)
-        .ok_or_else(|| Fail::new(NOT_FOUND, t!(NoSuchDevice, reference)))
+    if let Some(d) = info.devices.iter().find(|d| d.id.eq_ignore_ascii_case(reference)) {
+        return Ok(d);
+    }
+    let named: Vec<&wasl_ipc::DeviceInfo> = info.devices.iter().filter(|d| d.name == reference).collect();
+    match named[..] {
+        [] => Err(Fail::new(NOT_FOUND, t!(NoSuchDevice, reference))),
+        [one] => Ok(one),
+        _ => {
+            let list: Vec<String> = named
+                .iter()
+                .map(|d| format!("  {}  {}", d.id, i18n::clean(&d.name)))
+                .collect();
+            Err(Fail::new(
+                USAGE,
+                t!(AmbiguousDevice, i18n::clean(reference), list.join("\n")),
+            ))
+        }
+    }
 }
 
 async fn device_keep(reference: &str) -> R<u8> {
@@ -2609,6 +2624,37 @@ mod tests {
 
     fn pair(id: &str, name: &str) -> Pair {
         Pair::new(id, name, "/x")
+    }
+
+    /// A device chooses its own name, so a name two devices have says which of neither.
+    #[test]
+    fn a_name_two_devices_have_picks_neither() {
+        let device = |id: &str, name: &str| wasl_ipc::DeviceInfo {
+            id: id.into(),
+            name: name.into(),
+            this_device: false,
+            connected: false,
+            path: None,
+            added_at: 0,
+            added_by: None,
+            known: true,
+        };
+        let info = wasl_ipc::DevicesInfo {
+            enabled: true,
+            listen: None,
+            devices: vec![
+                device("WASL-AAAA", "Desk"),
+                device("WASL-BBBB", "Desk"),
+                device("WASL-CCCC", "Phone"),
+            ],
+        };
+        assert_eq!("WASL-CCCC", find_device(&info, "Phone").unwrap().id);
+        assert_eq!("WASL-BBBB", find_device(&info, "wasl-bbbb").unwrap().id);
+        let refused = find_device(&info, "Desk").unwrap_err();
+        assert_eq!(USAGE, refused.code);
+        for id in ["WASL-AAAA", "WASL-BBBB"] {
+            assert!(refused.message.contains(id), "{}", refused.message);
+        }
     }
 
     #[test]

@@ -1978,10 +1978,10 @@ async fn this_computers_name_is_shown_and_changed() {
     let d = start();
     let r = wasl(d.dir.path(), "en", &["device", "name"]).await;
     assert_eq!(0, r.code, "{}", r.stderr);
-    assert!(r.stdout.contains("as Laptop."), "{}", r.stdout);
+    assert!(r.stdout.contains("is named Laptop."), "{}", r.stdout);
     let r = wasl(d.dir.path(), "ar", &["device", "name", "مكتب"]).await;
     assert_eq!(0, r.code, "{}", r.stderr);
-    assert!(r.stdout.contains("باسم مكتب"), "{}", r.stdout);
+    assert!(r.stdout.contains("اسم هذا الحاسوب مكتب"), "{}", r.stdout);
     let r = wasl(d.dir.path(), "en", &["device", "name", "Study PC", "--json"]).await;
     let named: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
     assert_eq!("Study PC", named["name"]);
