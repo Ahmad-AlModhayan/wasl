@@ -588,6 +588,67 @@ pub struct RemoteError {
     /// [`wasl_proto::Rendered::in_lang`]. Boxed so every `ClientError` stays small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair_rule: Option<Box<wasl_proto::Rendered>>,
+    /// The catalogue's entry for this failure: its stable `key`, the sentence in the language the
+    /// request frame asked for (English without one), the suggested `fix` and the `details`. Every
+    /// failed request from this daemon carries one; `message` stays the plain English an older
+    /// client reads. None from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<Box<wasl_proto::Rendered>>,
+}
+
+impl RemoteError {
+    /// A failure with no specific entry yet: [`RemoteError::worded`] words it by its kind.
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> RemoteError {
+        RemoteError {
+            kind,
+            message: message.into(),
+            needs_update: None,
+            pair_rule: None,
+            entry: None,
+        }
+    }
+
+    /// A refusal with its typed reason: the catalogue entry `key` with `values`. `message` is the
+    /// English an older client reads, and the entry's details when it says more than the entry.
+    pub fn refused(
+        kind: ErrorKind,
+        key: &str,
+        values: wasl_proto::words::Values,
+        message: impl Into<String>,
+    ) -> RemoteError {
+        let mut err = RemoteError::new(kind, message);
+        let words =
+            |raw: Option<&str>| wasl_proto::words::render(key, &values, Lang::En, raw, &[], &mut |_| {});
+        let mut entry = words(None);
+        if entry.text != err.message {
+            entry = words(Some(&err.message));
+        }
+        err.entry = Some(Box::new(entry));
+        err
+    }
+
+    /// This failure with its `entry` filled and in `lang`; without a `lang` in the words it
+    /// already has (a pair rule's are in the language its request named).
+    pub fn worded(mut self, lang: Option<Lang>) -> RemoteError {
+        let entry = match (self.entry.take(), &self.pair_rule, &self.needs_update) {
+            (Some(entry), ..) => *entry,
+            (None, Some(rule), _) => (**rule).clone(),
+            (None, None, Some(update)) => update.words.clone(),
+            (None, None, None) => wasl_proto::words::render(
+                self.kind.key(),
+                &Default::default(),
+                Lang::En,
+                Some(&self.message),
+                &[],
+                &mut |_| {},
+            ),
+        };
+        self.entry = Some(Box::new(match lang {
+            Some(lang) => entry.in_lang(lang),
+            None => entry,
+        }));
+        self
+    }
 }
 
 /// A pair as the status line shows it.
@@ -952,6 +1013,7 @@ pub enum LocalChangeKind {
 /// Something happened that a subscribed client may want to show.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)] // one value per run or line, never held in bulk
 pub enum Event {
     Progress {
         progress: Progress,
@@ -980,11 +1042,27 @@ pub enum Event {
 /// One line on the wire.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
+#[allow(clippy::large_enum_variant)] // one value per run or line, never held in bulk
 pub enum Frame {
-    Request { id: u64, request: Box<Request> },
-    Ok { id: u64, ok: serde_json::Value },
-    Err { id: u64, err: RemoteError },
-    Event { event: Event },
+    Request {
+        id: u64,
+        request: Box<Request>,
+        /// The language the answer's words are asked in (a failure's `entry`, a held plan's
+        /// reason). An older daemon ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lang: Option<Lang>,
+    },
+    Ok {
+        id: u64,
+        ok: serde_json::Value,
+    },
+    Err {
+        id: u64,
+        err: RemoteError,
+    },
+    Event {
+        event: Event,
+    },
 }
 
 #[cfg(test)]
@@ -1050,6 +1128,7 @@ mod tests {
             message: "Couldn't reach a device of your group at x: Phone needs an update".into(),
             needs_update: Some(Box::new(n.clone())),
             pair_rule: None,
+            entry: None,
         };
         let wire = serde_json::to_value(Frame::Err {
             id: 7,
@@ -1067,6 +1146,7 @@ mod tests {
         let plain = RemoteError {
             needs_update: None,
             pair_rule: None,
+            entry: None,
             ..err
         };
         let wire = serde_json::to_value(&plain).unwrap();
@@ -1094,6 +1174,7 @@ mod tests {
             message: words.text.clone(),
             needs_update: None,
             pair_rule: Some(Box::new(words.clone())),
+            entry: None,
         };
         let wire = serde_json::to_value(&err).unwrap();
         assert_eq!("invalid", wire["kind"]);

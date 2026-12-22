@@ -44,6 +44,7 @@ impl Handler for Counting {
                 message: "not in this test".into(),
                 needs_update: None,
                 pair_rule: None,
+                entry: None,
             }),
         }
     }
@@ -88,6 +89,7 @@ fn frames() -> Vec<String> {
             serde_json::to_string(&Frame::Request {
                 id: i as u64 + 1,
                 request: Box::new(r),
+                lang: None,
             })
             .unwrap()
         })
@@ -107,6 +109,7 @@ fn frames() -> Vec<String> {
                 message: "Vault is locked.".into(),
                 needs_update: None,
                 pair_rule: None,
+                entry: None,
             },
         })
         .unwrap(),

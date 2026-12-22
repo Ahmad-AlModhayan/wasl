@@ -47,6 +47,7 @@ impl Handler for Fake {
                 message: format!("{path} is not in a view"),
                 needs_update: None,
                 pair_rule: None,
+                entry: None,
             }),
             Request::RemoveView { id, keep_files: true } if id == "v1" => ok(()),
             Request::Vaults => ok(vec![vault_info("vault-1", false)]),
@@ -66,6 +67,7 @@ impl Handler for Fake {
                 message: "Wrong passphrase for this vault.".into(),
                 needs_update: None,
                 pair_rule: None,
+                entry: None,
             }),
             Request::UnlockVaultFolder { folder, passphrase } => {
                 assert_eq!("correct horse", passphrase.expose());
@@ -80,12 +82,14 @@ impl Handler for Fake {
                 message: format!("No pair {id}"),
                 needs_update: None,
                 pair_rule: None,
+                entry: None,
             }),
             _ => Err(RemoteError {
                 kind: ErrorKind::Unsupported,
                 message: "not in this test".into(),
                 needs_update: None,
                 pair_rule: None,
+                entry: None,
             }),
         }
     }
@@ -447,4 +451,41 @@ async fn a_portable_data_folder_is_limited_to_this_user() {
     }
     // This user still reads its own token.
     Token::read(&paths.token()).unwrap();
+}
+
+/// A failed request carries the catalogue's entry, in the language the connection asked for; a
+/// client that asks for none reads it in English, and `message` is what it has always been.
+#[tokio::test]
+async fn a_failure_carries_its_entry_in_the_asked_language() {
+    use wasl_ipc::{ClientError, ErrorKind, RemoteError};
+    use wasl_proto::words::{Lang, Values, render};
+    let en = RemoteError::refused(
+        ErrorKind::Invalid,
+        "vault.wrong_passphrase",
+        Values::default(),
+        "Wrong passphrase for this vault.",
+    );
+    let wire = serde_json::to_value(en.clone().worded(Some(Lang::Ar))).unwrap();
+    let arabic = render(
+        "vault.wrong_passphrase",
+        &Values::default(),
+        Lang::Ar,
+        None,
+        &[],
+        &mut |_| {},
+    );
+    assert_eq!(wire["message"], "Wrong passphrase for this vault.");
+    assert_eq!(wire["entry"]["text"], arabic.text.as_str());
+    assert_eq!(wire["entry"]["fix"], "unlock_vault");
+    // Every failure gets one, by its kind when there is no specific reason.
+    let generic = RemoteError::new(ErrorKind::Network, "no route").worded(None);
+    let entry = generic.entry.unwrap();
+    assert_eq!(
+        ("request.network", Some("no route")),
+        (entry.key.as_str(), entry.details.as_deref())
+    );
+    // From an older daemon there is none.
+    let old: RemoteError = serde_json::from_str(r#"{"kind":"invalid","message":"m"}"#).unwrap();
+    assert!(old.entry.is_none());
+    let _ = ClientError::Remote(old);
 }

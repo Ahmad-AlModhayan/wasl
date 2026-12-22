@@ -26,6 +26,7 @@ use wasl_engine::{
     CopyReport, EngineError, Remote, RemoteSource, VaultRemote, VaultV1Source, VaultV2Remote, copy_vault,
 };
 use wasl_ipc::{ErrorKind, Passphrase, RemoteError, VaultFolder, VaultInfo, View};
+use wasl_proto::words::Values;
 use wasl_store::{Pair, SharedStore, VaultRecord};
 use wasl_vfs::{FileRef, Source, VfsError};
 use zeroize::Zeroizing;
@@ -196,12 +197,7 @@ fn decode_hex(hex: &str) -> Option<Zeroizing<Vec<u8>>> {
 }
 
 fn err(kind: ErrorKind, message: impl Into<String>) -> RemoteError {
-    RemoteError {
-        kind,
-        message: message.into(),
-        needs_update: None,
-        pair_rule: None,
-    }
+    RemoteError::new(kind, message)
 }
 
 /// The setting naming the vault an upgrade copies into the vault `new_id` (written when the
@@ -218,11 +214,29 @@ fn drive_err(e: wasl_drive::DriveError) -> RemoteError {
     crate::daemon::drive_err(e)
 }
 
+/// What a vault operation's failed check was about, for the folder it was made on.
+fn integrity_refusal(m: String, folder: &str) -> RemoteError {
+    use wasl_engine::{DIFFERENT_VAULT, NEEDS_EMPTY_FOLDER};
+    let folder = Values::default().folder(folder);
+    let (key, values) = if m == DIFFERENT_VAULT {
+        ("vault.holds_other_vault", folder)
+    } else if m == NEEDS_EMPTY_FOLDER {
+        ("vault.folder_not_empty", folder)
+    } else if m.starts_with(DAMAGED_MANIFEST) || m.starts_with("vault.json cannot be read") {
+        ("vault.damaged", Values::default())
+    } else {
+        ("vault.check_failed_data", Values::default())
+    };
+    RemoteError::refused(ErrorKind::Invalid, key, values, m)
+}
+
 fn unusable(e: CryptoError) -> RemoteError {
     match e {
         CryptoError::Io(e) => err(ErrorKind::Other, e.to_string()),
-        e => err(
+        e => RemoteError::refused(
             ErrorKind::Invalid,
+            "vault.damaged",
+            Values::default(),
             format!("This vault's vault.json can't be used: {e}"),
         ),
     }
@@ -337,11 +351,14 @@ impl Vaults {
     }
 
     fn record(&self, id: &str) -> Result<VaultRecord, RemoteError> {
-        self.store
-            .lock()
-            .vault(id)
-            .map_err(store_err)?
-            .ok_or_else(|| err(ErrorKind::NotFound, format!("No vault {id} on this computer")))
+        self.store.lock().vault(id).map_err(store_err)?.ok_or_else(|| {
+            RemoteError::refused(
+                ErrorKind::NotFound,
+                "vault.unknown",
+                Values::default(),
+                format!("No vault {id} on this computer"),
+            )
+        })
     }
 
     fn info_of(&self, r: VaultRecord) -> VaultInfo {
@@ -432,14 +449,26 @@ impl Vaults {
     pub fn check_new(name: &str, passphrase: &Passphrase) -> Result<(), RemoteError> {
         let name = name.trim();
         if name.is_empty() {
-            return Err(err(ErrorKind::Invalid, "A vault needs a name"));
+            return Err(RemoteError::refused(
+                ErrorKind::Invalid,
+                "vault.needs_name",
+                Values::default(),
+                "A vault needs a name",
+            ));
         }
         if name.contains(['/', '\\']) || name == "." || name == ".." {
-            return Err(err(ErrorKind::Invalid, "A vault's name can't contain / or \\"));
+            return Err(RemoteError::refused(
+                ErrorKind::Invalid,
+                "vault.bad_name",
+                Values::default(),
+                "A vault's name can't contain / or \\",
+            ));
         }
         if passphrase.expose().chars().count() < MIN_PASSPHRASE_CHARS {
-            return Err(err(
+            return Err(RemoteError::refused(
                 ErrorKind::Invalid,
+                "vault.passphrase_short",
+                Values::default().count(MIN_PASSPHRASE_CHARS as u64),
                 format!("A vault's passphrase needs at least {MIN_PASSPHRASE_CHARS} characters"),
             ));
         }
@@ -462,14 +491,18 @@ impl Vaults {
             .await
             .map_err(drive_err)?;
         if listing.entries.iter().any(|e| !e.is_dir && e.key == "vault.json") {
-            return Err(err(
+            return Err(RemoteError::refused(
                 ErrorKind::Invalid,
+                "vault.already_a_vault",
+                Values::default().folder(&folder.remote_path),
                 format!("{} already holds a vault. Unlock it instead.", folder.remote_path),
             ));
         }
         if !listing.entries.is_empty() || !listing.duplicates.is_empty() || !listing.shortcuts.is_empty() {
-            return Err(err(
+            return Err(RemoteError::refused(
                 ErrorKind::Invalid,
+                "vault.folder_not_empty",
+                Values::default().folder(&folder.remote_path),
                 format!(
                     "{} isn't empty. A new vault needs a new or empty Drive folder.",
                     folder.remote_path
@@ -500,7 +533,7 @@ impl Vaults {
         )
         .await
         .map_err(|e| match e {
-            wasl_drive::DriveError::Integrity(m) => err(ErrorKind::Invalid, m),
+            wasl_drive::DriveError::Integrity(m) => integrity_refusal(m, &folder.remote_path),
             e => drive_err(e),
         })?;
         self.keep(Manifest::V2(manifest), &folder, Material::V2(ikm))
@@ -515,8 +548,10 @@ impl Vaults {
     ) -> Result<VaultInfo, RemoteError> {
         let record = self.remember(&manifest, folder)?;
         self.keychain.set(&record.id, &material.encode()).map_err(|e| {
-            err(
+            RemoteError::refused(
                 ErrorKind::Other,
+                "vault.not_kept_unlocked",
+                Values::default().folder(&record.name),
                 format!("{} can't be kept unlocked: {e}", record.name),
             )
         })?;
@@ -562,7 +597,12 @@ impl Vaults {
         passphrase: Passphrase,
     ) -> Result<Option<Material>, RemoteError> {
         if passphrase.is_empty() {
-            return Err(err(ErrorKind::Invalid, "Type the vault's passphrase"));
+            return Err(RemoteError::refused(
+                ErrorKind::Invalid,
+                "vault.passphrase_missing",
+                Values::default(),
+                "Type the vault's passphrase",
+            ));
         }
         let _one = self.deriving.lock().await;
         tokio::task::spawn_blocking(move || match manifest {
@@ -583,14 +623,27 @@ impl Vaults {
         let record = self.record(id)?;
         let manifest = Manifest::parse(&record.manifest_json)
             .map_err(unusable)?
-            .ok_or_else(|| err(ErrorKind::Invalid, "This vault's vault.json can't be read"))?;
-        let material = self
-            .derive(manifest, passphrase)
-            .await?
-            .ok_or_else(|| err(ErrorKind::Invalid, WRONG_PASSPHRASE))?;
+            .ok_or_else(|| {
+                RemoteError::refused(
+                    ErrorKind::Invalid,
+                    "vault.damaged",
+                    Values::default(),
+                    "This vault's vault.json can't be read",
+                )
+            })?;
+        let material = self.derive(manifest, passphrase).await?.ok_or_else(|| {
+            RemoteError::refused(
+                ErrorKind::Invalid,
+                "vault.wrong_passphrase",
+                Values::default(),
+                WRONG_PASSPHRASE,
+            )
+        })?;
         self.keychain.set(&record.id, &material.encode()).map_err(|e| {
-            err(
+            RemoteError::refused(
                 ErrorKind::Other,
+                "vault.not_kept_unlocked",
+                Values::default().folder(&record.name),
                 format!("{} can't be kept unlocked: {e}", record.name),
             )
         })?;
@@ -606,15 +659,21 @@ impl Vaults {
         passphrase: Passphrase,
     ) -> Result<VaultInfo, RemoteError> {
         let manifest = self.read_manifest(drive, &folder).await?.ok_or_else(|| {
-            err(
+            RemoteError::refused(
                 ErrorKind::Invalid,
+                "vault.not_a_vault",
+                Values::default().folder(&folder.remote_path),
                 format!("{} isn't a vault: it has no vault.json.", folder.remote_path),
             )
         })?;
-        let material = self
-            .derive(manifest.clone(), passphrase)
-            .await?
-            .ok_or_else(|| err(ErrorKind::Invalid, WRONG_PASSPHRASE))?;
+        let material = self.derive(manifest.clone(), passphrase).await?.ok_or_else(|| {
+            RemoteError::refused(
+                ErrorKind::Invalid,
+                "vault.wrong_passphrase",
+                Values::default(),
+                WRONG_PASSPHRASE,
+            )
+        })?;
         self.keep(manifest, &folder, material)
     }
 
@@ -649,9 +708,12 @@ impl Vaults {
             return Ok(None);
         };
         root_vault(drive, entry, &self.tmp).await.map_err(|e| match e {
-            wasl_drive::DriveError::Integrity(m) => {
-                err(ErrorKind::Invalid, format!("The {m} ({}).", folder.remote_path))
-            }
+            wasl_drive::DriveError::Integrity(m) => RemoteError::refused(
+                ErrorKind::Invalid,
+                "vault.damaged",
+                Values::default(),
+                format!("The {m} ({}).", folder.remote_path),
+            ),
             e => drive_err(e),
         })
     }
@@ -681,9 +743,16 @@ impl Vaults {
             }
             Ok(Ok(None)) => Ok(()),
             Ok(Err(e)) if matches!(e.kind, ErrorKind::Invalid | ErrorKind::NotFound) => Err(e),
-            Ok(Err(e)) => Err(err(e.kind, unknown(e.message))),
-            Err(_) => Err(err(
+            Ok(Err(e)) => Err(RemoteError::refused(
+                e.kind,
+                "vault.check_failed",
+                Values::default().folder(&folder.remote_path),
+                unknown(e.message),
+            )),
+            Err(_) => Err(RemoteError::refused(
                 ErrorKind::Network,
+                "vault.check_failed",
+                Values::default().folder(&folder.remote_path),
                 unknown("Drive didn't answer in time".into()),
             )),
         }
@@ -710,8 +779,10 @@ impl Vaults {
     ) -> Result<(VaultInfo, CopyReport), RemoteError> {
         let record = self.record(id)?;
         let old_folder = record.drive_folder_id.clone().ok_or_else(|| {
-            err(
+            RemoteError::refused(
                 ErrorKind::Invalid,
+                "vault.folder_unknown",
+                Values::default().folder(&record.name),
                 format!(
                     "Wasl doesn't know {}'s Drive folder. Unlock it from its folder first.",
                     record.name
@@ -719,20 +790,26 @@ impl Vaults {
             )
         })?;
         if old_folder == folder.folder_id {
-            return Err(err(
+            return Err(RemoteError::refused(
                 ErrorKind::Invalid,
+                "vault.upgrade_same_folder",
+                Values::default(),
                 "The upgraded vault needs a new Drive folder, not the vault's own.",
             ));
         }
         let old = self.keys(id).map_err(|_| {
-            err(
+            RemoteError::refused(
                 ErrorKind::Locked,
+                "vault.unlock_first",
+                Values::default().folder(&record.name),
                 format!("Unlock {} on this computer before upgrading it.", record.name),
             )
         })?;
         if matches!(&old, Keys::V2 { manifest, .. } if manifest.format() == Format::LATEST) {
-            return Err(err(
+            return Err(RemoteError::refused(
                 ErrorKind::Invalid,
+                "vault.already_newest",
+                Values::default().folder(&record.name),
                 format!(
                     "{} is already in the newest format ({}).",
                     record.name,
@@ -743,9 +820,21 @@ impl Vaults {
         // The same passphrase as the old vault's: an upgrade does not change what people type.
         let old_manifest = Manifest::parse(&record.manifest_json)
             .map_err(unusable)?
-            .ok_or_else(|| err(ErrorKind::Invalid, "This vault's vault.json can't be read"))?;
+            .ok_or_else(|| {
+                RemoteError::refused(
+                    ErrorKind::Invalid,
+                    "vault.damaged",
+                    Values::default(),
+                    "This vault's vault.json can't be read",
+                )
+            })?;
         if self.derive(old_manifest, passphrase.clone()).await?.is_none() {
-            return Err(err(ErrorKind::Invalid, WRONG_PASSPHRASE));
+            return Err(RemoteError::refused(
+                ErrorKind::Invalid,
+                "vault.wrong_passphrase",
+                Values::default(),
+                WRONG_PASSPHRASE,
+            ));
         }
 
         // The new vault: made now, or the one an interrupted upgrade of this vault made here.
@@ -760,8 +849,10 @@ impl Vaults {
                     .setting(&upgraded_from_key(&Manifest::V2(m).id()))
                     .map_err(store_err)?;
                 if made_by.as_deref() != Some(id) {
-                    return Err(err(
+                    return Err(RemoteError::refused(
                         ErrorKind::Invalid,
+                        "vault.holds_other_vault",
+                        Values::default().folder(&folder.remote_path),
                         format!(
                             "{} already holds a vault that isn't an upgrade of {} started on this computer. Choose a new or empty folder.",
                             folder.remote_path, record.name
@@ -772,8 +863,10 @@ impl Vaults {
                     .await?
             }
             Some(_) => {
-                return Err(err(
+                return Err(RemoteError::refused(
                     ErrorKind::Invalid,
+                    "vault.holds_other_vault",
+                    Values::default().folder(&folder.remote_path),
                     format!(
                         "{} already holds another kind of vault. Choose a new or empty folder.",
                         folder.remote_path
@@ -797,8 +890,10 @@ impl Vaults {
             manifest: new_manifest,
         }) = self.keys(&new.id)
         else {
-            return Err(err(
+            return Err(RemoteError::refused(
                 ErrorKind::Other,
+                "vault.keys_damaged",
+                Values::default(),
                 "The upgraded vault's keys can't be read back",
             ));
         };
@@ -824,7 +919,7 @@ impl Vaults {
         )
         .await
         .map_err(|e| match e {
-            wasl_drive::DriveError::Integrity(m) => err(ErrorKind::Invalid, m),
+            wasl_drive::DriveError::Integrity(m) => integrity_refusal(m, &folder.remote_path),
             e => drive_err(e),
         })?;
         let _ = std::fs::remove_dir_all(&tmp);
@@ -916,9 +1011,16 @@ impl Vaults {
                     source: self.gated(vault_id, remote),
                 })
             }
-            Err(NoKeys::Locked | NoKeys::Unknown) => Err(err(ErrorKind::Locked, VAULT_LOCKED)),
-            Err(NoKeys::Damaged(why)) => Err(err(
+            Err(NoKeys::Locked | NoKeys::Unknown) => Err(RemoteError::refused(
                 ErrorKind::Locked,
+                "vault.locked",
+                Values::default(),
+                VAULT_LOCKED,
+            )),
+            Err(NoKeys::Damaged(why)) => Err(RemoteError::refused(
+                ErrorKind::Locked,
+                "vault.keys_damaged",
+                Values::default(),
                 format!(
                     "The vault's keys on this computer can't be used ({why}). Lock the vault and unlock it again."
                 ),

@@ -2,6 +2,7 @@
 
 use crate::env::DesktopEnv;
 use crate::oauth::{self, OAuthConfig};
+use crate::reasons::{refusal, typed};
 use crate::tokens::{DesktopTokens, Secrets};
 use crate::vaults::Vaults;
 use std::collections::HashMap;
@@ -16,6 +17,7 @@ use wasl_ipc::{
     AcceptConfirmation, Account, DaemonStatus, DriveFolder, ErrorKind, Event, IgnoreExplanation,
     PROTOCOL_VERSION, PairState, PeerState, RemoteError, Request, ok,
 };
+use wasl_proto::words::Values;
 use wasl_proto::{FolderStatus, Lang, overall_status};
 use wasl_store::{Pair, SharedStore, Store};
 
@@ -338,7 +340,12 @@ impl Daemon {
     fn pair_at(&self, path: &str) -> Result<(Pair, String), RemoteError> {
         let p = std::path::Path::new(path);
         if !p.is_absolute() {
-            return Err(invalid(format!("{path} is not a full path")));
+            return Err(RemoteError::refused(
+                ErrorKind::Invalid,
+                "refused.path_not_full",
+                Values::default().file(path),
+                format!("{path} is not a full path"),
+            ));
         }
         self.store
             .lock()
@@ -349,11 +356,13 @@ impl Daemon {
                 crate::views::relative(std::path::Path::new(&pair.local_root), p).map(|rel| (pair, rel))
             })
             .max_by_key(|(pair, _)| pair.local_root.len())
-            .ok_or_else(|| RemoteError {
-                kind: ErrorKind::NotFound,
-                message: format!("{path} is not in a folder Wasl syncs"),
-                needs_update: None,
-                pair_rule: None,
+            .ok_or_else(|| {
+                RemoteError::refused(
+                    ErrorKind::NotFound,
+                    "refused.path_not_synced",
+                    Values::default().file(path),
+                    format!("{path} is not in a folder Wasl syncs"),
+                )
             })
     }
 
@@ -411,20 +420,24 @@ impl Daemon {
     }
 
     fn pairing_or_off(&self) -> Result<&Arc<wasl_devices::Pairing>, RemoteError> {
-        self.pairing.as_ref().ok_or_else(|| RemoteError {
-            kind: ErrorKind::Unsupported,
-            message: "Device sync is off on this computer.".into(),
-            needs_update: None,
-            pair_rule: None,
+        self.pairing.as_ref().ok_or_else(|| {
+            RemoteError::refused(
+                ErrorKind::Unsupported,
+                "refused.devices_off",
+                Values::default(),
+                "Device sync is off on this computer.",
+            )
         })
     }
 
     fn devices_or_off(&self) -> Result<&Arc<Devices>, RemoteError> {
-        self.devices.as_ref().ok_or_else(|| RemoteError {
-            kind: ErrorKind::Unsupported,
-            message: "Device sync is off on this computer.".into(),
-            needs_update: None,
-            pair_rule: None,
+        self.devices.as_ref().ok_or_else(|| {
+            RemoteError::refused(
+                ErrorKind::Unsupported,
+                "refused.devices_off",
+                Values::default(),
+                "Device sync is off on this computer.",
+            )
         })
     }
 
@@ -466,11 +479,22 @@ impl Daemon {
         let d = self.devices_or_off()?;
         let from = device_id(from)?;
         let share = wasl_net::ShareId::from_hex(share.trim())
-            .ok_or_else(|| invalid(format!("Not a share code: {share}")))?
+            .ok_or_else(|| {
+                RemoteError::refused(
+                    ErrorKind::Invalid,
+                    "refused.bad_share_code",
+                    Values::default(),
+                    format!("Not a share code: {share}"),
+                )
+            })?
             .to_hex();
-        let offer = d
-            .offer(&share, from)
-            .ok_or_else(|| not_found(wasl_devices::NO_LONGER_OFFERED.into()))?;
+        let offer = d.offer(&share, from).ok_or_else(|| {
+            typed(
+                ErrorKind::NotFound,
+                wasl_devices::NO_LONGER_OFFERED,
+                wasl_devices::NO_LONGER_OFFERED.into(),
+            )
+        })?;
         if self
             .store
             .lock()
@@ -478,9 +502,11 @@ impl Daemon {
             .map_err(store_err)?
             .is_some()
         {
-            return Err(invalid(
-                "A pair on this computer already syncs that folder. Open that pair to change how it syncs."
-                    .into(),
+            return Err(RemoteError::refused(
+                ErrorKind::Invalid,
+                "refused.share_in_use",
+                Values::default(),
+                "A pair on this computer already syncs that folder. Open that pair to change how it syncs.",
             ));
         }
         let name = name
@@ -493,12 +519,19 @@ impl Daemon {
         // the same refusals in the same words. Checked first, so a refused folder isn't made.
         self.pairs.check(&pair).map_err(|e| pair_err(e, lang))?;
         // The folder the person picked; made when it isn't there yet.
-        std::fs::create_dir_all(local_root).map_err(|e| invalid(format!("Can't use {local_root}: {e}")))?;
+        std::fs::create_dir_all(local_root).map_err(|e| {
+            RemoteError::refused(
+                ErrorKind::Invalid,
+                "refused.cant_use_folder",
+                Values::default().folder(local_root),
+                format!("Can't use {local_root}: {e}"),
+            )
+        })?;
         let pair = self.pairs.create(pair).await.map_err(|e| pair_err(e, lang))?;
         // Shared with the offering device only (docs/INTRODUCTIONS.md §3.3).
         if let Err(e) = d.accept_offer(&pair.id, &share, from, None) {
             let _ = self.store.lock().delete_pair(&pair.id);
-            return Err(invalid(e));
+            return Err(refusal(e));
         }
         self.emit(Event::Changed);
         Ok(pair)
@@ -629,12 +662,9 @@ impl Daemon {
         if let Some(url) = signing_in.as_ref() {
             return Ok(url.clone());
         }
-        let pending = oauth::begin(&self.tokens.config).await.map_err(|e| RemoteError {
-            kind: ErrorKind::Auth,
-            message: e.to_string(),
-            needs_update: None,
-            pair_rule: None,
-        })?;
+        let pending = oauth::begin(&self.tokens.config)
+            .await
+            .map_err(|e| RemoteError::new(ErrorKind::Auth, e.to_string()))?;
         let url = pending.url.clone();
         *signing_in = Some(url.clone());
         drop(signing_in);
@@ -725,12 +755,12 @@ impl Daemon {
                     }
                 }
                 None => {
-                    return Err(RemoteError {
-                        kind: ErrorKind::NotFound,
-                        message: format!("There is no folder \"{part}\" in {} on Drive", current.name),
-                        needs_update: None,
-                        pair_rule: None,
-                    });
+                    return Err(RemoteError::refused(
+                        ErrorKind::NotFound,
+                        "refused.no_drive_folder_named",
+                        Values::default().file(part).folder(&current.name),
+                        format!("There is no folder \"{part}\" in {} on Drive", current.name),
+                    ));
                 }
             };
         }
@@ -779,7 +809,14 @@ impl Daemon {
                 self.emit(Event::Changed);
                 ok(())
             }
-            Request::Preview { id } => ok(e.preview(&id).await.map_err(engine_err)?),
+            Request::Preview { id } => {
+                let mut preview = e.preview(&id).await.map_err(engine_err)?;
+                if let Some(lang) = wasl_ipc::server::request_lang() {
+                    let summary = &mut preview.plan.summary;
+                    summary.held = summary.held.take().map(|h| h.in_lang(lang));
+                }
+                ok(preview)
+            }
             Request::Sync { id, trigger } => ok(self.run(&id, trigger).await),
             Request::SyncAll { trigger } => {
                 let ids: Vec<String> = self
@@ -808,7 +845,7 @@ impl Daemon {
                 ok(plan.map(|(reason, json, at)| {
                     serde_json::json!({
                         "reason": reason,
-                        "summary": serde_json::from_str::<serde_json::Value>(&json).ok(),
+                        "summary": held_summary(&json),
                         "created_at": at,
                     })
                 }))
@@ -944,7 +981,14 @@ impl Daemon {
                             .find(|c| c.status == wasl_store::ChangesetStatus::Open && c.scope == rel)
                             .map(|c| c.id)
                     }
-                    (None, None, None) => return Err(invalid("say which session to end".into())),
+                    (None, None, None) => {
+                        return Err(RemoteError::refused(
+                            ErrorKind::Invalid,
+                            "refused.no_session",
+                            Values::default(),
+                            "say which session to end",
+                        ));
+                    }
                 };
                 let Some(id) = id else {
                     // No open session: nothing to end (a hook may call twice).
@@ -1002,14 +1046,14 @@ impl Daemon {
                 // Only the person decides. A client that found an agent marker in its environment
                 // is refused at once, with a clear message.
                 if let Some(marker) = agent {
-                    return Err(RemoteError {
-                        kind: ErrorKind::Permission,
-                        message: format!(
+                    return Err(RemoteError::refused(
+                        ErrorKind::Permission,
+                        "refused.agent_cant_accept",
+                        Values::default(),
+                        format!(
                             "Agents can't accept changes ({marker} is set). Accept in the Wasl app or your own terminal."
                         ),
-                        needs_update: None,
-                        pair_rule: None,
-                    });
+                    ));
                 }
                 // Everyone else gets a confirmation shown by the Wasl app, never an accept: any
                 // program running as this user can speak this protocol and hide its markers, so
@@ -1025,8 +1069,14 @@ impl Daemon {
             }
             Request::AgentWatch { path } => {
                 let own = self.own_dirs.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                let root =
-                    wasl_engine::check_watch_root(std::path::Path::new(&path), &own).map_err(invalid)?;
+                let root = wasl_engine::check_watch_root(std::path::Path::new(&path), &own).map_err(|m| {
+                    if std::path::Path::new(&path).exists() {
+                        refusal(m)
+                    } else {
+                        let values = Values::default().folder(&path);
+                        RemoteError::refused(ErrorKind::Invalid, "refused.no_such_folder", values, m)
+                    }
+                })?;
                 let w = e.agent_watch(&root).map_err(watch_err)?;
                 self.emit(Event::Changed);
                 ok(w)
@@ -1076,21 +1126,21 @@ impl Daemon {
             Request::RemoveAccount { id } => {
                 let views = self.store.lock().views().map_err(store_err)?;
                 if views.iter().any(|v| v.account_id == id) {
-                    return Err(RemoteError {
-                        kind: ErrorKind::Busy,
-                        message: format!("{id} still has views. Remove them first."),
-                        needs_update: None,
-                        pair_rule: None,
-                    });
+                    return Err(RemoteError::refused(
+                        ErrorKind::Busy,
+                        "refused.account_has_views",
+                        Values::default(),
+                        format!("{id} still has views. Remove them first."),
+                    ));
                 }
                 let removed = self.store.lock().remove_account(&id).map_err(store_err)?;
                 if !removed {
-                    return Err(RemoteError {
-                        kind: ErrorKind::Busy,
-                        message: format!("{id} still has pairs. Remove them first."),
-                        needs_update: None,
-                        pair_rule: None,
-                    });
+                    return Err(RemoteError::refused(
+                        ErrorKind::Busy,
+                        "refused.account_has_pairs",
+                        Values::default(),
+                        format!("{id} still has pairs. Remove them first."),
+                    ));
                 }
                 self.tokens.forget(&id).await;
                 self.emit(Event::Changed);
@@ -1108,20 +1158,29 @@ impl Daemon {
             Request::DevicePort { lang } => ok(self.devices_or_off()?.port(lang)),
             Request::SetDevicePort { port, lang } => {
                 let d = self.devices_or_off()?;
-                d.set_port(port).map_err(invalid)?;
+                d.set_port(port).map_err(refusal)?;
                 self.emit(Event::Changed);
                 ok(d.port(lang))
             }
             Request::RemoveDevice { id } => {
                 let d = self.devices_or_off()?;
-                let id =
-                    wasl_net::DeviceId::parse(&id).map_err(|_| invalid(format!("Not a device ID: {id}")))?;
+                let id = wasl_net::DeviceId::parse(&id).map_err(|_| {
+                    RemoteError::refused(
+                        ErrorKind::Invalid,
+                        "refused.bad_device_id",
+                        Values::default(),
+                        format!("Not a device ID: {id}"),
+                    )
+                })?;
                 if id == d.id() {
-                    return Err(invalid(
-                        "To remove this computer, remove it from another of your devices.".into(),
+                    return Err(RemoteError::refused(
+                        ErrorKind::Invalid,
+                        "refused.remove_self",
+                        Values::default(),
+                        "To remove this computer, remove it from another of your devices.",
                     ));
                 }
-                d.remove_member(id).map_err(invalid)?;
+                d.remove_member(id).map_err(refusal)?;
                 self.emit(Event::Changed);
                 ok(())
             }
@@ -1129,7 +1188,14 @@ impl Daemon {
                 let d = self.devices_or_off()?;
                 let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(address.as_str())
                     .await
-                    .map_err(|e| invalid(format!("Can't find {address}: {e}")))?
+                    .map_err(|e| {
+                        RemoteError::refused(
+                            ErrorKind::Invalid,
+                            "refused.address_not_found",
+                            Values::default().device(&address),
+                            format!("Can't find {address}: {e}"),
+                        )
+                    })?
                     .collect();
                 let mut last = format!("Can't find {address}");
                 let mut needs_update = None;
@@ -1150,12 +1216,18 @@ impl Daemon {
                     }
                 }
                 // Still a network failure to a client from before `needs_update` existed.
-                Err(RemoteError {
-                    kind: ErrorKind::Network,
-                    message: format!("Couldn't reach a device of your group at {address}: {last}"),
-                    needs_update,
-                    pair_rule: None,
-                })
+                let mut err = RemoteError::refused(
+                    ErrorKind::Network,
+                    "refused.group_unreachable",
+                    Values::default().device(&address),
+                    format!("Couldn't reach a device of your group at {address}: {last}"),
+                );
+                if needs_update.is_some() {
+                    // The update's own words are the reason then.
+                    err.entry = None;
+                    err.needs_update = needs_update;
+                }
+                Err(err)
             }
             Request::SharePair { id, share } => {
                 self.devices_or_off()?;
@@ -1163,22 +1235,41 @@ impl Daemon {
                 // the devices using it.
                 let existing = self.store.lock().share_id(&id).map_err(store_err)?;
                 let share = match (share, existing) {
-                    (Some(code), _) => wasl_net::ShareId::from_hex(code.trim())
-                        .ok_or_else(|| invalid(format!("Not a share code: {code}")))?,
-                    (None, Some(old)) => wasl_net::ShareId::from_hex(&old)
-                        .ok_or_else(|| invalid("This pair's share code is damaged.".into()))?,
+                    (Some(code), _) => wasl_net::ShareId::from_hex(code.trim()).ok_or_else(|| {
+                        RemoteError::refused(
+                            ErrorKind::Invalid,
+                            "refused.bad_share_code",
+                            Values::default(),
+                            format!("Not a share code: {code}"),
+                        )
+                    })?,
+                    (None, Some(old)) => wasl_net::ShareId::from_hex(&old).ok_or_else(|| {
+                        RemoteError::refused(
+                            ErrorKind::Invalid,
+                            "refused.share_code_damaged",
+                            Values::default(),
+                            "This pair's share code is damaged.",
+                        )
+                    })?,
                     (None, None) => wasl_net::ShareId::random(),
                 };
                 let s = self.store.lock();
-                let pair = s
-                    .get_pair(&id)
-                    .map_err(store_err)?
-                    .ok_or_else(|| not_found(format!("No pair {id}")))?;
+                let pair = s.get_pair(&id).map_err(store_err)?.ok_or_else(|| {
+                    RemoteError::refused(
+                        ErrorKind::NotFound,
+                        "refused.no_pair",
+                        Values::default(),
+                        format!("No pair {id}"),
+                    )
+                })?;
                 if let Some(other) = s.pair_for_share(&share.to_hex()).map_err(store_err)?
                     && other != id
                 {
-                    return Err(invalid(
-                        "Another pair on this computer already uses that share code.".into(),
+                    return Err(RemoteError::refused(
+                        ErrorKind::Invalid,
+                        "refused.share_in_use",
+                        Values::default(),
+                        "Another pair on this computer already uses that share code.",
                     ));
                 }
                 s.set_share_id(&id, &share.to_hex()).map_err(store_err)?;
@@ -1197,10 +1288,14 @@ impl Daemon {
             Request::ShareCode { id } => ok(self.store.lock().share_id(&id).map_err(store_err)?),
             Request::UnsharePair { id } => {
                 let s = self.store.lock();
-                let pair = s
-                    .get_pair(&id)
-                    .map_err(store_err)?
-                    .ok_or_else(|| not_found(format!("No pair {id}")))?;
+                let pair = s.get_pair(&id).map_err(store_err)?.ok_or_else(|| {
+                    RemoteError::refused(
+                        ErrorKind::NotFound,
+                        "refused.no_pair",
+                        Values::default(),
+                        format!("No pair {id}"),
+                    )
+                })?;
                 s.remove_share_id(&id).map_err(store_err)?;
                 if pair.route != wasl_core::Route::Drive && pair.drive_folder_id.is_some() {
                     s.set_pair_route(&id, wasl_core::Route::Drive)
@@ -1211,7 +1306,7 @@ impl Daemon {
                 ok(())
             }
             Request::Sharing { id } => match &self.devices {
-                Some(d) => ok(d.sharing(&id).map_err(invalid)?),
+                Some(d) => ok(d.sharing(&id).map_err(refusal)?),
                 None => ok(Option::<wasl_ipc::PairSharing>::None),
             },
             Request::ShareWith { id, all, devices } => {
@@ -1220,14 +1315,14 @@ impl Daemon {
                     .iter()
                     .map(|s| device_id(s))
                     .collect::<Result<Vec<_>, _>>()?;
-                d.share_with(&id, all, &ids).map_err(invalid)?;
+                d.share_with(&id, all, &ids).map_err(refusal)?;
                 self.emit(Event::Changed);
                 ok(())
             }
             Request::Offers => ok(self.devices.as_ref().map(|d| d.offers()).unwrap_or_default()),
             Request::DeclineOffer { share, from } => {
                 let d = self.devices_or_off()?;
-                d.decline_offer(&share, device_id(&from)?).map_err(invalid)?;
+                d.decline_offer(&share, device_id(&from)?).map_err(refusal)?;
                 self.emit(Event::Changed);
                 ok(())
             }
@@ -1248,20 +1343,20 @@ impl Daemon {
                 .await?),
             Request::KeepDevice { id } => {
                 let d = self.devices_or_off()?;
-                d.keep_device(device_id(&id)?).map_err(invalid)?;
+                d.keep_device(device_id(&id)?).map_err(refusal)?;
                 self.emit(Event::Changed);
                 ok(())
             }
-            Request::InviteDevice => ok(self.pairing_or_off()?.invite().map_err(invalid)?),
+            Request::InviteDevice => ok(self.pairing_or_off()?.invite().map_err(refusal)?),
             Request::JoinDevice { code, addresses } => {
                 self.pairing_or_off()?
                     .join_at(&code, &addresses)
-                    .map_err(invalid)?;
+                    .map_err(refusal)?;
                 ok(())
             }
             Request::PairingStatus => ok(self.pairing_or_off()?.status()),
             Request::ConfirmPairing { accept } => {
-                ok(self.pairing_or_off()?.confirm(accept).map_err(invalid)?)
+                ok(self.pairing_or_off()?.confirm(accept).map_err(refusal)?)
             }
             Request::CancelPairing => {
                 self.pairing_or_off()?.cancel();
@@ -1286,19 +1381,17 @@ impl Daemon {
             | Request::ProviderFetch { .. }) => match self.views.provider() {
                 Some(host) => match crate::provider::answer(&host, &r).await {
                     Some(reply) => reply,
-                    None => Err(RemoteError {
-                        kind: ErrorKind::Unsupported,
-                        message: "Unsupported File Provider request.".into(),
-                        needs_update: None,
-                        pair_rule: None,
-                    }),
+                    None => Err(RemoteError::new(
+                        ErrorKind::Unsupported,
+                        "Unsupported File Provider request.",
+                    )),
                 },
-                None => Err(RemoteError {
-                    kind: ErrorKind::Unsupported,
-                    message: "Views aren't File Provider domains on this computer.".into(),
-                    needs_update: None,
-                    pair_rule: None,
-                }),
+                None => Err(RemoteError::refused(
+                    ErrorKind::Unsupported,
+                    "refused.views_unsupported",
+                    Values::default(),
+                    "Views aren't File Provider domains on this computer.",
+                )),
             },
             Request::Vaults => ok(self.vaults.list()?),
             Request::CreateVault { vault } => {
@@ -1455,6 +1548,36 @@ impl wasl_pairs::PairsEnv for DesktopPairs {
     }
 }
 
+/// A stored held plan's summary with its reason (`held`) in the asked language. A plan the
+/// previous release held has none stored, so it is worked out from its kind, except for a mirror's
+/// first sync: its stored counts include folders, so its English reason stays the only one.
+fn held_summary(json: &str) -> Option<serde_json::Value> {
+    let mut summary: serde_json::Value = serde_json::from_str(json).ok()?;
+    let Ok(s) = serde_json::from_value::<wasl_proto::PlanSummary>(summary.clone()) else {
+        return Some(summary);
+    };
+    let held = match (s.held, s.blocked_kind) {
+        (Some(held), _) => Some(held),
+        (None, Some(wasl_proto::BlockKind::FirstMerge)) if s.delete_local + s.delete_remote > 0 => None,
+        (None, Some(kind)) => {
+            let block = wasl_core::guards::Block {
+                kind,
+                side: s.blocked_side,
+                count: s.blocked_count,
+                percent: s.blocked_percent,
+                reason: String::new(),
+            };
+            Some(wasl_core::guards::held(&block, 0, 0))
+        }
+        (None, None) => None,
+    };
+    if let Some(held) = held {
+        let lang = wasl_ipc::server::request_lang().unwrap_or(wasl_proto::words::Lang::En);
+        summary["held"] = serde_json::to_value(held.in_lang(lang)).ok()?;
+    }
+    Some(summary)
+}
+
 /// A pair operation's error as the desktop answers it: a broken rule is `Invalid` with the
 /// catalogue's entry for it (key, values, and the words in `lang`) beside the English `message`
 /// every client has always read; a vault that couldn't be linked keeps its own kind.
@@ -1465,52 +1588,37 @@ fn pair_err(e: wasl_pairs::PairError, lang: Lang) -> RemoteError {
             message: p.to_string(),
             needs_update: None,
             pair_rule: Some(Box::new(p.words(lang))),
+            entry: None,
         },
         wasl_pairs::PairError::Vault(e) => e
             .downcast_ref::<RemoteError>()
             .cloned()
-            .unwrap_or_else(|| invalid(e.to_string())),
-        wasl_pairs::PairError::Refused(m) => invalid(m),
+            .unwrap_or_else(|| refusal(e.to_string())),
+        wasl_pairs::PairError::Refused(m) => refusal(m),
         wasl_pairs::PairError::Engine(e) => engine_err(e),
         wasl_pairs::PairError::Store(e) => store_err(e),
     }
 }
 
-fn invalid(message: String) -> RemoteError {
-    RemoteError {
-        kind: ErrorKind::Invalid,
-        message,
-        needs_update: None,
-        pair_rule: None,
-    }
-}
-
 fn device_id(id: &str) -> Result<wasl_net::DeviceId, RemoteError> {
-    wasl_net::DeviceId::parse(id).map_err(|_| invalid(format!("Not a device ID: {id}")))
-}
-
-fn not_found(message: String) -> RemoteError {
-    RemoteError {
-        kind: ErrorKind::NotFound,
-        message,
-        needs_update: None,
-        pair_rule: None,
-    }
+    wasl_net::DeviceId::parse(id).map_err(|_| {
+        RemoteError::refused(
+            ErrorKind::Invalid,
+            "refused.bad_device_id",
+            Values::default(),
+            format!("Not a device ID: {id}"),
+        )
+    })
 }
 
 pub fn store_err(e: wasl_store::StoreError) -> RemoteError {
-    RemoteError {
-        kind: ErrorKind::Other,
-        message: e.to_string(),
-        needs_update: None,
-        pair_rule: None,
-    }
+    RemoteError::new(ErrorKind::Other, e.to_string())
 }
 
 /// A watch-list change the store turned down is the caller's to fix (`Invalid`), not a failure.
 fn watch_err(e: EngineError) -> RemoteError {
     match e {
-        EngineError::Store(wasl_store::StoreError::Refused(m)) => invalid(m),
+        EngineError::Store(wasl_store::StoreError::Refused(m)) => refusal(m),
         e => engine_err(e),
     }
 }
@@ -1523,11 +1631,12 @@ pub fn engine_err(e: EngineError) -> RemoteError {
         EngineError::Drive(d) => return drive_err_ref(d, e.to_string()),
         _ => ErrorKind::Other,
     };
-    RemoteError {
-        kind,
-        message: e.to_string(),
-        needs_update: None,
-        pair_rule: None,
+    let message = e.to_string();
+    match &e {
+        EngineError::Other(m) | EngineError::Store(wasl_store::StoreError::Refused(m)) => {
+            typed(kind, m, message)
+        }
+        _ => RemoteError::new(kind, message),
     }
 }
 
@@ -1543,6 +1652,7 @@ fn drive_err_ref(d: &DriveError, message: String) -> RemoteError {
         message,
         needs_update: None,
         pair_rule: None,
+        entry: None,
     }
 }
 
@@ -1873,19 +1983,21 @@ impl Daemon {
         let details = self.engine.agent_changeset(id).map_err(engine_err)?;
         let cs = &details.changeset;
         if cs.status != wasl_store::ChangesetStatus::Held {
-            return Err(invalid(
-                "Only changes that wait for you can be accepted (a working session must end first).".into(),
+            return Err(RemoteError::refused(
+                ErrorKind::Invalid,
+                "refused.not_waiting",
+                Values::default(),
+                "Only changes that wait for you can be accepted (a working session must end first).",
             ));
         }
         if CONFIRMER.get().is_none() && desktop_app().is_none() {
-            return Err(RemoteError {
-                kind: ErrorKind::Unsupported,
-                message: "Accepting an agent's changes needs the Wasl app, which shows the confirmation, \
-                          and it isn't installed next to wasld. Install the Wasl app, then try again."
-                    .into(),
-                needs_update: None,
-                pair_rule: None,
-            });
+            return Err(RemoteError::refused(
+                ErrorKind::Unsupported,
+                "refused.needs_app",
+                Values::default(),
+                "Accepting an agent's changes needs the Wasl app, which shows the confirmation, \
+                          and it isn't installed next to wasld. Install the Wasl app, then try again.",
+            ));
         }
         let now = Instant::now();
         let pending = {
@@ -1899,14 +2011,13 @@ impl Daemon {
                     });
                 }
                 Slot::Busy => {
-                    return Err(RemoteError {
-                        kind: ErrorKind::Busy,
-                        message: "Another agent's changes are waiting for you to confirm in the Wasl app. \
-                                  Answer that first."
-                            .into(),
-                        needs_update: None,
-                        pair_rule: None,
-                    });
+                    return Err(RemoteError::refused(
+                        ErrorKind::Busy,
+                        "refused.confirm_waiting",
+                        Values::default(),
+                        "Another agent's changes are waiting for you to confirm in the Wasl app. \
+                                  Answer that first.",
+                    ));
                 }
                 Slot::Free => {}
             }
@@ -1924,12 +2035,7 @@ impl Daemon {
                     retry_in_secs: Some((left.as_millis() as u64).div_ceil(1000).max(1)),
                 });
             }
-            let p = Pending::mint(&cs.id, now).map_err(|m| RemoteError {
-                kind: ErrorKind::Other,
-                message: m,
-                needs_update: None,
-                pair_rule: None,
-            })?;
+            let p = Pending::mint(&cs.id, now).map_err(|m| RemoteError::new(ErrorKind::Other, m))?;
             *current = Some(p.clone());
             p
         };
