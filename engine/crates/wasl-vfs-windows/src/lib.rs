@@ -28,6 +28,8 @@ mod win;
 pub use win::{OnDemandRoot, is_sync_root, registered_sync_roots, unregister_sync_root};
 
 #[cfg(windows)]
+pub mod power;
+#[cfg(windows)]
 pub mod volume;
 
 #[cfg(not(windows))]

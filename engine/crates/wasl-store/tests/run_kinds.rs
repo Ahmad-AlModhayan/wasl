@@ -70,7 +70,7 @@ fn runs_stored_before_the_migration_read_with_no_kind_and_the_store_opens() {
         conn.pragma_update(None, "user_version", 13).unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(14, s.schema_version().unwrap());
+    assert_eq!(15, s.schema_version().unwrap());
     let old = s.run("old").unwrap().unwrap();
     assert_eq!(RunStatus::Failed, old.status);
     assert_eq!(Some("The network dropped"), old.message.as_deref());

@@ -246,6 +246,10 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   every minute, and at once after a rename. Each device keeps what a member said, and shows it
   instead of the group's name. A device from before this answers with a protocol error and keeps
   the name it was added under. A name reaches devices through links only, not through group files.
+- **What a device is**: each member tells the others whether it is a desktop, a laptop or a phone
+  (`Request::About`), for the icon beside its name. A computer with a battery of its own is a laptop.
+  The answer is kept, so it also shows while the device is away. A device on an earlier version
+  doesn't say, and its kind stays unknown.
 - **Tailscale counts as the home network** (`wasl-net::nets`): a pair with reach `lan` also syncs over
   a link to an address in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, on both ends, but only while this
   device has Tailscale's own adapter up and reaches that address through it. Mobile carriers use the same IPv4 range for their customers,

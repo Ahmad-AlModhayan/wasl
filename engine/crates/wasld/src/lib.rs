@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod disk;
 pub mod env;
 mod journal;
+pub mod kind;
 #[cfg(feature = "miqyas")]
 pub mod miqyas;
 pub mod oauth;

@@ -92,7 +92,10 @@ fn release_config(paths: &Paths) -> DaemonConfig {
         open_browser: true,
         device_name,
         sign_in_timeout: Duration::from_secs(300),
-        devices: Some(wasl_devices::DeviceConfig::default()),
+        devices: Some(wasl_devices::DeviceConfig {
+            kind: wasld::kind::this_computer(),
+            ..Default::default()
+        }),
         view_backend: None,
         view_refresh: wasld::views::REFRESH_EVERY,
     }

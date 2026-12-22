@@ -21,8 +21,9 @@ use wasl_chunk::{ChunkList, Hash};
 
 use crate::group::{GroupOp, MAX_OPS, OpId};
 use crate::peer::{
-    IndexPage, MAX_CHUNK_BYTES, MAX_GROUP_HEADS, MAX_OFFER_NAME_BYTES, MAX_OFFERS, MAX_PAGE_ENTRIES,
-    MAX_PAIR_MESSAGES, MAX_PAIR_NAME_BYTES, Offer, PairReply, PairRound, PeerError, ShareId,
+    About, IndexPage, MAX_CHUNK_BYTES, MAX_GROUP_HEADS, MAX_KIND_BYTES, MAX_OFFER_NAME_BYTES, MAX_OFFERS,
+    MAX_PAGE_ENTRIES, MAX_PAIR_MESSAGES, MAX_PAIR_NAME_BYTES, Offer, PairReply, PairRound, PeerError,
+    ShareId,
 };
 
 /// The newest protocol version this build speaks.
@@ -190,6 +191,9 @@ pub enum Request {
     /// ([`Response::Name`]): the group keeps the name a device was added under. A device that
     /// predates this cannot decode it and answers with a protocol error.
     Name(String),
+    /// What the answering device is ([`About`]). A device that predates it answers with a protocol
+    /// error, as for [`Request::Offers`].
+    About,
 }
 
 /// The answer to a [`Request`].
@@ -214,6 +218,7 @@ pub enum Response {
     Offers(Vec<Offer>),
     /// The answer to [`Request::Name`], at most [`MAX_PAIR_NAME_BYTES`].
     Name(String),
+    About(About),
     Error(PeerError),
 }
 
@@ -264,6 +269,9 @@ impl Response {
             }
             Response::Name(name) if name.len() > MAX_PAIR_NAME_BYTES => {
                 Err(ProtoError::Limit("device name too long".into()))
+            }
+            Response::About(about) if about.kind.as_ref().is_some_and(|k| k.len() > MAX_KIND_BYTES) => {
+                Err(ProtoError::Limit("device kind too long".into()))
             }
             Response::Offers(offers) if offers.len() > MAX_OFFERS => {
                 Err(ProtoError::Limit(format!("{} offers", offers.len())))
@@ -643,6 +651,24 @@ mod tests {
             decode_response(body(&encode(&flood))),
             Err(ProtoError::Limit(_))
         ));
+    }
+
+    #[test]
+    fn what_a_device_is_round_trips_and_is_bounded() {
+        assert_eq!(
+            decode_request(body(&encode(&Request::About))).unwrap(),
+            Request::About
+        );
+        let about = |kind: &str| {
+            Response::About(About {
+                kind: Some(kind.into()),
+            })
+        };
+        assert_eq!(
+            decode_response(body(&encode(&about("phone")))).unwrap(),
+            about("phone")
+        );
+        assert!(decode_response(body(&encode(&about(&"k".repeat(MAX_KIND_BYTES + 1))))).is_err());
     }
 
     #[test]

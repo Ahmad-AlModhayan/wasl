@@ -41,7 +41,7 @@ use crate::compress::{self, Packed};
 use crate::group::{GroupOp, MAX_OPS, OpId};
 use crate::identity::{DeviceId, DeviceKey, parse_public_key};
 use crate::peer::{
-    IndexPage, MAX_GROUP_HEADS, MAX_OFFERS, MAX_PAGE_ENTRIES, Offer, PairReply, PairRound, PeerError,
+    About, IndexPage, MAX_GROUP_HEADS, MAX_OFFERS, MAX_PAGE_ENTRIES, Offer, PairReply, PairRound, PeerError,
     PeerLink, PeerResult, PeerService, ShareId,
 };
 use crate::proto::{
@@ -449,6 +449,7 @@ fn unexpected(resp: &Response) -> PeerError {
         Response::Group(_) => "Group",
         Response::Offers(_) => "Offers",
         Response::Name(_) => "Name",
+        Response::About(_) => "About",
         Response::Error(_) => "Error",
     };
     PeerError::Protocol(format!("unexpected {name} response"))
@@ -563,6 +564,13 @@ impl PeerLink for QuicLink {
             // that device, so a declined offer came back as new (review of #28). A device from
             // before offers never made one, so nothing it offered is lost.
             Err(e) => Err(e),
+        }
+    }
+
+    async fn about(&self) -> PeerResult<About> {
+        match self.request(&Request::About).await? {
+            Response::About(about) => Ok(about),
+            other => Err(unexpected(&other)),
         }
     }
 }
@@ -752,6 +760,7 @@ async fn answer(service: &dyn PeerService, peer: DeviceId, req: Request, squeeze
             offers.truncate(MAX_OFFERS);
             Ok(Response::Offers(offers))
         }
+        Request::About => Ok(Response::About(service.about(peer).await)),
     };
     let response = result.unwrap_or_else(Response::Error);
     match response.check() {
@@ -1123,6 +1132,7 @@ mod tests {
             matches!(link.offers().await, Err(PeerError::Protocol(_))),
             "an error, not \"offers nothing\": the caller keeps what it knew"
         );
+        assert!(matches!(link.about().await, Err(PeerError::Protocol(_))));
         assert_eq!(
             Ok(vec![ShareId([9; 16])]),
             link.shared().await,
