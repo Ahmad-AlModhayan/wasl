@@ -1145,6 +1145,24 @@ pub const ENTRIES: &[Entry] = &[
         "The stored code of a shared folder cannot be read.",
     ),
     e(
+        "refused.bin_changed",
+        Forms::one_other(
+            "The bin changed since you looked: it now holds {count} item. Nothing was deleted. Look again, then empty it.",
+            "The bin changed since you looked: it now holds {count} items. Nothing was deleted. Look again, then empty it.",
+        ),
+        Forms::six(
+            "تغيّرت السلة منذ أن نظرت إليها: لم يعد فيها شيء. لم يُحذف شيء.",
+            "تغيّرت السلة منذ أن نظرت إليها: فيها الآن عنصر واحد. لم يُحذف شيء. راجعها ثم أفرغها.",
+            "تغيّرت السلة منذ أن نظرت إليها: فيها الآن عنصران. لم يُحذف شيء. راجعها ثم أفرغها.",
+            "تغيّرت السلة منذ أن نظرت إليها: فيها الآن {count} عناصر. لم يُحذف شيء. راجعها ثم أفرغها.",
+            "تغيّرت السلة منذ أن نظرت إليها: فيها الآن {count} عنصرًا. لم يُحذف شيء. راجعها ثم أفرغها.",
+            "تغيّرت السلة منذ أن نظرت إليها: فيها الآن {count} عنصر. لم يُحذف شيء. راجعها ثم أفرغها.",
+        ),
+        None,
+        &[Count],
+        "Emptying the bin was asked for with the number of items shown, and the bin holds another number now. {count} is what it holds now.",
+    ),
+    e(
         "refused.share_in_use",
         Forms::single("A folder on this computer already syncs that share. Open it to change how it syncs."),
         Forms::single("يوجد على هذا الحاسوب مجلد يزامن هذه المشاركة بالفعل. افتحه لتغيير طريقة مزامنته."),

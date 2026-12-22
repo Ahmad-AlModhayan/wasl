@@ -1590,9 +1590,9 @@ impl Devices {
         }
         // News of the group first, so a device removed elsewhere gets nothing from this run.
         self.exchange_groups().await;
-        let mut result;
+        let (mut result, mut ignored);
         loop {
-            result = self.sync_once(pair).await;
+            (result, ignored) = self.sync_once(pair).await;
             let more = self
                 .again
                 .lock()
@@ -1603,7 +1603,7 @@ impl Devices {
             }
         }
         if pair.route == wasl_core::Route::Devices {
-            self.record(pair, &result, trigger);
+            self.record(pair, &result, ignored, trigger);
         }
         result
     }
@@ -1649,7 +1649,7 @@ impl Devices {
 
     /// A pair synced only with devices records its runs like a Drive pair (a Drive-and-devices
     /// pair's status comes from its Drive run).
-    fn record(&self, pair: &Pair, outcome: &RunOutcome, trigger: Trigger) {
+    fn record(&self, pair: &Pair, outcome: &RunOutcome, ignored: u32, trigger: Trigger) {
         if outcome.status == RunStatus::Skipped {
             return;
         }
@@ -1663,7 +1663,7 @@ impl Devices {
         // A row in the history, like a Drive run's (#148).
         static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let run_id = format!("dev-{now:x}-{:x}", RUNS.fetch_add(1, Ordering::Relaxed));
-        let stats = outcome
+        let mut stats = outcome
             .summary
             .as_ref()
             .map_or_else(RunStats::default, |m| RunStats {
@@ -1674,6 +1674,7 @@ impl Devices {
                 bytes_down: m.download_bytes,
                 ..RunStats::default()
             });
+        stats.ignored = ignored;
         if s.start_run(&run_id, &pair.id, trigger.as_str(), now).is_ok() {
             let failure = outcome.error_kind.filter(|_| outcome.status == RunStatus::Failed);
             let _ = s.finish_run_with_kind(
@@ -1700,26 +1701,26 @@ impl Devices {
         let _ = s.set_pair_status(&pair.id, &st);
     }
 
-    async fn sync_once(&self, pair: &Pair) -> RunOutcome {
+    async fn sync_once(&self, pair: &Pair) -> (RunOutcome, u32) {
         let stored = self.store.lock().share_id(&pair.id);
         let share = match stored {
             Ok(Some(s)) => match ShareId::from_hex(&s) {
                 Some(s) => s,
                 None => {
-                    return outcome(
-                        RunStatus::Failed,
-                        Some("This pair's device share is damaged.".into()),
+                    return (
+                        outcome(RunStatus::Failed, Some("This pair's device share is damaged.".into())),
+                        0,
                     );
                 }
             },
             Ok(None) => {
-                return outcome(RunStatus::Skipped, Some(NOT_SHARED.into()));
+                return (outcome(RunStatus::Skipped, Some(NOT_SHARED.into())), 0);
             }
-            Err(e) => return outcome(RunStatus::Failed, Some(e.to_string())),
+            Err(e) => return (outcome(RunStatus::Failed, Some(e.to_string())), 0),
         };
         let fs = match (self.open_folder)(pair) {
             Ok(fs) => fs,
-            Err(e) => return outcome(RunStatus::Failed, Some(e.to_string())),
+            Err(e) => return (outcome(RunStatus::Failed, Some(e.to_string())), 0),
         };
         let sync = DeviceSync::new(
             self.store.clone(),
@@ -1731,7 +1732,7 @@ impl Devices {
         );
         let scan = match sync.scan().await {
             Ok(s) => s,
-            Err(e) => return failed(e),
+            Err(e) => return (failed(e), 0),
         };
         let members: HashSet<DeviceId> = self.members().iter().map(|m| m.id).collect();
         // A pair kept to the LAN is never synced over a link beyond it (security review 2026-10,
@@ -1802,7 +1803,7 @@ impl Devices {
         }
         if synced_with == 0 && failures.is_empty() {
             // Nothing was synced: no device that has this folder is connected (#148).
-            return outcome(RunStatus::Skipped, Some(NO_PEER.into()));
+            return (outcome(RunStatus::Skipped, Some(NO_PEER.into())), scan.ignored);
         }
         // Nothing is uploaded: what changed here reaches the others when they pull from it.
         let mut message = format!(
@@ -1849,7 +1850,7 @@ impl Devices {
             )
         };
         done.summary = Some(summary);
-        done
+        (done, scan.ignored)
     }
 
     /// Stops discovery, the group exchange and the endpoint.

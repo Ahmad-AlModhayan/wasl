@@ -55,6 +55,7 @@ fn config(data: PathBuf, secrets: Arc<MemorySecrets>, name: &str) -> DaemonConfi
         }),
         view_backend: None,
         view_refresh: Duration::from_secs(300),
+        user_folders: Some(Vec::new()),
     }
 }
 

@@ -236,6 +236,19 @@ async fn start_timed(
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("Sync");
     std::fs::create_dir_all(&root).unwrap();
+    // Stand-ins for the person's own folders; `Music` isn't there.
+    let user_folders = {
+        use wasl_ipc::SuggestedKind::{Desktop, Documents, Music, Pictures};
+        for name in ["Documents", "Pictures"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        vec![
+            (Documents, dir.path().join("Documents")),
+            (Pictures, dir.path().join("Pictures")),
+            (Music, dir.path().join("Music")),
+            (Desktop, root.clone()),
+        ]
+    };
     let paths = Paths::at(dir.path().join("data"));
     if let Some(seed) = seed {
         std::fs::create_dir_all(&paths.data).unwrap();
@@ -272,6 +285,7 @@ async fn start_timed(
         devices,
         view_backend,
         view_refresh: Duration::from_secs(300),
+        user_folders: Some(user_folders),
     };
     let p = paths.clone();
     let handle = tokio::spawn(async move { wasld::serve(&p, cfg, timing).await });
@@ -2134,4 +2148,173 @@ async fn this_computer_is_named_while_device_sync_is_off() {
     assert!(c.set_setting("device_name", "  ").await.is_err());
     c.set_setting("device_name", " Desk ").await.unwrap();
     assert_eq!(Some("Desk".into()), c.setting("device_name").await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_counts_what_the_ignore_rules_left_out() {
+    let g = google().await;
+    let d = start(&g, true).await;
+    std::fs::write(d.root.join("local.txt"), "kept").unwrap();
+    std::fs::write(d.root.join("a.log"), "left out by the pair's pattern").unwrap();
+    std::fs::create_dir(d.root.join("node_modules")).unwrap();
+    std::fs::write(d.root.join("node_modules").join("one.js"), "x").unwrap();
+    std::fs::write(d.root.join("node_modules").join("two.js"), "x").unwrap();
+    // Wasl's own part of a download: never counted, whatever the rules say.
+    std::fs::write(d.root.join("big.bin.wasl-part"), "half").unwrap();
+    let c = Client::connect(&d.paths).await.unwrap();
+    let mut p = pair(&d.root);
+    p.exclude_patterns = vec!["*.log".into(), "*.wasl-part".into()];
+    p.presets = vec!["node".into()];
+    p.status.hold_for_preview = true;
+    c.create_pair(p).await.unwrap();
+    let run = c.sync("p1", Trigger::Preview).await.unwrap();
+    assert_eq!(RunStatus::Success, run.status, "{:?}", run.message);
+
+    let status = c.status().await.unwrap();
+    assert_eq!(
+        Some(2),
+        status.pairs[0].skipped,
+        "a.log and the node_modules folder, which counts once"
+    );
+    assert_eq!(Some(2), status.pairs[0].status.as_ref().unwrap().counts.skipped);
+    let stats = c.runs(Some("p1"), 1).await.unwrap()[0].stats.clone();
+    assert_eq!((0, 2), (stats.skipped, stats.ignored));
+    c.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pair_patch_changes_only_the_fields_it_names() {
+    let g = google().await;
+    let d = start(&g, true).await;
+    let c = Client::connect(&d.paths).await.unwrap();
+    let mut p = pair(&d.root);
+    p.exclude_patterns = vec!["*.log".into()];
+    c.create_pair(p).await.unwrap();
+    c.set_paused("p1", true, Some("by test".into())).await.unwrap();
+
+    c.patch_pair("p1", serde_json::json!({"name": "Renamed", "interval_minutes": 30}))
+        .await
+        .unwrap();
+    let after = c.pair("p1").await.unwrap().unwrap();
+    assert_eq!(("Renamed", 30), (after.name.as_str(), after.interval_minutes));
+    assert_eq!(vec!["*.log".to_string()], after.exclude_patterns);
+    assert!(after.paused, "what the patch doesn't name stays");
+    assert_eq!(Some("by test"), after.pause_reason.as_deref());
+
+    // null clears an optional field.
+    c.patch_pair("p1", serde_json::json!({"pause_reason": null}))
+        .await
+        .unwrap();
+    assert_eq!(None, c.pair("p1").await.unwrap().unwrap().pause_reason);
+
+    for bad in [
+        serde_json::json!({"nmae": "typo"}),
+        serde_json::json!({"id": "p2"}),
+        serde_json::json!({"status": {}}),
+        serde_json::json!({"created_at": 1}),
+        serde_json::json!({"interval_minutes": "soon"}),
+        serde_json::json!({"name": "Half", "local_root": null}),
+        serde_json::json!(["name"]),
+    ] {
+        let refused = c.patch_pair("p1", bad.clone()).await.unwrap_err();
+        assert_eq!(Some(ErrorKind::Invalid), refused.kind(), "{bad}: {refused}");
+    }
+    assert_eq!("Renamed", c.pair("p1").await.unwrap().unwrap().name);
+
+    // The pair rules hold for a patch as for a whole save.
+    let data = d.paths.data.to_str().unwrap().to_owned();
+    let refused = c
+        .patch_pair_in("p1", serde_json::json!({"local_root": data}), Lang::Ar)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, wasl_ipc::ClientError::Remote(r) if r.pair_rule.is_some()),
+        "{refused}"
+    );
+    assert_eq!(
+        Some(ErrorKind::NotFound),
+        c.patch_pair("no-such-pair", serde_json::json!({"name": "x"}))
+            .await
+            .unwrap_err()
+            .kind()
+    );
+    c.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bin_that_changed_since_it_was_shown_is_not_emptied() {
+    let g = google().await;
+    let seed = |s: &wasl_store::Store, root: &std::path::Path| {
+        s.create_pair(&pair(root)).unwrap();
+        for n in ["one", "two"] {
+            s.add_to_bin(&wasl_store::NewBinEntry {
+                id: n.into(),
+                pair_id: "p1".into(),
+                side: wasl_store::BinSide::Drive,
+                key: format!("{n}.txt"),
+                reason: "DELETED".into(),
+                location: String::new(),
+                deleted_at: 1,
+                expires_at: i64::MAX,
+                size: 3,
+                account_id: None,
+                remote_file_id: None,
+                display_name: None,
+                pair_name: None,
+            })
+            .unwrap();
+        }
+    };
+    let d = start_timed(&g, true, None, None, Some(&seed as &Seed<'_>), test_timing()).await;
+    let c = Client::connect(&d.paths).await.unwrap();
+    assert_eq!(2, c.bin_entries(None).await.unwrap().len());
+
+    // Shown when it held one file; another has been binned since.
+    let refused = c.empty_bin_expecting(1).await.unwrap_err();
+    assert_eq!(Some(ErrorKind::Busy), refused.kind(), "{refused}");
+    let wasl_ipc::ClientError::Remote(remote) = &refused else {
+        panic!("not a refusal: {refused}")
+    };
+    let entry = remote.entry.as_ref().expect("the refusal has words");
+    assert_eq!(("refused.bin_changed", Some(2)), (entry.key.as_str(), entry.values.count));
+    assert_eq!(2, c.bin_entries(None).await.unwrap().len(), "nothing is deleted");
+
+    assert_eq!(2, c.empty_bin_expecting(2).await.unwrap());
+    assert!(c.bin_entries(None).await.unwrap().is_empty());
+    c.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suggested_folders_are_the_persons_own_that_a_new_pair_could_take() {
+    let g = google().await;
+    let d = start(&g, true).await;
+    let c = Client::connect(&d.paths).await.unwrap();
+    let names = |found: Vec<wasl_ipc::SuggestedFolder>| {
+        found
+            .into_iter()
+            .map(|f| (f.kind, f.name))
+            .collect::<Vec<_>>()
+    };
+    use wasl_ipc::SuggestedKind::{Desktop, Documents, Pictures};
+    // `Music` isn't there, so it isn't suggested.
+    assert_eq!(
+        vec![
+            (Documents, "Documents".to_string()),
+            (Pictures, "Pictures".to_string()),
+            (Desktop, "Sync".to_string()),
+        ],
+        names(c.suggested_folders().await.unwrap())
+    );
+    // A folder a pair already syncs is not suggested again.
+    c.create_pair(pair(&d.root)).await.unwrap();
+    let left = c.suggested_folders().await.unwrap();
+    assert!(left.iter().all(|f| std::path::Path::new(&f.path).is_dir()));
+    assert_eq!(
+        vec![
+            (Documents, "Documents".to_string()),
+            (Pictures, "Pictures".to_string()),
+        ],
+        names(left)
+    );
+    c.shutdown().await.unwrap();
 }
