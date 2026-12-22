@@ -24,7 +24,7 @@ use wasl_core::nway::{ConflictMode, Index, Scanned, Step, Version, plan_with};
 use wasl_core::vv::{Causality, ShortId};
 use wasl_core::{Action, LocalEntry, PlanSummary, RemoteEntry, SyncPlan};
 use wasl_fs::LocalFs;
-use wasl_ignore::IgnoreRules;
+use wasl_ignore::{FileKind, IgnoreRules};
 use wasl_net::{DeviceId, IndexPage, Offer, PeerError, PeerLink, PeerResult, PeerService, ShareId};
 use wasl_store::{OVERWRITTEN, Pair, SharedStore};
 
@@ -238,6 +238,7 @@ impl DeviceSync {
             self.clock.now_ms(),
         );
         let mut index = self.load_index()?;
+        let pair = self.pair.clone();
         let builder = crate::engine::rules_builder(&self.pair);
         // A name this disk maps (`a:b` on Windows) is found on disk under its local name and goes
         // back to the key the index holds it under.
@@ -265,6 +266,7 @@ impl DeviceSync {
                 )));
             }
             let mut report = ScanReport::default();
+            let rules_now = rules_mark(&pair, &scan.rule_files);
             let scan_rules = Arc::new(scan.rules);
             let mut touched: Vec<String> = Vec::new();
             let mut scanned = Vec::with_capacity(scan.entries.len());
@@ -328,6 +330,21 @@ impl DeviceSync {
                     .filter_map(|(k, _)| as_indexed(k))
                     .collect()
             };
+            // Gone here while a rule left it out, and the rule is gone too: that was no deletion for
+            // the others. It is forgotten, and comes back from whoever has it.
+            let forgotten: Vec<String> = {
+                let kept: HashSet<&str> = scanned.iter().chain(&aside).map(|s| s.key.as_str()).collect();
+                index
+                    .entries
+                    .iter()
+                    .filter(|(k, e)| !e.version.deleted && e.seq == 0 && !kept.contains(k.as_str()))
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            };
+            for k in &forgotten {
+                index.entries.remove(k);
+                store.lock().forget_chunks(&pair_id, k)?;
+            }
             let back: Vec<String> = scanned
                 .iter()
                 .filter(|s| index.is_aside(&s.key))
@@ -356,17 +373,29 @@ impl DeviceSync {
                 }
             }
             let before = now - TOMBSTONE_RETENTION_MS;
-            let pruned: Vec<String> = index
+            let mut pruned: Vec<String> = index
                 .entries
                 .iter()
                 .filter(|(_, e)| e.version.deleted && e.version.mtime < before)
                 .map(|(k, _)| k.clone())
                 .collect();
             index.prune_tombstones(before);
+            pruned.extend(forgotten);
             touched.extend(changes.changed);
             store
                 .lock()
                 .save_index(&pair_id, &index, Some(&touched), &pruned)?;
+            // What the others changed under a rule was read and turned down. With other rules they are
+            // read from the start again. The mark is written last, so a stop before it repeats this.
+            let rules_key = format!("rules:{pair_id}");
+            let rules_before = store.lock().setting(&rules_key)?;
+            if rules_before.as_ref() != Some(&rules_now) {
+                let s = store.lock();
+                if rules_before.is_some() {
+                    s.forget_peer_progress(&pair_id)?;
+                }
+                s.set_setting(&rules_key, &rules_now)?;
+            }
             if recut {
                 store.lock().set_setting(&tier_key, CHUNK_TIER)?;
             }
@@ -454,7 +483,7 @@ impl DeviceSync {
     fn names(&self, index: &Index, steps: &[Step]) -> BTreeMap<String, BTreeSet<(String, bool)>> {
         let mut names: BTreeMap<String, BTreeSet<(String, bool)>> = BTreeMap::new();
         for (k, e) in &index.entries {
-            if !e.version.deleted {
+            if !e.version.deleted && e.seq > 0 {
                 names
                     .entry(self.local_key(k))
                     .or_default()
@@ -1386,6 +1415,29 @@ fn sent(key: &str, local: LocalEntry, reason: &str) -> Action {
         name,
         reason: reason.to_owned(),
     }
+}
+
+/// Changes whenever the rules of the pair do: its own settings, or a rule file in its folder.
+fn rules_mark(pair: &Pair, files: &[(String, FileKind, String)]) -> String {
+    let mut files: Vec<(&str, &str, &str)> = files
+        .iter()
+        .map(|(dir, kind, text)| (dir.as_str(), kind.file_name(), text.as_str()))
+        .collect();
+    files.sort_unstable();
+    let all = format!(
+        "{:?}",
+        (
+            (
+                &pair.include_patterns,
+                &pair.exclude_patterns,
+                &pair.excluded_subfolders
+            ),
+            (pair.sync_hidden, pair.honor_gitignore, &pair.presets),
+            pair.ordered_rules.as_deref().unwrap_or_default(),
+            files,
+        )
+    );
+    blake3::hash(all.as_bytes()).to_hex().to_string()
 }
 
 /// Whether a peer's entry is one this device may act on: no internal name in its path, nothing

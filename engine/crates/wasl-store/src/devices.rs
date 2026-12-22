@@ -202,6 +202,13 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets how far every peer's index of the pair was read: each is read from its start again.
+    pub fn forget_peer_progress(&self, pair_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM peer_progress WHERE pair_id = ?1", [pair_id])?;
+        Ok(())
+    }
+
     /// Records the chunk list (wire form) of the local file at `key` and where its chunks sit.
     pub fn put_chunk_list(
         &mut self,

@@ -1977,3 +1977,33 @@ fn rules_behind_a_link_are_named_as_not_read() {
     assert!(got.is_syncthing && got.rules.is_empty());
     assert_eq!("syncthing.unreadable", got.problems[0].words.key);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_that_goes_brings_back_what_the_other_device_has() {
+    // While a rule leaves a folder out here, it is deleted here and changed there. Neither is the
+    // other's business until the rule goes, and then nothing is deleted there.
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    for rel in ["Podcasts/one.mp3", "Podcasts/two.mp3"] {
+        a.write(rel, rel.as_bytes());
+    }
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    a.pair.ordered_rules = Some(vec!["/Podcasts".into()]);
+    a.restart(None);
+    std::fs::remove_dir_all(a.root.join("Podcasts")).unwrap();
+    b.write("Podcasts/two.mp3", b"edited there");
+    b.write("Podcasts/three.mp3", b"new there");
+    b.sync.scan().await.unwrap();
+    a.pull_from(&b).await;
+    b.pull_from(&a).await;
+    assert!(a.files().is_empty() && b.files().len() == 3);
+
+    a.pair.ordered_rules = None;
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    let r = b.pull_from(&a).await;
+    assert_eq!((0, 0), (r.deleted, b.bin_count()), "{r:?}");
+    a.pull_from(&b).await;
+    assert_eq!(3, a.files().len());
+    assert_eq!(b.files(), a.files());
+}

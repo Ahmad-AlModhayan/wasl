@@ -234,7 +234,7 @@ impl Store {
         }
         let (rows, bytes): (i64, i64) = self.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_dir = 0 THEN local_size END), 0)
-             FROM device_index WHERE pair_id = ?1 AND deleted = 0",
+             FROM device_index WHERE pair_id = ?1 AND deleted = 0 AND seq > 0",
             [pair_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
