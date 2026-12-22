@@ -19,13 +19,24 @@ pub const BIN_RETENTION_MS: i64 = 30 * 24 * 3600 * 1000;
 /// Overwritten versions kept per file in the local bin (FR-F5).
 pub const MAX_LOCAL_VERSIONS: u32 = 5;
 
+/// A setting that counts something: a whole number above zero. One too large to hold is the largest
+/// there is, so asking to keep more never keeps less. `None` for anything else: the default applies.
+pub(crate) fn count_setting(value: &str) -> Option<u64> {
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Only digits, so the one way to fail is that the number is too large.
+    Some(digits.parse().unwrap_or(u64::MAX)).filter(|n| *n > 0)
+}
+
 /// How many earlier versions of a file the bin keeps on this device: the `local_versions_kept` setting,
-/// or [`MAX_LOCAL_VERSIONS`] when it is unset, zero or not a number.
+/// or [`MAX_LOCAL_VERSIONS`] when it is unset or not a [`count_setting`].
 pub(crate) fn local_versions_kept(store: &wasl_store::Store) -> wasl_store::Result<u32> {
     Ok(store
         .setting("local_versions_kept")?
-        .and_then(|v| v.parse().ok())
-        .filter(|n| *n > 0)
+        .and_then(|v| count_setting(&v))
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
         .unwrap_or(MAX_LOCAL_VERSIONS))
 }
 
@@ -227,14 +238,22 @@ impl Apply {
 
     /// Moves a local file to the bin and indexes it; trims old versions beyond the cap.
     pub(crate) async fn bin(&self, key: &str, rel: &str, reason: &str) -> Result<()> {
+        self.bin_untrimmed(key, rel, reason).await?;
+        self.trim_versions(key).await
+    }
+
+    /// [`Apply::bin`] without the trim, for a file that is about to be replaced: an install that
+    /// fails must not have cost an earlier version, so [`Apply::install`] trims after the swap.
+    pub(crate) async fn bin_untrimmed(&self, key: &str, rel: &str, reason: &str) -> Result<()> {
         let rel_owned = rel.to_owned();
         let Some(st) = self.fs(move |fs| fs.stat(&rel_owned)).await? else {
             return Ok(());
         };
         let rel_owned = rel.to_owned();
         let location = self.fs(move |fs| fs.move_to_bin(&rel_owned)).await?;
-        self.index_binned(key, rel, reason, location, st.size).await?;
-        self.trim_versions(key).await
+        self.index_binned(key, rel, reason, location, st.size)
+            .await
+            .map(|_| ())
     }
 
     /// Adds a bin entry for `location`; returns the entry's id.
@@ -349,7 +368,7 @@ impl Apply {
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
                 // This file system (or this kind of item) can't copy to the bin: the old way, the
                 // bin first, then the install.
-                self.bin(key, rel, reason).await?;
+                self.bin_untrimmed(key, rel, reason).await?;
                 None
             }
             Err(e) => return Err(EngineError::from_name_io(e)),

@@ -480,13 +480,20 @@ impl Engine {
             })
             .collect();
         let kept = local_versions_kept(&self.store.lock())? as usize;
+        // Copies from a conflict are not counted: the bin does not trim them either.
+        let mut counted = 0;
         let local: Vec<VersionEntry> = self
             .store
             .lock()
             .bin_versions(pair_id, key)?
             .into_iter()
             .filter(|b| b.entry.side == BinSide::Local && b.entry.reason != "DELETED")
-            .take(kept)
+            .filter(|b| {
+                b.entry.reason == "CONFLICT" || {
+                    counted += 1;
+                    counted <= kept
+                }
+            })
             .map(|b| VersionEntry {
                 version: VersionRef::Local {
                     bin_entry_id: b.entry.id.clone(),

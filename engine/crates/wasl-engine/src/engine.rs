@@ -2,7 +2,7 @@
 //! `SyncEngine.kt`. Platforms provide file access, the remote, the device state and a clock through
 //! [`Environment`]; every decision is made here (FR-E3).
 
-use crate::apply::Apply;
+use crate::apply::{Apply, count_setting};
 use crate::error::{EngineError, Result};
 use crate::executor::Executor;
 use crate::remote::Remote;
@@ -1559,9 +1559,12 @@ impl Engine {
         let s = self.store.lock();
         let keep_ms = s
             .setting("bin_retention_days")?
-            .and_then(|v| v.parse::<i64>().ok())
-            .filter(|days| *days > 0)
-            .map(|days| days.saturating_mul(24 * 3600 * 1000));
+            .and_then(|v| count_setting(&v))
+            .map(|days| {
+                i64::try_from(days)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(24 * 3600 * 1000)
+            });
         let Some(keep_ms) = keep_ms else {
             return Ok(s.expired_bin_entries(now)?);
         };

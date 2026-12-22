@@ -2,15 +2,16 @@
 
 mod common;
 
-use common::{DAY, Damaging, PAIR, Saving, Slow, SlowOpens, World, map};
+use common::{DAY, Damaging, Folding, PAIR, Saving, Slow, SlowOpens, World, map};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wasl_core::conditions::{Blocker, Conditions, DeviceState};
 use wasl_core::docs::GOOGLE_DOC;
-use wasl_core::{BlockKind, ErrorKind, RunStatus, SyncMode};
+use wasl_core::{BlockKind, ConflictPolicy, DocsFormat, ErrorKind, RunStatus, SyncMode};
 use wasl_drive::DriveError;
 use wasl_engine::{EngineConfig, HOLD_MESSAGE, MAX_LOCAL_VERSIONS, Op, STALLED, Trigger};
+use wasl_proto::{VersionRef, VersionSource};
 use wasl_store::BinSide;
 
 // ---------------------------------------------------------------- first sync and convergence
@@ -381,6 +382,128 @@ async fn a_failed_overwrite_keeps_the_earlier_version() {
             .unwrap()
             .len()
     );
+}
+
+/// Contents of the local bin, sorted.
+fn bin_contents(w: &World) -> Vec<String> {
+    let mut all: Vec<String> = std::fs::read_dir(&w.env.bin)
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    all.sort();
+    all
+}
+
+/// A phone folder can't copy to the bin: the old file moves there first, then the swap.
+#[tokio::test]
+async fn a_failed_overwrite_where_the_bin_cannot_copy_keeps_the_earlier_version() {
+    let w = World::new();
+    *w.env.folding.lock().unwrap() = Some(Folding { android: false });
+    w.engine
+        .store()
+        .lock()
+        .set_setting("local_versions_kept", "1")
+        .unwrap();
+    w.write("a.txt", "v0");
+    w.sync().await;
+    w.put_drive("a.txt", "v1");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+
+    w.env.failing_swaps.store(true, Ordering::SeqCst);
+    w.put_drive("a.txt", "v2");
+    assert_ne!(RunStatus::Success, w.sync().await.status);
+    assert_eq!(vec!["v0", "v1"], bin_contents(&w));
+}
+
+/// A Google file exported under a new name replaces the old export, which goes to the bin first.
+#[tokio::test]
+async fn a_failed_export_under_a_new_name_keeps_the_earlier_version() {
+    let w = World::new();
+    *w.env.folding.lock().unwrap() = Some(Folding { android: false });
+    w.engine
+        .store()
+        .lock()
+        .set_setting("local_versions_kept", "1")
+        .unwrap();
+    w.drive.put_google_doc("Sync/Report", GOOGLE_DOC);
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    w.set_pair(|p| p.docs_format = DocsFormat::Pdf);
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert_eq!(1, bin_contents(&w).len(), "the .docx export");
+
+    w.env.failing_swaps.store(true, Ordering::SeqCst);
+    w.set_pair(|p| p.docs_format = DocsFormat::Office);
+    assert_ne!(RunStatus::Success, w.sync().await.status);
+    assert_eq!(2, bin_contents(&w).len(), "both exports");
+}
+
+#[tokio::test]
+async fn a_setting_too_large_to_read_means_the_largest_not_the_default() {
+    // One past the largest number each reader holds, and far past it.
+    for days in ["9223372036854775808", "99999999999999999999"] {
+        let w = World::new();
+        w.engine
+            .store()
+            .lock()
+            .set_setting("bin_retention_days", days)
+            .unwrap();
+        w.write("a.txt", "v0");
+        w.sync().await;
+        w.put_drive("a.txt", "v1");
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+        w.clock.advance(31 * DAY);
+        assert_eq!(0, w.engine.purge_expired_bin().await.unwrap(), "{days}");
+    }
+    for kept in ["4294967296", "99999999999999999999"] {
+        let w = World::new();
+        w.engine
+            .store()
+            .lock()
+            .set_setting("local_versions_kept", kept)
+            .unwrap();
+        w.write("a.txt", "v0");
+        w.sync().await;
+        for v in 1..=8 {
+            w.put_drive("a.txt", &format!("v{v}"));
+            assert_eq!(RunStatus::Success, w.sync().await.status);
+        }
+        assert_eq!(8, bin_contents(&w).len(), "{kept}");
+    }
+}
+
+/// The losing side of a conflict exists nowhere else, so only its retention time removes it.
+#[tokio::test]
+async fn an_edit_that_lost_a_conflict_is_not_pushed_out_of_the_bin_by_later_versions() {
+    let w = World::with(|p| p.conflict_policy = ConflictPolicy::RemoteWins, None);
+    w.engine
+        .store()
+        .lock()
+        .set_setting("local_versions_kept", "1")
+        .unwrap();
+    w.write("a.txt", "base");
+    w.sync().await;
+    w.write("a.txt", "only on this device");
+    w.put_drive("a.txt", "v1");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    for v in 2..=3 {
+        w.put_drive("a.txt", &format!("v{v}"));
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+    }
+    assert_eq!(vec!["only on this device", "v2"], bin_contents(&w));
+
+    // The file's history still offers it, beside the one ordinary version kept.
+    let versions = w.engine.file_versions(&w.pair_id, "a.txt").await.unwrap();
+    let local: Vec<VersionSource> = versions
+        .entries
+        .iter()
+        .filter(|v| matches!(v.version, VersionRef::Local { .. }))
+        .map(|v| v.source)
+        .collect();
+    assert_eq!(2, local.len(), "{local:?}");
+    assert!(local.contains(&VersionSource::Conflict), "{local:?}");
+
+    w.clock.advance(31 * DAY);
+    assert_eq!(2, w.engine.purge_expired_bin().await.unwrap());
 }
 
 #[tokio::test]

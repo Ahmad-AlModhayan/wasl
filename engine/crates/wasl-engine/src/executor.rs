@@ -752,9 +752,15 @@ impl Executor {
             }
         };
         let mtime = self.pair.preserve_mtime.then_some(remote.mtime);
+        // A device copy that lost a conflict exists nowhere else: the bin keeps it as such.
+        let binned_as = if reason.starts_with("conflict:") {
+            "CONFLICT"
+        } else {
+            "OVERWRITTEN"
+        };
         let Some(installed) = self
             .apply
-            .install(staging, key, local_rel, mtime, "OVERWRITTEN")
+            .install(staging, key, local_rel, mtime, binned_as)
             .await?
         else {
             return self.changed_since_planned(key);
@@ -866,7 +872,8 @@ impl Executor {
                 Some(st)
                     if !held && !st.is_dir && st.size == p.local_size && st.mtime_ms == p.local_mtime =>
                 {
-                    self.apply.bin(key, &p.local_rel, "OVERWRITTEN").await?;
+                    // Trimmed by the install below, once the new export is in place.
+                    self.apply.bin_untrimmed(key, &p.local_rel, "OVERWRITTEN").await?;
                 }
                 Some(_) => self.event(
                     EventLevel::Info,
