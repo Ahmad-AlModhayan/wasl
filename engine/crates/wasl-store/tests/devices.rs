@@ -7,7 +7,7 @@ use common::root;
 use std::collections::HashMap;
 use wasl_core::Route;
 use wasl_core::nway::{Index, Scanned};
-use wasl_store::{ChunkRow, NewOffer, OfferState, Pair, Store};
+use wasl_store::{ChunkRow, NewOffer, OLD_INDEX_LIMIT, OfferState, Pair, Store};
 
 fn store() -> Store {
     let s = Store::open_in_memory().unwrap();
@@ -133,6 +133,25 @@ fn deleting_a_pair_clears_its_device_state() {
             .unwrap();
         assert_eq!(0, n, "{table}");
     }
+}
+
+#[test]
+fn a_new_index_starts_above_every_number_used_before() {
+    let s = store();
+    let now = 1_800_000_000_000;
+    let first = s.next_index_start(now).unwrap();
+    assert!(first > OLD_INDEX_LIMIT, "above the indexes of earlier releases");
+    // A scan of a million files within the second, and the pair is accepted again.
+    let again = s.next_index_start(now + 1_000).unwrap();
+    assert!(again > first + 1_000_000, "{first} {again}");
+    // The clock is set back, or stands at zero.
+    let back = s.next_index_start(now - 86_400_000).unwrap();
+    assert!(back > again + 1_000_000, "{again} {back}");
+    assert!(s.next_index_start(-5).unwrap() > back);
+    // The database is lost, and with it the last start: the clock has moved on.
+    assert!(store().next_index_start(now + 60_000).unwrap() > first + 1_000_000);
+    // With no clock at all it is still above an earlier release's counts.
+    assert!(store().next_index_start(0).unwrap() >= OLD_INDEX_LIMIT);
 }
 
 #[test]

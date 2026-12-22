@@ -151,9 +151,9 @@ impl Store {
     /// goes too: they still hold the old folder, and a share kept under the same pair would merge
     /// their old files into the new folder once the preview is approved. Sharing again offers the
     /// new folder. The pair is held for its preview, like a new pair. History, the bin and the
-    /// op-log are kept. The devices index keeps its sequence number, so other devices still read
-    /// what this device indexes next; its old entries go without tombstones, so nothing is
-    /// deleted on them.
+    /// op-log are kept. The next devices index starts above this one
+    /// ([`Store::next_index_start`]), so other devices still read what this device indexes next;
+    /// the old entries go without tombstones, so nothing is deleted on them.
     ///
     /// Every save goes through here, so no app can move a pair without the reset. A run in flight
     /// would write the old files' state back after it: the engine's `Engine::update_pair` refuses
@@ -190,6 +190,7 @@ impl Store {
         for table in [
             "file_state",
             "device_index",
+            "device_index_meta",
             "peer_progress",
             "chunk_lists",
             "chunks",
