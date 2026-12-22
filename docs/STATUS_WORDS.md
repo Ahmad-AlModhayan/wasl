@@ -334,6 +334,22 @@ falling back to English.
 - English: {device} needs an update to sync with this device. Update Wasl on {device}.
 - Arabic: يحتاج {device} إلى تحديث للمزامنة مع هذا الجهاز. حدّث وصل على {device}.
 
+## `device.this_was_reset`
+
+- Note: A connection to a device this one was paired with was refused because this device has a new key since (its key was cleared, or Wasl was installed again on its old data). The other device still lists the old one.
+- Values: none
+- Fix: none
+- English: This device was reset. Pair it again.
+- Arabic: أعيد ضبط هذا الجهاز. اقرنه من جديد.
+
+## `device.peer_was_reset`
+
+- Note: A connection to one of the person's devices was refused because a device with another key answered where {device} was last reached. {device} is the old entry's name; the app offers to remove that entry and asks first.
+- Values: device
+- Fix: none
+- English: {device} was reset. Pair it again.
+- Arabic: أعيد ضبط {device}. اقرنه من جديد.
+
 ## `folder.needs_you`
 
 - Note: Heading of a folder that has needs-you items; each item has its own entry.

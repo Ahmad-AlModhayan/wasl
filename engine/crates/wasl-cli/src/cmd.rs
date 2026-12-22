@@ -87,6 +87,15 @@ impl From<ClientError> for Fail {
                     words::say(n.behind.key(), &Values::default().device(shown), Some(&message)),
                 )
             }
+            // One of the two devices was reset since they were paired.
+            ClientError::Remote(RemoteError {
+                was_reset: Some(r),
+                message,
+                ..
+            }) => Fail::said(
+                GENERAL,
+                words::say(r.side.key(), &Values::default().device(r.name), Some(&message)),
+            ),
             // A folder change a pair rule refused (wasl#61): the catalogue's entry, worded here in
             // the CLI's language from its key and values (an older daemon sends none, and its
             // English answer reads as the invalid request below).

@@ -366,6 +366,7 @@ impl Handler for Fake {
                         kind: ErrorKind::NotFound,
                         message: format!("run {run_id}"),
                         needs_update: None,
+                        was_reset: None,
                         pair_rule: None,
                         entry: None,
                     });
@@ -387,6 +388,7 @@ impl Handler for Fake {
                     .clone()
                     .unwrap_or_else(|| "boom".into()),
                 needs_update: None,
+                was_reset: None,
                 pair_rule: None,
                 entry: None,
             }),
@@ -395,6 +397,7 @@ impl Handler for Fake {
                     kind: ErrorKind::Other,
                     message: "the device list can't be read".into(),
                     needs_update: None,
+                    was_reset: None,
                     pair_rule: None,
                     entry: None,
                 })
@@ -504,6 +507,7 @@ impl Handler for Fake {
                         kind: ErrorKind::Invalid,
                         message: "Wrong passphrase for this vault.".into(),
                         needs_update: None,
+                        was_reset: None,
                         pair_rule: None,
                         entry: None,
                     })
@@ -553,6 +557,7 @@ impl Handler for Fake {
                     kind: ErrorKind::Invalid,
                     message: words.text.clone(),
                     needs_update: None,
+                    was_reset: None,
                     pair_rule: Some(Box::new(words)),
                     entry: None,
                 })
@@ -619,6 +624,7 @@ impl Handler for Fake {
                     kind: ErrorKind::NotFound,
                     message: format!("{path} isn't in a view. See: wasl view list"),
                     needs_update: None,
+                    was_reset: None,
                     pair_rule: None,
                     entry: None,
                 })
@@ -669,6 +675,7 @@ impl Handler for Fake {
                         kind: ErrorKind::NotFound,
                         message: format!("changeset {id}"),
                         needs_update: None,
+                        was_reset: None,
                         pair_rule: None,
                         entry: None,
                     });
@@ -697,6 +704,7 @@ impl Handler for Fake {
                 kind: ErrorKind::Unsupported,
                 message: "not in this test".into(),
                 needs_update: None,
+                was_reset: None,
                 pair_rule: None,
                 entry: None,
             }),

@@ -21,8 +21,8 @@ pub mod words;
 
 pub use conditions::{Blocker, Conditions, DeviceState, blocker};
 pub use devices::{
-    DeviceInfo, DeviceNeedsUpdate, DevicePort, DevicesInfo, LinkPath, OfferInfo, OfferStatus, PairSharing,
-    PairingStage, PairingStatus, UpdateSide,
+    DeviceInfo, DeviceNeedsUpdate, DevicePort, DeviceWasReset, DevicesInfo, LinkPath, OfferInfo, OfferStatus,
+    PairSharing, PairingStage, PairingStatus, ResetSide, UpdateSide,
 };
 pub use engine::{
     AGENT_REVERT, ALREADY_RUNNING, ChangesetDetails, ConflictChoice, ConflictDetails, ConflictSide,

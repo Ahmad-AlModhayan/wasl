@@ -627,6 +627,22 @@ pub const ENTRIES: &[Entry] = &[
         "A connection to another device was refused because that device's Wasl is too old for this one. {device} is its name, or its ID when this device has no name for it. No fix here: the update happens on the other device.",
     ),
     e(
+        "device.this_was_reset",
+        Forms::single("This device was reset. Pair it again."),
+        Forms::single("أعيد ضبط هذا الجهاز. اقرنه من جديد."),
+        None,
+        &[],
+        "A connection to a device this one was paired with was refused because this device has a new key since (its key was cleared, or Wasl was installed again on its old data). The other device still lists the old one.",
+    ),
+    e(
+        "device.peer_was_reset",
+        Forms::single("{device} was reset. Pair it again."),
+        Forms::single("أعيد ضبط {device}. اقرنه من جديد."),
+        None,
+        &[Device],
+        "A connection to one of the person's devices was refused because a device with another key answered where {device} was last reached. {device} is the old entry's name; the app offers to remove that entry and asks first.",
+    ),
+    e(
         "folder.needs_you",
         Forms::single("{folder} needs you."),
         Forms::single("{folder} يحتاج إليك."),

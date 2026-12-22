@@ -549,3 +549,15 @@ fn accepting_onto_a_pair_that_was_shared_before_starts_over() {
         "{st:?}"
     );
 }
+
+#[test]
+fn a_former_device_is_kept_until_it_or_every_device_is_forgotten() {
+    let mut s = store();
+    s.keep_former_device("a", "Laptop").unwrap();
+    s.keep_former_device("b", "Phone").unwrap();
+    s.forget_device("a").unwrap();
+    assert_eq!(None, s.former_device("a").unwrap());
+    assert_eq!(Some("Phone".into()), s.former_device("b").unwrap());
+    s.forget_all_devices().unwrap();
+    assert_eq!(None, s.former_device("b").unwrap());
+}
