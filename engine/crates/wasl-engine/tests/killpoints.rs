@@ -300,3 +300,37 @@ async fn an_export_next_to_an_ignored_file_never_touches_it() {
     })
     .await;
 }
+
+/// Two Google Docs that would take the same name, next to a real file: wherever the run stops, the
+/// real file is untouched on both sides and the exports stay apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_exports_in_one_run_never_touch_the_real_file() {
+    fn make() -> World {
+        let w = World::new();
+        // One at a time, so every run passes the points in the counted order.
+        w.engine.store().lock().set_setting("concurrency", "1").unwrap();
+        w.write("Report.docx", "real");
+        futures_block(w.sync());
+        for title in ["Report", "Report (Google Doc)"] {
+            w.drive
+                .put_google_doc(&format!("Sync/{title}"), wasl_core::docs::GOOGLE_DOC);
+        }
+        w
+    }
+    for_each_kill_point(make, |seen| {
+        let at = format!("{:?}", seen.point);
+        assert_eq!(RunStatus::Success, seen.status, "{at}");
+        for files in [&seen.local_at_stop, &seen.local, &seen.drive] {
+            assert_eq!(Some("real"), files.get("Report.docx").map(String::as_str), "{at}");
+        }
+        let store = seen.world.engine.store().lock();
+        let rows = store.load_baseline(&seen.world.pair_id).unwrap();
+        assert_ne!(
+            rows["Report"].local_rel, rows["Report (Google Doc)"].local_rel,
+            "{at}"
+        );
+        assert_eq!(0, seen.binned, "{at}");
+        assert!(seen.trashed.is_empty(), "{at}: {:?}", seen.trashed);
+    })
+    .await;
+}

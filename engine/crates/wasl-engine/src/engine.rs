@@ -1800,16 +1800,21 @@ struct Unsure {
 /// export: a file a rule ignores, say, which the scan left out.
 fn exports_onto_unseen(fs: &dyn LocalFs, plan: &SyncPlan, input: &PlanInput) -> Vec<String> {
     let mut out = Vec::new();
+    // What the plan knows is there: it keeps exports off those itself.
+    let seen: HashMap<String, &str> = input
+        .local
+        .values()
+        .map(|l| (name_key(&l.rel), l.rel.as_str()))
+        .collect();
     for a in &plan.actions {
-        let wasl_core::Action::Export { key, local_rel, .. } = a else {
+        let wasl_core::Action::Export { local_rel, .. } = a else {
             continue;
         };
-        let itself = |l: &LocalEntry| {
-            l.rel == *local_rel
-                || (same_name(&l.rel, local_rel) && fs.is_same_file(&l.rel, local_rel).unwrap_or(true))
-        };
+        let known = seen
+            .get(&name_key(local_rel))
+            .is_some_and(|rel| *rel == local_rel.as_str() || fs.is_same_file(rel, local_rel).unwrap_or(true));
         // A path that can't be looked at is left to the export itself, which then fails by name.
-        if !input.local.get(key).is_some_and(itself) && matches!(fs.stat(local_rel), Ok(Some(_))) {
+        if !known && matches!(fs.stat(local_rel), Ok(Some(_))) {
             out.push(local_rel.clone());
         }
     }
