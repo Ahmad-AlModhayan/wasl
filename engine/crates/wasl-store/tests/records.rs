@@ -367,6 +367,16 @@ fn bin_expiry_and_version_cap() {
         .map(|b| b.version_no)
         .collect();
     assert_eq!(vec![2, 1], excess);
+    // Only ordinary earlier versions count and are trimmed.
+    for (v, reason) in ["DELETED", "CONFLICT", "RESTORED_VERSION", "AGENT_REVERT"]
+        .iter()
+        .enumerate()
+    {
+        let mut e = binned(reason, "b.txt", BinSide::Local, v as i64 + 100);
+        e.reason = (*reason).to_owned();
+        s.add_to_bin(&e).unwrap();
+    }
+    assert!(s.excess_local_versions("p", "b.txt", 0).unwrap().is_empty());
     // Entry v expires at v + 30.
     let expired: Vec<String> = s
         .expired_bin_entries(33)

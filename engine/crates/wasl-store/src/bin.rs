@@ -5,6 +5,11 @@ use crate::{Result, Store, to_i64, to_u64};
 use rusqlite::{OptionalExtension, Row, params};
 
 pub use wasl_proto::store::{BinEntry, BinSide, NewBinEntry};
+
+/// Bin reason of an ordinary earlier version: the synced content a newer version replaced. The one
+/// reason the limit on earlier versions applies to.
+pub const OVERWRITTEN: &str = "OVERWRITTEN";
+
 const COLUMNS: &str = "id, pair_id, side, key, reason, location, deleted_at, expires_at, size, account_id,
     remote_file_id, display_name, pair_name, version_no";
 
@@ -108,14 +113,15 @@ impl Store {
     }
 
     /// Local bin entries for one key beyond the newest `keep` (SRS FR-F5: 5 versions per file).
-    /// The copy of a deleted file, or of an edit that lost a conflict, is not a version: it may
-    /// exist nowhere else, so only its retention time removes it.
+    /// Only copies Wasl made by replacing its own synced version count ([`OVERWRITTEN`]). Any other
+    /// may hold something that exists nowhere else (a deleted file, an edit that was never synced,
+    /// what a restore replaced), so only its retention time removes it.
     pub fn excess_local_versions(&self, pair_id: &str, key: &str, keep: u32) -> Result<Vec<BinEntry>> {
         let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM trash WHERE pair_id = ?1 AND key = ?2 AND side = 'local' AND reason NOT IN ('DELETED', 'CONFLICT')
+            "SELECT {COLUMNS} FROM trash WHERE pair_id = ?1 AND key = ?2 AND side = 'local' AND reason = ?4
              ORDER BY version_no DESC LIMIT -1 OFFSET ?3"
         ))?;
-        let rows = stmt.query_map(params![pair_id, key, keep], from_row)?;
+        let rows = stmt.query_map(params![pair_id, key, keep, OVERWRITTEN], from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
