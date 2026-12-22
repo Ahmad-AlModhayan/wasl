@@ -236,6 +236,15 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   every minute, and at once after a rename. Each device keeps what a member said, and shows it
   instead of the group's name. A device from before this answers with a protocol error and keeps
   the name it was added under. A name reaches devices through links only, not through group files.
+- **Saved addresses** (`wasl-devices::addresses`): on every link, and every minute, each device sends
+  the other its own home-network and Tailscale addresses with the port it really listens on, and
+  keeps the other's. They are kept under the ID the sender's key proved, so a member speaks for
+  itself only, and only home and Tailscale addresses are kept (at most 8). A device also keeps the
+  address that last worked and the ones its person typed. Members without a connection are dialed at start, every
+  minute, and at once when they send their addresses: home addresses first, then Tailscale while it
+  is up here, then typed ones; a typed address beyond both networks only while a pair may use the
+  internet. The device that answers must hold that member's key. Removing a device deletes what is
+  kept about it. A device from before this answers the request with a protocol error and is found as before.
 - **Tailscale counts as the home network** (`wasl-net::nets`): a pair with reach `lan` also syncs over
   a link to an address in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, on both ends, but only while this
   device has Tailscale's own adapter up and reaches that address through it. Mobile carriers use the same IPv4 range for their customers,

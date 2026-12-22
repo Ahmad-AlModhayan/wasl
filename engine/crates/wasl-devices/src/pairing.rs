@@ -474,7 +474,7 @@ impl Pairing {
                     self.devices
                         .join(&reply.ops, &inviter_pk)
                         .map_err(|_| Stop::Failed("pair.other"))?;
-                    let _ = self.devices.connect(link.remote_addr()).await;
+                    let _ = self.devices.dial(link.remote_addr()).await;
                     let name = self
                         .devices
                         .members()

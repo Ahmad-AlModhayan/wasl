@@ -25,6 +25,7 @@ zeroize.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
+futures-util.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 
 [dev-dependencies]

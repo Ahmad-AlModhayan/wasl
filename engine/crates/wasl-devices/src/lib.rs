@@ -8,6 +8,7 @@
 #[cfg(feature = "ffi")]
 uniffi::setup_scaffolding!();
 
+mod addresses;
 pub mod board;
 pub mod devices;
 pub mod pairing;

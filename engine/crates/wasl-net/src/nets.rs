@@ -141,16 +141,22 @@ impl Nets {
         self
     }
 
-    /// Which network `ip` is on.
-    pub fn kind(&self, ip: IpAddr) -> NetKind {
-        let ip = match (ip.to_canonical(), self.loopback_as) {
+    /// `ip` in its plain form, and in a test what the loopback interface plays.
+    fn seen_as(&self, ip: IpAddr) -> IpAddr {
+        match (ip.to_canonical(), self.loopback_as) {
             (ip, Some(other)) if ip.is_loopback() => other,
             (ip, _) => ip,
-        };
+        }
+    }
+
+    /// Which network `ip` is on.
+    pub fn kind(&self, ip: IpAddr) -> NetKind {
+        let ip = self.seen_as(ip);
         if in_tailscale_range(ip) {
             let ours = self.tailscale();
             // With a carrier's network up beside Tailscale, the address may be on either: the
-            // route tells.
+            // route tells. (With a Tailscale exit node in use everything is routed through the
+            // adapter, so a carrier's address beyond that node counts as private too.)
             if !ours.is_empty() && (self.route)(ip).is_some_and(|from| ours.contains(&from)) {
                 NetKind::Private
             } else {
@@ -166,6 +172,57 @@ impl Nets {
     /// Whether `ip` is on this device's Tailscale network.
     pub fn is_private_net(&self, ip: IpAddr) -> bool {
         self.kind(ip) == NetKind::Private
+    }
+
+    /// [`in_tailscale_range`], as this device sees `ip`.
+    pub fn in_tailscale_range(&self, ip: IpAddr) -> bool {
+        in_tailscale_range(self.seen_as(ip))
+    }
+
+    /// Whether an address another device sent for itself is worth keeping: on a home network or in
+    /// Tailscale's range, and one a device can be reached at. Whether it is dialed is asked anew
+    /// each time ([`Nets::kind`]).
+    pub fn may_keep(&self, addr: SocketAddr) -> bool {
+        let ip = self.seen_as(addr.ip());
+        let link_local = match ip {
+            IpAddr::V4(v4) => v4.is_link_local(),
+            // Useless without the name of an interface here.
+            IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+        };
+        // Ports below belong to a system's services; no device listens there.
+        addr.port() >= 1024 && !ip.is_loopback() && !link_local && (in_tailscale_range(ip) || is_lan_ip(ip))
+    }
+
+    /// The addresses other devices can reach this one at when it listens at `bound`: home network
+    /// first, then Tailscale's, at most `max`. Tailscale's always fit, and so does the one this
+    /// device goes out through: a computer with many virtual networks has more than fit.
+    pub fn own_addrs(&self, bound: SocketAddr, max: usize) -> Vec<SocketAddr> {
+        if !bound.ip().is_unspecified() {
+            return Some(bound).filter(|a| self.may_keep(*a)).into_iter().collect();
+        }
+        let Ok(all) = (self.interfaces)() else {
+            return Vec::new();
+        };
+        let usable = |ip: &IpAddr| {
+            (ip.is_ipv4() || bound.is_ipv6()) && self.may_keep(SocketAddr::new(*ip, bound.port()))
+        };
+        let mut private = tailscale_addrs(&all);
+        private.retain(usable);
+        private.truncate(max);
+        let mut out: Vec<IpAddr> = Vec::new();
+        // An address nobody has (RFC 5737), so its route is the default one. Nothing is sent.
+        let main = (self.route)(Ipv4Addr::new(192, 0, 2, 1).into());
+        let mut home: Vec<&Interface> = all.iter().filter(|i| i.up && !in_tailscale_range(i.ip)).collect();
+        home.sort_by_key(|i| Some(i.ip) != main);
+        for i in home {
+            if out.len() + private.len() < max && usable(&i.ip) && !out.contains(&i.ip) {
+                out.push(i.ip);
+            }
+        }
+        out.extend(private);
+        out.into_iter()
+            .map(|ip| SocketAddr::new(ip, bound.port()))
+            .collect()
     }
 
     /// The addresses of Tailscale's adapter. A lookup that fails keeps the last answer.
@@ -251,6 +308,48 @@ mod tests {
             assert_eq!(NetKind::Home, kind(&with, ip), "{ip}");
         }
         assert!(with.is_private_net("100.64.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_devices_own_addresses_are_home_then_tailscale() {
+        let n = nets(vec![
+            iface("Tailscale", "100.101.2.3", true),
+            iface("Tailscale", "fd7a:115c:a1e0::5", true),
+            iface("lo", "127.0.0.1", true),
+            iface("eth0", "192.168.1.4", true),
+            iface("eth0", "fd00::4", true),
+            iface("eth0", "fe80::4", true),
+            iface("eth0", "2001:db8::4", true),
+            iface("eth1", "169.254.9.9", true),
+            iface("eth2", "10.0.0.4", false),
+            iface("rmnet_data0", "100.70.1.2", true),
+        ]);
+        let own = |bound: &str, max| -> Vec<String> {
+            let list = n.own_addrs(bound.parse().unwrap(), max);
+            list.iter().map(ToString::to_string).collect()
+        };
+        assert_eq!(
+            vec!["192.168.1.4:4000", "100.101.2.3:4000"],
+            own("0.0.0.0:4000", 8)
+        );
+        let both = [
+            "192.168.1.4:4000",
+            "[fd00::4]:4000",
+            "100.101.2.3:4000",
+            "[fd7a:115c:a1e0::5]:4000",
+        ];
+        assert_eq!(both.to_vec(), own("[::]:4000", 8));
+        assert_eq!(vec![both[0], both[2], both[3]], own("[::]:4000", 3));
+        // The one the system goes out through is kept before others.
+        let n = nets(vec![
+            iface("vEthernet", "172.17.0.1", true),
+            iface("eth0", "192.168.1.4", true),
+        ]);
+        let one = n.own_addrs("0.0.0.0:4000".parse().unwrap(), 1);
+        assert_eq!(vec!["192.168.1.4:4000".parse::<SocketAddr>().unwrap()], one);
+        // Listening at one address only, a device is reached there or nowhere.
+        assert_eq!(vec!["10.0.0.9:4000"], own("10.0.0.9:4000", 8));
+        assert!(own("127.0.0.1:4000", 8).is_empty());
     }
 
     #[test]
