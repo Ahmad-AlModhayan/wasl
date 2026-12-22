@@ -73,7 +73,7 @@ The command line does not open the database. It asks `wasld`.
 
 ## The two sync pipelines
 
-The route picks the pipeline. On a computer, `wasld` reads it, runs Drive first and then devices, and reports one result. On a phone, the app reads the route, runs each pipeline and joins the results.
+The route picks the pipeline. On a computer, `wasld` reads it. A pair with both routes runs Drive first, then devices, and reports one result. On a phone, the app reads the route, runs each pipeline and joins the results.
 
 ### Drive
 
@@ -125,7 +125,7 @@ Both pipelines change local files through `wasl-engine`'s apply module. New cont
 | `TokenSource` | Drive access tokens |
 | `Platform` | Device state and vault access |
 | `SafBridge` | File access through the Storage Access Framework |
-| `VaultLocks` | Telling the engine when vaults lock, for files on demand |
+| `VaultLocks` | Whether a vault is unlocked on this device, for files on demand |
 | `DeviceKeyStore` | Where the device key is kept |
 | `ProgressSink`, `StatusSink`, `DeviceEvents` | Updates for the screen |
 
