@@ -15,6 +15,7 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use tokio::runtime::{Builder, Handle, Runtime};
 use wasl_vfs::{FileRef, Hydrator, VfsError};
@@ -56,6 +57,9 @@ pub(crate) struct Shared {
     /// One pin or unpin at a time (the CLI's and the watcher's for the same change would
     /// otherwise fetch the same blocks twice at once).
     pinning: Mutex<()>,
+    /// The watcher is stopping: a pin being fetched is given up, and no queued one is started.
+    /// The next sync acts on them again.
+    stopping: AtomicBool,
     /// The file ids of the tree the folder shows (`None` until the first `sync`). A fetch is
     /// served only for these: a placeholder's identity is written into the file, so a program
     /// that makes its own placeholder in the folder could otherwise have Wasl fetch any file
@@ -119,15 +123,31 @@ impl Shared {
         v.push(p);
     }
 
+    fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
     /// Runs a future on Wasl's runtime and waits for it (from a thread that is not a runtime
-    /// worker: the CLI, the watcher).
+    /// worker: the CLI, the watcher), or gives it up when the watcher stops.
     fn run<T: Send + 'static>(&self, fut: impl Future<Output = T> + Send + 'static) -> Result<T> {
+        let unavailable = |why: &str| Error::Vfs(VfsError::Unavailable(why.into()));
         let (tx, rx) = mpsc::sync_channel(1);
-        self.rt.spawn(async move {
+        let task = self.rt.spawn(async move {
             let _ = tx.send(fut.await);
         });
-        rx.recv()
-            .map_err(|_| Error::Vfs(VfsError::Unavailable("Wasl's runtime has stopped".into())))
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(v) => return Ok(v),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(unavailable("Wasl's runtime has stopped"));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if self.stopping() => {
+                    task.abort();
+                    return Err(unavailable("Wasl is stopping"));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
     }
 
     /// The file a placeholder stands for (`None` for a folder).
@@ -150,7 +170,9 @@ impl Shared {
         let (Some(r), info) = self.file_ref(path, &f)? else {
             return Ok(());
         };
-        if !self.hydrator.cache().is_pinned(&r.id) {
+        // Fetched here, where stopping can interrupt it: `cf::hydrate` cannot be, and then finds
+        // everything in the cache. A pin given up or failed before is marked but not complete.
+        if !self.hydrator.cache().is_pinned(&r.id) || (info.on_disk < r.size && !self.hydrator.complete(&r)) {
             let (h, r) = (self.hydrator.clone(), r.clone());
             self.run(async move { h.pin(&r).await })??;
         }
@@ -183,8 +205,13 @@ impl Shared {
     /// `path` is the root).
     fn apply_pin_state(&self, path: &Path) {
         if path == self.root {
-            for p in walk(&self.root).into_iter().map(|e| e.path) {
-                self.apply_pin_state(&p);
+            // Files only: Explorer sets a folder's state on everything in it too, and a file freed
+            // on its own in an "always keep" folder must stay free.
+            for e in walk(&self.root).into_iter().filter(|e| !e.is_dir) {
+                if self.stopping() {
+                    return;
+                }
+                self.apply_pin_state(&e.path);
             }
             return;
         }
@@ -198,6 +225,9 @@ impl Shared {
             } else if attrs & FILE_ATTRIBUTE_UNPINNED != 0 {
                 // "Free up space" on a folder is a one-off request, like on a file.
                 let r = self.each_file(path, |p| self.free_file(p));
+                if self.stopping() {
+                    return;
+                }
                 cf::open(path, true)
                     .and_then(|f| cf::set_pin(&f, CF_PIN_STATE_UNSPECIFIED, false))
                     .map_err(|e| os("setting the pin state", path, e))
@@ -231,6 +261,9 @@ impl Shared {
         };
         let mut first = None;
         for p in files {
+            if self.stopping() {
+                break;
+            }
             match f(&p) {
                 Ok(()) | Err(Error::NotOurs(_)) => {}
                 Err(e) => {
@@ -364,6 +397,7 @@ impl OnDemandRoot {
             problems: Mutex::new(Vec::new()),
             fetches: Mutex::new(VecDeque::new()),
             pinning: Mutex::new(()),
+            stopping: AtomicBool::new(false),
             known: Mutex::new(None),
         });
         let context = Box::into_raw(Box::new(shared.clone()));

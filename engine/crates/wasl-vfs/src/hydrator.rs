@@ -82,8 +82,14 @@ impl Hydrator {
     /// Fetches every block of the file and pins it: it stays complete on the device (FR-O5).
     pub async fn pin(&self, f: &FileRef) -> Result<()> {
         self.cache.set_pinned(f, true)?;
+        // In pieces, each kept as it arrives: a pin of a large file that is interrupted goes on from
+        // there, and the file is never whole in memory.
+        const PIECE: u64 = (8 << 20) / BLOCK;
         if f.size > 0 {
-            self.blocks(f, 0, last_block(f)).await?;
+            let last = last_block(f);
+            for first in (0..=last).step_by(PIECE as usize) {
+                self.blocks(f, first, last.min(first + PIECE - 1)).await?;
+            }
         }
         Ok(())
     }
