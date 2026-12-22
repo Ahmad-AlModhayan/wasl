@@ -2115,6 +2115,141 @@ async fn an_encrypted_pair_is_not_told_to_move_files_between_the_folders() {
     }
 }
 
+/// `P/D` waits: trashed on Drive while `new.txt` was added in it here, then restored next to the one
+/// made again.
+async fn waiting_inside_p() -> World {
+    let w = World::new();
+    for i in 0..6 {
+        w.put_drive(&format!("stay{i}.txt"), "s");
+    }
+    w.put_drive("P/D/a.txt", "restored a");
+    w.put_drive("P/keep.txt", "keep");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    let old = w.drive.id_of("Sync/P/D").unwrap();
+    w.write("P/D/new.txt", "new here");
+    w.drive.trash_path("Sync/P/D");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert!(w.drive.restore(&old, true));
+    let r = w.sync().await;
+    assert!(
+        said(&w, &r).contains("1 folder(s) weren't synced"),
+        "{}",
+        said(&w, &r)
+    );
+    w
+}
+
+/// The folder above a waiting one, renamed or deleted here, never takes it to Drive's bin.
+#[tokio::test]
+async fn a_folder_gone_here_stays_on_drive_while_one_in_it_waits() {
+    for renamed in [true, false] {
+        for same_name in [true, false] {
+            let w = if same_name {
+                let w = waiting_inside_p().await;
+                w.put_drive("P/D/later.txt", "only on Drive");
+                w
+            } else {
+                let w = World::new();
+                for i in 0..6 {
+                    w.put_drive(&format!("stay{i}.txt"), "s");
+                }
+                w.put_drive("P/keep.txt", "keep");
+                assert_eq!(RunStatus::Success, w.sync().await.status);
+                w.put_drive("P/D/later.txt", "only on Drive");
+                w.put_drive("P/d/other.txt", "only on Drive too");
+                w
+            };
+            w.sync().await;
+            if renamed {
+                std::fs::rename(w.path("P"), w.path("Q")).unwrap();
+            } else {
+                std::fs::remove_dir_all(w.path("P")).unwrap();
+            }
+            for _ in 0..2 {
+                let r = w.sync().await;
+                assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+                let ctx = format!("renamed: {renamed}, same name: {same_name}");
+                let later = w.drive.content("Sync/P/D/later.txt");
+                assert_eq!(Some(b"only on Drive".to_vec()), later, "{ctx}");
+                assert_eq!(None, w.drive.content("Sync/P/keep.txt"), "{ctx}: the rest syncs");
+                let moved = w.drive.content("Sync/Q/keep.txt");
+                assert_eq!(renamed, moved.is_some(), "{ctx}");
+            }
+        }
+    }
+}
+
+/// A new Drive folder comes down although a name in it waits.
+#[tokio::test]
+async fn a_new_drive_folder_with_a_waiting_name_in_it_still_comes_down() {
+    let w = World::new();
+    w.put_drive("a.txt", "a");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    w.put_drive("N/D/one.txt", "1");
+    w.put_drive("N/d/two.txt", "2");
+    w.sync().await;
+    assert!(w.path("N").is_dir());
+    assert!(!w.path("N/D").exists());
+}
+
+/// A file moved on Drive into a waiting folder, its old folder trashed: a file added in the old
+/// folder here still uploads.
+#[tokio::test]
+async fn a_file_added_where_a_moved_file_left_still_uploads() {
+    let w = World::new();
+    for i in 0..6 {
+        w.put_drive(&format!("stay{i}.txt"), "s");
+    }
+    w.put_drive("X/a.txt", "a");
+    w.put_drive("C/1.txt", "1");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    w.put_drive("c/2.txt", "2");
+    assert!(w.drive.move_path("Sync/X/a.txt", "Sync/c/a.txt"));
+    w.drive.trash_path("Sync/X");
+    w.write("X/new.txt", "new here");
+    for _ in 0..2 {
+        let r = w.sync().await;
+        assert_eq!(RunStatus::Success, r.status, "{:?} {}", r.message, said(&w, &r));
+        assert_eq!(Some(b"new here".to_vec()), w.drive.content("Sync/X/new.txt"));
+        assert!(w.path("X/a.txt").exists(), "it waits here");
+    }
+}
+
+/// The folder above a waiting one, renamed on Drive: it still waits, under its new place there.
+#[tokio::test]
+async fn a_folder_waits_on_when_the_one_above_is_renamed_on_drive() {
+    let w = waiting_inside_p().await;
+    assert!(w.drive.move_path("Sync/P", "Sync/Q"));
+    for _ in 0..3 {
+        let r = w.sync().await;
+        let said = said(&w, &r);
+        assert_eq!(RunStatus::Success, r.status, "{:?} {said}", r.message);
+        assert!(said.contains("1 folder(s) weren't synced"), "{said}");
+        assert!(said.contains("picks them up: Q/D"), "{said}");
+        let here = w.local_files();
+        assert_eq!(
+            Some("new here"),
+            here.get("P/D/new.txt").map(String::as_str),
+            "{here:?}"
+        );
+        assert_eq!(
+            Some("keep"),
+            here.get("Q/keep.txt").map(String::as_str),
+            "{here:?}"
+        );
+    }
+    // Settled on Drive: one of the two gets a name of its own.
+    assert!(w.drive.move_path("Sync/Q/D", "Sync/Q/D of before"));
+    for _ in 0..2 {
+        let r = w.sync().await;
+        assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    }
+    let here = w.local_files();
+    assert_eq!(w.drive_files(), here);
+    assert!(here.values().any(|c| c == "new here"), "{here:?}");
+    assert!(here.values().any(|c| c == "restored a"), "{here:?}");
+}
+
 /// A file moved on the device into a folder that waits: Drive keeps its copy where it was, with the
 /// folder it was in, until the folder syncs again and the move can.
 #[tokio::test]

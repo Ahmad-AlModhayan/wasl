@@ -308,11 +308,13 @@ pub fn check_names(mut input: PlanInput, drive_clashes: &[String]) -> NameCheck 
         .collect();
     moved_in.extend(moved_in_here(&input, &clash));
     moved_in.retain(|k| !in_clash(&clash, k));
-    // The folders such a file left stay as well, or they would go to the bin with it.
+    // A synced folder gone here stays on Drive while something in it waits: trashing it would take
+    // that along. One gone on Drive goes from here only once it is empty, so it needs no hold.
     let left: BTreeSet<String> = moved_in
         .iter()
+        .chain(input.remote.keys().filter(|k| in_clash(&clash, k)))
         .flat_map(|k| k.match_indices('/').map(|(i, _)| k[..i].to_owned()))
-        .filter(|dir| !input.local.contains_key(dir) || !input.remote.contains_key(dir))
+        .filter(|dir| !input.local.contains_key(dir) && input.baseline.contains_key(dir))
         .collect();
 
     let mut clashes: BTreeSet<String> = BTreeSet::new();
