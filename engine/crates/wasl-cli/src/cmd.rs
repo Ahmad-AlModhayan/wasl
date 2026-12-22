@@ -2644,6 +2644,7 @@ mod tests {
             added_at: 0,
             added_by: None,
             known: true,
+            kind: None,
         };
         let info = wasl_ipc::DevicesInfo {
             enabled: true,
