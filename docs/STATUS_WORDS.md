@@ -682,6 +682,22 @@ falling back to English.
 - English: This folder has an agent's changes waiting for your review. Accept or revert them in the Wasl app first.
 - Arabic: لدى هذا المجلد تغييرات من وكيل بانتظار مراجعتك. اقبلها أو تراجع عنها في تطبيق وصل أولًا.
 
+## `pair.offer_synced`
+
+- Note: Refusing to accept an offer of a folder a pair here already syncs. `{folder}` is that pair's name.
+- Values: folder
+- Fix: none
+- English: {folder} already syncs the offered folder on this device. Open it to change how it syncs.
+- Arabic: {folder} يزامن المجلد المعروض على هذا الجهاز بالفعل. افتحه لتغيير طريقة مزامنته.
+
+## `pair.offer_syncing`
+
+- Note: Refusing to accept an offer onto a folder while it syncs. `{folder}` is the pair's name.
+- Values: folder
+- Fix: none
+- English: {folder} is syncing right now. Let it finish or stop it, then accept the offer again.
+- Arabic: {folder} قيد المزامنة الآن. دعها تنتهِ أو أوقفها، ثم اقبل العرض من جديد.
+
 ## `daemon.not_running`
 
 - Note: The command line couldn't find the background program. The command stays in English.

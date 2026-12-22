@@ -102,12 +102,16 @@ The two combine: a pair served to all known devices may also list devices, which
 **What the person sees:**
 - "*Laptop* offers you *Projects* (1,240 files, 2.1 GB)".
 - **Accept** opens the normal "add a pair" flow, pre-filled: route Devices, the share already set, the name proposed. The person picks the local folder and sees the first-sync preview. The pair is created only when they confirm.
-  - As built (2026-10): the daemon's `AcceptOffer` makes the pair (route Devices, reach LAN like any new device pair, the folder created if missing), sets its share and marks the offer accepted. The pair is held like every new pair: a device-only pair held for its preview runs only when started from the preview (`Trigger::Preview`); scheduled, notified and "sync now" runs skip it. There is no Drive plan to show for it, so `wasl pair preview <pair> --start` says so and starts it.
-  - Either way the new pair is shared with the offering device only (§3.2, "A received share starts narrow"), never with "all my devices".
-  - On the phone the app makes the pair as it does for any pair (as built in 0.4: its pairs always have a Drive folder; [DEVICES_ONLY.md](DEVICES_ONLY.md) (#152) replaces this: the phone accepts as a Devices-only pair, with no Drive folder or account needed) and then calls `accept_offer(pair, share, from)` in place of `share_pair`. In one transaction that sets the share with that narrow scope, adds Devices to the pair's route (as built in 0.4: Drive becomes Drive and devices; with #152 a phone with no account makes a Devices-only pair instead) and marks the offer accepted. A pair already shared under another share is refused, never re-keyed.
+  - As built (2026-12): every device accepts with the pairs module's one call (`Pairs::accept_offer`, ADR-0001), given the folder the person picked. The daemon's `AcceptOffer` and the phone's `accept_offer_as` only translate to and from it.
+    - A pair already on exactly that folder joins the offer: Devices is added to its route (Drive becomes Drive and devices) and it keeps its name and options.
+    - Otherwise a new pair is made: route Devices, reach LAN like any new device pair, no account needed, the folder created if missing. If the person chose a Drive folder with it, its route is Drive and devices.
+    - Either way the share is with the offering device only (§3.2, "A received share starts narrow"), never with "all my devices", and the pair waits for its preview. The share, the route, the hold and the accepted offer are saved together (a new pair is recorded just before, held and not shared yet). A joined pair starts over with its devices: what was read of them under an earlier share, and a plan stopped for approval, are dropped.
+    - Refused, each with typed words: an offer no longer made, a share a pair here already syncs, a folder whose pair is shared under another share (it is never re-keyed), and a folder that is syncing right now. The pair rules apply as for any pair.
+    - A Devices-only pair held for its preview runs only when started from the preview (`Trigger::Preview`); scheduled, notified and "sync now" runs skip it. There is no Drive plan to show for it, so `wasl pair preview <pair> --start` says so and starts it.
+    - The phone's older `accept_offer(pair, share, from)` stays for apps that make the pair first; it applies the same rules to that pair.
+  - A held pair is listed and offered to the devices it is shared with, but serves none of its files until its preview is started.
   - Held for its preview on every device: the device side of a run skips a held pair until the person starts it from the preview (`approve_once`), so nothing comes from the offering device before then.
   - A device isn't offered a folder a pair of its own already syncs: after accepting, the receiver lists the sender on its pair, which would otherwise read on the sender as an offer of its own folder.
-  - Accepting will behave the same on every device (join a pair already on that folder, else make a Devices pair): ADR-0001, ticket #41.
 - **Decline** hides it on this device. The sender sees "Not accepted yet" and can withdraw it.
 - Accepting a share that some local pair already uses is refused. This is the existing rule for share codes.
 
@@ -186,7 +190,7 @@ Share codes stay available under "More" for devices that can't ask for offers (0
 **Daemon and CLI.**
 - IPC: `Offers`, `DeclineOffer{share, from}`, `AcceptOffer{share, from, local_root, name}`, `ShareWith{id, all, devices}`, `Sharing{id}`, `KeepDevice{id}`; `DeviceInfo` gains `added_by` and `known` (`added_at` was there), both read with defaults from an older daemon. Offers name their sender because one share can be offered by several devices (§3.3).
 - CLI: `wasl device offers`, `wasl device accept`, `wasl device decline`, `wasl device keep`, `wasl pair share --with <device>`; `wasl device list` shows new devices and who added them.
-- Phone binding (`WaslDevices`): `offers`, `decline_offer`, `accept_offer`, `keep_device`, `share_with`, `sharing`; `info` carries `added_by` and `known`.
+- Phone binding (`WaslDevices`): `offers`, `decline_offer`, `accept_offer_as` (and the older `accept_offer`), `keep_device`, `share_with`, `sharing`; `info` carries `added_by` and `known`.
 
 **Native UI clients** (separate repositories communicating across `wasl-ipc` / `wasl-ffi`).
 - **Devices:**
@@ -199,7 +203,7 @@ Share codes stay available under "More" for devices that can't ask for offers (0
 - **Devices:** the same New note with Keep, and "Offered to this phone".
 - **The pair screen's Devices section:** "Devices it syncs with" and the same chooser.
 - **Pairing done:** "Offer folders to *name*".
-- **Accept on the phone** opens the usual new-pair editor, with the offer named at the top. The phone has no devices-only pairs yet (E2E 2026-10, G4), so the person also picks a Drive folder; [DEVICES_ONLY.md](DEVICES_ONLY.md) (#152) removes that step. On save, `accept_offer` shares the pair with the offering device only, and the pair syncs with Drive and devices (as built in 0.4; with #152 it can be a Devices-only pair).
+- **Accept on the phone** opens the usual new-pair editor, with the offer named at the top. On save the app calls `accept_offer_as` with the pair as edited (§3.3); a Drive folder is optional ([DEVICES_ONLY.md](DEVICES_ONLY.md)). The app's older flow, a pair with a Drive folder and then `accept_offer`, works until it moves over.
 
 **Not built yet:** the "*Laptop* stopped sharing *Projects*" line (§3.2). Today the pair's device runs just fail with "not shared".
 

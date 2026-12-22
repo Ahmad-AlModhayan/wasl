@@ -250,7 +250,7 @@ async fn a_folder_is_offered_and_accepted_through_the_binding() {
 
     let here = b.root.parent().unwrap().join("From Pixel");
     std::fs::create_dir_all(&here).unwrap();
-    // The phone's way: its pairs always have a Drive folder (no devices-only pairs there yet).
+    // An older app's way: it makes the pair, then accepts the offer for it.
     let mut pair = Pair::new("accepted", &o.name, here.to_str().unwrap());
     pair.route = Route::Drive;
     pair.drive_folder_id = Some("drive-folder".into());
@@ -303,6 +303,78 @@ async fn a_folder_is_offered_and_accepted_through_the_binding() {
         "a Drive-and-devices pair's approval is left for its Drive run"
     );
 
+    a.devices.shutdown();
+    b.devices.shutdown();
+}
+
+/// The phone accepts with the desktop's one call, needing no Google account, and a refusal is typed
+/// in the person's language.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::result_large_err)] // the binding's own error
+async fn a_phone_with_no_account_accepts_an_offer_with_one_call() {
+    use wasl_mobile::PairRuleError;
+    use wasl_proto::Lang;
+    let (a, b) = paired().await;
+    let b_id = b.devices.info().devices.into_iter().find(|d| d.this_device);
+    std::fs::write(a.root.join("photo.jpg"), b"pixels").unwrap();
+    let share = a.devices.share_pair("p".into(), None).unwrap();
+    a.devices.sync_pair("p".into()).await.unwrap(); // indexes it
+    a.devices
+        .share_with("p".into(), false, vec![b_id.unwrap().id])
+        .unwrap();
+    for _ in 0..200 {
+        if !b.devices.offers().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let from = b.devices.offers().remove(0).from_device;
+    let accept = |id: &str, root: &std::path::Path| {
+        b.devices.accept_offer_as(
+            share.clone(),
+            from.clone(),
+            Pair::new(id, "", root.to_str().unwrap()),
+            Lang::Ar,
+        )
+    };
+    let refusal = |r: Result<Pair, PairRuleError>| match r {
+        Err(PairRuleError::Refused { words }) => words,
+        other => panic!("expected a typed refusal: {other:?}"),
+    };
+    let overlaps = refusal(accept("inside", &b.root.join("inside")));
+    assert_eq!("pair.overlaps", overlaps.key);
+
+    let here = b.root.parent().unwrap().join("From Pixel");
+    let made = accept("accepted", &here).unwrap();
+    assert_eq!(
+        ("Shared", Route::Devices, None, true),
+        (
+            made.name.as_str(),
+            made.route,
+            made.account_id.clone(),
+            made.status.hold_for_preview
+        )
+    );
+    assert_eq!(Some(made), b.engine.pair("accepted".into()).unwrap());
+    let sharing = b.devices.sharing("accepted".into()).unwrap().unwrap();
+    assert_eq!(
+        (false, vec![from.clone()]),
+        (sharing.all_devices, sharing.devices)
+    );
+    let again = refusal(accept("again", &b.root.parent().unwrap().join("Again")));
+    assert_eq!("pair.offer_synced", again.key);
+    assert!(again.text.contains("Shared"), "{}", again.text);
+
+    // Nothing before the preview; everything once it is started.
+    let held = b.devices.sync_pair("accepted".into()).await.unwrap();
+    assert_eq!(RunStatus::Skipped, held.status, "{:?}", held.message);
+    assert!(!here.join("photo.jpg").exists());
+    b.engine
+        .set_pair_flags("accepted".into(), Some(true), None, None)
+        .unwrap();
+    let r = b.devices.sync_pair("accepted".into()).await.unwrap();
+    assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    assert_eq!(b"pixels".to_vec(), std::fs::read(here.join("photo.jpg")).unwrap());
     a.devices.shutdown();
     b.devices.shutdown();
 }

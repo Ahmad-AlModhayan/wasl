@@ -922,6 +922,51 @@ fn stranger(seed: u8) -> DeviceId {
     DeviceKey::from_seed(&[seed; 32]).id()
 }
 
+/// A pair that was shared before, unshared and then joined to another device's offer keeps its old
+/// index. It waits for its preview, so nothing of it leaves this device until the person starts it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_held_for_its_preview_serves_none_of_its_files() {
+    let a = Device::new(1);
+    a.write("x.txt", b"x");
+    a.sync.scan().await.unwrap();
+    let asker = DeviceKey::from_seed(&[2; 32]).id();
+    let served = async || a.service.changes_since(asker, SHARE, 0, 10).await.unwrap();
+    let page = served().await;
+    assert_eq!(1, page.entries.len());
+    let hash = page.entries[0].1.hash.clone().unwrap();
+    let hash: wasl_chunk::Hash = *blake3::Hash::from_hex(hash).unwrap().as_bytes();
+    let list = a.service.chunk_list(asker, SHARE, "x.txt", hash).await.unwrap();
+    let chunk = list.chunks[0].hash;
+
+    let hold = |on: bool, approved: bool| {
+        let s = a.store.lock();
+        let mut st = s.get_pair("p").unwrap().unwrap().status;
+        st.hold_for_preview = on;
+        st.approve_once = approved;
+        s.set_pair_status("p", &st).unwrap();
+    };
+    hold(true, false);
+    let page = served().await;
+    assert_eq!((0, 0, false), (page.entries.len(), page.next_since, page.more));
+    assert_eq!(
+        Err(wasl_net::PeerError::Gone),
+        a.service
+            .chunk_list(asker, SHARE, "x.txt", hash)
+            .await
+            .map(|_| ())
+    );
+    assert_eq!(
+        Err(wasl_net::PeerError::Gone),
+        a.service.chunk(asker, SHARE, chunk).await.map(|_| ())
+    );
+    // The person started it: this device takes the others' files from here on, so it gives its own,
+    // also while a Drive run has yet to lift the hold.
+    hold(true, true);
+    assert_eq!(1, served().await.entries.len(), "all of it once started");
+    hold(false, false);
+    assert_eq!(1, served().await.entries.len());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_new_here_gets_nothing_until_kept() {
     // docs/INTRODUCTIONS.md §3.1: a pair shared with all devices is served only to members known

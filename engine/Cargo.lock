@@ -4254,8 +4254,10 @@ dependencies = [
  "thiserror",
  "tokio",
  "wasl-core",
+ "wasl-devices",
  "wasl-engine",
  "wasl-fs",
+ "wasl-net",
  "wasl-proto",
  "wasl-store",
 ]

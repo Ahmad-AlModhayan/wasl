@@ -465,9 +465,7 @@ impl Daemon {
         page
     }
 
-    /// Makes a pair for `from`'s offer of `share` (docs/INTRODUCTIONS.md §3.3): synced with
-    /// devices only, reach as any new device pair (LAN), under the offered share, and held for its
-    /// first-sync preview like every new pair. A share some pair here already syncs is refused.
+    /// Accepts `from`'s offer of `share` on the folder `local_root` (`Pairs::accept_offer`).
     async fn accept_offer(
         &self,
         share: &str,
@@ -478,61 +476,20 @@ impl Daemon {
     ) -> Result<Pair, RemoteError> {
         let d = self.devices_or_off()?;
         let from = device_id(from)?;
-        let share = wasl_net::ShareId::from_hex(share.trim())
-            .ok_or_else(|| {
-                RemoteError::refused(
-                    ErrorKind::Invalid,
-                    "refused.bad_share_code",
-                    Values::default(),
-                    format!("Not a share code: {share}"),
-                )
-            })?
-            .to_hex();
-        let offer = d.offer(&share, from).ok_or_else(|| {
-            typed(
-                ErrorKind::NotFound,
-                wasl_devices::NO_LONGER_OFFERED,
-                wasl_devices::NO_LONGER_OFFERED.into(),
-            )
-        })?;
-        if self
-            .store
-            .lock()
-            .pair_for_share(&share)
-            .map_err(store_err)?
-            .is_some()
-        {
-            return Err(RemoteError::refused(
-                ErrorKind::Invalid,
-                "refused.share_in_use",
-                Values::default(),
-                "A pair on this computer already syncs that folder. Open that pair to change how it syncs.",
-            ));
-        }
-        let name = name
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-            .unwrap_or(&offer.name);
-        let mut pair = Pair::new(&crate::views::new_id(), name, local_root);
-        pair.route = wasl_core::Route::Devices;
-        // The pair rules and the preview hold are wasl-pairs' (ADR-0001), as for every new pair:
-        // the same refusals in the same words. Checked first, so a refused folder isn't made.
-        self.pairs.check(&pair).map_err(|e| pair_err(e, lang))?;
-        // The folder the person picked; made when it isn't there yet.
-        std::fs::create_dir_all(local_root).map_err(|e| {
+        let share = wasl_net::ShareId::from_hex(share.trim()).ok_or_else(|| {
             RemoteError::refused(
                 ErrorKind::Invalid,
-                "refused.cant_use_folder",
-                Values::default().folder(local_root),
-                format!("Can't use {local_root}: {e}"),
+                "refused.bad_share_code",
+                Values::default(),
+                format!("Not a share code: {share}"),
             )
         })?;
-        let pair = self.pairs.create(pair).await.map_err(|e| pair_err(e, lang))?;
-        // Shared with the offering device only (docs/INTRODUCTIONS.md §3.3).
-        if let Err(e) = d.accept_offer(&pair.id, &share, from, None) {
-            let _ = self.store.lock().delete_pair(&pair.id);
-            return Err(refusal(e));
-        }
+        let wanted = Pair::new(&crate::views::new_id(), name.unwrap_or("").trim(), local_root);
+        let pair = self
+            .pairs
+            .accept_offer(&self.engine, d, share, from, wanted)
+            .await
+            .map_err(|e| pair_err(e, lang))?;
         self.emit(Event::Changed);
         Ok(pair)
     }
@@ -1584,7 +1541,11 @@ fn held_summary(json: &str) -> Option<serde_json::Value> {
 fn pair_err(e: wasl_pairs::PairError, lang: Lang) -> RemoteError {
     match e {
         wasl_pairs::PairError::Rule(p) => RemoteError {
-            kind: ErrorKind::Invalid,
+            kind: if p == wasl_pairs::Problem::OfferGone {
+                ErrorKind::NotFound
+            } else {
+                ErrorKind::Invalid
+            },
             message: p.to_string(),
             needs_update: None,
             pair_rule: Some(Box::new(p.words(lang))),

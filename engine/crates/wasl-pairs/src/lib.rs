@@ -10,6 +10,8 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+mod offers;
+
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use wasl_core::Route;
@@ -44,10 +46,21 @@ pub enum Problem {
     /// An agent's changes on the pair wait for review: the pair can't be removed or pointed at
     /// other files until they are accepted or reverted.
     AgentChanges,
+    /// The chosen folder can't be made; `why` is the system's reason.
+    CantUseFolder { folder: String, why: String },
+    /// The device doesn't offer the folder (any more).
+    OfferGone,
+    /// The pair named here already syncs the offered folder.
+    OfferSynced { pair: String },
+    /// The pair on the chosen folder is shared under another share: joining the offer would cut
+    /// off the devices that sync it.
+    OfferShared { pair: String },
+    /// The pair on the chosen folder syncs right now.
+    OfferSyncing { pair: String },
 }
 
 impl Problem {
-    /// The catalogue entry that words it (`pair.*`, `docs/STATUS_WORDS.md`): stable, for scripts
+    /// The catalogue entry that words it (`pair.*` or `refused.*`, `docs/STATUS_WORDS.md`): stable, for scripts
     /// and agents.
     pub fn key(&self) -> &'static str {
         match self {
@@ -59,6 +72,11 @@ impl Problem {
             Problem::Overlaps { .. } => "pair.overlaps",
             Problem::Syncing { .. } => "pair.syncing",
             Problem::AgentChanges => "pair.agent_changes",
+            Problem::OfferGone => "refused.offer_gone",
+            Problem::CantUseFolder { .. } => "refused.cant_use_folder",
+            Problem::OfferSynced { .. } => "pair.offer_synced",
+            Problem::OfferShared { .. } => "refused.already_shared",
+            Problem::OfferSyncing { .. } => "pair.offer_syncing",
         }
     }
 
@@ -66,19 +84,29 @@ impl Problem {
     /// and the pair or view in the way.
     pub fn values(&self) -> Values {
         match self {
-            Problem::InvalidId | Problem::NoFolder | Problem::NoDriveFolder | Problem::AgentChanges => {
-                Values::default()
-            }
+            Problem::InvalidId
+            | Problem::NoFolder
+            | Problem::NoDriveFolder
+            | Problem::AgentChanges
+            | Problem::OfferGone
+            | Problem::OfferShared { .. } => Values::default(),
+            Problem::CantUseFolder { folder, .. } => Values::default().folder(folder),
             Problem::OwnData { folder, .. } => Values::default().folder(folder),
             Problem::AroundView { folder, view } => Values::default().folder(folder).other(view),
             Problem::Overlaps { folder, pair } => Values::default().folder(folder).other(pair),
-            Problem::Syncing { pair } => Values::default().folder(pair),
+            Problem::Syncing { pair } | Problem::OfferSynced { pair } | Problem::OfferSyncing { pair } => {
+                Values::default().folder(pair)
+            }
         }
     }
 
     /// The refusal for a person in `lang`: the key, the sentence, the values and the fix.
     pub fn words(&self, lang: Lang) -> Rendered {
-        words::render(self.key(), &self.values(), lang, None, &[], &mut |_| {})
+        let details = match self {
+            Problem::CantUseFolder { why, .. } => Some(why.as_str()),
+            _ => None,
+        };
+        words::render(self.key(), &self.values(), lang, details, &[], &mut |_| {})
     }
 }
 
@@ -231,8 +259,7 @@ fn check_without_store(pair: &Pair, own_dirs: &[PathBuf]) -> Result<(), Problem>
     let Some(root) = comparable(&pair.local_root) else {
         return Err(Problem::NoFolder);
     };
-    let has_drive = !pair.drive_folder_id.as_deref().unwrap_or("").is_empty() && pair.account_id.is_some();
-    if pair.route != Route::Devices && !has_drive {
+    if pair.route != Route::Devices && !has_drive(pair) {
         return Err(Problem::NoDriveFolder);
     }
     for own in own_dirs {
@@ -248,6 +275,11 @@ fn check_without_store(pair: &Pair, own_dirs: &[PathBuf]) -> Result<(), Problem>
         }
     }
     Ok(())
+}
+
+/// Whether the pair names the account and folder it needs to sync with Drive.
+fn has_drive(pair: &Pair) -> bool {
+    !pair.drive_folder_id.as_deref().unwrap_or("").is_empty() && pair.account_id.is_some()
 }
 
 /// The rules that read the store: no view and no other pair in or around the folder. Run on the

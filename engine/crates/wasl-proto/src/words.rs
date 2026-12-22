@@ -1020,6 +1020,27 @@ pub const ENTRIES: &[Entry] = &[
         &[],
         "Refusing to remove a folder, or point it at other files, while an agent's changes on it wait. Review is where the person accepts or reverts them.",
     ),
+    // ---- refusing to accept another device's offer (ADR-0001): `{folder}` is the pair on this device.
+    e(
+        "pair.offer_synced",
+        Forms::single(
+            "{folder} already syncs the offered folder on this device. Open it to change how it syncs.",
+        ),
+        Forms::single("{folder} يزامن المجلد المعروض على هذا الجهاز بالفعل. افتحه لتغيير طريقة مزامنته."),
+        None,
+        &[Folder],
+        "Refusing to accept an offer of a folder a pair here already syncs. `{folder}` is that pair's name.",
+    ),
+    e(
+        "pair.offer_syncing",
+        Forms::single(
+            "{folder} is syncing right now. Let it finish or stop it, then accept the offer again.",
+        ),
+        Forms::single("{folder} قيد المزامنة الآن. دعها تنتهِ أو أوقفها، ثم اقبل العرض من جديد."),
+        None,
+        &[Folder],
+        "Refusing to accept an offer onto a folder while it syncs. `{folder}` is the pair's name.",
+    ),
     // ---- reaching the engine (the CLI and apps talk to a background program)
     e(
         "daemon.not_running",

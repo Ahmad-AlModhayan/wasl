@@ -1303,6 +1303,17 @@ impl DeviceService {
         }
         Ok(pair)
     }
+
+    /// [`DeviceService::pair`] for a request for the files themselves: `None` while the pair waits
+    /// for its preview. It is still listed and offered then, but nothing of it leaves this device,
+    /// also when it has an index from an earlier share. Once the person starts it the hold can stay
+    /// a while longer, until a Drive run gets past its plan; this device takes files then, so it
+    /// gives them too.
+    fn started(&self, share: ShareId, peer: DeviceId) -> PeerResult<Option<Pair>> {
+        let pair = self.pair(share, peer)?;
+        let waits = pair.status.hold_for_preview && !pair.status.approve_once;
+        Ok((!waits).then_some(pair))
+    }
 }
 
 #[async_trait]
@@ -1353,7 +1364,13 @@ impl PeerService for DeviceService {
         since: u64,
         limit: usize,
     ) -> PeerResult<IndexPage> {
-        let pair = self.pair(pair, peer)?;
+        let Some(pair) = self.started(pair, peer)? else {
+            return Ok(IndexPage {
+                entries: Vec::new(),
+                next_since: since,
+                more: false,
+            });
+        };
         let (rows, more) = self
             .store
             .lock()
@@ -1374,7 +1391,7 @@ impl PeerService for DeviceService {
         key: &str,
         blake3: Hash,
     ) -> PeerResult<ChunkList> {
-        let pair = self.pair(pair, peer)?;
+        let pair = self.started(pair, peer)?.ok_or(PeerError::Gone)?;
         let bytes = self
             .store
             .lock()
@@ -1385,7 +1402,7 @@ impl PeerService for DeviceService {
     }
 
     async fn chunk(&self, peer: DeviceId, pair: ShareId, hash: Hash) -> PeerResult<Vec<u8>> {
-        let pair = self.pair(pair, peer)?;
+        let pair = self.started(pair, peer)?.ok_or(PeerError::Gone)?;
         let fs = (self.local_fs)(&pair).map_err(|e| PeerError::Remote(e.to_string()))?;
         let rows = self
             .store

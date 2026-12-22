@@ -1483,6 +1483,92 @@ async fn a_folder_is_offered_declined_withdrawn_and_accepted() {
     assert_eq!(OfferStatus::Accepted, offers(&b).await[0].status);
 }
 
+/// A offers B a folder of its own, "Projects" with one file: its share.
+async fn offer_projects(a: &Node, b: &Node) -> String {
+    use wasl_ipc::Request;
+    let projects = a.root.parent().unwrap().join("Projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::write(projects.join("plan.md"), b"twelve bytes").unwrap();
+    let mut pair = Pair::new("projects", "Projects", projects.to_str().unwrap());
+    pair.route = Route::Devices;
+    a.daemon.store.lock().create_pair(&pair).unwrap();
+    a.daemon
+        .handle(Request::SharePair {
+            id: "projects".into(),
+            share: None,
+        })
+        .await
+        .unwrap();
+    a.daemon.run("projects", Trigger::Manual).await; // indexes it
+    a.daemon
+        .handle(Request::ShareWith {
+            id: "projects".into(),
+            all: false,
+            devices: vec![b.daemon.devices.as_ref().unwrap().id().to_string()],
+        })
+        .await
+        .unwrap();
+    offers_until(b, "B sees the offer", |o| !o.is_empty()).await[0]
+        .share
+        .clone()
+}
+
+/// CONTEXT.md, "Accepting an offer": a folder that already syncs through Drive joins the offer by
+/// adding Devices to its route. It used to be refused as overlapping its own pair.
+#[tokio::test(flavor = "multi_thread")]
+async fn accepting_onto_a_folder_synced_through_drive_adds_devices_to_its_pair() {
+    use wasl_ipc::{OfferStatus, Request};
+    let (a, b) = pair_up().await;
+    let from = a.daemon.devices.as_ref().unwrap().id().to_string();
+    let share = offer_projects(&a, &b).await;
+    let here = b.root.parent().unwrap().join("Work");
+    std::fs::create_dir_all(&here).unwrap();
+    let mut pair = Pair::new("work", "Work", here.to_str().unwrap());
+    pair.account_id = Some("me@example.com".into());
+    pair.drive_folder_id = Some("drive-folder".into());
+    b.daemon.store.lock().create_pair(&pair).unwrap();
+    let before = b.daemon.store.lock().list_pairs().unwrap().len();
+
+    let accepted: Pair = serde_json::from_value(
+        b.daemon
+            .handle(Request::AcceptOffer {
+                share: share.clone(),
+                from: from.clone(),
+                local_root: here.to_string_lossy().into_owned(),
+                name: None,
+                lang: None,
+            })
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        ("work", "Work", Route::DriveAndDevices, Some("drive-folder")),
+        (
+            accepted.id.as_str(),
+            accepted.name.as_str(),
+            accepted.route,
+            accepted.drive_folder_id.as_deref()
+        )
+    );
+    assert!(accepted.status.hold_for_preview, "the changed pair waits");
+    {
+        let s = b.daemon.store.lock();
+        assert_eq!(before, s.list_pairs().unwrap().len(), "no second pair");
+        assert_eq!(Some(accepted), s.get_pair("work").unwrap());
+        assert_eq!(Some(share), s.share_id("work").unwrap());
+        // Narrow: the offering device only.
+        assert_eq!(Some(false), s.share_all_devices("work").unwrap());
+        assert_eq!(vec![from], s.share_devices("work").unwrap());
+    }
+    assert_eq!(OfferStatus::Accepted, offers(&b).await[0].status);
+
+    // Nothing moves on either side of the route before the preview.
+    let held = b.daemon.run("work", Trigger::Manual).await;
+    assert_eq!(RunStatus::Skipped, held.status, "{:?}", held.message);
+    assert!(!here.join("plan.md").exists());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pairing_makes_each_side_know_the_other() {
     use wasl_ipc::PairingStage::*;

@@ -190,6 +190,17 @@ impl Store {
                 params![pair_id, route],
             )?;
         }
+        // An approval, or a plan stopped for one, from before the offer was joined doesn't cover
+        // what the devices would bring.
+        tx.execute(
+            "UPDATE pairs SET hold_for_preview = 1, pending_approval = 0, approve_once = 0 WHERE id = ?1",
+            [pair_id],
+        )?;
+        tx.execute("DELETE FROM blocked_plans WHERE pair_id = ?1", [pair_id])?;
+        if current.is_none() {
+            // How far the devices were read under an earlier share says nothing about this one.
+            tx.execute("DELETE FROM peer_progress WHERE pair_id = ?1", [pair_id])?;
+        }
         tx.execute(
             "UPDATE received_offers SET state = ?3 WHERE share = ?1 AND from_device = ?2",
             params![share_id, from, OfferState::Accepted.as_str()],

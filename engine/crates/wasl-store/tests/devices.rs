@@ -524,3 +524,28 @@ fn moving_a_pair_drops_its_device_state_vault_records_and_share() {
     assert_eq!(Some(3), s.vault_version("q", "f1").unwrap());
     assert_eq!(1, s.vault_orphans("q").unwrap().len());
 }
+
+/// An offer joined to a pair that was shared before starts over with its devices: what this device
+/// had read of them under the old share says nothing about the new one, and resuming there would
+/// skip files without a word. A plan stopped before the offer isn't what the preview will show.
+#[test]
+fn accepting_onto_a_pair_that_was_shared_before_starts_over() {
+    let mut s = store();
+    s.set_share_id("p", "old").unwrap();
+    s.set_peer_since("p", "WASL-A", 1200).unwrap();
+    s.remove_share_id("p").unwrap();
+    s.put_blocked_plan("p", "Too many deletions", "{}", 1).unwrap();
+    let mut st = s.get_pair("p").unwrap().unwrap().status;
+    st.pending_approval = true;
+    st.approve_once = true;
+    s.set_pair_status("p", &st).unwrap();
+
+    s.accept_received_share("p", "new", "WASL-A", None).unwrap();
+    assert_eq!(0, s.peer_since("p", "WASL-A").unwrap());
+    assert_eq!(None, s.blocked_plan("p").unwrap());
+    let st = s.get_pair("p").unwrap().unwrap().status;
+    assert!(
+        st.hold_for_preview && !st.pending_approval && !st.approve_once,
+        "{st:?}"
+    );
+}
