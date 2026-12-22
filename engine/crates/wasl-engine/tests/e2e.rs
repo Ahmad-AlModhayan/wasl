@@ -245,6 +245,36 @@ async fn restoring_a_deleted_folder_restores_what_was_deleted_with_it() {
 }
 
 #[tokio::test]
+async fn bin_retention_setting_decides_when_local_entries_expire() {
+    let w = World::new();
+    w.write("a.txt", "v0");
+    w.sync().await;
+    w.put_drive("a.txt", "v1");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    let keep = |days: &str| {
+        w.engine
+            .store()
+            .lock()
+            .set_setting("bin_retention_days", days)
+            .unwrap()
+    };
+
+    // Longer than the default 30 days: still there on day 31, gone on day 91.
+    keep("90");
+    w.clock.advance(31 * DAY);
+    assert_eq!(0, w.engine.purge_expired_bin().await.unwrap());
+    w.clock.advance(60 * DAY);
+    assert_eq!(1, w.engine.purge_expired_bin().await.unwrap());
+
+    // Shorter than the default: gone on day 8.
+    w.put_drive("a.txt", "v2");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    keep("7");
+    w.clock.advance(8 * DAY);
+    assert_eq!(1, w.engine.purge_expired_bin().await.unwrap());
+}
+
+#[tokio::test]
 async fn local_versions_are_capped_and_expire() {
     let w = World::new();
     w.write("a.txt", "v0");

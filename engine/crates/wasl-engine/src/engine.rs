@@ -1551,10 +1551,33 @@ impl Engine {
         self.restore_one(entry_id).await.map(|_| ())
     }
 
+    /// Local entries whose time in the bin is over. The `bin_retention_days` setting, when a person has
+    /// set it, replaces the date written with each file, so a change applies to what is already there.
+    /// Drive entries keep their date: Drive empties its own trash.
+    fn expired_bin_entries(&self) -> Result<Vec<wasl_store::BinEntry>> {
+        let now = self.clock.now_ms();
+        let s = self.store.lock();
+        let keep_ms = s
+            .setting("bin_retention_days")?
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|days| *days > 0)
+            .map(|days| days.saturating_mul(24 * 3600 * 1000));
+        let Some(keep_ms) = keep_ms else {
+            return Ok(s.expired_bin_entries(now)?);
+        };
+        Ok(s.bin_entries(None)?
+            .into_iter()
+            .filter(|b| match b.entry.side {
+                BinSide::Local => b.entry.deleted_at.saturating_add(keep_ms) <= now,
+                _ => b.entry.expires_at <= now,
+            })
+            .collect())
+    }
+
     /// Deletes local bin files past their retention and drops expired entries (Drive empties its
     /// own bin). Returns how many entries went.
     pub async fn purge_expired_bin(&self) -> Result<usize> {
-        let expired = self.store.lock().expired_bin_entries(self.clock.now_ms())?;
+        let expired = self.expired_bin_entries()?;
         let mut n = 0;
         for b in expired {
             if b.entry.side == BinSide::Local
