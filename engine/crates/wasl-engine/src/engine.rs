@@ -1036,13 +1036,22 @@ impl Engine {
             .partition(|d| listed_keys.contains(d.as_str()));
         // Unless the one listed is not the folder this device synced: then the pair's own folder is
         // the one left out, and all in it would read as deleted on Drive. Both wait, as a clash does.
-        let (not_ours, exact_dups) = {
+        // A one-way pair that never deletes keeps going: nothing here is lost by it.
+        let deletes = matches!(
+            pair.method,
+            wasl_core::SyncMode::TwoWay
+                | wasl_core::SyncMode::UploadMirror
+                | wasl_core::SyncMode::DownloadMirror
+        );
+        let (not_ours, exact_dups) = if !deletes {
+            (Vec::new(), exact_dups)
+        } else {
             let baseline = self.store.lock().load_baseline(&pair.id)?;
             split_not_ours(exact_dups, &baseline, &listing.entries)
         };
         if !not_ours.is_empty() {
             notes.push(format!(
-                "{} folder(s) weren't synced: Drive has another item with the same name, and the one it lists isn't the one this device synced (one may be back from Drive's bin). Nothing in them changed on either side. On Drive, move everything into one of them or rename one, and the next sync picks them up: {}",
+                "{} folder(s) weren't synced: Drive has another item with the same name, and the one it lists isn't the one this device synced (one may be back from Drive's bin). Nothing in them changed on either side. On Drive, rename one of them, or move everything into one and remove the other, and the next sync picks them up: {}",
                 not_ours.len(),
                 not_ours.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
             ));
@@ -1186,10 +1195,19 @@ impl Engine {
         // One name, one item (docs/adr/0004): the same file spelled two ways is one key, a name held
         // twice on one side stays out of the plan.
         let mut checked = wasl_core::identity::check_names(input, &drive_clashes);
-        // Those have a note of their own.
-        checked
-            .clashes
-            .retain(|c| !not_ours.iter().any(|f| same_name_or_under(c, f)));
+        // Those have a note of their own, and so does a synced file moved into one of them on Drive.
+        if !not_ours.is_empty() {
+            let in_them = |k: &str| not_ours.iter().any(|f| same_name_or_under(k, f));
+            let baseline = self.store.lock().load_baseline(&pair.id)?;
+            checked.clashes.retain(|c| {
+                let id = baseline.get(c).and_then(|b| b.remote_id.as_ref());
+                !in_them(c)
+                    && !listing
+                        .entries
+                        .iter()
+                        .any(|e| Some(&e.id) == id && in_them(&e.key))
+            });
+        }
         let input = checked.input;
         if follow_renames && !checked.rekeyed.is_empty() {
             let mut s = self.store.lock();
@@ -1661,9 +1679,10 @@ pub const SIZE_LIMIT_LOCAL_ONLY: &str = "The size limit was checked against the 
 pub const GOOGLE_ANY_SIZE: &str = "A Google file is exported whatever its size.";
 
 /// Splits `dups` (names Drive holds more than once in one folder, one of each listed) into those of a
-/// synced folder whose listed item is not that folder, and the rest. It is not that folder when its
-/// id differs from the synced one's and something synced in the folder is no longer listed; a row
-/// with an old folder id whose files are all still listed is the same folder.
+/// synced folder whose listed item is not that folder, and the rest. It is not that folder when
+/// something synced in the folder is no longer listed and its id differs from the synced one's. With
+/// the same id it is not when nothing synced in the folder is listed: earlier versions kept the id
+/// of a folder Drive had since made again.
 fn split_not_ours(
     dups: Vec<String>,
     baseline: &BTreeMap<String, wasl_core::BaselineEntry>,
@@ -1679,12 +1698,16 @@ fn split_not_ours(
         let Some(folder) = baseline.values().find(|b| synced_as(b)) else {
             return false;
         };
-        folder.remote_id.as_deref() != id_at.get(dup.as_str()).copied()
-            && baseline.values().any(|b| {
-                b.key != folder.key
-                    && same_name_or_under(&b.key, &folder.key)
-                    && b.remote_id.as_deref().is_some_and(|id| !ids.contains(id))
-            })
+        let (mut there, mut gone) = (0, 0);
+        for b in baseline.values().filter(|b| b.key != folder.key) {
+            if let Some(id) = b.remote_id.as_deref()
+                && same_name_or_under(&b.key, &folder.key)
+            {
+                *(if ids.contains(id) { &mut there } else { &mut gone }) += 1;
+            }
+        }
+        let same_id = folder.remote_id.as_deref() == id_at.get(dup.as_str()).copied();
+        gone > 0 && (!same_id || there == 0)
     };
     let (mut held, rest): (Vec<String>, Vec<String>) = dups.into_iter().partition(not_ours);
     held.sort();

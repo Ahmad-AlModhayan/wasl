@@ -2028,10 +2028,49 @@ async fn a_second_device_does_not_take_the_restored_folder_for_the_recreated_one
     assert_eq!(RunStatus::Success, phone.sync().await.status);
     assert_eq!(Some("only here".to_owned()), phone.read("D/new.txt"));
 
+    // As a version that never recorded the new id left it: the files in the folder tell.
+    let recorded = phone
+        .engine
+        .store()
+        .lock()
+        .baseline_entry(&phone.pair_id, "D")
+        .unwrap();
+    assert_eq!(w.drive.id_of("Sync/D"), recorded.clone().unwrap().remote_id);
     assert!(w.drive.restore(&old, true));
-    let r = phone.sync().await;
+    for id in [recorded.clone().unwrap().remote_id, Some(old)] {
+        let row = wasl_core::BaselineEntry {
+            remote_id: id,
+            ..recorded.clone().unwrap()
+        };
+        phone
+            .engine
+            .store()
+            .lock()
+            .put_baseline(&phone.pair_id, &row)
+            .unwrap();
+        let r = phone.sync().await;
+        assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+        assert_eq!(Some("only here".to_owned()), phone.read("D/new.txt"));
+    }
+}
+
+/// A pair that only uploads deletes nothing, so it goes on with whichever folder Drive lists.
+#[tokio::test]
+async fn an_upload_only_pair_keeps_uploading_into_a_folder_drive_has_twice() {
+    let w = World::with(|p| p.method = SyncMode::UploadOnly, None);
+    w.write("Camera/1.jpg", "one");
+    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+    let first = w.drive.id_of("Sync/Camera").unwrap();
+    assert!(w.drive.trash_path("Sync/Camera"));
+    w.drive.mkdirs("Sync/Camera");
+    assert!(w.drive.restore(&first, false));
+    w.write("Camera/2.jpg", "two");
+    let r = w.sync().await;
     assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
-    assert_eq!(Some("only here".to_owned()), phone.read("D/new.txt"));
+    assert_eq!(
+        Some("two"),
+        w.drive_files().get("Camera/2.jpg").map(String::as_str)
+    );
 }
 
 /// #139, the other order: the export already holds `Report.docx` when a real `Report.docx` appears
