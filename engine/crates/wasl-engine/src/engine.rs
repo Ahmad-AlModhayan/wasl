@@ -1034,8 +1034,8 @@ impl Engine {
             .iter()
             .cloned()
             .partition(|d| listed_keys.contains(d.as_str()));
-        // Unless the one listed is not the folder this device synced: then the pair's own folder is
-        // the one left out, and all in it would read as deleted on Drive. Both wait, as a clash does.
+        // Unless a file synced in such a folder isn't in the listed one: it may be in the one left out,
+        // and would read as deleted on Drive. The folder waits, as a clash does.
         // A one-way pair that never deletes keeps going: nothing here is lost by it.
         let deletes = matches!(
             pair.method,
@@ -1043,19 +1043,19 @@ impl Engine {
                 | wasl_core::SyncMode::UploadMirror
                 | wasl_core::SyncMode::DownloadMirror
         );
-        let (not_ours, exact_dups) = if !deletes {
+        let (unsure, exact_dups) = if !deletes {
             (Vec::new(), exact_dups)
         } else {
             let baseline = self.store.lock().load_baseline(&pair.id)?;
-            split_not_ours(exact_dups, &baseline, &listing.entries)
+            split_unsure(exact_dups, &baseline, &listing.entries)
         };
-        if !not_ours.is_empty() {
+        if !unsure.is_empty() {
             notes.push(format!(
-                "{} folder(s) weren't synced: Drive has another item with the same name, and the one it lists isn't the one this device synced (one may be back from Drive's bin). Nothing in them changed on either side. On Drive, rename one of them, or move everything into one and remove the other, and the next sync picks them up: {}",
-                not_ours.len(),
-                not_ours.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+                "{} folder(s) weren't synced: Drive has another item with the same name in the same place, and files this device synced aren't in the one Drive lists (one may be back from Drive's bin). Nothing in them changed on either side. On Drive, rename one of them, or move everything into one and remove the other, and the next sync picks them up: {}",
+                unsure.len(),
+                unsure.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
             ));
-            drive_clashes.extend(not_ours.iter().cloned());
+            drive_clashes.extend(unsure.iter().cloned());
         }
         if !exact_dups.is_empty() {
             notes.push(format!(
@@ -1196,8 +1196,8 @@ impl Engine {
         // twice on one side stays out of the plan.
         let mut checked = wasl_core::identity::check_names(input, &drive_clashes);
         // Those have a note of their own, and so does a synced file moved into one of them on Drive.
-        if !not_ours.is_empty() {
-            let in_them = |k: &str| not_ours.iter().any(|f| same_name_or_under(k, f));
+        if !unsure.is_empty() {
+            let in_them = |k: &str| unsure.iter().any(|f| same_name_or_under(k, f));
             let baseline = self.store.lock().load_baseline(&pair.id)?;
             checked.clashes.retain(|c| {
                 let id = baseline.get(c).and_then(|b| b.remote_id.as_ref());
@@ -1678,12 +1678,12 @@ pub const SIZE_LIMIT_LOCAL_ONLY: &str = "The size limit was checked against the 
 /// their size.
 pub const GOOGLE_ANY_SIZE: &str = "A Google file is exported whatever its size.";
 
-/// Splits `dups` (names Drive holds more than once in one folder, one of each listed) into those of a
-/// synced folder whose listed item is not that folder, and the rest. It is not that folder when
-/// something synced in the folder is no longer listed and its id differs from the synced one's. With
-/// the same id it is not when nothing synced in the folder is listed: earlier versions kept the id
-/// of a folder Drive had since made again.
-fn split_not_ours(
+/// Splits `dups` (names Drive holds more than once in one folder, one of each listed) into the synced
+/// folders with a synced file that is not in the listing, and the rest. Such a file may well be in the
+/// item left out, so it can't be read as deleted, whichever of the two this device synced: one may be
+/// back from Drive's bin, or files may be on their way from one to the other. Folders alone hold no
+/// content and don't count.
+fn split_unsure(
     dups: Vec<String>,
     baseline: &BTreeMap<String, wasl_core::BaselineEntry>,
     listed: &[RemoteEntry],
@@ -1692,27 +1692,19 @@ fn split_not_ours(
         return (Vec::new(), dups);
     }
     let ids: std::collections::HashSet<&str> = listed.iter().map(|e| e.id.as_str()).collect();
-    let id_at: HashMap<&str, &str> = listed.iter().map(|e| (e.key.as_str(), e.id.as_str())).collect();
-    let not_ours = |dup: &String| {
-        let synced_as = |b: &wasl_core::BaselineEntry| b.is_dir && same_name(&b.key, dup);
-        let Some(folder) = baseline.values().find(|b| synced_as(b)) else {
-            return false;
-        };
-        let (mut there, mut gone) = (0, 0);
-        for b in baseline.values().filter(|b| b.key != folder.key) {
-            if let Some(id) = b.remote_id.as_deref()
-                && same_name_or_under(&b.key, &folder.key)
-            {
-                *(if ids.contains(id) { &mut there } else { &mut gone }) += 1;
-            }
-        }
-        let same_id = folder.remote_id.as_deref() == id_at.get(dup.as_str()).copied();
-        gone > 0 && (!same_id || there == 0)
-    };
-    let (mut held, rest): (Vec<String>, Vec<String>) = dups.into_iter().partition(not_ours);
-    held.sort();
-    held.dedup();
-    (held, rest)
+    let unlisted: Vec<&str> = baseline
+        .values()
+        .filter(|b| !b.is_dir && b.remote_id.as_deref().is_some_and(|id| !ids.contains(id)))
+        .map(|b| b.key.as_str())
+        .collect();
+    let (mut unsure, rest): (Vec<String>, Vec<String>) = dups.into_iter().partition(|dup| {
+        unlisted
+            .iter()
+            .any(|k| !same_name(k, dup) && same_name_or_under(k, dup))
+    });
+    unsure.sort();
+    unsure.dedup();
+    (unsure, rest)
 }
 
 /// Nothing else is at `to`. On a folder that folds case or accents, `to` may name the file being

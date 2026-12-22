@@ -2011,46 +2011,119 @@ async fn the_recreated_folder_keeps_syncing_next_to_a_restored_one() {
     );
 }
 
-/// A second device that synced the recreated folder knows it by its new id, so the restored one
-/// does not pass for it there either.
+/// A second device that synced the recreated folder keeps its files too, whatever ids an earlier
+/// version left in its rows, with the file in the folder itself or in one nested in it.
 #[tokio::test]
 async fn a_second_device_does_not_take_the_restored_folder_for_the_recreated_one() {
-    let w = World::new();
-    w.put_drive("D/a.txt", "a");
-    w.put_drive("other.txt", "o");
-    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
-    let phone = w.another_device(None);
-    assert_eq!(RunStatus::Success, phone.sync_from_preview().await.status);
-    let old = w.drive.id_of("Sync/D").unwrap();
-    w.write("D/new.txt", "only here");
-    assert!(w.drive.trash_path("Sync/D"));
-    assert_eq!(RunStatus::Success, w.sync().await.status);
-    assert_eq!(RunStatus::Success, phone.sync().await.status);
-    assert_eq!(Some("only here".to_owned()), phone.read("D/new.txt"));
+    for (sub, old_rows) in [("", false), ("", true), ("sub/", false), ("sub/", true)] {
+        let at = format!("in D/{sub}, rows of an earlier version: {old_rows}");
+        let new = format!("D/{sub}new.txt");
+        let w = World::new();
+        w.put_drive(&format!("D/{sub}a.txt"), "a");
+        w.put_drive("other.txt", "o");
+        assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+        let phone = w.another_device(None);
+        assert_eq!(RunStatus::Success, phone.sync_from_preview().await.status);
+        let old = w.drive.id_of("Sync/D").unwrap();
+        let mut ids = vec![("D", old.clone())];
+        if !sub.is_empty() {
+            ids.push(("D/sub", w.drive.id_of("Sync/D/sub").unwrap()));
+        }
+        w.write(&new, "only here");
+        assert!(w.drive.trash_path("Sync/D"));
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+        assert_eq!(RunStatus::Success, phone.sync().await.status);
+        assert_eq!(Some("only here".to_owned()), phone.read(&new), "{at}");
+        for (key, old_id) in ids {
+            let mut store = phone.engine.store().lock();
+            let mut row = store.baseline_entry(&phone.pair_id, key).unwrap().unwrap();
+            let now = w.drive.id_of(&format!("Sync/{key}"));
+            row.remote_id = if old_rows { Some(old_id) } else { now };
+            store.put_baseline(&phone.pair_id, &row).unwrap();
+        }
 
-    // As a version that never recorded the new id left it: the files in the folder tell.
-    let recorded = phone
-        .engine
-        .store()
-        .lock()
-        .baseline_entry(&phone.pair_id, "D")
-        .unwrap();
-    assert_eq!(w.drive.id_of("Sync/D"), recorded.clone().unwrap().remote_id);
-    assert!(w.drive.restore(&old, true));
-    for id in [recorded.clone().unwrap().remote_id, Some(old)] {
-        let row = wasl_core::BaselineEntry {
-            remote_id: id,
-            ..recorded.clone().unwrap()
-        };
-        phone
-            .engine
-            .store()
-            .lock()
-            .put_baseline(&phone.pair_id, &row)
-            .unwrap();
+        assert!(w.drive.restore(&old, true));
         let r = phone.sync().await;
+        assert_eq!(RunStatus::Success, r.status, "{at}: {:?}", r.message);
+        assert_eq!(Some("only here".to_owned()), phone.read(&new), "{at}");
+    }
+}
+
+/// Files moved from one of the two folders to the other on Drive, a sync at each step: none of them
+/// leaves the device, and once one folder holds everything and the other is gone all is settled.
+#[tokio::test]
+async fn moving_files_from_one_folder_to_the_other_of_its_name_bins_nothing() {
+    let w = restored_next_to_the_recreated(false).await;
+    w.write("D/two.txt", "two");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    // The recreated one is listed; its files go to the restored one.
+    assert!(w.drive.move_path("Sync/D", "Sync/D listed"));
+    for file in ["new.txt", "two.txt"] {
+        assert!(
+            w.drive
+                .move_path(&format!("Sync/D listed/{file}"), &format!("Sync/D/{file}"))
+        );
+        assert!(w.drive.move_path("Sync/D listed", "Sync/D"));
+        let r = w.sync().await;
+        assert_eq!(RunStatus::Success, r.status, "{file}: {:?}", r.message);
+        assert_eq!(Some("only here".to_owned()), w.read("D/new.txt"), "{file}");
+        assert_eq!(Some("two".to_owned()), w.read("D/two.txt"), "{file}");
+        assert!(w.drive.move_path("Sync/D", "Sync/D listed"));
+    }
+    assert!(w.drive.trash_path("Sync/D listed"));
+    let r = w.sync().await;
+    assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    assert_eq!(w.drive_files(), w.local_files());
+    assert_eq!(4, w.local_files().len(), "{:?}", w.local_files());
+}
+
+/// An upload-only pair whose files ended up in both folders of one name is made two-way: the ones in
+/// the folder Drive doesn't list stay on the device.
+#[tokio::test]
+async fn an_upload_only_pair_made_two_way_keeps_files_in_the_folder_not_listed() {
+    let w = World::with(|p| p.method = SyncMode::UploadOnly, None);
+    w.write("C/1.jpg", "one");
+    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+    let first = w.drive.id_of("Sync/C").unwrap();
+    assert!(w.drive.trash_path("Sync/C"));
+    w.drive.mkdirs("Sync/C");
+    assert!(w.drive.restore(&first, false));
+    w.write("C/2.jpg", "two");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    w.set_pair(|p| p.method = SyncMode::TwoWay);
+    let r = w.sync_from_preview().await;
+    assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    let both = map(&[("C/1.jpg", "one"), ("C/2.jpg", "two")]);
+    assert_eq!(both, w.local_files());
+    assert_eq!(both, w.drive_files());
+}
+
+/// Two folders of one name with only folders in them: nothing can be lost, so nothing waits.
+#[tokio::test]
+async fn folders_with_no_files_in_them_never_wait() {
+    let w = World::new();
+    w.put_drive("other.txt", "o");
+    w.drive.mkdirs("Sync/D/sub");
+    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+    let old = w.drive.id_of("Sync/D").unwrap();
+    assert!(w.drive.trash_path("Sync/D"));
+    w.drive.mkdirs("Sync/D/another");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert!(w.drive.restore(&old, true));
+    w.write("D/sub/new.txt", "new");
+    for _ in 0..2 {
+        let r = w.sync().await;
         assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
-        assert_eq!(Some("only here".to_owned()), phone.read("D/new.txt"));
+        assert!(
+            !said(&w, &r).contains("folder(s) weren't synced"),
+            "{}",
+            said(&w, &r)
+        );
+        assert_eq!(Some("new".to_owned()), w.read("D/sub/new.txt"));
+        assert_eq!(
+            Some("new"),
+            w.drive_files().get("D/sub/new.txt").map(String::as_str)
+        );
     }
 }
 
