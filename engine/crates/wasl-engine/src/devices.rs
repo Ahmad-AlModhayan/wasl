@@ -25,7 +25,7 @@ use wasl_core::vv::ShortId;
 use wasl_fs::LocalFs;
 use wasl_ignore::IgnoreRules;
 use wasl_net::{DeviceId, IndexPage, Offer, PeerError, PeerLink, PeerResult, PeerService, ShareId};
-use wasl_store::{OVERWRITTEN, Pair, SharedStore};
+use wasl_store::{OLD_INDEX_LIMIT, OVERWRITTEN, Pair, SharedStore};
 
 use crate::apply::Apply;
 use crate::error::{EngineError, Result};
@@ -105,7 +105,7 @@ pub struct DeviceSync {
     fs: Arc<dyn LocalFs>,
     pair: Pair,
     share: ShareId,
-    me: ShortId,
+    me: DeviceId,
     clock: Arc<dyn Clock>,
     mode: ConflictMode,
     /// The rules the last scan compiled, rule files included.
@@ -134,7 +134,7 @@ impl DeviceSync {
             fs,
             pair,
             share,
-            me: me.short_id(),
+            me,
             clock,
             mode,
             rules: Mutex::new(None),
@@ -220,11 +220,35 @@ impl DeviceSync {
     }
 
     fn load_index(&self) -> Result<Index> {
-        Ok(self
-            .store
-            .lock()
-            .load_index(&self.pair.id)?
-            .unwrap_or_else(|| Index::new(self.me)))
+        let s = self.store.lock();
+        if let Some(index) = s.load_index(&self.pair.id)? {
+            return Ok(index);
+        }
+        // No other index of this device starts where this one does, so the two name it alone.
+        let start = s.next_index_start(self.clock.now_ms())?;
+        let mut h = blake3::Hasher::new();
+        h.update(self.me.to_string().as_bytes());
+        h.update(&start.to_be_bytes());
+        let id = *h.finalize().as_bytes();
+        let me = ShortId::from_be_bytes(std::array::from_fn(|i| id[i]));
+        Ok(Index::starting_after(me, start))
+    }
+
+    /// How far `link`'s device has been read: 0 when that was another index of it. A device on an
+    /// earlier release counts from 0 again when it accepts the same share again. The index a mark
+    /// was read from always has an entry at the mark or after it, unless that was a deletion old
+    /// enough to be dropped; reading from the start once more does no harm then.
+    async fn read_so_far(&self, link: &dyn PeerLink) -> Result<u64> {
+        let peer = link.peer().to_string();
+        let since = self.store.lock().peer_since(&self.pair.id, &peer)?;
+        if since == 0 || since >= OLD_INDEX_LIMIT {
+            return Ok(since);
+        }
+        let last = link
+            .changes_since(self.share, since - 1, 1)
+            .await
+            .map_err(peer_error)?;
+        Ok(if last.entries.is_empty() { 0 } else { since })
     }
 
     /// Records what changed on disk since the last scan.
@@ -348,8 +372,7 @@ impl DeviceSync {
     /// Applies what `link`'s device changed since the last pull from it.
     pub async fn pull(&self, link: &dyn PeerLink) -> Result<PullReport> {
         let peer = link.peer().to_string();
-        let start = self.store.lock().peer_since(&self.pair.id, &peer)?;
-        let mut since = start;
+        let mut since = self.read_so_far(link).await?;
         let mut remote: BTreeMap<String, Version> = BTreeMap::new();
         let (max_entries, max_bytes) = self.pull_limit;
         let (mut collected, mut bytes, mut truncated) = (0usize, 0usize, false);
@@ -987,8 +1010,8 @@ impl DeviceSync {
                     .get(copy)
                     .map(|old| old.vv.clone())
                     .unwrap_or_default()
-                    .ticked(self.me);
-                v.author = self.me;
+                    .ticked(index.me);
+                v.author = index.me;
                 record(index, copy, v, local.local_size, local.local_mtime);
                 let old_list = {
                     let s = self.store.lock();

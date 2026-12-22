@@ -9,9 +9,7 @@ use wasl_core::conditions::DeviceState;
 use wasl_core::nway::Index;
 use wasl_core::{Route, RunStatus};
 use wasl_devices::{DeviceConfig, Devices};
-use wasl_engine::{
-    Engine, EngineConfig, EngineError, Environment, Remote, RunOutcome, SystemClock, Trigger,
-};
+use wasl_engine::{Engine, EngineConfig, EngineError, Environment, Remote, RunOutcome, SystemClock, Trigger};
 use wasl_fs::{LocalFs, StdFs};
 use wasl_net::{MemoryKeyStore, ShareId};
 use wasl_pairs::{Pairs, PairsEnv};
@@ -63,9 +61,9 @@ fn node(name: &str) -> Node {
         &data,
         &MemoryKeyStore::default(),
         store.clone(),
-        Arc::new(move |p: &Pair| {
-            Ok(Arc::new(StdFs::new(&p.local_root, bin.join(&p.id))) as Arc<dyn LocalFs>)
-        }),
+        Arc::new(
+            move |p: &Pair| Ok(Arc::new(StdFs::new(&p.local_root, bin.join(&p.id))) as Arc<dyn LocalFs>),
+        ),
         name,
         &DeviceConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -150,9 +148,7 @@ async fn removed_after_a_while() -> (Node, PathBuf, Node) {
         .unwrap();
     a.devices.connect(b.devices.local_addr().unwrap()).await.unwrap();
     b.devices.connect(a.devices.local_addr().unwrap()).await.unwrap();
-    a.devices
-        .share_with("a", false, &[b.devices.id()])
-        .unwrap();
+    a.devices.share_with("a", false, &[b.devices.id()]).unwrap();
 
     b.accept(&a, "b1", &first).await;
     write(&first, "draft.txt", "a first draft");
