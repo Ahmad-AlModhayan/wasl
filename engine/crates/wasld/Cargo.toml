@@ -76,6 +76,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-
 notify = "8.2"
 keyring = { version = "3.6", features = ["apple-native", "windows-native", "async-secret-service", "tokio", "crypto-rust"] }
 webbrowser = "1.0"
+# Where this computer keeps the person's own folders (suggestions for a new synced folder).
+dirs = "6"
 
 # Files on demand (read-only views, docs/ON_DEMAND.md §2.3): Cloud Files on Windows, FUSE on Linux.
 [target.'cfg(windows)'.dependencies]

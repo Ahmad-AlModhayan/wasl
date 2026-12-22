@@ -34,7 +34,9 @@ research only. Each section names the crate that implements it.
 
   Where it runs (M4): on the inviter's own device endpoint. While a code is open any key may
   complete a TLS handshake, but a gate answers a non-member nothing except pairing rounds, and
-  trust is asked again before every request, so a stranger is cut off when the code closes. The
+  trust is asked again before every request, so a stranger is cut off at its next request once the
+  code closes. A device the group removed is disconnected at once (while a code is open it can connect
+  again, only to be told that it was removed). The
   joiner pins the inviter's device ID from the code, and the key in the joiner's Hello must be
   the key it proved to TLS. The joiner drives the exchange in rounds (its messages and name; the
   inviter's messages back); once both people confirmed, the inviter adds it and returns every
@@ -209,9 +211,10 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
 
 ## 7. Finding each other (`wasl-net::discover`, `wasl-net::rendezvous`)
 
-- **LAN** (FR-N5): mDNS `_wasl._udp` announcing only a random per-boot token and port; the device
-  ID is revealed only after the TLS handshake succeeds with a pinned key. Also a UDP broadcast
-  probe on the same port as a fallback for networks that block multicast.
+- **LAN** (FR-N5): mDNS `_wasl._udp` announcing only a random per-boot token and port, never the
+  device ID. (Whoever starts a TLS handshake with the port is shown the certificate, and so the ID,
+  before they are refused.) A UDP broadcast probe on port 41414, for networks that block multicast, is
+  written but not used yet.
 - **Internet** (reach `lan_and_internet`, FR-N6–N7): each device publishes a signed
   `peers/<id>.json` (LAN addresses, IPv6 addresses, the public address from STUN, a UPnP/NAT-PMP
   mapped port if obtained, expiry ≤ 10 min) in the app-data folder. To connect, a device writes a
@@ -229,6 +232,43 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   (`wasl device port`), so saved addresses and firewall rules outlive a restart. When another
   program holds that port, the device takes a free one until its next start and says so
   (`device.port_taken`).
+- **The device's name**: the name its person chose (`wasl device name`, and the same call on the
+  phone), else the one the system gives it; at most 64 characters and 128 bytes. The group's signed
+  operations keep the name a device was added under, so a member says what it goes by now over its
+  links: `Request::Name` carries the asker's name and `Response::Name` the answerer's, on every link,
+  every minute, and at once after a rename. Each device keeps what a member said, and shows it
+  instead of the group's name. A device from before this answers with a protocol error and keeps
+  the name it was added under. A name reaches devices through links only, not through group files.
+- **Who is answered** (`Endpoint::bind_admitting`): the port is open on every interface, but a packet
+  from an address that is neither on the home network nor on this device's Tailscale network is
+  dropped at the socket, before QUIC sees it, unless an enabled pair shared with devices has reach
+  `lan_and_internet` (a paused one counts). QUIC would answer some packets before there is a
+  connection to refuse. Changing a pair's reach takes effect within two seconds for new
+  connections, or within about eleven if the database is busy just then. For an address in Tailscale's range the
+  system is asked for the route, away from the packet path, at most 32 times a second; until the
+  answer is there the packet is dropped, and QUIC sends it again. Saved addresses of members and addresses let in
+  before do not count towards the 32, so a flood of forged senders does not shut them out. An answer is asked for again after 2 seconds and
+  kept for 10 at most. One already open from outside ends within 30 seconds of silence; one this device made
+  itself stays until either end closes it, and carries no files of a home-only pair. Answers from a device
+  this one dials and from the STUN servers it asks are let in.
+- **Saved addresses** (`wasl-devices::addresses`): on every link, and every minute, each device sends
+  the other its own home-network and Tailscale addresses with the port it really listens on, and
+  keeps the other's. They are kept under the ID the sender's key proved, so a member speaks for
+  itself only, and only home and Tailscale addresses are kept (at most 8). A device also keeps the
+  address that last worked and the ones its person typed. A round of dials goes to home addresses
+  first, then Tailscale while it is up here, then typed ones; a typed address beyond both networks
+  only while a pair may use the internet. This device's own address and a broadcast address are
+  left out. The device that answers must hold that member's key. Removing a device deletes what is
+  kept about it. A device from before this answers the request with a protocol error and is found as before.
+- **When a device that is away is dialed** (`wasl-devices::rounds`): at start, then 1, 2, 5 and
+  15 minutes after each round that reached nobody, and every 15 minutes from then on. The waits start again from one
+  minute when the device is heard from by any route. The waits start again with a round now when a person
+  presses Sync now or Connect, when an app says that it was opened (`LookForDevices`), and when this device's own
+  addresses change, which is noticed within a minute. On a metered network home addresses are left out, and without any network nothing is dialed.
+  A member that sends its addresses is dialed at once, at up to 4 of them and at most 4 times a minute (SECURITY.md S2-5).
+- **One connection to each device:** when a handshake shows that a device is connected already, the
+  new connection is closed and the old one stays, since a transfer may be running on it. The old one gives way
+  when it no longer answers (2 seconds), or when it goes beyond the home network and the new one does not.
 - **Tailscale counts as the home network** (`wasl-net::nets`): a pair with reach `lan` also syncs over
   a link to an address in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, on both ends, but only while this
   device has Tailscale's own adapter up and reaches that address through it. Mobile carriers use the same IPv4 range for their customers,

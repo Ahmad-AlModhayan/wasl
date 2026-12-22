@@ -562,3 +562,17 @@ fn skipped_counts_the_last_run_that_carried_out_its_plan() {
         "unreadable stats are unknown, not zero"
     );
 }
+
+#[test]
+fn a_forgotten_device_leaves_no_name_behind() {
+    let mut s = Store::open_in_memory().unwrap();
+    s.set_setting("peer_name:WASL-AAAA", "Desk").unwrap();
+    s.set_setting("peer_name:WASL-BBBB", "Phone").unwrap();
+    s.set_setting("device_name", "Mine").unwrap();
+    s.forget_device("WASL-AAAA").unwrap();
+    assert_eq!(None, s.setting("peer_name:WASL-AAAA").unwrap());
+    assert!(s.setting("peer_name:WASL-BBBB").unwrap().is_some());
+    s.forget_all_devices().unwrap();
+    assert_eq!(None, s.setting("peer_name:WASL-BBBB").unwrap());
+    assert_eq!(Some("Mine".into()), s.setting("device_name").unwrap());
+}

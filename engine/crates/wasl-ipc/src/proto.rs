@@ -93,6 +93,16 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lang: Option<Lang>,
     },
+    /// Saves only the fields of a pair that `changes` names: an object of [`Pair`] fields with
+    /// their new values (`null` clears an optional one; `conditions` is replaced whole). What it
+    /// doesn't name stays as stored. `id`, `status`, `created_at` and unknown names are refused.
+    /// The pair rules and the `lang` are as for [`Request::UpdatePair`].
+    PatchPair {
+        id: String,
+        changes: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lang: Option<Lang>,
+    },
     /// As [`Request::CreatePair`] for the `lang`.
     DeletePair {
         id: String,
@@ -182,6 +192,16 @@ pub enum Request {
         ids: Vec<String>,
     },
     EmptyBin,
+    /// [`Request::EmptyBin`] only while the bin holds the `expected` number of items, the ones
+    /// the person was shown; otherwise refused (`refused.bin_changed`, with the number it holds)
+    /// and nothing is deleted. A request of its own, so a daemon that doesn't know it deletes
+    /// nothing rather than emptying blind.
+    EmptyBinExpecting {
+        expected: u32,
+    },
+    /// The person's own folders a new synced folder could take now, as a list of
+    /// [`SuggestedFolder`]: those that exist and break no pair rule.
+    SuggestedFolders,
     /// Why a path in a pair is ignored or not (FR-A3 `wasl ignore --explain`).
     IgnoreExplain {
         pair_id: String,
@@ -207,6 +227,14 @@ pub enum Request {
     },
     /// This computer as a device and the devices in its group.
     Devices,
+    /// The name this computer goes by ([`wasl_proto::devices::DeviceName`]), with device sync on
+    /// or off.
+    DeviceName,
+    /// Chooses that name; devices already paired learn it. Answers like [`Request::DeviceName`].
+    /// A name with nothing in it, or too long, is refused in the request's language.
+    SetDeviceName {
+        name: String,
+    },
     /// The port this computer listens on for its other devices ([`DevicePort`]).
     DevicePort {
         lang: Lang,
@@ -221,6 +249,9 @@ pub enum Request {
     RemoveDevice {
         id: String,
     },
+    /// Looks for the devices that are not connected now: an app was opened. One that stays away is
+    /// otherwise looked for less and less often.
+    LookForDevices,
     /// Connects to a group member at a typed address (`host:port`), where discovery cannot.
     ConnectDevice {
         address: String,
@@ -652,6 +683,27 @@ impl RemoteError {
     }
 }
 
+/// Which of the person's own folders a suggestion is, for the app's icon and label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuggestedKind {
+    Documents,
+    Pictures,
+    Desktop,
+    Music,
+    Videos,
+    Downloads,
+}
+
+/// A folder to offer when a synced folder is added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuggestedFolder {
+    pub kind: SuggestedKind,
+    pub path: String,
+    /// The folder's own name on this computer.
+    pub name: String,
+}
+
 /// A pair as the status line shows it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairState {
@@ -664,9 +716,10 @@ pub struct PairState {
     /// fresh walk. None before the first sync, and from an older daemon.
     #[serde(default)]
     pub folder_bytes: Option<u64>,
-    /// Files the last finished run left alone on purpose (the planner's skips: names that can't
-    /// be held, files over the size limit). Files the ignore rules leave out aren't counted.
-    /// None before the first finished run, and from an older daemon.
+    /// What the last finished run left alone on purpose: the planner's skips (names that can't be
+    /// held, files over the size limit) and the files and folders the ignore rules left out, a
+    /// left-out folder once. None before the first finished run, and from an older daemon (which
+    /// doesn't count the ignored ones).
     #[serde(default)]
     pub skipped: Option<u32>,
     /// The other devices the pair syncs with, and whether each is connected now. Empty for a pair

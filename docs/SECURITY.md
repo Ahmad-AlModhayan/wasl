@@ -18,9 +18,10 @@ Android app) plus dependency audits; each finding was checked against the code b
 | Adversary | What they can do | What Wasl promises |
 |---|---|---|
 | Someone on the network path (café Wi-Fi, ISP) | See and alter traffic | Nothing readable or alterable: TLS 1.3 to Google (rustls, built-in roots, no way to disable checks); device links are TLS 1.3 with pinned Ed25519 keys |
-| A stranger on the same LAN | Talk to the device's port, announce fake services | Cannot sync, pair or learn the device's identity without the pairing code and the four words |
+| A stranger on the same LAN | Talk to the device's port, announce fake services | Cannot sync, or pair without the pairing code and the four words. Can learn that Wasl runs here and this device's public key and device ID: a TLS server shows its certificate before it knows who is asking. Not its name, folders or files |
+| A stranger beyond it, on the internet | Send packets to the device's port | No answer of any kind, unless a pair is set to "LAN and internet"; then the same as on the LAN (§2, device port) |
 | Google, or anyone with access to the Google account | Read and change Drive | Plain pairs: can read them (Google's encryption at rest only). **Vaults**: cannot read names or contents; tampering is detected; see §4 for what stays visible |
-| A device removed from your group | Has its old key | Cut off by every device it connects to (S1-1), and by members it never meets once they read the group files in Drive (S2-1; peer to peer only for LAN-only groups) |
+| A device removed from your group | Has its old key | Cut off by every device it connects to (S1-1), open connections included, as soon as that device knows of the removal; and by members it never meets once they read the group files in Drive (S2-1; peer to peer only for LAN-only groups) |
 | Another app on the phone / another user on the computer | Call exported components, read shared folders | Cannot read Wasl's private data, tokens or keys, or make it sync |
 | Malware running as you on the computer | Everything you can do | Out of scope for any sync app; Wasl limits what it leaves lying around (no plaintext tokens, vault content dropped on lock) |
 | An AI agent you run in a synced folder | Change files | Held until you accept in a Wasl dialog the agent cannot answer through Wasl's own channels (AGENT_CHANGES.md §5, S3-1) |
@@ -34,6 +35,14 @@ Android app) plus dependency audits; each finding was checked against the code b
 - Device links: TLS 1.3 only, Ed25519 only, the handshake signature is verified against the pinned key, no session
   resumption, trust re-checked on every request; pairing secret 160 bits, single use, 10 minutes, HMAC proofs with
   constant-time checks, four confirmation words.
+- Device port: one UDP port, open on every network interface of the device. It answers only addresses on the home network
+  (any private address: a café's Wi-Fi and a mobile carrier that hands out private addresses look the same) and on this
+  device's own Tailscale network, plus addresses this device itself is dialing or still connected to. While a pair set to
+  "LAN and internet" is on (a paused one counts), it answers any address. Packets from anywhere else are dropped: no
+  packet comes back, so no certificate and no refusal. (A closed port usually answers "unreachable", so a scanner can
+  still tell that something holds this one.) A source address can be forged, but the answer then goes to
+  the forged address, and no connection comes of it. So pairing with a device at a public address also needs such a pair
+  on the device that shows the code.
 - Vault v2: Argon2id (64 MiB, t=3) → HKDF subkeys, AES-256-GCM chunks bound to file id and keyed chunk id, AES-SIV names
   bound to their folder, authenticated manifests, per-device rollback protection, zeroized keys.
 - Local: the daemon's IPC uses a mutual HMAC challenge over a per-start token, a first-instance named pipe that refuses
@@ -81,6 +90,7 @@ the whole change was reviewed independently before release; that review found on
 | S2-1 | medium | Group changes travel only between devices that connect to each other; two devices never online together don't learn of a removal | Each device writes its group operations to its own file in the Drive app-data folder (`group/<group>-<device>.json`, signed operations, at most 1 MiB) and reads its members' files at start and every minute, by exact name, through the same checks as a link. Only where a device pair already uses Drive or the internet (route "Drive and devices", or reach "LAN and internet"); LAN-only and account-less groups stay peer to peer (DEVICE_SYNC §3). Test: A removes C while B is away; B reads the folder and cuts C off |
 | S2-2 | low | A removed device can still sign removals of devices older than itself (by design: concurrent removals both count) | Rule kept, by decision (DEVICE_SYNC §3): voiding such removals would lose honest offline ones, and every count-dependent exception lets a removed device play removals against each other. Bounded instead by reach (only members are asked or read, so only devices that have not heard of the removal can be reached, a window S2-1 closes within a minute) and by a per-signer throttle (64 new operations a minute, charged only after the signature checks; see the review below) |
 | S2-3 | low | A malicious member can make others send hole-punching packets to addresses it chooses | At most 4 addresses per punch or direct attempt (one per internet kind, then LAN); one punch per offerer at a time, at most 4 a minute |
+| S2-5 | low | A malicious member can make another device dial addresses it chooses, by sending them as its own | One message starts dials to at most 4 addresses; one round at a time, at most 4 a minute for each member. Beside that a device only makes its own rounds: at most one a minute for each member, and one when its person asks for the devices or its network changes. Only home-network and Tailscale addresses with ports from 1024 up are taken, and nothing but a handshake is sent until the member's key is proved |
 
 ### Review of phases S2–S5 (2026-10-26)
 

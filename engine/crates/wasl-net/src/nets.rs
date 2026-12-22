@@ -7,15 +7,25 @@
 //! private only while this device has Tailscale's own adapter up and the system sends traffic for
 //! that address through it ([`Nets::kind`]).
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use crate::rendezvous::is_lan_ip;
 
-/// How long a look at the interfaces is reused. Every request on a Tailscale link asks.
+/// How long a look at the interfaces is reused: every request on a Tailscale link asks, and so
+/// does every device that wants to know this one's addresses.
 const FRESH: Duration = Duration::from_secs(2);
+
+/// How long an answer kept for [`Nets::kind_known`] counts while it is being asked for again.
+const STALE: Duration = Duration::from_secs(10);
+/// Most lookups of unexpected addresses [`Nets::kind_known`] starts in a second, and most that wait:
+/// whoever forges the senders of packets can name a new address in each.
+const LOOKUPS_PER_SECOND: usize = 32;
 
 /// Where an address is, seen from this device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +44,8 @@ pub struct Interface {
     pub name: String,
     pub ip: IpAddr,
     pub up: bool,
+    /// The address that reaches every device of its network, if it has one.
+    pub broadcast: Option<IpAddr>,
 }
 
 /// Lists this device's interfaces, one entry per address.
@@ -96,12 +108,30 @@ pub struct Nets {
     /// Tests only: loopback addresses count as this one.
     loopback_as: Option<IpAddr>,
     seen: Arc<Mutex<Option<Seen>>>,
+    known: Arc<Mutex<Known>>,
 }
 
-/// Tailscale's adapter's addresses, and when they were looked up.
+/// What was found out about addresses in Tailscale's range. (The real clock, also in a test that
+/// stops tokio's: lookups run on a thread of their own.)
+#[derive(Default)]
+struct Known {
+    kinds: HashMap<IpAddr, (std::time::Instant, NetKind)>,
+    /// Addresses to look up, the first of them now.
+    asked: VecDeque<IpAddr>,
+    /// A thread is looking them up.
+    looking: bool,
+    /// When the lookups of the last second were asked for, without those of `expected` addresses
+    /// and of addresses let in before.
+    recent: VecDeque<std::time::Instant>,
+    /// Where this device's other devices may be: looked up whatever else is asked.
+    expected: HashSet<IpAddr>,
+}
+
+/// The interfaces, Tailscale's adapter's addresses among them, and when they were looked up.
 struct Seen {
     at: Instant,
-    addrs: Vec<IpAddr>,
+    all: Arc<[Interface]>,
+    tailscale: Vec<IpAddr>,
 }
 
 impl Nets {
@@ -115,6 +145,10 @@ impl Nets {
                     .map(|i| Interface {
                         ip: i.ip(),
                         up: i.is_oper_up(),
+                        broadcast: match &i.addr {
+                            if_addrs::IfAddr::V4(v4) => v4.broadcast.map(IpAddr::V4),
+                            if_addrs::IfAddr::V6(_) => None,
+                        },
                         name: i.name,
                     })
                     .collect())
@@ -130,6 +164,7 @@ impl Nets {
             route,
             loopback_as: None,
             seen: Arc::default(),
+            known: Arc::default(),
         }
     }
 
@@ -141,25 +176,111 @@ impl Nets {
         self
     }
 
-    /// Which network `ip` is on.
-    pub fn kind(&self, ip: IpAddr) -> NetKind {
-        let ip = match (ip.to_canonical(), self.loopback_as) {
+    /// `ip` in its plain form, and in a test what the loopback interface plays.
+    fn seen_as(&self, ip: IpAddr) -> IpAddr {
+        match (ip.to_canonical(), self.loopback_as) {
             (ip, Some(other)) if ip.is_loopback() => other,
             (ip, _) => ip,
-        };
+        }
+    }
+
+    /// Which network `ip` is on.
+    pub fn kind(&self, ip: IpAddr) -> NetKind {
+        let ip = self.seen_as(ip);
         if in_tailscale_range(ip) {
             let ours = self.tailscale();
             // With a carrier's network up beside Tailscale, the address may be on either: the
-            // route tells.
-            if !ours.is_empty() && (self.route)(ip).is_some_and(|from| ours.contains(&from)) {
+            // route tells. (With a Tailscale exit node in use everything is routed through the
+            // adapter, so a carrier's address beyond that node counts as private too.)
+            let kind = if !ours.is_empty() && (self.route)(ip).is_some_and(|from| ours.contains(&from)) {
                 NetKind::Private
             } else {
                 NetKind::Public
-            }
+            };
+            let now = std::time::Instant::now();
+            let mut known = self.known();
+            known.kinds.retain(|_, (at, _)| now - *at < STALE);
+            known.kinds.insert(ip, (now, kind));
+            kind
         } else if is_lan_ip(ip) {
             NetKind::Home
         } else {
             NetKind::Public
+        }
+    }
+
+    fn known(&self) -> std::sync::MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// [`Nets::kind`] without waiting for the system, for the path every packet takes. `None` when
+    /// it is not known: it is being found out then, unless too many others are, and whoever sends
+    /// again a moment later gets the answer.
+    pub fn kind_known(&self, ip: IpAddr) -> Option<NetKind> {
+        let ip = self.seen_as(ip);
+        if !in_tailscale_range(ip) {
+            return Some(self.kind(ip));
+        }
+        let now = std::time::Instant::now();
+        let mut known = self.known();
+        let last = known.kinds.get(&ip).copied();
+        let last = last.filter(|(at, _)| now - *at < STALE);
+        if last.is_none_or(|(at, _)| now - at >= FRESH) {
+            let first = known.expected.contains(&ip) || last.is_some_and(|(_, k)| k == NetKind::Private);
+            self.look_up(&mut known, ip, first, now);
+        }
+        last.map(|(_, kind)| kind)
+    }
+
+    /// Says where this device's other devices may be, in place of what was said before. A flood of
+    /// forged senders does not keep [`Nets::kind_known`] from finding out about these.
+    pub fn expect(&self, ips: impl IntoIterator<Item = IpAddr>) {
+        let ips = ips.into_iter().map(|ip| self.seen_as(ip));
+        self.known().expected = ips.filter(|ip| in_tailscale_range(*ip)).collect();
+    }
+
+    /// Has `ip` looked up on a thread of its own: `first`, or in its turn and within
+    /// [`LOOKUPS_PER_SECOND`].
+    fn look_up(&self, known: &mut Known, ip: IpAddr, first: bool, now: std::time::Instant) {
+        if first {
+            if known.asked.front() == Some(&ip) {
+                return;
+            }
+            known.asked.retain(|a| *a != ip);
+            // The one at the front is being looked up.
+            let next = known.asked.len().min(1);
+            known.asked.insert(next, ip);
+        } else {
+            known.recent.retain(|t| now - *t < Duration::from_secs(1));
+            let full = known.recent.len().max(known.asked.len()) >= LOOKUPS_PER_SECOND;
+            if full || known.asked.contains(&ip) {
+                return;
+            }
+            known.recent.push_back(now);
+            known.asked.push_back(ip);
+        }
+        if known.looking {
+            return;
+        }
+        let nets = self.clone();
+        let thread = std::thread::Builder::new().name("wasl-route".into());
+        let started = thread.spawn(move || {
+            loop {
+                let ip = {
+                    let mut known = nets.known();
+                    let Some(ip) = known.asked.front().copied() else {
+                        known.looking = false;
+                        return;
+                    };
+                    ip
+                };
+                nets.kind(ip);
+                nets.known().asked.pop_front();
+            }
+        });
+        known.looking = started.is_ok();
+        if !known.looking {
+            known.asked.clear();
         }
     }
 
@@ -168,21 +289,101 @@ impl Nets {
         self.kind(ip) == NetKind::Private
     }
 
-    /// The addresses of Tailscale's adapter. A lookup that fails keeps the last answer.
-    fn tailscale(&self) -> Vec<IpAddr> {
-        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(s) = seen.as_ref().filter(|s| s.at.elapsed() < FRESH) {
-            return s.addrs.clone();
-        }
-        let addrs = match (self.interfaces)() {
-            Ok(all) => tailscale_addrs(&all),
-            Err(_) => return seen.as_ref().map(|s| s.addrs.clone()).unwrap_or_default(),
+    /// [`in_tailscale_range`], as this device sees `ip`.
+    pub fn in_tailscale_range(&self, ip: IpAddr) -> bool {
+        in_tailscale_range(self.seen_as(ip))
+    }
+
+    /// Whether an address another device sent for itself is worth keeping: on a home network or in
+    /// Tailscale's range, and one a device can be reached at. Whether it is dialed is asked anew
+    /// each time ([`Nets::kind`]).
+    pub fn may_keep(&self, addr: SocketAddr) -> bool {
+        let ip = self.seen_as(addr.ip());
+        let link_local = match ip {
+            IpAddr::V4(v4) => v4.is_link_local(),
+            // Useless without the name of an interface here.
+            IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
         };
-        *seen = Some(Seen {
-            at: Instant::now(),
-            addrs: addrs.clone(),
-        });
-        addrs
+        // Ports below belong to a system's services; no device listens there.
+        addr.port() >= 1024 && !ip.is_loopback() && !link_local && (in_tailscale_range(ip) || is_lan_ip(ip))
+    }
+
+    /// The addresses other devices can reach this one at when it listens at `bound`: home network
+    /// first, then Tailscale's, at most `max`. Tailscale's always fit, and so does the one this
+    /// device goes out through: a computer with many virtual networks has more than fit.
+    pub fn own_addrs(&self, bound: SocketAddr, max: usize) -> Vec<SocketAddr> {
+        if !bound.ip().is_unspecified() {
+            return Some(bound).filter(|a| self.may_keep(*a)).into_iter().collect();
+        }
+        let Some(all) = self.look(|s| s.all.clone()) else {
+            return Vec::new();
+        };
+        let usable = |ip: &IpAddr| {
+            (ip.is_ipv4() || bound.is_ipv6()) && self.may_keep(SocketAddr::new(*ip, bound.port()))
+        };
+        let mut private = tailscale_addrs(&all);
+        private.retain(usable);
+        private.truncate(max);
+        let mut out: Vec<IpAddr> = Vec::new();
+        // An address nobody has (RFC 5737), so its route is the default one. Nothing is sent.
+        let main = (self.route)(Ipv4Addr::new(192, 0, 2, 1).into());
+        let mut home: Vec<&Interface> = all.iter().filter(|i| i.up && !in_tailscale_range(i.ip)).collect();
+        home.sort_by_key(|i| Some(i.ip) != main);
+        for i in home {
+            if out.len() + private.len() < max && usable(&i.ip) && !out.contains(&i.ip) {
+                out.push(i.ip);
+            }
+        }
+        out.extend(private);
+        out.into_iter()
+            .map(|ip| SocketAddr::new(ip, bound.port()))
+            .collect()
+    }
+
+    /// This device's addresses on every network it is on now, in order: empty without a network,
+    /// `None` when the system does not say. They change when the device moves to another network.
+    pub fn joined(&self) -> Option<Vec<IpAddr>> {
+        let link_local = |ip: IpAddr| matches!(ip, IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80);
+        let mut out: Vec<IpAddr> = self.look(|s| {
+            let up = s.all.iter().filter(|i| i.up).map(|i| i.ip);
+            // Every interface has a link-local address, whether or not it leads anywhere.
+            up.filter(|ip| !ip.is_loopback() && !link_local(*ip)).collect()
+        })?;
+        out.extend(self.loopback_as);
+        out.sort();
+        out.dedup();
+        Some(out)
+    }
+
+    /// Whether no other device can be at `addr`: this device itself listens there (`bound`), or it
+    /// reaches a whole network at once.
+    pub fn is_nobodys(&self, addr: SocketAddr, bound: Option<SocketAddr>) -> bool {
+        let ip = addr.ip().to_canonical();
+        let bound = bound.filter(|b| b.port() == addr.port());
+        let other = |i: &Interface| i.broadcast == Some(ip) || (bound.is_some() && i.ip == ip);
+        bound.is_some_and(|b| b.ip().to_canonical() == ip)
+            || self.look(|s| s.all.iter().any(other)).unwrap_or(false)
+    }
+
+    /// The addresses of Tailscale's adapter.
+    fn tailscale(&self) -> Vec<IpAddr> {
+        self.look(|s| s.tailscale.clone()).unwrap_or_default()
+    }
+
+    /// Reads the interfaces, or what was seen of them a moment ago. A lookup that fails keeps the
+    /// last answer.
+    fn look<T>(&self, read: impl FnOnce(&Seen) -> T) -> Option<T> {
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        if seen.as_ref().is_none_or(|s| s.at.elapsed() >= FRESH)
+            && let Ok(all) = (self.interfaces)()
+        {
+            *seen = Some(Seen {
+                at: Instant::now(),
+                tailscale: tailscale_addrs(&all),
+                all: all.into(),
+            });
+        }
+        seen.as_ref().map(read)
     }
 }
 
@@ -207,6 +408,7 @@ mod tests {
             name: name.into(),
             ip: ip.parse().unwrap(),
             up,
+            broadcast: None,
         }
     }
 
@@ -254,6 +456,100 @@ mod tests {
     }
 
     #[test]
+    fn a_devices_own_addresses_are_home_then_tailscale() {
+        let n = nets(vec![
+            iface("Tailscale", "100.101.2.3", true),
+            iface("Tailscale", "fd7a:115c:a1e0::5", true),
+            iface("lo", "127.0.0.1", true),
+            iface("eth0", "192.168.1.4", true),
+            iface("eth0", "fd00::4", true),
+            iface("eth0", "fe80::4", true),
+            iface("eth0", "2001:db8::4", true),
+            iface("eth1", "169.254.9.9", true),
+            iface("eth2", "10.0.0.4", false),
+            iface("rmnet_data0", "100.70.1.2", true),
+        ]);
+        let own = |bound: &str, max| -> Vec<String> {
+            let list = n.own_addrs(bound.parse().unwrap(), max);
+            list.iter().map(ToString::to_string).collect()
+        };
+        assert_eq!(
+            vec!["192.168.1.4:4000", "100.101.2.3:4000"],
+            own("0.0.0.0:4000", 8)
+        );
+        let both = [
+            "192.168.1.4:4000",
+            "[fd00::4]:4000",
+            "100.101.2.3:4000",
+            "[fd7a:115c:a1e0::5]:4000",
+        ];
+        assert_eq!(both.to_vec(), own("[::]:4000", 8));
+        assert_eq!(vec![both[0], both[2], both[3]], own("[::]:4000", 3));
+        // The one the system goes out through is kept before others.
+        let n = nets(vec![
+            iface("vEthernet", "172.17.0.1", true),
+            iface("eth0", "192.168.1.4", true),
+        ]);
+        let one = n.own_addrs("0.0.0.0:4000".parse().unwrap(), 1);
+        assert_eq!(vec!["192.168.1.4:4000".parse::<SocketAddr>().unwrap()], one);
+        // Listening at one address only, a device is reached there or nowhere.
+        assert_eq!(vec!["10.0.0.9:4000"], own("10.0.0.9:4000", 8));
+        assert!(own("127.0.0.1:4000", 8).is_empty());
+    }
+
+    #[test]
+    fn the_interfaces_are_read_once_for_many_questions() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (count, wifi) = (calls.clone(), iface("wlan0", "192.168.1.4", true));
+        let n = Nets::new(
+            Arc::new(move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(vec![wifi.clone()])
+            }),
+            Arc::new(|_| None),
+        );
+        for _ in 0..5 {
+            assert_eq!(1, n.own_addrs("0.0.0.0:4000".parse().unwrap(), 8).len());
+            let _ = kind(&n, "100.64.0.1");
+        }
+        assert_eq!(1, calls.load(std::sync::atomic::Ordering::Relaxed));
+        n.seen.lock().unwrap().as_mut().unwrap().at -= FRESH;
+        n.joined();
+        assert_eq!(2, calls.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_networks_joined_leave_out_what_leads_nowhere() {
+        let mut list = vec![
+            iface("lo", "127.0.0.1", true),
+            iface("lo", "::1", true),
+            iface("wlan0", "fe80::4", true),
+            iface("eth0", "10.0.0.4", false),
+        ];
+        assert_eq!(Some(Vec::new()), nets(list.clone()).joined());
+        list.push(iface("wlan0", "192.168.1.4", true));
+        let wifi: IpAddr = "192.168.1.4".parse().unwrap();
+        assert_eq!(Some(vec![wifi]), nets(list).joined());
+        let unknown = Nets::new(
+            Arc::new(|| Err(std::io::Error::other("busy"))),
+            Arc::new(|_| None),
+        );
+        assert_eq!(None, unknown.joined());
+    }
+
+    #[test]
+    fn this_devices_own_address_and_a_broadcast_are_nobodys() {
+        let mut wifi = iface("wlan0", "192.168.1.4", true);
+        wifi.broadcast = Some("192.168.1.255".parse().unwrap());
+        let n = nets(vec![wifi]);
+        let nobodys = |a: &str| n.is_nobodys(a.parse().unwrap(), Some("0.0.0.0:4000".parse().unwrap()));
+        assert!(nobodys("192.168.1.4:4000") && nobodys("192.168.1.255:4000"));
+        assert!(nobodys("192.168.1.255:4001") && nobodys("[::ffff:192.168.1.4]:4000"));
+        // Another device may listen at this address too, as a second user's does.
+        assert!(!nobodys("192.168.1.4:4001") && !nobodys("192.168.1.5:4000"));
+    }
+
+    #[test]
     fn an_adapter_that_is_down_does_not_count() {
         let down = nets(vec![
             iface("Tailscale", "100.101.2.3", false),
@@ -283,6 +579,92 @@ mod tests {
         assert_eq!(NetKind::Public, kind(&nets(both.clone()), "100.72.3.4"));
         both.rotate_right(1);
         assert_eq!(NetKind::Private, kind(&nets(both), "100.72.3.4"));
+    }
+
+    #[test]
+    fn packets_wait_for_no_route_and_forged_senders_cause_few_lookups() {
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = lookups.clone();
+        let up = iface("Tailscale", "100.101.2.3", true);
+        let n = Nets::new(
+            Arc::new(move || Ok(vec![up.clone()])),
+            Arc::new(move |ip| {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(20));
+                let member: IpAddr = "100.64.0.1".parse().unwrap();
+                (ip == member).then(|| "100.101.2.3".parse().unwrap())
+            }),
+        );
+        let settled = |ip: IpAddr| {
+            let end = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(kind) = n.kind_known(ip) {
+                    return kind;
+                }
+                assert!(std::time::Instant::now() < end, "never answered");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (member, stranger): (IpAddr, IpAddr) =
+            ("100.64.0.1".parse().unwrap(), "100.64.0.9".parse().unwrap());
+        assert_eq!(None, n.kind_known(member));
+        assert_eq!(NetKind::Private, settled(member));
+        assert_eq!(NetKind::Public, settled(stranger));
+        // The refusal is remembered.
+        for _ in 0..10_000 {
+            assert_eq!(Some(NetKind::Public), n.kind_known(stranger));
+        }
+        assert_eq!(2, lookups.load(std::sync::atomic::Ordering::SeqCst));
+        // A new sender in every packet: the lookups are few, and none is waited for.
+        let start = std::time::Instant::now();
+        for i in 0..5_000u16 {
+            let [a, b] = i.to_be_bytes();
+            assert_eq!(None, n.kind_known(Ipv4Addr::new(100, 70, a, b).into()));
+        }
+        let took = start.elapsed();
+        std::thread::sleep(Duration::from_millis(900));
+        let lookups = lookups.load(std::sync::atomic::Ordering::SeqCst);
+        let most = LOOKUPS_PER_SECOND * (1 + usize::try_from(took.as_secs()).unwrap());
+        assert!(lookups <= 2 + most, "{lookups} lookups in {took:?}");
+        // Addresses outside the range need no lookup.
+        assert_eq!(Some(NetKind::Home), n.kind_known("192.168.1.9".parse().unwrap()));
+        assert_eq!(Some(NetKind::Public), n.kind_known("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_flood_of_forged_senders_does_not_shut_out_a_device() {
+        let up = iface("Tailscale", "100.101.2.3", true);
+        let n = Nets::new(
+            Arc::new(move || Ok(vec![up.clone()])),
+            Arc::new(|ip| {
+                std::thread::sleep(Duration::from_millis(5));
+                let device = |a: &str| ip == a.parse::<IpAddr>().unwrap();
+                (device("100.64.0.1") || device("100.64.0.2")).then(|| "100.101.2.3".parse().unwrap())
+            }),
+        );
+        let (saved, connected): (IpAddr, IpAddr) =
+            ("100.64.0.1".parse().unwrap(), "100.64.0.2".parse().unwrap());
+        // One was let in before the flood, the other is only known to be a device's.
+        n.kind(connected);
+        n.expect([saved, "192.168.1.9".parse().unwrap()]);
+        let age = |n: &Nets| n.known().kinds.get(&connected).unwrap().0.elapsed();
+        n.known().kinds.get_mut(&connected).unwrap().0 -= FRESH;
+        let start = std::time::Instant::now();
+        let (mut i, mut let_in) = (0u32, None);
+        while start.elapsed() < Duration::from_secs(2) {
+            for _ in 0..200 {
+                i += 1;
+                let [_, a, b, c] = i.to_be_bytes();
+                n.kind_known(Ipv4Addr::new(100, 70 + (a & 7), b, c).into());
+            }
+            assert_eq!(Some(NetKind::Private), n.kind_known(connected));
+            if n.kind_known(saved) == Some(NetKind::Private) {
+                let_in.get_or_insert(start.elapsed());
+            }
+            assert!(n.known().asked.len() <= LOOKUPS_PER_SECOND + 2);
+        }
+        assert!(let_in.is_some_and(|t| t < Duration::from_secs(1)), "{let_in:?}");
+        assert!(age(&n) < FRESH + Duration::from_secs(1), "asked again meanwhile");
     }
 
     #[test]

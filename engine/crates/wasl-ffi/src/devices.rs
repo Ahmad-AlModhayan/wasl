@@ -166,11 +166,7 @@ impl WaslDevices {
             }
         }));
         let ev = events.clone();
-        let pairing = Arc::new(Pairing::new(
-            devices.clone(),
-            &init.device_name,
-            Arc::new(move || ev.changed()),
-        ));
+        let pairing = Arc::new(Pairing::new(devices.clone(), Arc::new(move || ev.changed())));
         let mut tasks = Vec::new();
         let ev = events.clone();
         tasks.push(tokio::spawn(async move {
@@ -283,6 +279,13 @@ impl WaslDevices {
     pub fn set_budget(&self, metered: bool, on_battery: bool) {
         let _rt = self.rt.enter();
         self.devices.set_budget(metered, on_battery);
+    }
+
+    /// Looks for the devices that are not connected now. Call when the person opens the app: a
+    /// device that stays away is otherwise looked for less and less often.
+    pub fn look_for_devices(&self) {
+        let _rt = self.rt.enter();
+        self.devices.look_for_devices();
     }
 
     /// Removes another device from the group.
@@ -501,7 +504,9 @@ impl WaslDevices {
         joined
     }
 
-    /// Syncs a pair with the connected devices only; `WaslEngine::run_pair` runs its whole route.
+    /// Syncs a pair with the connected devices only, because the person asked, and looks for the
+    /// devices that are away; `WaslEngine::run_pair` runs its whole route and takes what started
+    /// the run.
     pub async fn sync_pair(&self, pair_id: String) -> Result<RunOutcome, WaslError> {
         let pair = self
             .engine

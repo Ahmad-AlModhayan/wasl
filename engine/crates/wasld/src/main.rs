@@ -95,6 +95,7 @@ fn release_config(paths: &Paths) -> DaemonConfig {
         devices: Some(wasl_devices::DeviceConfig::default()),
         view_backend: None,
         view_refresh: wasld::views::REFRESH_EVERY,
+        user_folders: None,
     }
 }
 
