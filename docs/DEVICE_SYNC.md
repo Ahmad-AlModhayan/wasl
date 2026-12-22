@@ -125,8 +125,8 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
   the name of an earlier one is a conflict, not an older version.
 - **A device on an earlier release** starts at 0 again when it accepts a share again. A peer reads it
   from the start when it finds nothing at or after the point it had read to, or was told meanwhile
-  that the device doesn't share the pair. Two things stay as they were until that device is updated:
-  changes are missed if its new count passed that point before the peer asked at all, and its own
+  that the device doesn't share the pair. Two things stay as they were for an index
+  started on the earlier release, and updating the device later doesn't repair them: changes are missed if its new count passed that point before the peer asked at all, and its own
   file with the name of an earlier one is taken for the older version (its content goes to the bin).
 - **A local change** (scan finds size/mtime/hash differs from the index, FR-C1) increments this
   index's counter in the key's vv. A deletion keeps a tombstone (`deleted: true`) with its vv

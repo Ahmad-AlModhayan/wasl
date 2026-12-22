@@ -237,8 +237,8 @@ impl DeviceSync {
     /// How far `link`'s device has been read: 0 when that was another index of it, or this one
     /// before its database was restored. A device on an earlier release counts from 0 again when it
     /// accepts the same share again. The index a mark was read from always has an entry at the mark
-    /// or after it, unless that was a deletion old enough to be dropped; reading from the start once
-    /// more does no harm then.
+    /// or after it, unless that was a deletion old enough to be dropped, or the pair waits for its
+    /// preview there; reading from the start once more does no harm then.
     async fn read_so_far(&self, link: &dyn PeerLink) -> Result<u64> {
         let peer = link.peer().to_string();
         let since = self.store.lock().peer_since(&self.pair.id, &peer)?;

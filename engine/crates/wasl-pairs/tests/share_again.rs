@@ -13,7 +13,7 @@ use wasl_engine::{Engine, EngineConfig, EngineError, Environment, Remote, RunOut
 use wasl_fs::{LocalFs, StdFs};
 use wasl_net::{MemoryKeyStore, ShareId};
 use wasl_pairs::{Pairs, PairsEnv};
-use wasl_store::{Pair, SharedStore, Store};
+use wasl_store::{OLD_INDEX_LIMIT, Pair, SharedStore, Store};
 
 const SHARE: ShareId = ShareId([7; 16]);
 
@@ -314,4 +314,15 @@ async fn a_device_seen_without_the_share_is_read_from_the_start() {
     a.sync("a", Trigger::Manual).await;
     let arrived = (0..60).filter(|n| here.join(format!("photo-{n:02}.txt")).exists());
     assert_eq!(60, arrived.count());
+}
+
+/// A device that stops sharing for a while is read on from where it was: only an index of the
+/// previous release needs the reading from the start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_of_this_release_seen_without_the_share_keeps_its_place() {
+    let (a, _, b) = removed_after_a_while().await;
+    let before = a.mark(&b);
+    assert!(before > OLD_INDEX_LIMIT, "{before}");
+    a.sync_whatever_comes("a").await;
+    assert_eq!(before, a.mark(&b));
 }
