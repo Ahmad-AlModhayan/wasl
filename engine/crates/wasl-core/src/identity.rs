@@ -254,6 +254,31 @@ fn find_mapped_clashes(input: &PlanInput, clash: &mut BTreeSet<String>) {
     }
 }
 
+/// Holds back each device file whose key is a Google file's: one titled exactly like it. The two are
+/// different items, and the key goes to the Google file and its export, so the file stays as it is
+/// here under its name. Returns the keys Drive still has a Google file at, for the run to name.
+pub fn hold_same_titles(input: &mut PlanInput) -> Vec<String> {
+    let (baseline, remote) = (&input.baseline, &input.remote);
+    let held: Vec<String> = input
+        .local
+        .iter()
+        .filter(|(k, l)| {
+            let export = baseline.get(*k).filter(|b| b.export_mime.is_some());
+            let google = remote.get(*k).is_some_and(|r| r.google_mime.is_some());
+            !l.is_dir
+                && (google || export.is_some())
+                && !export.is_some_and(|b| same_name(&b.local_rel, &l.rel))
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in &held {
+        input.taken.extend(input.local.remove(k).map(|l| l.rel));
+        input.local_rel_by_key.remove(k);
+    }
+    let google = |k: &String| input.remote.get(k).is_some_and(|r| r.google_mime.is_some());
+    held.into_iter().filter(google).collect()
+}
+
 /// Synced files gone from their place on this device, with a new file like them (the size, and the
 /// time or the name) in a clash: they were moved there.
 fn moved_in_here(input: &PlanInput, clash: &BTreeSet<String>) -> Vec<String> {
@@ -318,13 +343,26 @@ pub fn check_names(mut input: PlanInput, drive_clashes: &[String]) -> NameCheck 
         .collect();
 
     let mut clashes: BTreeSet<String> = BTreeSet::new();
-    let input = input.without_ignored(|k, _| {
+    let rels = if clash.is_empty() {
+        BTreeMap::new()
+    } else {
+        input.local_rel_by_key.clone()
+    };
+    let mut input = input.without_ignored(|k, _| {
         let hit = in_clash(&clash, k);
         if hit {
             clashes.insert(k.to_owned());
         }
         hit || moved_in.contains(k) || left.contains(k)
     });
+    // They wait, but their names are still theirs.
+    input.taken.extend(
+        clashes
+            .iter()
+            .chain(&moved_in)
+            .chain(drive_clashes)
+            .map(|k| rels.get(k).unwrap_or(k).clone()),
+    );
     // Report each spelling of a clashing name, not everything under a clashing folder.
     let mut reported: Vec<String> = Vec::new();
     for k in clashes.into_iter().chain(drive_clashes.iter().cloned()) {

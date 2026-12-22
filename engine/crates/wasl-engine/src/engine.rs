@@ -1145,8 +1145,62 @@ impl Engine {
         }
 
         let mut local_by_key: BTreeMap<String, LocalEntry> = BTreeMap::new();
+        let mut taken: std::collections::BTreeSet<String> = Default::default();
+        let mut same_titles: Vec<String> = Vec::new();
+        // The exports on the device by every name a file titled like their Google file can have here.
+        let mut exports_here: HashMap<String, wasl_core::BaselineEntry> = {
+            let scanned: std::collections::HashSet<&str> =
+                scan.entries.iter().map(|e| e.rel.as_str()).collect();
+            let here = baseline
+                .values()
+                .filter(|b| b.export_mime.is_some() && scanned.contains(b.local_rel.as_str()));
+            here.flat_map(|b| {
+                let mapped = mapped_local_rel_with(&b.key, &base_input, name_rules);
+                [(name_key(&b.key), b.clone()), (name_key(&mapped), b.clone())]
+            })
+            .collect()
+        };
+        // A device file that isn't synced itself, named like the Google file of one of those exports.
+        let named_like = |e: &LocalEntry, exports: &HashMap<String, wasl_core::BaselineEntry>| {
+            let b = exports.get(&name_key(&key_of(&e.rel)))?;
+            let own = e.is_dir || key_by_local_rel.contains_key(&e.rel);
+            (!own && e.rel != b.local_rel).then(|| b.clone())
+        };
+        let mut baseline = baseline;
+        let mut set_aside: Vec<(String, wasl_core::BaselineEntry)> = Vec::new();
+        if !(pair.docs_export && pair.method.downloads()) {
+            // No run removes an old export here once its Google file is gone. Its row then moves to the
+            // export's own name: the device file gets its key, and the export is still never uploaded.
+            for e in &scan.entries {
+                if let Some(b) = named_like(e, &exports_here)
+                    && !remote_by_key.contains_key(&b.key)
+                    && !baseline.contains_key(&b.local_rel)
+                {
+                    exports_here.retain(|_, x| x.key != b.key);
+                    baseline.remove(&b.key);
+                    local_rel_by_key.remove(&b.key);
+                    let row = wasl_core::BaselineEntry {
+                        key: b.local_rel.clone(),
+                        // Not that Google file any more: a rename of it on Drive is not followed here.
+                        remote_id: None,
+                        ..b.clone()
+                    };
+                    baseline.insert(row.key.clone(), row.clone());
+                    set_aside.push((b.key, row));
+                }
+            }
+        }
         for e in scan.entries {
-            let key = key_of(&e.rel);
+            let aside = set_aside.iter().find(|(_, row)| row.local_rel == e.rel);
+            let key = aside.map_or_else(|| key_of(&e.rel), |(_, row)| row.key.clone());
+            // An export stands under its Google file's key; a device file with that title is the same
+            // name. The export keeps the key, or it would be left behind as a file of its own.
+            if let Some(b) = named_like(&e, &exports_here) {
+                let on_drive = remote_by_key.get(&b.key).is_some_and(|r| r.google_mime.is_some());
+                same_titles.extend(on_drive.then(|| b.key.clone()));
+                taken.insert(e.rel);
+                continue;
+            }
             local_rel_by_key.insert(key.clone(), e.rel.clone());
             local_by_key.insert(key, e);
         }
@@ -1155,6 +1209,7 @@ impl Engine {
             local: local_by_key,
             local_rel_by_key,
             remote: remote_by_key,
+            taken,
         };
         for k in input.remote.keys().cloned().collect::<Vec<_>>() {
             if !input.local_rel_by_key.contains_key(&k) {
@@ -1224,10 +1279,20 @@ impl Engine {
                 checked.moved_in.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
             ));
         }
-        let input = checked.input;
-        if follow_renames && !checked.rekeyed.is_empty() {
+        let mut input = checked.input;
+        same_titles.extend(wasl_core::identity::hold_same_titles(&mut input));
+        if !same_titles.is_empty() {
+            same_titles.sort();
+            notes.push(format!(
+                "{} file(s) on this device weren't synced: a Google file on Drive has exactly the same name. They stay here as they are. {}: {}",
+                same_titles.len(),
+                after_rename(pair.method),
+                same_titles.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if follow_renames && !(set_aside.is_empty() && checked.rekeyed.is_empty()) {
             let mut s = self.store.lock();
-            for (old, row) in &checked.rekeyed {
+            for (old, row) in set_aside.iter().chain(&checked.rekeyed) {
                 s.put_baseline(&pair.id, row)?;
                 s.remove_baseline(&pair.id, old)?;
             }
@@ -1271,6 +1336,12 @@ impl Engine {
                 loop {
                     match planner.plan(&input, &known) {
                         wasl_core::PlanOutcome::Ready(plan) => {
+                            // An export goes only where the disk has nothing the plan can't see.
+                            let taken = exports_onto_unseen(fs.as_ref(), &plan, &input);
+                            if !taken.is_empty() {
+                                input.taken.extend(taken);
+                                continue;
+                            }
                             return Ok((plan, known.len(), unreadable, vanished, input));
                         }
                         wasl_core::PlanOutcome::NeedHashes(rels) => {
@@ -1705,6 +1776,27 @@ struct Unsure {
     rest: Vec<String>,
 }
 
+/// The local paths `plan` exports to that hold something on the disk other than that Google file's own
+/// export: a file a rule ignores, say, which the scan left out.
+fn exports_onto_unseen(fs: &dyn LocalFs, plan: &SyncPlan, input: &PlanInput) -> Vec<String> {
+    let mut out = Vec::new();
+    for a in &plan.actions {
+        let wasl_core::Action::Export { key, local_rel, .. } = a else {
+            continue;
+        };
+        let itself = |l: &LocalEntry| {
+            l.rel == *local_rel
+                || (same_name(&l.rel, local_rel) && fs.is_same_file(&l.rel, local_rel).unwrap_or(true))
+        };
+        // A path that can't be looked at is left to the export itself, which then fails by name.
+        if !input.local.get(key).is_some_and(itself) && matches!(fs.stat(local_rel), Ok(Some(_))) {
+            out.push(local_rel.clone());
+        }
+    }
+    out.retain(|rel| !input.taken.contains(rel));
+    out
+}
+
 /// Splits `dups` (names Drive holds more than once in one folder, one of each listed) into the synced
 /// folders with a synced file that is not in the listing, and the rest. Such a file may well be in the
 /// item left out, so it can't be read as deleted, whichever of the two this device synced: one may be
@@ -1787,18 +1879,12 @@ fn google_titles(titles: &[&str]) -> String {
 /// Explain's note for a never-synced path under a name an export writes (`Notes.docx`): a Google
 /// file on Drive titled `Notes` or `Notes.docx` (an existing extension is not doubled), which
 /// explain does not list, is exported to it whatever its size. `titles` are those whose own key
-/// the rules keep; `replaces` when the file is on the device. The verdict stays the local file's.
-pub fn export_here_note(titles: &[&str], replaces: bool) -> String {
-    let mut note = format!(
-        "If a Google file {} is on Drive, it is exported here",
+/// the rules keep. Only for a path with no file on the device: one there keeps its name.
+pub fn export_here_note(titles: &[&str]) -> String {
+    format!(
+        "If a Google file {} is on Drive, it is exported here.",
         google_titles(titles)
-    );
-    note.push_str(if replaces {
-        " and this file goes to the recycle bin."
-    } else {
-        "."
-    });
-    note
+    )
 }
 
 /// Explain's note for a never-synced file here that a rule keeps: a Google file of one of these
@@ -1808,6 +1894,25 @@ pub fn export_beside_note(titles: &[&str]) -> String {
     format!(
         "If a Google file {} is on Drive, it is exported beside this file under a name of its own, and this file stays.",
         google_titles(titles)
+    )
+}
+
+/// What becomes of a device file held back for a Google file of its exact name, by the pair's method.
+fn after_rename(mode: wasl_core::SyncMode) -> &'static str {
+    match mode {
+        wasl_core::SyncMode::DownloadMirror => {
+            "This pair mirrors Drive, so if the Google file goes or gets another name, the next sync moves the file here to the recycle bin"
+        }
+        m if m.uploads() => "Rename one of each, on Drive or here, and the file syncs",
+        _ => "This pair only downloads, so they are never uploaded",
+    }
+}
+
+/// Explain's note for a never-synced file here when a Google file on Drive has its exact name.
+pub fn same_title_note(title: &str) -> String {
+    format!(
+        "If a Google file {} is on Drive, this file stays here and isn't synced while both have that name.",
+        google_titles(&[title])
     )
 }
 
@@ -1860,7 +1965,10 @@ impl Engine {
             let store = self.store.lock();
             match store.baseline_by_local_rel(pair_id, &key)? {
                 Some(b) => Some(b),
-                None => store.baseline_entry(pair_id, &key)?,
+                // Not the export of a Google file titled like a file that is here: they are two items.
+                None => store.baseline_entry(pair_id, &key)?.filter(|b| {
+                    b.export_mime.is_none() || !matches!(fs.stat(&key), Ok(Some(f)) if !f.is_dir)
+                }),
             }
         };
         // Like the scan and the planner, read files by local name and check rules on the key.
@@ -1973,11 +2081,13 @@ impl Engine {
             }
             if !titles.is_empty() {
                 if exports && stem.is_some() {
-                    // A real file here keeps its name, so a Google file of another title is
-                    // exported beside it (#139). One with this very name shares its key and lands
-                    // here, as does any while a rule leaves this file out of the plan.
-                    let (beside, onto): (Vec<&str>, Vec<&str>) = if here.is_some() && !v.ignored {
-                        titles.iter().partition(|&&t| t != name)
+                    // A real file here keeps its name, ignored or not, so a Google file of another
+                    // title is exported beside it (#139).
+                    let (beside, onto): (Vec<&str>, Vec<&str>) = if here.is_some() {
+                        (
+                            titles.iter().copied().filter(|&t| t != name).collect(),
+                            Vec::new(),
+                        )
                     } else {
                         (Vec::new(), titles.clone())
                     };
@@ -1985,11 +2095,15 @@ impl Engine {
                         notes.push(export_beside_note(&beside));
                     }
                     if !onto.is_empty() {
-                        notes.push(export_here_note(&onto, here.is_some()));
+                        notes.push(export_here_note(&onto));
                     }
                 } else if !exports && (stat.is_none() || stem.is_some()) {
                     // On the device, only a name an export writes is a copy of a Google file.
                     notes.push(google_skipped_note(&titles));
+                }
+                // Google files rarely have an extension, so a name with another one needs no note.
+                if here.is_some() && (stem.is_some() || !name.contains('.')) && titles.contains(&name) {
+                    notes.push(same_title_note(name));
                 }
             }
             let note = (!notes.is_empty()).then(|| notes.join(" "));

@@ -275,3 +275,28 @@ async fn a_folder_restored_after_a_stop_while_it_was_made_again_loses_nothing() 
     })
     .await;
 }
+
+/// A Google Doc exported next to a device file a rule ignores: wherever the run stops, that file
+/// keeps its name and content.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_next_to_an_ignored_file_never_touches_it() {
+    fn make() -> World {
+        let w = World::new();
+        w.write(".waslignore", "*.docx\n");
+        w.write("Plan.docx", "mine, ignored");
+        futures_block(w.sync());
+        w.drive.put_google_doc("Sync/Plan", wasl_core::docs::GOOGLE_DOC);
+        w
+    }
+    for_each_kill_point(make, |seen| {
+        let at = format!("{:?}", seen.point);
+        assert_eq!(RunStatus::Success, seen.status, "{at}");
+        for files in [&seen.local_at_stop, &seen.local] {
+            let mine = files.get("Plan.docx").map(String::as_str);
+            assert_eq!(Some("mine, ignored"), mine, "{at}: {files:?}");
+        }
+        assert_eq!(0, seen.binned, "{at}");
+        assert!(seen.trashed.is_empty(), "{at}: {:?}", seen.trashed);
+    })
+    .await;
+}
