@@ -203,6 +203,38 @@ async fn paired() -> (Phone, Phone) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::result_large_err)]
+async fn a_renamed_phone_is_renamed_on_the_other_one() {
+    let (a, b) = paired().await;
+    let id = a
+        .devices
+        .info()
+        .devices
+        .into_iter()
+        .find(|d| d.this_device)
+        .unwrap()
+        .id;
+    // The app calls from its own threads, outside any runtime.
+    let engine = a.engine.clone();
+    std::thread::spawn(move || engine.set_device_name("هاتف العمل".into(), wasl_proto::Lang::En))
+        .join()
+        .unwrap()
+        .unwrap();
+    for _ in 0..200 {
+        if b.devices
+            .info()
+            .devices
+            .iter()
+            .any(|d| d.id == id && d.name == "هاتف العمل")
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the other phone never heard the new name");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_folder_is_offered_and_accepted_through_the_binding() {
     // docs/INTRODUCTIONS.md §3.3, the way the app does it.
     let (a, b) = paired().await;

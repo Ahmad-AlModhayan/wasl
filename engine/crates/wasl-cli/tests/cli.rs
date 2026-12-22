@@ -485,6 +485,11 @@ impl Handler for Fake {
             Request::OpenConflicts { .. } => ok(Vec::<wasl_proto::ConflictRecord>::new()),
             Request::AgentChangesets { .. } => ok(Vec::<wasl_proto::Changeset>::new()),
             Request::Setting { .. } => ok(None::<String>),
+            Request::DeviceName => ok(wasl_proto::devices::DeviceName {
+                name: "Laptop".into(),
+                chosen: false,
+            }),
+            Request::SetDeviceName { name } => ok(wasl_proto::devices::DeviceName { name, chosen: true }),
             Request::Vaults => ok(vec![vault_info(false)]),
             Request::UnlockVault { id, passphrase } => {
                 let p = passphrase.expose().to_owned();
@@ -1966,6 +1971,20 @@ async fn devices_are_listed_in_both_languages() {
     );
     let r = wasl(d.dir.path(), "en", &["device", "remove", "nobody", "--yes"]).await;
     assert_eq!(4, r.code, "{}", r.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn this_computers_name_is_shown_and_changed() {
+    let d = start();
+    let r = wasl(d.dir.path(), "en", &["device", "name"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert!(r.stdout.contains("as Laptop."), "{}", r.stdout);
+    let r = wasl(d.dir.path(), "ar", &["device", "name", "مكتب"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert!(r.stdout.contains("باسم مكتب"), "{}", r.stdout);
+    let r = wasl(d.dir.path(), "en", &["device", "name", "Study PC", "--json"]).await;
+    let named: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!("Study PC", named["name"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

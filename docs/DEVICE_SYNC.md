@@ -229,6 +229,13 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   (`wasl device port`), so saved addresses and firewall rules outlive a restart. When another
   program holds that port, the device takes a free one until its next start and says so
   (`device.port_taken`).
+- **The device's name**: the name its person chose (`wasl device name`, and the same call on the
+  phone), else the one the system gives it; at most 64 characters and 128 bytes. The group's signed
+  operations keep the name a device was added under, so a member says what it goes by now over its
+  links: `Request::Name` carries the asker's name and `Response::Name` the answerer's, on every link,
+  every minute, and at once after a rename. Each device keeps what a member said, and shows it
+  instead of the group's name. A device from before this answers with a protocol error and keeps
+  the name it was added under. A name reaches devices through links only, not through group files.
 - **Tailscale counts as the home network** (`wasl-net::nets`): a pair with reach `lan` also syncs over
   a link to an address in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, on both ends, but only while this
   device has Tailscale's own adapter up and reaches that address through it. Mobile carriers use the same IPv4 range for their customers,

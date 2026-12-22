@@ -166,11 +166,7 @@ impl WaslDevices {
             }
         }));
         let ev = events.clone();
-        let pairing = Arc::new(Pairing::new(
-            devices.clone(),
-            &init.device_name,
-            Arc::new(move || ev.changed()),
-        ));
+        let pairing = Arc::new(Pairing::new(devices.clone(), Arc::new(move || ev.changed())));
         let mut tasks = Vec::new();
         let ev = events.clone();
         tasks.push(tokio::spawn(async move {

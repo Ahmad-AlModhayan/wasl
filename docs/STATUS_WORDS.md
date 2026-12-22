@@ -762,6 +762,22 @@ falling back to English.
 - English: Device sync is off on this computer.
 - Arabic: المزامنة بين الأجهزة متوقفة على هذا الحاسوب.
 
+## `refused.device_name_empty`
+
+- Note: Naming this computer or phone with nothing in the name.
+- Values: none
+- Fix: none
+- English: Type a name for this device.
+- Arabic: اكتب اسمًا لهذا الجهاز.
+
+## `refused.device_name_long`
+
+- Note: Naming this computer or phone with more than a device name can hold.
+- Values: none
+- Fix: none
+- English: That name is too long. Type a shorter one.
+- Arabic: هذا الاسم طويل. اكتب اسمًا أقصر.
+
 ## `refused.bad_share_code`
 
 - Note: Joining a folder with a code that cannot be read.

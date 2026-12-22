@@ -21,6 +21,7 @@ use wasl_core::{
 use wasl_fs::LocalFs;
 use wasl_ignore::legacy::PathFilter;
 use wasl_ignore::{IgnoreRules, Preset};
+use wasl_proto::devices::fit_name;
 use wasl_store::{BinSide, EventLevel, Pair, PairStatus, RunEvent, RunStats, SharedStore, Store};
 
 /// What the platform provides.
@@ -240,11 +241,11 @@ type Planned = (SyncPlan, usize, Vec<String>, Vec<(String, String)>, PlanInput);
 
 impl Engine {
     /// This device's name: the `device_name` setting, else the configured one.
-    pub(crate) fn device_name(&self) -> Result<String> {
-        Ok(self
-            .store
-            .lock()
-            .setting("device_name")?
+    pub fn device_name(&self) -> Result<String> {
+        let chosen = self.store.lock().setting("device_name")?;
+        Ok(chosen
+            .and_then(|n| fit_name(&n))
+            .or_else(|| fit_name(&self.config.device_name))
             .unwrap_or_else(|| self.config.device_name.clone()))
     }
 

@@ -207,6 +207,14 @@ pub enum Request {
     },
     /// This computer as a device and the devices in its group.
     Devices,
+    /// The name this computer goes by ([`wasl_proto::devices::DeviceName`]), with device sync on
+    /// or off.
+    DeviceName,
+    /// Chooses that name; devices already paired learn it. Answers like [`Request::DeviceName`].
+    /// A name with nothing in it, or too long, is refused in the request's language.
+    SetDeviceName {
+        name: String,
+    },
     /// The port this computer listens on for its other devices ([`DevicePort`]).
     DevicePort {
         lang: Lang,

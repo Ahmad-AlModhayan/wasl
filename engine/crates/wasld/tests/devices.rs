@@ -2273,3 +2273,61 @@ async fn a_device_on_another_protocol_version_is_refused_with_a_typed_reason() {
     assert_eq!(ErrorKind::Network, err.kind);
     assert!(err.needs_update.is_none());
 }
+
+async fn rename(n: &Node, name: &str) {
+    n.daemon
+        .handle(wasl_ipc::Request::SetDeviceName { name: name.into() })
+        .await
+        .unwrap();
+}
+
+/// What `n` calls the device `of` in its device list.
+fn name_of(n: &Node, of: &Node) -> String {
+    let id = of.daemon.devices.as_ref().unwrap().id();
+    let devices = n.daemon.devices.as_ref().unwrap();
+    let member = devices.members().into_iter().find(|m| m.id == id);
+    member.expect("a member").name
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_name_reaches_the_paired_devices_and_outlasts_a_restart() {
+    let (a, b) = pair_up().await;
+    rename(&a, "Study").await;
+    assert_eq!("Study", name_of(&a, &a));
+    eventually("B hears A's new name", || name_of(&b, &a) == "Study").await;
+    let listed = devices_info(&b).await.devices;
+    assert!(listed.iter().any(|d| !d.this_device && d.name == "Study"));
+
+    // B keeps it with A away: the copy has no connection to A.
+    let copy = restart_copy(&b, "restarted");
+    let back = Daemon::open(config(copy, b.secrets.clone(), "Desktop")).unwrap();
+    let devices = back.devices.clone().unwrap();
+    let a_id = a.daemon.devices.as_ref().unwrap().id();
+    let member = devices.members().into_iter().find(|m| m.id == a_id).unwrap();
+    assert_eq!("Study", member.name);
+}
+
+/// One side dialing is enough for both names: a device whose address was typed here may never
+/// dial back. A rename made while apart arrives at the next connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_travel_both_ways_over_one_connection() {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    rename(&a, "Study").await;
+    rename(&b, "مكتب").await;
+    da.connect(db.local_addr().unwrap()).await.unwrap();
+    eventually("B hears A", || name_of(&b, &a) == "Study").await;
+    eventually("A hears B", || name_of(&a, &b) == "مكتب").await;
+
+    // Only A holds a connection: A's rename is told at once, B's at A's next exchange.
+    rename(&a, "Studio").await;
+    eventually("B is told", || name_of(&b, &a) == "Studio").await;
+    rename(&b, "Kitchen").await;
+    da.exchange_groups().await;
+    assert_eq!("Kitchen", name_of(&a, &b));
+}

@@ -205,6 +205,7 @@ pub async fn run(cmd: Cmd) -> R<u8> {
         Cmd::Service(ServiceCmd::Status) => service_status(),
         Cmd::Device(DeviceCmd::List { json }) => device_list(json).await,
         Cmd::Device(DeviceCmd::Remove { device, yes }) => device_remove(&device, yes).await,
+        Cmd::Device(DeviceCmd::Name { name, json }) => device_name(name.as_deref(), json).await,
         Cmd::Device(DeviceCmd::Port { port, json }) => device_port(port.as_deref(), json).await,
         Cmd::Device(DeviceCmd::Connect { address }) => device_connect(&address).await,
         Cmd::Device(DeviceCmd::Add { yes, json }) => device_pair(None, &[], yes, json).await,
@@ -1276,6 +1277,19 @@ async fn device_list(json: bool) -> R<u8> {
     for (name, by) in arrivals {
         println!("{}", t!(DeviceArrived, by, name));
     }
+    Ok(OK)
+}
+
+async fn device_name(typed: Option<&str>, json: bool) -> R<u8> {
+    let c = connect().await?;
+    let named = match typed {
+        None => c.device_name().await?,
+        Some(typed) => c.set_device_name(typed).await?,
+    };
+    if json {
+        return print_json(&named);
+    }
+    println!("{}", t!(DeviceNamed, i18n::clean(&named.name)));
     Ok(OK)
 }
 

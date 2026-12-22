@@ -77,7 +77,6 @@ fn idle() -> PairingStatus {
 /// The one pairing this daemon runs at a time, and what the screens show about it.
 pub struct Pairing {
     devices: Arc<Devices>,
-    device_name: String,
     status: Arc<Mutex<PairingStatus>>,
     /// The inviter's or joiner's session.
     session: Arc<Mutex<Option<Session>>>,
@@ -90,10 +89,9 @@ pub struct Pairing {
 }
 
 impl Pairing {
-    pub fn new(devices: Arc<Devices>, device_name: &str, on_change: Arc<dyn Fn() + Send + Sync>) -> Self {
+    pub fn new(devices: Arc<Devices>, on_change: Arc<dyn Fn() + Send + Sync>) -> Self {
         Self {
             devices,
-            device_name: device_name.to_owned(),
             status: Arc::new(Mutex::new(idle())),
             session: Arc::new(Mutex::new(None)),
             outbox: Arc::new(Mutex::new(Vec::new())),
@@ -427,7 +425,7 @@ impl Pairing {
             let reply = match link
                 .pair(PairRound {
                     msgs,
-                    name: Some(self.device_name.clone()),
+                    name: Some(self.devices.name()),
                 })
                 .await
             {
