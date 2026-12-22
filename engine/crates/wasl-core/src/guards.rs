@@ -63,15 +63,25 @@ pub fn pct(n: u32, total: u32) -> u32 {
 }
 
 /// Why `block` holds a plan, from the catalogue, in English.
-pub fn held(block: &Block) -> Rendered {
+pub fn held(block: &Block, removes_here: u32, removes_drive: u32) -> Rendered {
+    let mut count = block.count;
     let key = match (block.kind, block.side) {
         (BlockKind::Deletions, Some(BlockSide::Device)) => "plan.held_delete_device",
         (BlockKind::Deletions, _) => "plan.held_delete_drive",
         (BlockKind::Wipe, Some(BlockSide::Device)) => "plan.held_empty_drive",
         (BlockKind::Wipe, _) => "plan.held_empty_folder",
+        // A mirror's first sync removes files on one side: say how many.
+        (BlockKind::FirstMerge, _) if removes_here > 0 => {
+            count = removes_here;
+            "plan.held_first_merge_removes_here"
+        }
+        (BlockKind::FirstMerge, _) if removes_drive > 0 => {
+            count = removes_drive;
+            "plan.held_first_merge_removes_drive"
+        }
         (BlockKind::FirstMerge, _) => "plan.held_first_merge",
     };
-    let values = Values::default().count(u64::from(block.count));
+    let values = Values::default().count(u64::from(count));
     render(key, &values, Lang::En, None, &[], &mut |_| {})
 }
 
@@ -176,4 +186,29 @@ fn first_merge_reason(t: &GuardInput) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+
+    /// A mirror's first sync removes files on one side, so its reason says how many.
+    #[test]
+    fn a_held_first_sync_counts_what_a_mirror_would_remove() {
+        let block = Block {
+            kind: BlockKind::FirstMerge,
+            side: None,
+            count: 0,
+            percent: 0,
+            reason: String::new(),
+        };
+        for (here, drive, key, count) in [
+            (0, 0, "plan.held_first_merge", 0),
+            (3, 0, "plan.held_first_merge_removes_here", 3),
+            (0, 2, "plan.held_first_merge_removes_drive", 2),
+        ] {
+            let held = held(&block, here, drive);
+            assert_eq!((key, Some(count)), (held.key.as_str(), held.values.count));
+        }
+    }
 }

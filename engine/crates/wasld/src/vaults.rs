@@ -214,6 +214,22 @@ fn drive_err(e: wasl_drive::DriveError) -> RemoteError {
     crate::daemon::drive_err(e)
 }
 
+/// What a vault operation's failed check was about, for the folder it was made on.
+fn integrity_refusal(m: String, folder: &str) -> RemoteError {
+    use wasl_engine::{DIFFERENT_VAULT, NEEDS_EMPTY_FOLDER};
+    let folder = Values::default().folder(folder);
+    let (key, values) = if m == DIFFERENT_VAULT {
+        ("vault.holds_other_vault", folder)
+    } else if m == NEEDS_EMPTY_FOLDER {
+        ("vault.folder_not_empty", folder)
+    } else if m.starts_with(DAMAGED_MANIFEST) || m.starts_with("vault.json cannot be read") {
+        ("vault.damaged", Values::default())
+    } else {
+        ("vault.check_failed_data", Values::default())
+    };
+    RemoteError::refused(ErrorKind::Invalid, key, values, m)
+}
+
 fn unusable(e: CryptoError) -> RemoteError {
     match e {
         CryptoError::Io(e) => err(ErrorKind::Other, e.to_string()),
@@ -517,9 +533,7 @@ impl Vaults {
         )
         .await
         .map_err(|e| match e {
-            wasl_drive::DriveError::Integrity(m) => {
-                RemoteError::refused(ErrorKind::Invalid, "vault.damaged", Values::default(), m)
-            }
+            wasl_drive::DriveError::Integrity(m) => integrity_refusal(m, &folder.remote_path),
             e => drive_err(e),
         })?;
         self.keep(Manifest::V2(manifest), &folder, Material::V2(ikm))
@@ -905,9 +919,7 @@ impl Vaults {
         )
         .await
         .map_err(|e| match e {
-            wasl_drive::DriveError::Integrity(m) => {
-                RemoteError::refused(ErrorKind::Invalid, "vault.damaged", Values::default(), m)
-            }
+            wasl_drive::DriveError::Integrity(m) => integrity_refusal(m, &folder.remote_path),
             e => drive_err(e),
         })?;
         let _ = std::fs::remove_dir_all(&tmp);

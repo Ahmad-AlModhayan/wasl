@@ -1048,7 +1048,7 @@ falling back to English.
 - Values: folder
 - Fix: `unlock_vault`
 - English: {folder} can't be kept unlocked on this computer. Check the system keychain and unlock it again.
-- Arabic: تعذّر إبقاء {folder} مفتوحة على هذا الحاسوب. تحقق من سلسلة مفاتيح النظام ثم افتحها من جديد.
+- Arabic: تعذّر إبقاء الخزنة {folder} مفتوحة على هذا الحاسوب. تحقق من سلسلة مفاتيح النظام ثم افتحها من جديد.
 
 ## `vault.locked`
 
@@ -1080,7 +1080,7 @@ falling back to English.
 - Values: folder
 - Fix: none
 - English: Wasl doesn't know where {folder} is on Drive. Unlock it from its folder first.
-- Arabic: لا يعرف وصل مكان {folder} على Drive. افتحها من مجلدها أولًا.
+- Arabic: لا يعرف وصل مكان الخزنة {folder} على Drive. افتحها من مجلدها أولًا.
 
 ## `vault.upgrade_same_folder`
 
@@ -1096,7 +1096,7 @@ falling back to English.
 - Values: folder
 - Fix: `unlock_vault`
 - English: Unlock {folder} on this computer before upgrading it.
-- Arabic: افتح {folder} على هذا الحاسوب قبل ترقيتها.
+- Arabic: افتح الخزنة {folder} على هذا الحاسوب قبل ترقيتها.
 
 ## `vault.folder_not_empty`
 
@@ -1323,6 +1323,130 @@ falling back to English.
 - Fix: none
 - English: {folder} already holds another vault. Choose a new or empty folder.
 - Arabic: {folder} يحتوي على خزنة أخرى بالفعل. اختر مجلدًا جديدًا أو فارغًا.
+
+## `refused.not_in_any_view`
+
+- Note: Keeping or freeing a file that no view holds.
+- Values: file
+- Fix: none
+- English: {file} isn't in a view.
+- Arabic: {file} ليس داخل أي عرض.
+
+## `refused.view_not_showing`
+
+- Note: A view that is not mounted. `{folder}` is the view name.
+- Values: folder
+- Fix: none
+- English: {folder} isn't showing its files right now. Open Wasl to see why.
+- Arabic: لا يعرض {folder} ملفاته حاليًا. افتح وصل لمعرفة السبب.
+
+## `refused.watch_overlaps`
+
+- Note: Watching a folder that overlaps a watched one.
+- Values: folder, other
+- Fix: none
+- English: {folder} is in or around {other}, which is watched already. Stop watching that one first.
+- Arabic: {folder} داخل {other} أو حوله، وهو مراقَب بالفعل. أوقف مراقبته أولًا.
+
+## `refused.no_such_folder`
+
+- Note: Watching a folder that is not there or cannot be read.
+- Values: folder
+- Fix: none
+- English: Wasl can't open {folder}. Check that the folder is there and try again.
+- Arabic: لا يستطيع وصل فتح {folder}. تأكد من وجود المجلد ثم أعد المحاولة.
+
+## `refused.already_shared`
+
+- Note: Accepting an offer into a folder that is already shared.
+- Values: none
+- Fix: none
+- English: This folder is already shared with other devices. Choose another folder, or stop sharing this one first.
+- Arabic: هذا المجلد مشارك مع أجهزة أخرى بالفعل. اختر مجلدًا آخر، أو أوقف مشاركة هذا أولًا.
+
+## `refused.agent_already_working`
+
+- Note: Starting a second agent session on the same files.
+- Values: none
+- Fix: none
+- English: An agent is already working in this folder. End that session first.
+- Arabic: يعمل وكيل في هذا المجلد بالفعل. أنهِ تلك الجلسة أولًا.
+
+## `refused.session_working`
+
+- Note: Deciding on changes before the session ended.
+- Values: none
+- Fix: none
+- English: That agent session is still working. End it first.
+- Arabic: جلسة الوكيل هذه ما زالت تعمل. أنهِها أولًا.
+
+## `refused.already_decided`
+
+- Note: Deciding on the same changes twice.
+- Values: none
+- Fix: none
+- English: These changes were already accepted or discarded.
+- Arabic: سبق قبول هذه التغييرات أو تجاهلها.
+
+## `refused.bad_agent_name`
+
+- Note: An agent name with other characters.
+- Values: none
+- Fix: none
+- English: That agent name can't be used. Use letters, digits, dots, dashes or underscores.
+- Arabic: لا يمكن استخدام اسم الوكيل هذا. استخدم الحروف والأرقام والنقاط والشرطات العادية أو السفلية.
+
+## `refused.agent_changes_unavailable`
+
+- Note: An agent command where there is no agent folder.
+- Values: none
+- Fix: none
+- English: Agent changes are not set up on this device.
+- Arabic: تغييرات الوكلاء غير مُعدّة على هذا الجهاز.
+
+## `refused.session_not_pair`
+
+- Note: A command that needs a synced folder, given a watched-folder session.
+- Values: none
+- Fix: none
+- English: That agent session works in a watched folder, not a synced folder.
+- Arabic: تعمل جلسة الوكيل هذه في مجلد مراقَب، لا في مجلد متزامن.
+
+## `vault.check_failed_data`
+
+- Note: A vault operation stopped on a damaged or unexpected item. The details carry the cause.
+- Values: none
+- Fix: none
+- English: Something in this vault on Drive didn't pass its check, so Wasl stopped. The details say what.
+- Arabic: لم يجتز شيء في هذه الخزنة على Drive الفحص، فتوقف وصل. التفاصيل توضح ما هو.
+
+## `plan.held_first_merge_removes_here`
+
+- Note: A held first sync of a mirror that removes files on this device.
+- Values: count
+- Fix: `review`
+- English (one): Both folders already have files. The first sync would move {count} file that is only on this device to its bin. Look at it before it starts.
+- English (other): Both folders already have files. The first sync would move {count} files that are only on this device to its bin. Look at it before it starts.
+- Arabic (zero): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى صفر ملف موجودًا على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.
+- Arabic (one): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى ملفًا واحدًا موجودًا على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.
+- Arabic (two): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى ملفين موجودًا على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.
+- Arabic (few): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملفات موجودًا على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.
+- Arabic (many): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملفًا موجودًا على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.
+- Arabic (other): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملف موجودًا على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.
+
+## `plan.held_first_merge_removes_drive`
+
+- Note: A held first sync of a mirror that removes files on Drive.
+- Values: count
+- Fix: `review`
+- English (one): Both folders already have files. The first sync would move {count} file that is only on Drive to Drive's bin. Look at it before it starts.
+- English (other): Both folders already have files. The first sync would move {count} files that are only on Drive to Drive's bin. Look at it before it starts.
+- Arabic (zero): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى صفر ملف موجودًا على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.
+- Arabic (one): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى ملفًا واحدًا موجودًا على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.
+- Arabic (two): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى ملفين موجودًا على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.
+- Arabic (few): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملفات موجودًا على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.
+- Arabic (many): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملفًا موجودًا على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.
+- Arabic (other): في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملف موجودًا على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.
 
 # Suggested fixes
 

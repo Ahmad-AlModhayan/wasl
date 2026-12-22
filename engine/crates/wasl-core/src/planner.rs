@@ -43,6 +43,7 @@ pub struct PlannerConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[allow(clippy::large_enum_variant)] // one value per run or line, never held in bulk
 pub enum PlanOutcome {
     Ready(SyncPlan),
     /// Hash these local files (by local relative path) and plan again.
@@ -1067,7 +1068,9 @@ impl<'a> Ctx<'a> {
             .count() as u32;
 
         let blocked = block.is_some();
-        let held = block.as_ref().map(guards::held);
+        let held = block
+            .as_ref()
+            .map(|b| guards::held(b, delete_local_files, delete_remote_files));
         let summary = PlanSummary {
             held,
             uploads: n.uploads,

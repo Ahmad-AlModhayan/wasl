@@ -1013,6 +1013,7 @@ pub enum LocalChangeKind {
 /// Something happened that a subscribed client may want to show.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)] // one value per run or line, never held in bulk
 pub enum Event {
     Progress {
         progress: Progress,
@@ -1041,6 +1042,7 @@ pub enum Event {
 /// One line on the wire.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
+#[allow(clippy::large_enum_variant)] // one value per run or line, never held in bulk
 pub enum Frame {
     Request {
         id: u64,

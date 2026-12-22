@@ -144,8 +144,10 @@ impl ProviderHost {
 
     fn shown(&self, view: &str) -> Result<Arc<Shown>, RemoteError> {
         self.get(view).ok_or_else(|| {
-            err(
+            RemoteError::refused(
                 ErrorKind::Locked,
+                "refused.view_not_showing",
+                Values::default(),
                 "Wasl isn't showing this view right now. Open Wasl to see why.",
             )
         })

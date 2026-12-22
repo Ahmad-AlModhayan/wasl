@@ -514,7 +514,12 @@ impl Views {
                 if e.kind == ErrorKind::Locked {
                     self.scrub(&view).await;
                     if let Some(said) = self.set_aside_note(&view.id) {
-                        return Err(err(ErrorKind::Locked, said));
+                        return Err(RemoteError::refused(
+                            ErrorKind::Locked,
+                            "vault.locked",
+                            Values::default(),
+                            said,
+                        ));
                     }
                 }
                 return Err(e);
@@ -678,7 +683,12 @@ impl Views {
                     .lock()
                     .set_view_vault(&a.view.id, Some(&vault_id))
                     .map_err(crate::daemon::store_err)?;
-                return Err(err(ErrorKind::Locked, VAULT_LOCKED));
+                return Err(RemoteError::refused(
+                    ErrorKind::Locked,
+                    "vault.locked",
+                    Values::default(),
+                    VAULT_LOCKED,
+                ));
             }
             let tree = view_tree(&listing.entries);
             let found = a
@@ -878,14 +888,18 @@ impl Views {
                     .map(|rel| (v, rel))
             })
             .ok_or_else(|| {
-                err(
+                RemoteError::refused(
                     ErrorKind::NotFound,
+                    "refused.not_in_any_view",
+                    Values::default().file(path.display().to_string()),
                     format!("{} isn't in a view. See: wasl view list", path.display()),
                 )
             })?;
         let a = self.get(&view.id).ok_or_else(|| {
-            err(
+            RemoteError::refused(
                 ErrorKind::Invalid,
+                "refused.view_not_showing",
+                Values::default().folder(&view.name),
                 format!(
                     "{} isn't showing its files right now{}",
                     view.name,
@@ -898,8 +912,10 @@ impl Views {
         })?;
         let tree = a.live().tree.clone();
         if !rel.is_empty() && tree.get(&rel).is_none() {
-            return Err(err(
+            return Err(RemoteError::refused(
                 ErrorKind::NotFound,
+                "refused.not_in_view",
+                Values::default().file(&rel),
                 format!("{} isn't in {} on Drive", rel, view.name),
             ));
         }
@@ -932,7 +948,8 @@ impl Views {
             let _ = a.mount.close(Close::Lock, &tree).await;
             a.hydrator.cache().forget_unpinned();
             closed.insert(a.view.id.clone());
-            let locked = err(ErrorKind::Locked, VAULT_LOCKED);
+            let locked =
+                RemoteError::refused(ErrorKind::Locked, "vault.locked", Values::default(), VAULT_LOCKED);
             self.note_kind(&a.view.id, Some(&locked));
             let said = self
                 .set_aside_note(&a.view.id)

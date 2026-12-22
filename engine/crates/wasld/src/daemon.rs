@@ -2,7 +2,7 @@
 
 use crate::env::DesktopEnv;
 use crate::oauth::{self, OAuthConfig};
-use crate::reasons::refusal;
+use crate::reasons::{refusal, typed};
 use crate::tokens::{DesktopTokens, Secrets};
 use crate::vaults::Vaults;
 use std::collections::HashMap;
@@ -488,9 +488,13 @@ impl Daemon {
                 )
             })?
             .to_hex();
-        let offer = d
-            .offer(&share, from)
-            .ok_or_else(|| refusal(wasl_devices::NO_LONGER_OFFERED.into()))?;
+        let offer = d.offer(&share, from).ok_or_else(|| {
+            typed(
+                ErrorKind::NotFound,
+                wasl_devices::NO_LONGER_OFFERED,
+                wasl_devices::NO_LONGER_OFFERED.into(),
+            )
+        })?;
         if self
             .store
             .lock()
@@ -1065,8 +1069,14 @@ impl Daemon {
             }
             Request::AgentWatch { path } => {
                 let own = self.own_dirs.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                let root =
-                    wasl_engine::check_watch_root(std::path::Path::new(&path), &own).map_err(refusal)?;
+                let root = wasl_engine::check_watch_root(std::path::Path::new(&path), &own).map_err(|m| {
+                    if std::path::Path::new(&path).exists() {
+                        refusal(m)
+                    } else {
+                        let values = Values::default().folder(&path);
+                        RemoteError::refused(ErrorKind::Invalid, "refused.no_such_folder", values, m)
+                    }
+                })?;
                 let w = e.agent_watch(&root).map_err(watch_err)?;
                 self.emit(Event::Changed);
                 ok(w)
@@ -1206,12 +1216,18 @@ impl Daemon {
                     }
                 }
                 // Still a network failure to a client from before `needs_update` existed.
-                Err(RemoteError::refused(
+                let mut err = RemoteError::refused(
                     ErrorKind::Network,
                     "refused.group_unreachable",
                     Values::default().device(&address),
                     format!("Couldn't reach a device of your group at {address}: {last}"),
-                ))
+                );
+                if needs_update.is_some() {
+                    // The update's own words are the reason then.
+                    err.entry = None;
+                    err.needs_update = needs_update;
+                }
+                Err(err)
             }
             Request::SharePair { id, share } => {
                 self.devices_or_off()?;
@@ -1532,9 +1548,6 @@ impl wasl_pairs::PairsEnv for DesktopPairs {
     }
 }
 
-/// A pair operation's error as the desktop answers it: a broken rule is `Invalid` with the
-/// catalogue's entry for it (key, values, and the words in `lang`) beside the English `message`
-/// every client has always read; a vault that couldn't be linked keeps its own kind.
 /// A stored held plan's summary with its reason (`held`) in the asked language, worked out from
 /// its kind so a plan held by the previous release has one too.
 fn held_summary(json: &str) -> Option<serde_json::Value> {
@@ -1542,19 +1555,23 @@ fn held_summary(json: &str) -> Option<serde_json::Value> {
     if let Ok(s) = serde_json::from_value::<wasl_proto::PlanSummary>(summary.clone())
         && let Some(kind) = s.blocked_kind
     {
-        let held = wasl_core::guards::held(&wasl_core::guards::Block {
+        let block = wasl_core::guards::Block {
             kind,
             side: s.blocked_side,
             count: s.blocked_count,
             percent: s.blocked_percent,
             reason: String::new(),
-        });
+        };
+        let held = wasl_core::guards::held(&block, s.delete_local, s.delete_remote);
         let lang = wasl_ipc::server::request_lang().unwrap_or(wasl_proto::words::Lang::En);
         summary["held"] = serde_json::to_value(held.in_lang(lang)).ok()?;
     }
     Some(summary)
 }
 
+/// A pair operation's error as the desktop answers it: a broken rule is `Invalid` with the
+/// catalogue's entry for it (key, values, and the words in `lang`) beside the English `message`
+/// every client has always read; a vault that couldn't be linked keeps its own kind.
 fn pair_err(e: wasl_pairs::PairError, lang: Lang) -> RemoteError {
     match e {
         wasl_pairs::PairError::Rule(p) => RemoteError {
@@ -1605,12 +1622,12 @@ pub fn engine_err(e: EngineError) -> RemoteError {
         EngineError::Drive(d) => return drive_err_ref(d, e.to_string()),
         _ => ErrorKind::Other,
     };
-    RemoteError {
-        kind,
-        message: e.to_string(),
-        needs_update: None,
-        pair_rule: None,
-        entry: None,
+    let message = e.to_string();
+    match &e {
+        EngineError::Other(m) | EngineError::Store(wasl_store::StoreError::Refused(m)) => {
+            typed(kind, m, message)
+        }
+        _ => RemoteError::new(kind, message),
     }
 }
 
