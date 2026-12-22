@@ -1974,7 +1974,7 @@ async fn devices_are_listed_in_both_languages() {
         let row = r.stdout.lines().find(|l| l.contains(name) && l.contains("WASL-"));
         assert!(row.is_some_and(|l| l.contains(kind)), "{name}: {}", r.stdout);
     }
-    let r = wasl(d.dir.path(), "en", &["--json", "device", "list"]).await;
+    let r = wasl(d.dir.path(), "en", &["device", "list", "--json"]).await;
     assert!(r.stdout.contains(r#""kind": "phone""#), "{}", r.stdout);
     let r = wasl(d.dir.path(), "ar", &["device", "list"]).await;
     assert!(

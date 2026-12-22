@@ -124,7 +124,7 @@ fn a_database_from_a_newer_build_is_refused() {
         conn.pragma_update(None, "user_version", 99).unwrap();
     }
     match Store::open(&path) {
-        Err(StoreError::TooNew { found: 99, known: 14 }) => {}
+        Err(StoreError::TooNew { found: 99, known: 15 }) => {}
         other => panic!("expected TooNew, got {:?}", other.err()),
     }
 }

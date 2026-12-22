@@ -286,6 +286,11 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
     // Schema v14 adds runs.error_kind (NULL for runs stored before it), so the table's SQL differs.
     before.remove("runs");
     after.remove("runs");
+    // Schema v15 adds device_notes.kind: the note is kept, and its device hasn't said.
+    before.remove("device_notes");
+    after.remove("device_notes");
+    assert_eq!(1, s.device_notes().unwrap().len());
+    assert!(s.device_kinds().unwrap().is_empty());
     assert_eq!(before, after);
     assert!(changesets.1.is_empty() && ops.1.is_empty());
 }
