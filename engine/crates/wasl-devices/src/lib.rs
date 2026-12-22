@@ -8,10 +8,12 @@
 #[cfg(feature = "ffi")]
 uniffi::setup_scaffolding!();
 
+mod addresses;
 pub mod board;
 pub mod devices;
 pub mod pairing;
 pub mod reach;
+mod rounds;
 pub mod status;
 
 pub use board::BoardTiming;

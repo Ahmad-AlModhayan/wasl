@@ -14,6 +14,8 @@
 //! [`MAX_KEY_BYTES`]. Hashes, chunk bytes and chunk lists travel as CBOR byte strings; chunk lists
 //! use their compact wire form from `wasl-chunk`.
 
+use std::net::SocketAddr;
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -190,6 +192,10 @@ pub enum Request {
     /// ([`Response::Name`]): the group keeps the name a device was added under. A device that
     /// predates this cannot decode it and answers with a protocol error.
     Name(String),
+    /// The asker's own home-network and Tailscale addresses, for the answering device to find it
+    /// at (at most [`MAX_ADDRESSES`]). They are the asker's alone: the message names no device. A
+    /// device that predates this answers with a protocol error.
+    Addresses(Vec<SocketAddr>),
 }
 
 /// The answer to a [`Request`].
@@ -215,6 +221,8 @@ pub enum Response {
     /// The answer to [`Request::Name`], at most [`MAX_PAIR_NAME_BYTES`].
     Name(String),
     Error(PeerError),
+    /// The answer to [`Request::Addresses`]: the answering device's own, under the same limit.
+    Addresses(Vec<SocketAddr>),
 }
 
 impl Request {
@@ -235,6 +243,9 @@ impl Request {
             }
             Request::Name(name) if name.len() > MAX_PAIR_NAME_BYTES => {
                 Err(ProtoError::Limit("device name too long".into()))
+            }
+            Request::Addresses(list) if list.len() > MAX_ADDRESSES => {
+                Err(ProtoError::Limit(format!("{} addresses", list.len())))
             }
             _ => Ok(()),
         }
@@ -271,6 +282,9 @@ impl Response {
             Response::Offers(offers) if offers.iter().any(|o| o.name.len() > MAX_OFFER_NAME_BYTES) => {
                 Err(ProtoError::Limit("offer name too long".into()))
             }
+            Response::Addresses(list) if list.len() > MAX_ADDRESSES => {
+                Err(ProtoError::Limit(format!("{} addresses", list.len())))
+            }
             Response::Chunk(bytes) if bytes.len() > MAX_CHUNK_BYTES => {
                 Err(ProtoError::Limit(format!("chunk of {} bytes", bytes.len())))
             }
@@ -295,6 +309,9 @@ impl Response {
 fn is_zero(v: &u8) -> bool {
     *v == 0
 }
+
+/// Most addresses a device sends for itself.
+pub const MAX_ADDRESSES: usize = 8;
 
 /// Longest error text a peer may send.
 pub const MAX_ERROR_BYTES: usize = 1024;

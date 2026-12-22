@@ -1124,6 +1124,12 @@ impl Daemon {
                 self.emit(Event::Changed);
                 ok(())
             }
+            Request::LookForDevices => {
+                if let Some(d) = &self.devices {
+                    d.look_for_devices();
+                }
+                ok(())
+            }
             Request::ConnectDevice { address } => {
                 let d = self.devices_or_off()?;
                 let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(address.as_str())

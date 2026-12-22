@@ -45,7 +45,8 @@ use crate::peer::{
     PeerLink, PeerResult, PeerService, ShareId,
 };
 use crate::proto::{
-    self, Behind, Hello, MAX_FRAME_BYTES, MAX_REQUEST_BYTES, ProtoError, Request, Response, VersionRange,
+    self, Behind, Hello, MAX_ADDRESSES, MAX_FRAME_BYTES, MAX_REQUEST_BYTES, ProtoError, Request, Response,
+    VersionRange,
 };
 use crate::stun::{self, EndpointWire, Mux, MuxSocket, StunConfig, StunError};
 
@@ -370,6 +371,37 @@ impl QuicLink {
         self.conn.close_reason().is_none()
     }
 
+    /// Whether this and `other` are one connection.
+    pub fn is_same(&self, other: &QuicLink) -> bool {
+        self.conn.stable_id() == other.conn.stable_id()
+    }
+
+    /// Whether the peer still answers on this connection. One that lost its power or its network
+    /// closes nothing, and the connection looks open until it idles out. Asks something small, and
+    /// is true at the first sign of the peer, which during a transfer comes at once.
+    ///
+    /// Only what the peer encrypted for this connection counts: a device that started again at the
+    /// same address sends back packets of no connection.
+    pub async fn answers(&self, within: Duration) -> bool {
+        let heard = || {
+            let f = self.conn.stats().frame_rx;
+            f.acks + f.stream
+        };
+        let before = heard();
+        let sign = async {
+            while heard() == before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let asked = async {
+            tokio::select! {
+                _ = self.exchange(&Request::Shared) => {}
+                _ = sign => {}
+            }
+        };
+        tokio::time::timeout(within, asked).await.is_ok() && self.is_open()
+    }
+
     /// Resolves when the connection closes, for any reason.
     pub async fn closed(&self) {
         self.conn.closed().await;
@@ -449,6 +481,7 @@ fn unexpected(resp: &Response) -> PeerError {
         Response::Group(_) => "Group",
         Response::Offers(_) => "Offers",
         Response::Name(_) => "Name",
+        Response::Addresses(_) => "Addresses",
         Response::Error(_) => "Error",
     };
     PeerError::Protocol(format!("unexpected {name} response"))
@@ -563,6 +596,13 @@ impl PeerLink for QuicLink {
             // that device, so a declined offer came back as new (review of #28). A device from
             // before offers never made one, so nothing it offered is lost.
             Err(e) => Err(e),
+        }
+    }
+
+    async fn addresses(&self, ours: Vec<SocketAddr>) -> PeerResult<Vec<SocketAddr>> {
+        match self.request(&Request::Addresses(ours)).await? {
+            Response::Addresses(theirs) => Ok(theirs),
+            other => Err(unexpected(&other)),
         }
     }
 }
@@ -751,6 +791,11 @@ async fn answer(service: &dyn PeerService, peer: DeviceId, req: Request, squeeze
             let mut offers = service.offers(peer).await;
             offers.truncate(MAX_OFFERS);
             Ok(Response::Offers(offers))
+        }
+        Request::Addresses(theirs) => {
+            let mut ours = service.addresses(peer, theirs).await;
+            ours.truncate(MAX_ADDRESSES);
+            Ok(Response::Addresses(ours))
         }
     };
     let response = result.unwrap_or_else(Response::Error);
@@ -1123,6 +1168,9 @@ mod tests {
             matches!(link.offers().await, Err(PeerError::Protocol(_))),
             "an error, not \"offers nothing\": the caller keeps what it knew"
         );
+        // The same for a device from before addresses were exchanged.
+        let ours = vec!["192.168.1.4:29275".parse().unwrap()];
+        assert!(matches!(link.addresses(ours).await, Err(PeerError::Protocol(_))));
         assert_eq!(
             Ok(vec![ShareId([9; 16])]),
             link.shared().await,

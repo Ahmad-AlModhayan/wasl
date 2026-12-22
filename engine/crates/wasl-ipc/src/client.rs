@@ -519,6 +519,10 @@ impl Client {
     pub async fn remove_device(&self, id: &str) -> Result<(), ClientError> {
         self.call(Request::RemoveDevice { id: id.into() }).await
     }
+    /// Looks for the devices that are not connected now, as when an app is opened.
+    pub async fn look_for_devices(&self) -> Result<(), ClientError> {
+        self.call(Request::LookForDevices).await
+    }
     /// Returns the ID of the device reached.
     pub async fn connect_device(&self, address: &str) -> Result<String, ClientError> {
         self.call(Request::ConnectDevice {

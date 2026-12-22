@@ -281,6 +281,13 @@ impl WaslDevices {
         self.devices.set_budget(metered, on_battery);
     }
 
+    /// Looks for the devices that are not connected now. Call when the person opens the app: a
+    /// device that stays away is otherwise looked for less and less often.
+    pub fn look_for_devices(&self) {
+        let _rt = self.rt.enter();
+        self.devices.look_for_devices();
+    }
+
     /// Removes another device from the group.
     pub fn remove_device(&self, id: String) -> Result<(), WaslError> {
         let _rt = self.rt.enter();
@@ -497,7 +504,9 @@ impl WaslDevices {
         joined
     }
 
-    /// Syncs a pair with the connected devices only; `WaslEngine::run_pair` runs its whole route.
+    /// Syncs a pair with the connected devices only, because the person asked, and looks for the
+    /// devices that are away; `WaslEngine::run_pair` runs its whole route and takes what started
+    /// the run.
     pub async fn sync_pair(&self, pair_id: String) -> Result<RunOutcome, WaslError> {
         let pair = self
             .engine

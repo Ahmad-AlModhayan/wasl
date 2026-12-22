@@ -4076,6 +4076,7 @@ name = "wasl-devices"
 version = "0.5.0"
 dependencies = [
  "async-trait",
+ "futures-util",
  "serde",
  "serde_json",
  "tempfile",
