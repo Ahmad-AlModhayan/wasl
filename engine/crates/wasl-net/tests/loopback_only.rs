@@ -15,41 +15,54 @@ use std::path::{Path, PathBuf};
 const REASON: &str = "every address:";
 const NEAR: usize = 4;
 
-/// Code that opens, or stands for, every address of this computer.
-fn names_every_address(code: &str) -> bool {
+/// Code that opens, or stands for, every address of this computer, or turns LAN discovery on.
+/// `before` is the code of the two lines above.
+fn names_every_address(code: &str, before: &str) -> bool {
     let named = |s: &str| code.contains(s);
-    // Written out with a real port it is an example address, unless something listens there.
+    // Written out with a real port it is an example address, unless it is there to listen at.
     let written = named("\"0.0.0.0:") || named("\"[::]:");
-    (written && (named(":0\"") || named("bind") || named("listen")))
+    let to_listen = ["bind", "listen", "const "]
+        .iter()
+        .any(|s| named(s) || before.contains(s));
+    (written && (named(":0\"") || to_listen))
+        || ((named("\"0.0.0.0\"") || named("\"::\"")) && to_listen)
         || (named("UNSPECIFIED") && !named("PIN_STATE_UNSPECIFIED"))
         || (named("[0, 0, 0, 0]") && !named("&[0, 0, 0, 0]"))
         || named("::new(0, 0, 0, 0)")
         || named("Lan::new()")
         || named("ServiceDaemon::new()")
-        || named("bind_responder(0)")
+        || (named("bind_responder(") && !named("fn "))
+        || named("discover::probe(")
+        || named("discover: true")
+        || named("discover = true")
         || named("bind_address: None")
         || (named("DeviceConfig::default()") && !named("..DeviceConfig::default()"))
+}
+
+fn code(line: &str) -> &str {
+    line.split("//").next().unwrap_or_default()
 }
 
 /// The lines (from 1) of `source` that need a reason and have none.
 fn offences(source: &str) -> Vec<usize> {
     let lines: Vec<&str> = source.lines().collect();
+    let indent = |l: &str| l.len() - l.trim_start().len();
     let mut out = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        let code = line.split("//").next().unwrap_or_default();
-        let starts_config =
-            code.contains("DeviceConfig {") && !["struct ", "impl ", "-> "].iter().any(|s| code.contains(s));
+        let starts_config = code(line).contains("DeviceConfig {")
+            && !["struct ", "impl ", "-> "].iter().any(|s| line.contains(s));
         // A config that leaves these to the defaults listens on every address and announces.
         let open_config = starts_config && {
             let body: Vec<&str> = lines[i + 1..]
                 .iter()
+                .take_while(|l| !(l.trim_start().starts_with('}') && indent(l) <= indent(line)))
                 .map(|l| l.trim())
-                .take_while(|l| !l.starts_with('}'))
                 .collect();
             let sets = |field: &str| body.iter().any(|l| l.starts_with(field));
             !sets("listen") || !sets("discover")
         };
-        if (open_config || names_every_address(code))
+        let before: String = lines[i.saturating_sub(2)..i].iter().map(|l| code(l)).collect();
+        if (open_config || names_every_address(code(line), &before))
             && !lines[i.saturating_sub(NEAR)..=i]
                 .iter()
                 .any(|l| l.contains(REASON))
@@ -102,6 +115,12 @@ fn a_new_listener_beyond_loopback_is_caught() {
         r#"let s = UdpSocket::bind("0.0.0.0:29275").unwrap();"#,
         "let a = SocketAddr::from(([0, 0, 0, 0], 0));",
         "let a = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0);",
+        r#"let s = UdpSocket::bind(("0.0.0.0", port)).unwrap();"#,
+        r#"const EVERYWHERE: &str = "0.0.0.0:29275";"#,
+        "let s = bind_responder(PROBE_PORT).await.unwrap();",
+        "let found = discover::probe(token, &targets, wait).await;",
+        "let init = DevicesInit { port: 0, discover: true };",
+        "cfg.discover = true;",
         "let lan = Lan::new().unwrap();",
         "open(DeviceConfig::default())",
         "let c = DeviceConfig {\n    discover: false,\n    ..DeviceConfig::default()\n};",
@@ -110,11 +129,14 @@ fn a_new_listener_beyond_loopback_is_caught() {
         assert_eq!(vec![1], offences(bad), "{bad}");
         assert!(offences(&format!("// every address: a reason\n{bad}")).is_empty());
     }
+    let wrapped = "let s = Endpoint::bind(\n    \"0.0.0.0:29275\".parse().unwrap(),\n);";
+    assert_eq!(vec![2], offences(wrapped));
     for good in [
         r#"let s = UdpSocket::bind("127.0.0.1:0").unwrap();"#,
         "// \"0.0.0.0:0\" in a comment",
         r#"assert!(is_everywhere("0.0.0.0:4000"));"#,
         "let c = DeviceConfig {\n    listen,\n    discover: false,\n    ..DeviceConfig::default()\n};",
+        "let c = DeviceConfig {\n    listen: match a {\n        _ => b,\n    },\n    discover: false,\n};",
     ] {
         assert!(offences(good).is_empty(), "{good}");
     }

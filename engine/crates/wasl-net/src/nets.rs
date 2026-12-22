@@ -703,7 +703,8 @@ mod tests {
     #[test]
     fn this_machine_can_be_asked() {
         assert_eq!(NetKind::Home, kind(&Nets::system(), "127.0.0.1"));
-        // On Windows this would open a port on every address, and the firewall would ask.
+        // With Tailscale up, this looks its route up from a port on every address, and the
+        // Windows firewall may ask.
         if !cfg!(windows) {
             let _ = kind(&Nets::system(), "100.64.0.1");
         }
