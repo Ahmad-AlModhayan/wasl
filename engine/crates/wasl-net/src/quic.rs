@@ -22,7 +22,7 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -116,6 +116,8 @@ impl From<QuicError> for PeerError {
 pub struct Endpoint {
     endpoint: quinn::Endpoint,
     socket: Arc<MuxSocket>,
+    /// [`Endpoint::close`] was called.
+    closed: AtomicBool,
     mux: Arc<Mux>,
     id: DeviceId,
     cert: CertificateDer<'static>,
@@ -147,6 +149,7 @@ impl Endpoint {
         Ok(Self {
             endpoint,
             socket,
+            closed: AtomicBool::new(false),
             mux,
             id: key.id(),
             cert,
@@ -272,7 +275,11 @@ impl Endpoint {
     }
 
     /// Closes every connection, stops serving and, once the peers have been told, frees the port.
+    /// A second call does nothing, so it never cuts the goodbye of the first one short.
     pub fn close(&self) {
+        if self.closed.swap(true, Ordering::Relaxed) {
+            return;
+        }
         self.endpoint.close(VarInt::from_u32(0), b"closing");
         let socket = self.socket.clone();
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
