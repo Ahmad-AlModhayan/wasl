@@ -207,7 +207,8 @@ impl Listener {
         // The first instance must be ours: if the name exists, someone else holds it, and their
         // access rule would apply to every instance added to it.
         let first = make(pipe_options().first_pipe_instance(true), &name).map_err(|e| {
-            if e.kind() == io::ErrorKind::PermissionDenied {
+            // Access denied, or "all pipe instances are busy" when the holder allows only one.
+            if e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(231) {
                 io::Error::new(io::ErrorKind::AddrInUse, "wasld is already running")
             } else {
                 e

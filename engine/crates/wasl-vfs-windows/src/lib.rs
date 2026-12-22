@@ -7,7 +7,7 @@
 //! the placeholder.
 //!
 //! The Cloud Filter API is called through the `windows` crate. This is the only Wasl crate where
-//! `unsafe` is allowed; it is kept to thin wrappers in `win::cf`, [`volume`] and [`pipe`], and the two callbacks in
+//! `unsafe` is allowed; it is kept to thin wrappers in `win::cf`, `volume` and `pipe`, and the two callbacks in
 //! `win::fetch`, each block with its safety reasoning.
 //! On other platforms the crate builds, and every entry point returns [`Error::Unsupported`].
 //!

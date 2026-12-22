@@ -20,7 +20,9 @@ pub fn create(options: &ServerOptions, name: &str) -> io::Result<NamedPipeServer
     create_as(options, name, &format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)"))
 }
 
-/// [`create`] with the access rule `sddl` (Windows' text form of one).
+/// [`create`] with the access rule `sddl` (Windows' text form of one). Public for the tests that
+/// play another user's process.
+#[doc(hidden)]
 pub fn create_as(options: &ServerOptions, name: &str, sddl: &str) -> io::Result<NamedPipeServer> {
     let mut rule = PSECURITY_DESCRIPTOR::default();
     // SAFETY: the text is a live, NUL-terminated HSTRING; `rule` is a live pointer the call sets to

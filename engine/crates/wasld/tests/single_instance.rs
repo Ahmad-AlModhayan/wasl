@@ -81,8 +81,9 @@ fn pipe_rule(name: &str) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-/// Every instance of the running daemon's pipe is open to this user and SYSTEM and nobody else,
-/// and this user's client still gets an answer.
+/// The running daemon's pipe is open to this user and SYSTEM and nobody else, and this user's
+/// client still gets an answer. Windows keeps one rule for all instances of a pipe, the first
+/// one's, so this reads the rule in force and not how each instance was made.
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]
 async fn only_this_user_and_system_can_open_the_daemons_pipe() {
@@ -99,7 +100,7 @@ async fn only_this_user_and_system_can_open_the_daemons_pipe() {
     let me = String::from_utf8_lossy(&me.stdout);
     let sid = me.trim().rsplit(',').next().unwrap().trim_matches('"');
     let mut client = None;
-    for _ in 0..100 {
+    for _ in 0..600 {
         match wasl_ipc::Client::connect(&paths).await {
             Ok(c) => {
                 client = Some(c);
@@ -115,14 +116,15 @@ async fn only_this_user_and_system_can_open_the_daemons_pipe() {
         let rule = tokio::task::spawn_blocking(move || pipe_rule(&name))
             .await
             .unwrap();
-        // FA (or 0x1f01ff) is what "everything" reads back as on a pipe.
+        // FA is what "everything" reads back as on a pipe, LA the built-in Administrator.
         let aces: Vec<&str> = rule
             .strip_prefix("D:P")
             .unwrap_or_else(|| panic!("nothing inherited: {rule}"))
             .split_inclusive(')')
             .collect();
         assert_eq!(2, aces.len(), "{rule}");
-        for who in [sid, "SY"] {
+        let me = if sid.ends_with("-500") { "LA" } else { sid };
+        for who in [me, "SY"] {
             assert!(
                 aces.iter().any(|a| *a == format!("(A;;FA;;;{who})")),
                 "{who} in {rule}"
@@ -133,8 +135,7 @@ async fn only_this_user_and_system_can_open_the_daemons_pipe() {
     daemon.abort();
 }
 
-/// A name another user's process took first, with a rule that keeps this user out: wasld says what
-/// is wrong and what to do, not that it already runs.
+/// A name another user's process took first, whatever its rule: wasld says what is wrong and what to do, not that it already runs.
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pipe_name_another_user_took_first_is_refused_clearly() {
@@ -142,21 +143,26 @@ async fn a_pipe_name_another_user_took_first_is_refused_clearly() {
     let dir = tempfile::tempdir().unwrap();
     let paths = wasl_ipc::Paths::at(dir.path());
     paths.ensure().unwrap();
-    let theirs = wasl_vfs_windows::pipe::create_as(
-        ServerOptions::new().first_pipe_instance(true),
-        &paths.pipe_name(),
-        "D:P(A;;GA;;;SY)",
-    )
-    .unwrap();
-    let err = wasld::serve(
-        &paths,
-        config(paths.data.clone()),
-        wasld::schedule::Timing::default(),
-    )
-    .await
-    .unwrap_err();
-    assert!(err.contains("another user of this computer"), "{err}");
-    assert!(err.contains(&paths.pipe_name()), "{err}");
-    assert!(!err.contains("already running"), "{err}");
-    drop(theirs);
+    // One that keeps this user out, and one anybody may open but with a single instance.
+    for (rule, instances) in [("D:P(A;;GA;;;SY)", 254), ("D:P(A;;GA;;;WD)", 1)] {
+        let theirs = wasl_vfs_windows::pipe::create_as(
+            ServerOptions::new()
+                .first_pipe_instance(true)
+                .max_instances(instances),
+            &paths.pipe_name(),
+            rule,
+        )
+        .unwrap();
+        let err = wasld::serve(
+            &paths,
+            config(paths.data.clone()),
+            wasld::schedule::Timing::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("another user of this computer"), "{rule}: {err}");
+        assert!(err.contains(&paths.pipe_name()), "{rule}: {err}");
+        assert!(!err.contains("already running"), "{rule}: {err}");
+        drop(theirs);
+    }
 }
