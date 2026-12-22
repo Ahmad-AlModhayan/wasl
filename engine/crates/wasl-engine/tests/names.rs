@@ -5,8 +5,14 @@ mod common;
 use common::*;
 use wasl_core::RunStatus;
 
-const FOLDED: Option<Folding> = Some(Folding { android: false });
-const PHONE: Option<Folding> = Some(Folding { android: true });
+const FOLDED: Option<Folding> = Some(Folding {
+    android: false,
+    cannot_tell: false,
+});
+const PHONE: Option<Folding> = Some(Folding {
+    android: true,
+    cannot_tell: false,
+});
 
 fn bin_is_empty(w: &World) -> bool {
     std::fs::read_dir(&w.env.bin).map_or(true, |mut d| d.next().is_none())

@@ -637,6 +637,8 @@ pub struct Folding {
     /// Android's shared storage: creating a file whose name is taken in another case makes
     /// `Name (1).ext` instead, as the system's document provider does (#137).
     pub android: bool,
+    /// It cannot say whether two spellings are one item, as a folder grant may not.
+    pub cannot_tell: bool,
 }
 
 /// The pair's folder as Windows, macOS or Android's shared storage see it, on any host: a name
@@ -731,7 +733,7 @@ impl LocalFs for FoldedFs {
     }
     fn is_same_file(&self, a: &str, b: &str) -> std::io::Result<bool> {
         let (a, b) = (self.resolve(a), self.resolve(b));
-        Ok(a == b && self.inner.stat(&a)?.is_some())
+        Ok(!self.folding.cannot_tell && a == b && self.inner.stat(&a)?.is_some())
     }
     fn move_to_bin(&self, rel: &str) -> std::io::Result<String> {
         self.inner.move_to_bin(&self.resolve(rel))

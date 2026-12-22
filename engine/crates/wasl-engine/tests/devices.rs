@@ -53,7 +53,13 @@ impl Device {
 
     /// A device whose folder folds case and accents, as Windows, macOS and Android do.
     fn folding(n: u8) -> Device {
-        Device::with_folding(n, Some(common::Folding { android: true }))
+        Device::with_folding(
+            n,
+            Some(common::Folding {
+                android: true,
+                cannot_tell: false,
+            }),
+        )
     }
 
     /// A device whose folder refuses names as Windows does (the host must create the awkward names).
@@ -1677,6 +1683,126 @@ async fn a_rename_and_its_opposite_on_two_devices_settle_on_one_name() {
     }
     std::fs::rename(b.root.join("foo.txt"), b.root.join("Foo.txt")).unwrap();
     rounds_losing_nothing(&a, &b, false, &[b"one"], "opposite renames").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_cannot_tell_two_spellings_apart_keeps_its_files_and_says_so() {
+    let folding = common::Folding {
+        android: true,
+        cannot_tell: true,
+    };
+    let (a, b) = folder_renamed_on_a("Docs", "docs", Device::with_folding(2, Some(folding)));
+    let before = b.files();
+    for _ in 0..2 {
+        let r = b.pull_from(&a).await;
+        assert_eq!(vec!["Docs", "docs"], r.clashes, "{r:?}");
+        assert_eq!(before, b.files(), "{r:?}");
+    }
+    assert_eq!(0, b.bin_count());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_moved_while_its_folder_was_renamed_is_not_fetched_again() {
+    for (old, new) in FOLDER_RENAMES {
+        let (a, b) = folder_renamed_on_a(old, new, Device::new(2));
+        // Out of the folder, and to another name in it.
+        std::fs::create_dir(a.root.join("out")).unwrap();
+        std::fs::rename(a.root.join(new).join("a.txt"), a.root.join("out/a.txt")).unwrap();
+        std::fs::rename(a.root.join(new).join("sub/b.txt"), a.root.join(new).join("c.txt")).unwrap();
+        std::fs::remove_dir(a.root.join(new).join("sub")).unwrap();
+        a.sync.scan().await.unwrap();
+        let r = b.pull_from(&a).await;
+        let at = format!("{old} -> {new}: {r:?}");
+        assert_eq!((0, 0), (r.bytes_fetched as usize, r.deferred), "{at}");
+        assert_eq!(a.files(), b.files(), "{at}");
+        assert_eq!(dirs(&a), dirs(&b), "{at}");
+        a.pull_from(&b).await;
+        assert_eq!(dirs(&a), dirs(&b), "{at}");
+        assert_eq!(a.files(), b.files(), "{at}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_spellings_inside_a_renamed_folder_are_still_reported() {
+    // Accents, so that both files exist on a disk that folds only case. macOS folds these too.
+    let (nfc, nfd) = ("caf\u{e9}.txt", "cafe\u{301}.txt");
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write(&format!("Docs/{nfc}"), b"one");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    b.write(&format!("Docs/{nfd}"), b"two");
+    if b.files().len() < 2 {
+        return;
+    }
+    std::fs::rename(a.root.join("Docs"), a.root.join("docs")).unwrap();
+    a.sync.scan().await.unwrap();
+    let mut last = PullReport::default();
+    for _ in 0..2 {
+        last = b.pull_from(&a).await;
+        assert!(b.holds(b"one") && b.holds(b"two"), "{last:?}");
+    }
+    assert!(
+        names_of(&b).iter().all(|n| n.starts_with("docs/")),
+        "{:?}",
+        names_of(&b)
+    );
+    // The person renames one of the two, as for any clash.
+    std::fs::rename(b.root.join("docs").join(nfd), b.root.join("docs/two.txt")).unwrap();
+    rounds_losing_nothing(&a, &b, false, &[b"one"], &format!("{last:?}")).await;
+    assert!(a.holds(b"two"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_devices_settle_after_a_folder_rename_and_an_edit() {
+    // C hears of B's edit and new file before it hears of A's rename, or after.
+    let (edit, made) = (noise(300_000, 9), noise(9_000, 11));
+    for (old, new) in FOLDER_RENAMES {
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0], [0, 2, 1]] {
+            let at = format!("{old} -> {new}, {order:?}");
+            let c = Device::folding(3);
+            let (a, b) = (Device::new(1), Device::new(2));
+            a.write(&format!("{old}/a.txt"), &noise(300_000, 5));
+            a.write(&format!("{old}/sub/b.txt"), &noise(20_000, 6));
+            a.sync.scan().await.unwrap();
+            b.pull_from(&a).await;
+            c.pull_from(&a).await;
+            std::fs::rename(a.root.join(old), a.root.join(new)).unwrap();
+            a.sync.scan().await.unwrap();
+            b.write_at(&format!("{old}/a.txt"), &edit, 60);
+            b.write(&format!("{old}/made.txt"), &made);
+            b.sync.scan().await.unwrap();
+            let all = [&a, &b, &c];
+            for round in 0..4 {
+                for on in order {
+                    all[on].sync.scan().await.unwrap();
+                    for from in order.into_iter().filter(|f| *f != on) {
+                        // One scan, then a pull from each device, as a run does it.
+                        let had = all[on].holds(&made);
+                        let r = all[on].sync.pull(&all[on].link_to(all[from])).await.unwrap();
+                        let at = format!("{at}, round {round}, {on} from {from}: {r:?}");
+                        assert!(all[on].holds(&noise(20_000, 6)), "{at}");
+                        assert!(!had || all[on].holds(&made), "{at}: {:?}", names_of(all[on]));
+                    }
+                }
+            }
+            assert_eq!(a.files(), b.files(), "{at}");
+            assert_eq!(a.files(), c.files(), "{at}");
+            assert_eq!(edit, a.files()[&format!("{new}/a.txt")], "{at}");
+            assert_eq!(made, a.files()[&format!("{new}/made.txt")], "{at}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_renamed_and_its_opposite_on_two_devices_settle_on_one_name() {
+    let (a, b) = folder_renamed_on_a("Docs", "docs", Device::folding(2));
+    let sub = noise(20_000, 6);
+    for to in ["docs", "Docs"] {
+        let from = if to == "docs" { "Docs" } else { "docs" };
+        std::fs::rename(b.root.join(from), b.root.join(to)).unwrap();
+        b.sync.scan().await.unwrap();
+    }
+    rounds_losing_nothing(&a, &b, true, &[&sub], "opposite folder renames").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
