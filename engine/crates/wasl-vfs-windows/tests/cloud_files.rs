@@ -613,15 +613,22 @@ fn stopping_does_not_wait_for_pinned_files() {
     for n in names {
         attrib("+P", &fx.p(n));
     }
-    fx.wait_until("the first fetch", || fx.requests() > 0);
-    let t = Instant::now();
-    fx.stop();
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
-
-    fx.start();
-    fx.root().sync(&tree).unwrap();
-    let before = fx.requests();
-    fx.wait_until("a fetch after the start", || fx.requests() > before);
+    // The second time, the file being fetched is one whose pin was already given up once.
+    for round in 1..=2 {
+        let before = fx.requests();
+        if round == 2 {
+            fx.start();
+            fx.root().sync(&tree).unwrap();
+        }
+        fx.wait_until("a fetch", || fx.requests() > before || before > 0 && round == 1);
+        let t = Instant::now();
+        fx.stop();
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "stop {round}: {:?}",
+            t.elapsed()
+        );
+    }
 }
 
 /// A pin that could not be carried out (offline, say) is tried again by the next sync.

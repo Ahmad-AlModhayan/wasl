@@ -170,7 +170,9 @@ impl Shared {
         let (Some(r), info) = self.file_ref(path, &f)? else {
             return Ok(());
         };
-        if !self.hydrator.cache().is_pinned(&r.id) {
+        // Fetched here, where stopping can interrupt it: `cf::hydrate` cannot be, and then finds
+        // everything in the cache. A pin given up or failed before is marked but not complete.
+        if !self.hydrator.cache().is_pinned(&r.id) || (info.on_disk < r.size && !self.hydrator.complete(&r)) {
             let (h, r) = (self.hydrator.clone(), r.clone());
             self.run(async move { h.pin(&r).await })??;
         }
@@ -223,6 +225,9 @@ impl Shared {
             } else if attrs & FILE_ATTRIBUTE_UNPINNED != 0 {
                 // "Free up space" on a folder is a one-off request, like on a file.
                 let r = self.each_file(path, |p| self.free_file(p));
+                if self.stopping() {
+                    return;
+                }
                 cf::open(path, true)
                     .and_then(|f| cf::set_pin(&f, CF_PIN_STATE_UNSPECIFIED, false))
                     .map_err(|e| os("setting the pin state", path, e))
@@ -589,11 +594,7 @@ impl OnDemandRoot {
         })();
         if let Err(e) = outcome {
             match Watcher::start(self.shared.clone()) {
-                Ok(w) => {
-                    // What was asked for while nobody watched.
-                    w.poke(self.shared.root.clone());
-                    self.watcher = Some(w);
-                }
+                Ok(w) => self.watcher = Some(w),
                 Err(w) => self.shared.problem(format!("watching pin states again: {w}")),
             }
             return Err(e);
