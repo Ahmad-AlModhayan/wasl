@@ -13,7 +13,7 @@ use wasl_core::paths::{name_of, parent_of};
 use wasl_core::planner::mapped_local_rel_with;
 use wasl_core::{Action, PlanInput, PlanSummary, RunStatus, SyncPlan};
 use wasl_fs::LocalFs;
-use wasl_store::{BinEntry, BinSide, NewBinEntry, Pair, RunStats};
+use wasl_store::{BinEntry, BinSide, NewBinEntry, OVERWRITTEN, Pair, RunStats};
 
 pub use wasl_proto::engine::{
     ConflictChoice, ConflictDetails, ConflictSide, ConflictUndo, DeletionReview, FileVersions,
@@ -480,7 +480,7 @@ impl Engine {
             })
             .collect();
         let kept = local_versions_kept(&self.store.lock())? as usize;
-        // Copies from a conflict are not counted: the bin does not trim them either.
+        // Only ordinary earlier versions are counted, as when the bin trims them.
         let mut counted = 0;
         let local: Vec<VersionEntry> = self
             .store
@@ -489,7 +489,7 @@ impl Engine {
             .into_iter()
             .filter(|b| b.entry.side == BinSide::Local && b.entry.reason != "DELETED")
             .filter(|b| {
-                b.entry.reason == "CONFLICT" || {
+                b.entry.reason != OVERWRITTEN || {
                     counted += 1;
                     counted <= kept
                 }
@@ -656,7 +656,8 @@ impl Engine {
             BinSide::Local => {
                 let fs = self.env.local_fs(&pair)?;
                 let rel = self.local_rel_of(&pair, &b.entry.key)?;
-                self.bin_local_file(&pair, &fs, &b.entry.key, &rel, "OVERWRITTEN")
+                // It may hold an edit that was never synced.
+                self.bin_local_file(&pair, &fs, &b.entry.key, &rel, "RESTORED_VERSION")
                     .await?;
                 let (loc, r) = (b.entry.location.clone(), rel);
                 blocking(&fs, move |fs| fs.restore_from_bin(&loc, &r)).await?;
@@ -736,7 +737,12 @@ impl Engine {
                 BinSide::Local => {
                     let fs = self.env.local_fs(&pair)?;
                     let rel = self.local_rel_of(&pair, &b.entry.key)?;
-                    self.bin_local_file(&pair, &fs, &b.entry.key, &rel, &b.entry.reason)
+                    // The restored file may have been edited since.
+                    let reason = match b.entry.reason.as_str() {
+                        OVERWRITTEN => "RESTORED_VERSION",
+                        other => other,
+                    };
+                    self.bin_local_file(&pair, &fs, &b.entry.key, &rel, reason)
                         .await?;
                 }
                 BinSide::Drive => {

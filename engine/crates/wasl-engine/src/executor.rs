@@ -14,7 +14,9 @@ use wasl_core::names::{conflict_name, numbered_conflict_name};
 use wasl_core::paths::{name_of, parent_of};
 use wasl_core::{Action, BaselineEntry, LocalEntry, RemoteEntry, SyncMode, SyncPlan};
 use wasl_fs::LocalFs;
-use wasl_store::{BinSide, ConflictRecord, EventLevel, NewBinEntry, Pair, RunEvent, RunStats, SharedStore};
+use wasl_store::{
+    BinSide, ConflictRecord, EventLevel, NewBinEntry, OVERWRITTEN, Pair, RunEvent, RunStats, SharedStore,
+};
 
 /// Conflict copies of one file within one minute before the rename is left to fail.
 const MAX_CONFLICT_COPIES: u32 = 100;
@@ -752,11 +754,10 @@ impl Executor {
             }
         };
         let mtime = self.pair.preserve_mtime.then_some(remote.mtime);
-        // A device copy that lost a conflict exists nowhere else: the bin keeps it as such.
         let binned_as = if reason.starts_with("conflict:") {
             "CONFLICT"
         } else {
-            "OVERWRITTEN"
+            self.replaced_as(key, local_rel).await?
         };
         let Some(installed) = self
             .apply
@@ -825,6 +826,35 @@ impl Executor {
         Ok(())
     }
 
+    /// The bin reason of the file at `local_rel`, about to be replaced: [`OVERWRITTEN`] while it is
+    /// what the last sync left there, else `CONFLICT`. An edit that was never synced (a pair that
+    /// only mirrors Drive replaces those, and so does exporting a Google file again) exists
+    /// nowhere else, so like an edit that lost a conflict it stays until its retention time.
+    async fn replaced_as(&self, key: &str, local_rel: &str) -> Result<&'static str> {
+        const ONLY_HERE: &str = "CONFLICT";
+        let rel = local_rel.to_owned();
+        let Some(now) = self.fs(move |fs| fs.stat(&rel)).await?.filter(|s| !s.is_dir) else {
+            return Ok(OVERWRITTEN);
+        };
+        let synced = self.store.lock().baseline_entry(&self.pair.id, key)?;
+        let Some(b) = synced.filter(|b| b.local_rel == local_rel && b.local_size == now.size) else {
+            return Ok(ONLY_HERE);
+        };
+        if b.local_mtime == now.mtime_ms {
+            return Ok(OVERWRITTEN);
+        }
+        let Some(synced) = b.local_hash else {
+            return Ok(ONLY_HERE);
+        };
+        let rel = local_rel.to_owned();
+        let hash = self.fs(move |fs| crate::support::read_hash(fs, &rel)).await?;
+        Ok(if hash.md5.eq_ignore_ascii_case(&synced) {
+            OVERWRITTEN
+        } else {
+            ONLY_HERE
+        })
+    }
+
     /// A file the plan meant to replace or remove was left alone because it changed since.
     fn changed_since_planned(&self, key: &str) -> Result<()> {
         self.lock(&self.stats).skipped += 1;
@@ -873,7 +903,7 @@ impl Executor {
                     if !held && !st.is_dir && st.size == p.local_size && st.mtime_ms == p.local_mtime =>
                 {
                     // Trimmed by the install below, once the new export is in place.
-                    self.apply.bin_untrimmed(key, &p.local_rel, "OVERWRITTEN").await?;
+                    self.apply.bin_untrimmed(key, &p.local_rel, OVERWRITTEN).await?;
                 }
                 Some(_) => self.event(
                     EventLevel::Info,
@@ -889,10 +919,11 @@ impl Executor {
                 None => {}
             }
         }
+        let binned_as = self.replaced_as(key, local_rel).await?;
         let mtime = self.pair.preserve_mtime.then_some(remote.mtime);
         let Some(installed) = self
             .apply
-            .install(staging, key, local_rel, mtime, "OVERWRITTEN")
+            .install(staging, key, local_rel, mtime, binned_as)
             .await?
         else {
             return self.changed_since_planned(key);

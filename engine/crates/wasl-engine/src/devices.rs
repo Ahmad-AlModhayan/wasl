@@ -25,7 +25,7 @@ use wasl_core::vv::ShortId;
 use wasl_fs::LocalFs;
 use wasl_ignore::IgnoreRules;
 use wasl_net::{DeviceId, IndexPage, Offer, PeerError, PeerLink, PeerResult, PeerService, ShareId};
-use wasl_store::{Pair, SharedStore};
+use wasl_store::{OVERWRITTEN, Pair, SharedStore};
 
 use crate::apply::Apply;
 use crate::error::{EngineError, Result};
@@ -777,8 +777,9 @@ impl DeviceSync {
             return Ok(());
         }
         if v.is_dir {
+            // The peer deleted the file and made a folder of that name.
             if exists.as_ref().is_some_and(|d| !d.is_dir)
-                && !apply.delete(key, &rel, "OVERWRITTEN").await.map_err(later)?
+                && !apply.delete(key, &rel, "DELETED").await.map_err(later)?
             {
                 report.changed_since_planned.push(key.to_owned());
                 return Err(Deferred::Later);
@@ -825,7 +826,7 @@ impl DeviceSync {
         }
         // The old copy, if any, goes to the bin from beside the swap, under the one bin policy.
         let Some(installed) = apply
-            .install(staged, key, &rel, Some(v.mtime), "OVERWRITTEN")
+            .install(staged, key, &rel, Some(v.mtime), OVERWRITTEN)
             .await
             .map_err(later)?
         else {

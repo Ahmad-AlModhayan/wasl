@@ -384,6 +384,14 @@ async fn a_failed_overwrite_keeps_the_earlier_version() {
     );
 }
 
+fn keep_one_version(w: &World) {
+    w.engine
+        .store()
+        .lock()
+        .set_setting("local_versions_kept", "1")
+        .unwrap();
+}
+
 /// Contents of the local bin, sorted.
 fn bin_contents(w: &World) -> Vec<String> {
     let mut all: Vec<String> = std::fs::read_dir(&w.env.bin)
@@ -504,6 +512,86 @@ async fn an_edit_that_lost_a_conflict_is_not_pushed_out_of_the_bin_by_later_vers
 
     w.clock.advance(31 * DAY);
     assert_eq!(2, w.engine.purge_expired_bin().await.unwrap());
+}
+
+/// A mirror replaces an edit that was never synced: it exists only in the bin.
+#[tokio::test]
+async fn an_edit_a_mirror_replaced_is_not_pushed_out_of_the_bin_by_later_versions() {
+    let w = World::with(|p| p.method = SyncMode::DownloadMirror, None);
+    keep_one_version(&w);
+    w.put_drive("a.txt", "v0");
+    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+    w.write("a.txt", "only on this device");
+    for v in 1..=3 {
+        w.put_drive("a.txt", &format!("v{v}"));
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+    }
+    assert_eq!(Some("v3".to_owned()), w.read("a.txt"));
+    assert_eq!(vec!["only on this device", "v2"], bin_contents(&w));
+
+    w.clock.advance(31 * DAY);
+    assert_eq!(2, w.engine.purge_expired_bin().await.unwrap());
+}
+
+/// Same size as what was synced, so only its content tells it apart from Wasl's own copy.
+#[tokio::test]
+async fn a_replaced_edit_of_the_same_size_is_kept_but_a_touched_copy_is_not() {
+    for (local, kept) in [("mine", vec!["mine", "v2.."]), ("v0..", vec!["v2.."])] {
+        let w = World::with(|p| p.method = SyncMode::DownloadMirror, None);
+        keep_one_version(&w);
+        w.put_drive("a.txt", "v0..");
+        assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+        w.write("a.txt", local);
+        for v in 1..=3 {
+            w.put_drive("a.txt", &format!("v{v}.."));
+            assert_eq!(RunStatus::Success, w.sync().await.status);
+        }
+        assert_eq!(kept, bin_contents(&w), "{local}");
+    }
+}
+
+/// An exported Google file can't be uploaded back, so an edit of the export exists only here.
+#[tokio::test]
+async fn an_edited_export_is_not_pushed_out_of_the_bin_by_later_exports() {
+    let w = World::new();
+    keep_one_version(&w);
+    w.drive.put_google_doc("Sync/Report", GOOGLE_DOC);
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    w.write("Report.docx", "edited in Word");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert_ne!(Some("edited in Word".to_owned()), w.read("Report.docx"));
+    for format in [DocsFormat::Pdf, DocsFormat::Office, DocsFormat::Pdf] {
+        w.set_pair(|p| p.docs_format = format);
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+    }
+    let bin = bin_contents(&w);
+    assert_eq!(2, bin.len(), "{bin:?}");
+    assert!(bin.contains(&"edited in Word".to_owned()), "{bin:?}");
+}
+
+/// Restoring from the bin puts the file it replaces there: that one may be an unsynced edit.
+#[tokio::test]
+async fn an_edit_a_restore_replaced_is_not_pushed_out_of_the_bin_by_later_versions() {
+    let w = World::new();
+    keep_one_version(&w);
+    w.write("a.txt", "v0");
+    w.sync().await;
+    w.put_drive("a.txt", "v1");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    w.write("a.txt", "only on this device");
+    let v0 = w.engine.store().lock().bin_entries(None).unwrap()[0]
+        .entry
+        .id
+        .clone();
+    let r = w.engine.restore_bin_entries(&[v0]).await.unwrap();
+    assert!(r.failed.is_empty(), "{r:?}");
+    // The restored v0 goes up like any edit; then Drive's versions replace it.
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    for v in 2..=4 {
+        w.put_drive("a.txt", &format!("v{v}"));
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+    }
+    assert_eq!(vec!["only on this device", "v3"], bin_contents(&w));
 }
 
 #[tokio::test]

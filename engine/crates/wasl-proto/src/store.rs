@@ -178,7 +178,10 @@ pub struct NewBinEntry {
     pub pair_id: String,
     pub side: BinSide,
     pub key: String,
-    /// `DELETED`, `OVERWRITTEN`, `CONFLICT` or `RESTORED_VERSION`, as in 1.1.4.
+    /// `DELETED`, `OVERWRITTEN`, `CONFLICT`, `RESTORED_VERSION` or
+    /// [`AGENT_REVERT`](crate::engine::AGENT_REVERT). `OVERWRITTEN` is an ordinary earlier version,
+    /// the only kind the limit on earlier versions removes; `CONFLICT` is an edit made here that
+    /// was never synced.
     pub reason: String,
     /// Local side: the location token from `LocalFs::move_to_bin`. Drive side: empty.
     pub location: String,
