@@ -260,10 +260,11 @@ pub enum Request {
         share: String,
         from: String,
     },
-    /// Accepts `from`'s offer of `share`: makes a pair synced with devices at `local_root` (a full
-    /// path), named `name` or the offered name, under the offered share. Like any new pair it
-    /// waits for its first-sync preview. Returns the new [`Pair`]. Refused when a pair here
-    /// already syncs that share.
+    /// Accepts `from`'s offer of `share` on the folder `local_root` (a full path). A pair already
+    /// on that folder joins the offer: Devices is added to its route, and it keeps its name and
+    /// options. Otherwise a new pair synced with devices is made there, named `name` or the offered
+    /// name. Either way the pair is shared with `from` only and waits for its preview. Returns the
+    /// [`Pair`]. Refused when a pair here already syncs that share.
     AcceptOffer {
         share: String,
         from: String,

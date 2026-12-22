@@ -17,9 +17,10 @@ use wasl_devices::{
 };
 use wasl_engine::RunOutcome;
 use wasl_net::{IdentityError, KeyStore};
+use wasl_store::Pair;
 use zeroize::Zeroizing;
 
-use crate::{WaslEngine, WaslError, other};
+use crate::{PairRuleError, WaslEngine, WaslError, failed, other, pair_err, pair_rule_err, right_away};
 
 /// Why [`WaslDevices::connect_typed`] didn't connect.
 // A uniffi error enum can't box a record, and the refusal is returned once per tap.
@@ -449,35 +450,55 @@ impl WaslDevices {
         self.devices.decline_offer(&share, from).map_err(other)
     }
 
-    /// Accepts `from`'s offer of `share` for the pair `pair_id`, which the app has just made the
-    /// way it adds any pair (held for its first-sync preview), in place of `share_pair`: the pair
-    /// is shared under the offered share with the offering device only, never with "all my
-    /// devices" (docs/INTRODUCTIONS.md §3.3), and the offer is marked accepted. A Drive pair also
-    /// syncs with devices from then on, as `share_pair` makes it: the phone has no devices-only
-    /// pairs yet, so its pairs always have a Drive folder (E2E 2026-10, G4).
+    /// Accepts `from`'s offer of `share` on the folder `wanted` names, the same call and the same
+    /// rules as the desktop (`wasl_pairs::Pairs::accept_offer`). A pair already on that folder
+    /// joins the offer, keeping its own options; otherwise `wanted` is recorded as a new pair that
+    /// syncs with devices, and with Drive too when it names an account and a Drive folder. An empty
+    /// name takes the offered one, and a folder given by its path is made if missing. The pair is
+    /// shared with the offering device only and held for its preview. Returns the pair as recorded.
+    /// A refusal is typed and worded in `lang`.
+    // A uniffi error enum can't box a record, and the refusal is returned once per tap.
+    #[allow(clippy::result_large_err)]
+    pub fn accept_offer_as(
+        &self,
+        share: String,
+        from: String,
+        wanted: Pair,
+        lang: wasl_proto::Lang,
+    ) -> Result<Pair, PairRuleError> {
+        let _rt = self.rt.enter();
+        let (share, from) = offer_ids(&share, &from).map_err(failed)?;
+        let accepted = right_away(self.engine.pairs.accept_offer(
+            &self.engine.engine,
+            &self.devices,
+            share,
+            from,
+            wanted,
+        ))
+        .map_err(failed)?
+        .map_err(|e| pair_rule_err(e, lang));
+        self.engine.touched();
+        accepted
+    }
+
+    /// Accepts `from`'s offer of `share` for the pair `pair_id`, which the app made first. Kept for
+    /// apps that don't call [`WaslDevices::accept_offer_as`] yet; the rules are the same.
     pub fn accept_offer(&self, pair_id: String, share: String, from: String) -> Result<(), WaslError> {
         let _rt = self.rt.enter();
-        let from = wasl_net::DeviceId::parse(&from).map_err(other)?;
-        let store = self.engine.engine.store().clone();
-        let pair = store
-            .lock()
-            .get_pair(&pair_id)?
-            .ok_or_else(|| WaslError::NotFound {
+        let (share, from) = offer_ids(&share, &from)?;
+        if self.engine.engine.store().lock().get_pair(&pair_id)?.is_none() {
+            return Err(WaslError::NotFound {
                 detail: format!("No pair {pair_id}"),
-            })?;
-        // The route changes in the same transaction as the share and the offer: a failure leaves
-        // nothing half accepted (review of #28).
-        let route = (pair.route == wasl_core::Route::Drive).then(|| {
-            if pair.drive_folder_id.is_some() {
-                wasl_core::Route::DriveAndDevices
-            } else {
-                wasl_core::Route::Devices
-            }
-        });
-        self.devices
-            .accept_offer(&pair_id, &share, from, route)
-            .map_err(other)?;
-        Ok(())
+            });
+        }
+        let joined = self
+            .engine
+            .pairs
+            .join_offer(&self.engine.engine, &self.devices, share, from, &pair_id)
+            .map(|_| ())
+            .map_err(pair_err);
+        self.engine.touched();
+        joined
     }
 
     /// Syncs a pair with the connected devices (its Drive part runs through `WaslEngine::sync`).
@@ -505,4 +526,11 @@ impl WaslDevices {
         self.engine.set_devices(None);
         self.engine.poke_status();
     }
+}
+
+fn offer_ids(share: &str, from: &str) -> Result<(wasl_net::ShareId, wasl_net::DeviceId), WaslError> {
+    Ok((
+        wasl_net::ShareId::from_hex(share.trim()).ok_or_else(|| other("Not a share code"))?,
+        wasl_net::DeviceId::parse(from).map_err(other)?,
+    ))
 }

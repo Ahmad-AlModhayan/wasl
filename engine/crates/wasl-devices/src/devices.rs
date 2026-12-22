@@ -566,7 +566,8 @@ impl Devices {
         *self.on_change.lock().unwrap_or_else(|p| p.into_inner()) = Some(f);
     }
 
-    fn changed(&self) {
+    /// Tells the app the devices or their offers changed, as when `wasl-pairs` accepted one.
+    pub fn changed(&self) {
         let f = self.on_change.lock().unwrap_or_else(|p| p.into_inner()).clone();
         if let Some(f) = f {
             f();
@@ -847,29 +848,6 @@ impl Devices {
             }
             None => Err(NO_LONGER_OFFERED.into()),
         }
-    }
-
-    /// Makes the pair `pair_id` sync `from`'s offer of `share` (the caller made the pair, held for
-    /// its first preview): shared under that share with `from` only, never with "all my devices"
-    /// (§3.3: accepting a folder must not widen who it reaches; the person can widen it later),
-    /// its route set to `route` when given, and the offer marked accepted, all in one transaction.
-    /// Refused when another pair here already syncs the share or the pair is shared already.
-    pub fn accept_offer(
-        &self,
-        pair_id: &str,
-        share: &str,
-        from: DeviceId,
-        route: Option<wasl_core::Route>,
-    ) -> Result<(), String> {
-        if self.offer(share, from).is_none() {
-            return Err(NO_LONGER_OFFERED.into());
-        }
-        self.store
-            .lock()
-            .accept_received_share(pair_id, share, &from.to_string(), route)
-            .map_err(|e| e.to_string())?;
-        self.changed();
-        Ok(())
     }
 
     /// Who the shared pair `pair_id` is served to (§3.2): all devices known here, and the devices
@@ -1346,6 +1324,10 @@ impl Devices {
         let Some(_pair_lock) = self.pair_locks().acquire_within(&pair.id, LOCK_WAIT).await else {
             return outcome(RunStatus::Skipped, Some("Already syncing".into()));
         };
+        // Again under the lock: an offer accepted onto this pair meanwhile holds it.
+        if let Some(held) = self.held_for_preview(pair) {
+            return held;
+        }
         // News of the group first, so a device removed elsewhere gets nothing from this run.
         self.exchange_groups().await;
         let mut result;

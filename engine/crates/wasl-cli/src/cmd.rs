@@ -91,8 +91,17 @@ impl From<ClientError> for Fail {
             // the CLI's language from its key and values (an older daemon sends none, and its
             // English answer reads as the invalid request below).
             ClientError::Remote(RemoteError {
-                pair_rule: Some(w), ..
-            }) => Fail::said(USAGE, words::say(&w.key, &w.values, None)),
+                kind,
+                pair_rule: Some(w),
+                ..
+            }) => {
+                let code = if kind == ErrorKind::NotFound {
+                    NOT_FOUND
+                } else {
+                    USAGE
+                };
+                Fail::said(code, words::say(&w.key, &w.values, None))
+            }
             ClientError::Remote(r) => {
                 let code = match r.kind {
                     ErrorKind::NotFound => NOT_FOUND,
