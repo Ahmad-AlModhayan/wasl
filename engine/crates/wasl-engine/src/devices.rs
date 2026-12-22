@@ -422,6 +422,16 @@ impl DeviceSync {
         // first), so a file's folder exists and a folder is empty when it goes.
         let mut ordered: Vec<Step> = steps;
         ordered.sort_by_key(step_order);
+        let theirs: HashMap<&str, &Version> = remote.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let wanted: HashSet<&str> = remote
+            .iter()
+            .filter(|(_, v)| !v.deleted)
+            .filter_map(|(_, v)| v.hash.as_deref())
+            .collect();
+        let put_off = self.put_off(&index, &theirs, &peer);
+        // How many files here hold each content a put-off deletion takes away: counted once, when
+        // the first deletion comes, after every file step.
+        let mut copies: Option<HashMap<String, usize>> = None;
         for step in ordered {
             let key = step_key(&step).to_owned();
             let outcome = match step {
@@ -441,7 +451,27 @@ impl DeviceSync {
                     report.adopted += 1;
                     Ok(())
                 }
-                Step::Take { key, version } => self.take(link, &mut index, &key, &version, &mut report).await,
+                Step::Take { key, version } => {
+                    let hash = put_off.get(&key).filter(|h| version.deleted && !h.is_empty());
+                    let mut others = hash.map(|h| {
+                        copies
+                            .get_or_insert_with(|| live_copies(&index, &put_off))
+                            .entry(h.clone())
+                            .or_default()
+                    });
+                    // Its new copy could not be made yet: the only one here stays until it is.
+                    if others.as_ref().is_some_and(|n| **n < 2)
+                        && hash.is_some_and(|h| wanted.contains(h.as_str()))
+                    {
+                        Err(Deferred::Later)
+                    } else {
+                        let done = self.take(link, &mut index, &key, &version, &mut report).await;
+                        if let (Ok(()), Some(n)) = (&done, others.as_mut()) {
+                            **n -= 1;
+                        }
+                        done
+                    }
+                }
                 Step::Conflict {
                     key,
                     winner,
@@ -477,15 +507,14 @@ impl DeviceSync {
         report.refused.sort();
         report.refused.dedup();
         // A file that could not be deleted yet (it is open) is tried again, with its folder.
-        let theirs: HashMap<&str, &Version> = remote.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        let mut left = self.put_off(&index, &theirs);
+        let mut left = self.put_off(&index, &theirs, &peer);
         let files: Vec<String> = left
             .iter()
             .filter(|(_, hash)| !hash.is_empty())
             .map(|(k, _)| k.clone())
             .collect();
         left.retain(|k, hash| !hash.is_empty() || files.iter().any(|f| above(f).any(|dir| dir == k)));
-        self.save_put_off(&left)?;
+        self.save_put_off(&left, &peer)?;
         {
             let mut s = self.store.lock();
             s.save_index(&self.pair.id, &index, Some(&changed), &[])?;
@@ -646,10 +675,14 @@ impl DeviceSync {
         }
         // Moved along to be deleted now that the file steps can copy them, in this pull or in one
         // that was stopped. Where the peer has news of its own under the name, that decides.
-        for key in self.put_off(index, theirs).into_keys() {
-            if let Some(mine) = index.get(&key)
-                && !steps.iter().any(|s| step_key(s) == key)
-            {
+        let put_off = self.put_off(index, theirs, &link.peer().to_string());
+        let planned: HashSet<String> = steps
+            .iter()
+            .map(|s| step_key(s).to_owned())
+            .filter(|k| put_off.contains_key(k))
+            .collect();
+        for key in put_off.into_keys().filter(|k| !planned.contains(k)) {
+            if let Some(mine) = index.get(&key) {
                 let mut vv = mine.vv.clone();
                 if let Some(t) = theirs.get(key.as_str()) {
                     vv.merge(&t.vv);
@@ -671,33 +704,39 @@ impl DeviceSync {
         steps
     }
 
-    /// The deletions put off by a followed rename that still stand: the item is here with the
-    /// content it had, and the peer has nothing under its name.
-    fn put_off(&self, index: &Index, theirs: &HashMap<&str, &Version>) -> BTreeMap<String, String> {
-        let saved = self.store.lock().setting(&self.put_off_key()).ok().flatten();
-        let mut all: BTreeMap<String, String> = saved
-            .and_then(|json| serde_json::from_str(&json).ok())
+    /// The deletions put off by a rename followed from `peer` that still stand: the item is here
+    /// with the content it had, and the peer has nothing under its name. They wait for that peer:
+    /// only its page says where the content went.
+    fn put_off(
+        &self,
+        index: &Index,
+        theirs: &HashMap<&str, &Version>,
+        peer: &str,
+    ) -> BTreeMap<String, String> {
+        let mut all = load_put_off(&self.store, &self.pair.id)
+            .remove(peer)
             .unwrap_or_default();
         all.retain(|k, hash| {
-            index
-                .get(k)
-                .is_some_and(|v| !v.deleted && v.hash.as_deref().unwrap_or("") == hash)
+            index.get(k).is_some_and(|v| still_put_off(v, hash))
                 && theirs.get(k.as_str()).is_none_or(|t| t.deleted)
         });
         all
     }
 
-    fn save_put_off(&self, all: &BTreeMap<String, String>) -> Result<()> {
-        let json = serde_json::to_string(all).map_err(|e| EngineError::Other(e.to_string()))?;
-        let (key, s) = (self.put_off_key(), self.store.lock());
-        if all.is_empty() && s.setting(&key)?.is_none() {
+    fn save_put_off(&self, mine: &BTreeMap<String, String>, peer: &str) -> Result<()> {
+        let mut all = load_put_off(&self.store, &self.pair.id);
+        let before = all.remove(peer).unwrap_or_default();
+        if before == *mine {
             return Ok(());
         }
-        Ok(s.set_setting(&key, &json)?)
-    }
-
-    fn put_off_key(&self) -> String {
-        format!("put_off_deletions:{}", self.pair.id)
+        if !mine.is_empty() {
+            all.insert(peer.to_owned(), mine.clone());
+        }
+        let json = serde_json::to_string(&all).map_err(|e| EngineError::Other(e.to_string()))?;
+        Ok(self
+            .store
+            .lock()
+            .set_setting(&put_off_key(&self.pair.id), &json)?)
     }
 
     /// The deletion of `v`, made now by this device.
@@ -866,11 +905,12 @@ impl DeviceSync {
             holds.extend(parent_of(k));
         }
         if !later.is_empty() {
-            let mut all = self.put_off(index, theirs);
+            let from = link.peer().to_string();
+            let mut all = self.put_off(index, theirs, &from);
             for (k, e) in moving.iter().filter(|(k, _)| later.contains(k.as_str())) {
                 all.insert(to[k.as_str()].clone(), e.version.hash.clone().unwrap_or_default());
             }
-            if self.save_put_off(&all).is_err() {
+            if self.save_put_off(&all, &from).is_err() {
                 return Follow::Later;
             }
         }
@@ -1424,6 +1464,37 @@ fn step_order(s: &Step) -> (u8, i64, String) {
     }
 }
 
+/// The deletions a followed rename put off, by the device that made the rename, then by key: the
+/// hash of the file, or nothing for a folder.
+type PutOff = BTreeMap<String, BTreeMap<String, String>>;
+
+fn put_off_key(pair_id: &str) -> String {
+    format!("put_off_deletions:{pair_id}")
+}
+
+fn load_put_off(store: &SharedStore, pair_id: &str) -> PutOff {
+    let saved = store.lock().setting(&put_off_key(pair_id)).ok().flatten();
+    saved
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+/// Whether `v` is still the item whose deletion was put off, with the content `hash`.
+fn still_put_off(v: &Version, hash: &str) -> bool {
+    !v.deleted && v.hash.as_deref().unwrap_or("") == hash
+}
+
+/// How many live files hold each content in `put_off`.
+fn live_copies(index: &Index, put_off: &BTreeMap<String, String>) -> HashMap<String, usize> {
+    let mut copies: HashMap<String, usize> = put_off.values().map(|h| (h.clone(), 0)).collect();
+    for e in index.entries.values().filter(|e| !e.version.deleted) {
+        if let Some(n) = e.version.hash.as_ref().and_then(|h| copies.get_mut(h)) {
+            *n += 1;
+        }
+    }
+    copies
+}
+
 fn name_of(rel: &str) -> &str {
     rel.rsplit_once('/').map_or(rel, |(_, n)| n)
 }
@@ -1666,8 +1737,19 @@ impl PeerService for DeviceService {
             .index_changes_since(&pair.id, since, limit)
             .map_err(|e| PeerError::Remote(e.to_string()))?;
         let next_since = rows.last().map_or(since, |(_, _, seq)| *seq);
+        // A file about to be deleted here is not offered: a peer that took it would bring it back.
+        let put_off = load_put_off(&self.store, &pair.id);
+        let going = |k: &str, v: &Version| {
+            put_off
+                .values()
+                .any(|m| m.get(k).is_some_and(|hash| still_put_off(v, hash)))
+        };
         Ok(IndexPage {
-            entries: rows.into_iter().map(|(k, v, _)| (k, v)).collect(),
+            entries: rows
+                .into_iter()
+                .filter(|(k, v, _)| !going(k, v))
+                .map(|(k, v, _)| (k, v))
+                .collect(),
             next_since,
             more,
         })

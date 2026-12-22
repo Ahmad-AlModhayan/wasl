@@ -1756,7 +1756,7 @@ async fn a_moved_file_that_is_open_here_is_deleted_at_a_later_pull() {
     // The folder's rename is done, then a pull is stopped before the deletion.
     std::fs::rename(b.root.join("Docs"), b.root.join("docs")).unwrap();
     let hash = blake3::hash(&noise(300_000, 5)).to_hex().to_string();
-    let put_off = serde_json::json!({ "docs/a.txt": hash }).to_string();
+    let put_off = serde_json::json!({ a.id().to_string(): { "docs/a.txt": hash } }).to_string();
     b.store
         .lock()
         .set_setting("put_off_deletions:p", &put_off)
@@ -1770,11 +1770,84 @@ async fn a_moved_file_that_is_open_here_is_deleted_at_a_later_pull() {
     let r = b.pull_from(&a).await;
     assert!(r.deferred > 0, "{r:?}");
     assert!(b.root.join("docs/a.txt").exists());
+    // A does not take the file back while it waits to go.
+    a.pull_from(&b).await;
+    assert!(!a.root.join("docs/a.txt").exists());
     drop(open);
     b.pull_from(&a).await;
     assert!(!b.root.join("docs/a.txt").exists());
     a.pull_from(&b).await;
     assert!(!a.root.join("docs/a.txt").exists());
+}
+
+/// Answers with the index, then gives no chunks: the connection broke after the plan.
+struct NoChunks(LocalLink);
+
+#[async_trait::async_trait]
+impl PeerLink for NoChunks {
+    fn peer(&self) -> DeviceId {
+        self.0.peer()
+    }
+    async fn shared(&self) -> wasl_net::PeerResult<Vec<ShareId>> {
+        self.0.shared().await
+    }
+    async fn changes_since(&self, p: ShareId, s: u64, l: usize) -> wasl_net::PeerResult<wasl_net::IndexPage> {
+        self.0.changes_since(p, s, l).await
+    }
+    async fn chunk_list(
+        &self,
+        _: ShareId,
+        _: &str,
+        _: wasl_chunk::Hash,
+    ) -> wasl_net::PeerResult<wasl_chunk::ChunkList> {
+        Err(wasl_net::PeerError::Remote("gone".into()))
+    }
+    async fn chunk(&self, _: ShareId, _: wasl_chunk::Hash) -> wasl_net::PeerResult<Vec<u8>> {
+        Err(wasl_net::PeerError::Remote("gone".into()))
+    }
+    async fn notify(&self, p: ShareId, seq: u64) -> wasl_net::PeerResult<()> {
+        self.0.notify(p, seq).await
+    }
+    async fn pair(&self, r: wasl_net::PairRound) -> wasl_net::PeerResult<wasl_net::PairReply> {
+        self.0.pair(r).await
+    }
+    async fn group_ops(&self, h: Vec<wasl_net::OpId>) -> wasl_net::PeerResult<Vec<wasl_net::GroupOp>> {
+        self.0.group_ops(h).await
+    }
+    async fn group_changed(&self) -> wasl_net::PeerResult<()> {
+        self.0.group_changed().await
+    }
+    async fn offers(&self) -> wasl_net::PeerResult<Vec<wasl_net::Offer>> {
+        self.0.offers().await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moved_file_stays_until_its_new_copy_is_here_whoever_is_asked_first() {
+    let content = noise(300_000, 5);
+    let (a, b) = renamed_and_moved_out();
+    let c = Device::new(3);
+    c.write("from-c.txt", b"c");
+    c.sync.scan().await.unwrap();
+    // B stopped after the folder's rename; the put-off deletion is written down.
+    std::fs::rename(b.root.join("Docs"), b.root.join("docs")).unwrap();
+    let hash = blake3::hash(&content).to_hex().to_string();
+    let put_off = serde_json::json!({ a.id().to_string(): { "docs/a.txt": hash } }).to_string();
+    b.store
+        .lock()
+        .set_setting("put_off_deletions:p", &put_off)
+        .unwrap();
+    b.pull_from(&c).await;
+    assert!(b.root.join("docs/a.txt").exists(), "C cannot say where it went");
+    b.sync.pull(&NoChunks(b.link_to(&a))).await.unwrap();
+    assert!(b.holds(&content), "{:?}", names_of(&b));
+    for _ in 0..2 {
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+        c.pull_from(&b).await;
+    }
+    assert!(b.root.join("out/a.txt").exists() && !b.root.join("docs/a.txt").exists());
+    assert!(!a.root.join("docs").join("a.txt").exists() && !c.root.join("docs").join("a.txt").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
