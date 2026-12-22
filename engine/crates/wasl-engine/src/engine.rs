@@ -234,6 +234,8 @@ pub(crate) struct Prepared {
     /// Device files left out of the plan because they couldn't be read, each with why: the run
     /// ends Partial, never a silent Success (#127).
     pub(crate) unreadable: Vec<String>,
+    /// Entries of this device's folder the ignore rules left out ([`RunStats::ignored`]).
+    pub(crate) ignored: u32,
 }
 
 /// The planner's result: the plan, how many files it hashed, the files it couldn't read and the
@@ -854,6 +856,7 @@ impl Engine {
             return Err(EngineError::Cancelled);
         }
         let mut stats = exec.stats.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        stats.ignored = prepared.ignored;
         // Files the planner couldn't read count as items that couldn't sync.
         stats.errors = stats
             .errors
@@ -1160,6 +1163,7 @@ impl Engine {
                 input.local_rel_by_key.insert(k, rel);
             }
         }
+        let ignored = scan.ignored;
         let rules = scan.rules;
         let unreadable = scan.unreadable;
         let input = input
@@ -1316,6 +1320,7 @@ impl Engine {
             hashes,
             input,
             unreadable,
+            ignored,
         })
     }
 

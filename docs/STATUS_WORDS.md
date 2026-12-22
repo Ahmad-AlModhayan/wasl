@@ -866,6 +866,20 @@ falling back to English.
 - English: This folder's share code is damaged. Stop sharing it and share it again.
 - Arabic: رمز مشاركة هذا المجلد تالف. أوقف مشاركته ثم شاركه من جديد.
 
+## `refused.bin_changed`
+
+- Note: Emptying the bin was asked for with the number of items shown, and the bin holds another number now. {count} is what it holds now.
+- Values: count
+- Fix: none
+- English (one): The bin changed since you looked: it now holds {count} item. Nothing was deleted. Look again, then empty it.
+- English (other): The bin changed since you looked: it now holds {count} items. Nothing was deleted. Look again, then empty it.
+- Arabic (zero): تغيّرت السلة منذ أن نظرت إليها: لم يعد فيها شيء. لم يُحذف شيء.
+- Arabic (one): تغيّرت السلة منذ أن نظرت إليها: فيها الآن عنصر واحد. لم يُحذف شيء. راجعها ثم أفرغها.
+- Arabic (two): تغيّرت السلة منذ أن نظرت إليها: فيها الآن عنصران. لم يُحذف شيء. راجعها ثم أفرغها.
+- Arabic (few): تغيّرت السلة منذ أن نظرت إليها: فيها الآن {count} عناصر. لم يُحذف شيء. راجعها ثم أفرغها.
+- Arabic (many): تغيّرت السلة منذ أن نظرت إليها: فيها الآن {count} عنصرًا. لم يُحذف شيء. راجعها ثم أفرغها.
+- Arabic (other): تغيّرت السلة منذ أن نظرت إليها: فيها الآن {count} عنصر. لم يُحذف شيء. راجعها ثم أفرغها.
+
 ## `refused.share_in_use`
 
 - Note: Accepting or joining a share this computer already has.

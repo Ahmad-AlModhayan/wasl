@@ -265,6 +265,13 @@ impl Pairing {
         Ok(())
     }
 
+    /// An endpoint that only dials: it hears the devices it dials and nobody else.
+    fn dialing_endpoint(&self, trust: Trust) -> Result<Endpoint, Stop> {
+        let any = SocketAddr::from(([0, 0, 0, 0], 0));
+        Endpoint::bind_admitting(any, self.devices.key(), trust, Some(Arc::new(|_| false)))
+            .map_err(|_| Stop::Failed("pair.other"))
+    }
+
     async fn run_join(&self, plan: Plan, epoch: u64) -> Result<(), Stop> {
         match plan {
             Plan::Qr(code) => {
@@ -272,8 +279,7 @@ impl Pairing {
                 // Only the device the code names may answer.
                 let inviter = code.device_id;
                 let trust: Trust = Arc::new(move |pk| DeviceId::from_public_key(pk) == inviter);
-                let endpoint = Endpoint::bind(SocketAddr::from(([0, 0, 0, 0], 0)), self.devices.key(), trust)
-                    .map_err(|_| Stop::Failed("pair.other"))?;
+                let endpoint = self.dialing_endpoint(trust)?;
                 let result = self
                     .try_inviter(&endpoint, &code.addrs, Some(inviter), epoch, None)
                     .await;
@@ -289,12 +295,7 @@ impl Pairing {
     /// invitation, and nothing the joiner sends before the inviter proves itself depends on the
     /// code.
     async fn run_short(&self, code: ShortCode, hints: Vec<SocketAddr>, epoch: u64) -> Result<(), Stop> {
-        let endpoint = Endpoint::bind(
-            SocketAddr::from(([0, 0, 0, 0], 0)),
-            self.devices.key(),
-            Arc::new(|_| true),
-        )
-        .map_err(|_| Stop::Failed("pair.other"))?;
+        let endpoint = self.dialing_endpoint(Arc::new(|_| true))?;
         let mut browser = self.devices.browse_pairing();
         let mut end = tokio::time::Instant::now() + FIND_WAIT;
         let mut queue: VecDeque<Vec<SocketAddr>> = hints.into_iter().map(|h| vec![h]).collect();

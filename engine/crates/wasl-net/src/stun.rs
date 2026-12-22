@@ -502,16 +502,65 @@ impl Drop for Registration {
     }
 }
 
+/// Whether packets from an address are let in at all.
+pub type Admit = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
+
+/// How long an address that was let in stays so before it is asked about again.
+const ADMIT_FRESH: Duration = Duration::from_secs(1);
+/// Most such addresses remembered.
+const MAX_ADMITTED: usize = 64;
+
+/// The senders an endpoint listens to.
+#[derive(Default)]
+struct Sources {
+    /// Addresses this device dials or is connected to on its own, with how many connections.
+    dialed: HashMap<SocketAddr, usize>,
+    /// Addresses let in a moment ago.
+    admitted: HashMap<SocketAddr, Instant>,
+}
+
+/// Lets answers from an address this device dials through until dropped.
+#[derive(Debug)]
+pub(crate) struct Dialing {
+    socket: Arc<MuxSocket>,
+    addr: SocketAddr,
+}
+
+impl Drop for Dialing {
+    fn drop(&mut self) {
+        let mut s = self.socket.sources();
+        if let Some(n) = s.dialed.get_mut(&self.addr) {
+            *n -= 1;
+            if *n == 0 {
+                s.dialed.remove(&self.addr);
+            }
+        }
+    }
+}
+
 /// quinn's UDP socket with STUN responses for waiting transactions taken out of the receive path.
 ///
 /// [`MuxSocket::release`] lets the real socket go while the endpoint object lives on, so a device
 /// that stops and starts again in one process finds its port free. After it, nothing is received
 /// and what is sent goes nowhere.
-#[derive(Debug)]
+///
+/// Packets from an address `admit` turns down are dropped here, not in QUIC: QUIC answers some
+/// packets before there is a connection to refuse (an unknown version, a stray packet), which is
+/// enough to find the port with.
 pub(crate) struct MuxSocket {
     inner: RwLock<Option<Arc<dyn AsyncUdpSocket>>>,
     addr: SocketAddr,
     mux: Arc<Mux>,
+    admit: Option<Admit>,
+    sources: Mutex<Sources>,
+}
+
+impl fmt::Debug for MuxSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MuxSocket")
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Waits until the real socket is writable. quinn keeps a poller for as long as its connection
@@ -537,7 +586,10 @@ impl UdpPoller for MuxPoller {
 }
 
 impl MuxSocket {
-    pub(crate) fn new(inner: Arc<dyn AsyncUdpSocket>) -> io::Result<(Arc<Self>, Arc<Mux>)> {
+    pub(crate) fn new(
+        inner: Arc<dyn AsyncUdpSocket>,
+        admit: Option<Admit>,
+    ) -> io::Result<(Arc<Self>, Arc<Mux>)> {
         let mux = Arc::new(Mux::default());
         let addr = inner.local_addr()?;
         Ok((
@@ -545,9 +597,51 @@ impl MuxSocket {
                 inner: RwLock::new(Some(inner)),
                 addr,
                 mux: mux.clone(),
+                admit,
+                sources: Mutex::default(),
             }),
             mux,
         ))
+    }
+
+    fn sources(&self) -> std::sync::MutexGuard<'_, Sources> {
+        self.sources.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Lets packets from `addr` in while this device dials it or is connected to it.
+    pub(crate) fn dialing(self: &Arc<Self>, addr: SocketAddr) -> Dialing {
+        let addr = canonical(addr);
+        *self.sources().dialed.entry(addr).or_default() += 1;
+        Dialing {
+            socket: self.clone(),
+            addr,
+        }
+    }
+
+    /// Whether a packet from `from` is let in.
+    fn admits(&self, from: SocketAddr) -> bool {
+        let Some(admit) = &self.admit else { return true };
+        let from = canonical(from);
+        {
+            let s = self.sources();
+            if s.dialed.contains_key(&from)
+                || s.admitted.get(&from).is_some_and(|at| at.elapsed() < ADMIT_FRESH)
+            {
+                return true;
+            }
+        }
+        if !admit(from) {
+            return false;
+        }
+        let mut s = self.sources();
+        if s.admitted.len() >= MAX_ADMITTED {
+            s.admitted.retain(|_, at| at.elapsed() < ADMIT_FRESH);
+            if s.admitted.len() >= MAX_ADMITTED {
+                s.admitted.clear();
+            }
+        }
+        s.admitted.insert(from, Instant::now());
+        true
     }
 
     /// The real socket, until [`MuxSocket::release`].
@@ -592,6 +686,9 @@ impl AsyncUdpSocket for MuxSocket {
                 // A buffer holding several coalesced datagrams (GRO) is QUIC's.
                 let single = m.stride == 0 || m.len <= m.stride;
                 if single && m.len <= bufs[i].len() && self.mux.offer(m.addr, &bufs[i][..m.len]) {
+                    continue;
+                }
+                if !self.admits(m.addr) {
                     continue;
                 }
                 if kept != i {

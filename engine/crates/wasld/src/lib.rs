@@ -15,6 +15,7 @@ pub mod provider;
 mod reasons;
 pub mod schedule;
 pub mod status;
+mod suggest;
 pub mod tokens;
 pub mod vault;
 pub mod vaults;

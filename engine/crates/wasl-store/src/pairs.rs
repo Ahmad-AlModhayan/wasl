@@ -241,11 +241,11 @@ impl Store {
         Ok((rows > 0).then(|| to_u64(bytes)))
     }
 
-    /// Files the last run that carried out its plan (a success or a partial run) left alone on
+    /// What the last run that carried out its plan (a success or a partial run) left alone on
     /// purpose: the planner's skips (names Drive or this device can't hold, files over the size
-    /// limit, and the like). Runs that stopped, failed or were blocked never finished a plan and
-    /// don't count. Files the ignore rules leave out never reach the plan and aren't counted.
-    /// None before such a run, or when its stats can't be read.
+    /// limit, and the like) and what the ignore rules left out ([`crate::RunStats::ignored`]).
+    /// Runs that stopped, failed or were blocked never finished a plan and don't count. None
+    /// before such a run, or when its stats can't be read.
     pub fn last_skipped(&self, pair_id: &str) -> Result<Option<u32>> {
         let stats: Option<String> = self
             .conn
@@ -259,7 +259,7 @@ impl Store {
         Ok(stats.and_then(|s| {
             serde_json::from_str::<crate::RunStats>(&s)
                 .ok()
-                .map(|st| st.skipped)
+                .map(|st| st.skipped.saturating_add(st.ignored))
         }))
     }
 

@@ -288,13 +288,13 @@ fn path_of(devices: &Devices, candidate: &holepunch::Candidate) -> crate::status
     }
 }
 
-/// Whether an enabled pair shared with devices has reach "LAN and internet". A store that cannot
-/// say counts as no.
-pub(crate) fn uses_internet(s: &wasl_store::Store) -> bool {
+/// Whether an enabled pair shared with devices has reach "LAN and internet", a paused one only with
+/// `paused`. A store that cannot say counts as no.
+pub(crate) fn uses_internet(s: &wasl_store::Store, paused: bool) -> bool {
     s.list_pairs().is_ok_and(|pairs| {
         pairs.iter().any(|p| {
             p.enabled
-                && !p.paused
+                && (paused || !p.paused)
                 && p.route != wasl_core::Route::Drive
                 && p.reach == Reach::LanAndInternet
                 && s.share_id(&p.id).ok().flatten().is_some()
@@ -325,7 +325,7 @@ impl ReachPolicy {
     pub fn current(&self) -> Option<Arc<dyn Rendezvous>> {
         let (wants, account) = {
             let s = self.store.lock();
-            (uses_internet(&s), Self::account(&s))
+            (uses_internet(&s, false), Self::account(&s))
         };
         self.store_for(account.filter(|_| wants)?)
     }
