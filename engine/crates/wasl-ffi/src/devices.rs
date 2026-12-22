@@ -128,6 +128,7 @@ impl WaslDevices {
             listen: match &init.bind_address {
                 Some(ip) => SocketAddr::new(ip.parse().map_err(other)?, init.port),
                 None => SocketAddr::from((
+                    // every address: the app's default. Tests set `bind_address`.
                     [0, 0, 0, 0],
                     if init.port == 0 { DEFAULT_PORT } else { init.port },
                 )),

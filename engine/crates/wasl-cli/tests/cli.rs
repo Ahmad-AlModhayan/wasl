@@ -401,6 +401,7 @@ impl Handler for Fake {
             }
             Request::Devices => ok(wasl_ipc::DevicesInfo {
                 enabled: true,
+                // every address: what a daemon reports; nothing listens there.
                 listen: Some("0.0.0.0:51820".into()),
                 devices: vec![
                     wasl_ipc::DeviceInfo {
