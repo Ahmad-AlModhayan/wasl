@@ -533,6 +533,31 @@ async fn an_edit_a_mirror_replaced_is_not_pushed_out_of_the_bin_by_later_version
     assert_eq!(2, w.engine.purge_expired_bin().await.unwrap());
 }
 
+/// A pair that only downloads leaves the edit alone at first: syncs run between the edit and
+/// Drive's next version.
+#[tokio::test]
+async fn an_edit_a_download_only_pair_replaced_later_is_not_pushed_out_of_the_bin() {
+    // A size of its own, and the size of what was synced.
+    for edit in ["only on this device", "v9"] {
+        let w = World::with(|p| p.method = SyncMode::DownloadOnly, None);
+        keep_one_version(&w);
+        w.put_drive("a.txt", "v0");
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+        w.write("a.txt", edit);
+        for _ in 0..2 {
+            assert_eq!(RunStatus::Success, w.sync().await.status);
+            assert_eq!(Some(edit.to_owned()), w.read("a.txt"));
+        }
+        for v in 1..=3 {
+            w.put_drive("a.txt", &format!("v{v}"));
+            assert_eq!(RunStatus::Success, w.sync().await.status);
+        }
+        let mut expected = vec![edit, "v2"];
+        expected.sort();
+        assert_eq!(expected, bin_contents(&w));
+    }
+}
+
 /// Same size as what was synced, so only its content tells it apart from Wasl's own copy.
 #[tokio::test]
 async fn a_replaced_edit_of_the_same_size_is_kept_but_a_touched_copy_is_not() {

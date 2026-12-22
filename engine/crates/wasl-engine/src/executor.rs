@@ -840,6 +840,13 @@ impl Executor {
         let Some(b) = synced.filter(|b| b.local_rel == local_rel && b.local_size == now.size) else {
             return Ok(ONLY_HERE);
         };
+        // A row written before pairs that only download kept the synced content in it: it holds the
+        // edit, which is not what Drive had.
+        let recorded_edit = self.remote.plaintext_hashes()
+            && matches!((&b.local_hash, &b.remote_md5), (Some(l), Some(r)) if !l.eq_ignore_ascii_case(r));
+        if recorded_edit {
+            return Ok(ONLY_HERE);
+        }
         if b.local_mtime == now.mtime_ms {
             return Ok(OVERWRITTEN);
         }
@@ -1163,6 +1170,21 @@ impl Executor {
             .or(r.map(|r| r.is_dir))
             .or(prev.as_ref().map(|p| p.is_dir))
             .unwrap_or(false);
+        // A pair that only downloads leaves an edited file alone and never sends it. The row keeps
+        // the synced content, so that the edit is known for one when Drive's next version replaces
+        // it. (A size that differs says so without reading the file at every sync.)
+        let download_only = matches!(
+            self.pair.method,
+            SyncMode::DownloadOnly | SyncMode::DownloadThenDelete
+        );
+        let synced = prev
+            .as_ref()
+            .filter(|p| download_only && !is_dir && p.local_hash.is_some());
+        if let (Some(l), Some(p)) = (l, synced)
+            && l.size != p.local_size
+        {
+            return Ok(());
+        }
         let hash = match l {
             Some(l) if !is_dir => Some(
                 self.hashes
@@ -1173,6 +1195,9 @@ impl Executor {
             ),
             _ => prev.as_ref().and_then(|p| p.local_hash.clone()),
         };
+        if l.is_some() && synced.is_some_and(|p| p.local_hash != hash) {
+            return Ok(());
+        }
         let p = prev.as_ref();
         self.put_baseline(&BaselineEntry {
             key: key.to_owned(),
