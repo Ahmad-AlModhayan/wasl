@@ -3,13 +3,15 @@
 //! reason it is sound. Handles are always `std::fs::File`s, so they are valid for the call and
 //! closed exactly once.
 
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::{offset_of, size_of};
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
+use std::sync::Arc;
 
 use windows::Win32::Foundation::{
     HANDLE, HLOCAL, LocalFree, NTSTATUS, STATUS_CLOUD_FILE_UNSUCCESSFUL, STATUS_SUCCESS,
@@ -21,8 +23,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_NOTIFY_CHANGE_ATTRIBUTES,
     ReadDirectoryChangesW,
 };
-use windows::Win32::System::IO::CancelSynchronousIo;
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenProcessToken};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 use crate::identity;
@@ -37,6 +39,7 @@ const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 const FILE_SHARE_ALL: u32 = 0x7;
 const FILE_SHARE_READ: u32 = 0x1;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 /// `HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_FILE)`.
 const NOT_A_CLOUD_FILE: i32 = 0x8007_0178_u32 as i32;
 
@@ -106,15 +109,6 @@ pub fn open_alone(path: &Path) -> io::Result<File> {
         }
         r => r,
     }
-}
-
-/// Opens a folder for [`read_changes`].
-pub fn open_dir_for_watch(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .access_mode(FILE_LIST_DIRECTORY)
-        .share_mode(FILE_SHARE_ALL)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)
 }
 
 /// Unix milliseconds as a Windows FILETIME (100 ns since 1601).
@@ -444,33 +438,133 @@ pub fn in_sync_root(path: &Path) -> bool {
     .is_ok()
 }
 
-/// Waits for attribute changes under `dir` (recursively). Returns the bytes of
-/// FILE_NOTIFY_INFORMATION records written to `buf` (0: too many changes, rescan).
-pub fn read_changes(dir: &File, buf: &mut [u32]) -> io::Result<usize> {
-    let mut returned = 0u32;
-    // SAFETY: the handle is a folder opened for listing, live for the call; the buffer is
-    // DWORD-aligned and writable for its byte length; synchronous (no overlapped, no routine).
-    unsafe {
-        ReadDirectoryChangesW(
-            handle(dir),
-            buf.as_mut_ptr().cast(),
-            (buf.len() * 4) as u32,
-            true,
-            FILE_NOTIFY_CHANGE_ATTRIBUTES,
-            Some(&mut returned),
-            None,
-            None,
-        )
-    }
-    .map_err(os)?;
-    Ok(returned as usize)
+/// The attribute changes under a folder (recursively).
+///
+/// Windows records a folder's changes only from the first request for them on its handle, so that
+/// request is made while opening: every change made after [`Changes::open`] returns is reported.
+/// Between two requests Windows keeps recording for the handle.
+pub struct Changes {
+    dir: Arc<File>,
+    done: OwnedHandle,
+    /// What the pending request writes to: boxed, so it stays in place when `self` moves, and
+    /// touched only while no request is pending.
+    request: Box<UnsafeCell<Request>>,
+    pending: bool,
 }
 
-/// Makes a thread's pending synchronous I/O (its [`read_changes`]) return.
-pub fn cancel_io(thread: &std::thread::JoinHandle<()>) {
-    // SAFETY: the thread handle is owned by the live JoinHandle, so it is valid for the call;
-    // cancelling when no I/O is pending is harmless (the call fails with ERROR_NOT_FOUND).
-    let _ = unsafe { CancelSynchronousIo(HANDLE(thread.as_raw_handle())) };
+struct Request {
+    overlapped: OVERLAPPED,
+    buf: [u32; 16 * 1024],
+}
+
+/// Makes a waiting [`Changes::wait`] return, from another thread.
+pub struct Cancel(Arc<File>);
+
+impl Changes {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let dir = OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY)
+            .share_mode(FILE_SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
+            .open(path)?;
+        // SAFETY: no name and no attributes; the new handle is owned from here on.
+        let done = unsafe { CreateEventW(None, true, false, None) }.map_err(os)?;
+        // SAFETY: `done` is a handle this function just made; OwnedHandle closes it once.
+        let done = unsafe { OwnedHandle::from_raw_handle(done.0) };
+        let mut me = Self {
+            dir: Arc::new(dir),
+            done,
+            request: Box::new(UnsafeCell::new(Request {
+                overlapped: OVERLAPPED::default(),
+                buf: [0; 16 * 1024],
+            })),
+            pending: false,
+        };
+        me.ask()?;
+        Ok(me)
+    }
+
+    pub fn canceller(&self) -> Cancel {
+        Cancel(self.dir.clone())
+    }
+
+    /// Asks for the next changes, unless a request is already pending.
+    fn ask(&mut self) -> io::Result<()> {
+        if self.pending {
+            return Ok(());
+        }
+        let r = self.request.get();
+        // SAFETY: no request is pending, so nothing else uses `r`. The folder is open for listing
+        // and overlapped; the buffer is DWORD-aligned and writable for its length. Both live in
+        // the box until the request is over: `wait` and `drop` wait for it.
+        unsafe {
+            (*r).overlapped = OVERLAPPED {
+                hEvent: HANDLE(self.done.as_raw_handle()),
+                ..Default::default()
+            };
+            ReadDirectoryChangesW(
+                handle(&self.dir),
+                (&raw mut (*r).buf).cast(),
+                size_of::<[u32; 16 * 1024]>() as u32,
+                true,
+                FILE_NOTIFY_CHANGE_ATTRIBUTES,
+                None,
+                Some(&raw mut (*r).overlapped),
+                None,
+            )
+        }
+        .map_err(os)?;
+        self.pending = true;
+        Ok(())
+    }
+
+    /// Waits for changes. Returns FILE_NOTIFY_INFORMATION records and their length in bytes (0:
+    /// too many changes, look at everything). An error may have lost changes.
+    pub fn wait(&mut self) -> io::Result<(Vec<u32>, usize)> {
+        self.ask()?;
+        let n = self.finish()?;
+        // SAFETY: the request is over, so nothing writes to the buffer any more.
+        let buf = unsafe { &(*self.request.get()).buf };
+        let changes = buf[..n.div_ceil(4)].to_vec();
+        // Asked again at once: an error shows at the next wait.
+        let _ = self.ask();
+        Ok((changes, n))
+    }
+
+    /// Waits for the pending request to be over; the bytes it wrote.
+    fn finish(&mut self) -> io::Result<usize> {
+        let mut n = 0u32;
+        // SAFETY: the pending request was made on this handle with this OVERLAPPED, both live;
+        // waiting makes the call return only when Windows is done with them and the buffer.
+        let r = unsafe {
+            GetOverlappedResult(
+                handle(&self.dir),
+                &raw const (*self.request.get()).overlapped,
+                &mut n,
+                true,
+            )
+        };
+        self.pending = false;
+        r.map_err(os)?;
+        Ok(n as usize)
+    }
+}
+
+impl Drop for Changes {
+    fn drop(&mut self) {
+        if self.pending {
+            self.canceller().cancel();
+            let _ = self.finish();
+        }
+    }
+}
+
+impl Cancel {
+    pub fn cancel(&self) {
+        // SAFETY: the handle is open while `self` lives; cancelling when nothing is pending is
+        // harmless (the call fails with ERROR_NOT_FOUND).
+        let _ = unsafe { CancelIoEx(handle(&self.0), None) };
+    }
 }
 
 /// The current user's SID (`S-1-5-21-…`), the middle part of a sync root id.

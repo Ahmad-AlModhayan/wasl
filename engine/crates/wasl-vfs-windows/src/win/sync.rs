@@ -12,7 +12,7 @@ use std::time::UNIX_EPOCH;
 use wasl_vfs::{Kept, KeptKind, Node, Tree};
 
 use super::cf::{self, CF_PIN_STATE_PINNED, CF_PIN_STATE_UNSPECIFIED, NewPlaceholder};
-use super::{FILE_ATTRIBUTE_PINNED, OnDemandRoot, os, walk};
+use super::{FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_UNPINNED, OnDemandRoot, os, walk};
 use crate::identity::{self, Identity};
 use crate::{Error, Result, SyncReport};
 
@@ -23,7 +23,21 @@ struct OnDisk {
     size: u64,
     mtime_ms: i64,
     readonly: bool,
+    /// Its attributes, which hold the pin state Explorer set.
+    attributes: u32,
     placeholder: Option<cf::Info>,
+}
+
+impl OnDisk {
+    /// A file whose pin state nobody has acted on yet: set while Wasl was not running, or tried
+    /// and failed (offline, say).
+    fn pin_waiting(&self) -> bool {
+        let Some(ph) = self.placeholder.as_ref().filter(|_| !self.is_dir) else {
+            return false;
+        };
+        self.attributes & FILE_ATTRIBUTE_UNPINNED != 0
+            || (self.attributes & FILE_ATTRIBUTE_PINNED != 0 && ph.on_disk < self.size)
+    }
 }
 
 impl OnDemandRoot {
@@ -47,6 +61,7 @@ impl OnDemandRoot {
                     size: meta.len(),
                     mtime_ms: mtime_ms(&meta),
                     readonly: meta.permissions().readonly(),
+                    attributes: meta.file_attributes(),
                     placeholder,
                 },
             );
@@ -153,6 +168,11 @@ impl OnDemandRoot {
             }
         }
         self.shared.know(tree, false);
+        if let Some(w) = &self.watcher {
+            for d in disk.into_values().filter(OnDisk::pin_waiting) {
+                w.poke(d.path);
+            }
+        }
         Ok(report)
     }
 

@@ -183,8 +183,10 @@ impl Shared {
     /// `path` is the root).
     fn apply_pin_state(&self, path: &Path) {
         if path == self.root {
-            for p in walk(&self.root).into_iter().map(|e| e.path) {
-                self.apply_pin_state(&p);
+            // Files only: Explorer sets a folder's state on everything in it too, and a file freed
+            // on its own in an "always keep" folder must stay free.
+            for e in walk(&self.root).into_iter().filter(|e| !e.is_dir) {
+                self.apply_pin_state(&e.path);
             }
             return;
         }
@@ -560,7 +562,11 @@ impl OnDemandRoot {
         })();
         if let Err(e) = outcome {
             match Watcher::start(self.shared.clone()) {
-                Ok(w) => self.watcher = Some(w),
+                Ok(w) => {
+                    // What was asked for while nobody watched.
+                    w.poke(self.shared.root.clone());
+                    self.watcher = Some(w);
+                }
                 Err(w) => self.shared.problem(format!("watching pin states again: {w}")),
             }
             return Err(e);

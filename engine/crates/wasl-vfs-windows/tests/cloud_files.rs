@@ -10,7 +10,7 @@ use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +45,8 @@ struct FakeSource {
     /// Simulated link speed in Mbit/s (the acceptance's 100 Mbit); none: instant.
     mbit: Option<u64>,
     log: Mutex<Vec<(String, u64, u64)>>,
+    /// Every read fails while set.
+    offline: AtomicBool,
 }
 
 #[async_trait]
@@ -52,7 +54,7 @@ impl Source for FakeSource {
     async fn read(&self, f: &FileRef, offset: u64, len: u64) -> wasl_vfs::Result<Vec<u8>> {
         self.requests.fetch_add(1, Ordering::SeqCst);
         lock(&self.log).push((f.id.clone(), offset, len));
-        if f.id.starts_with("broken") {
+        if f.id.starts_with("broken") || self.offline.load(Ordering::SeqCst) {
             return Err(VfsError::Unavailable("the fake source refuses this file".into()));
         }
         let len = len.min(f.size.saturating_sub(offset));
@@ -77,6 +79,7 @@ static REGISTERING: Mutex<()> = Mutex::new(());
 /// A registered root under a temporary folder; unregistered on drop, whatever happened.
 struct Fixture {
     root: Option<OnDemandRoot>,
+    config: RootConfig,
     id: String,
     path: PathBuf,
     source: Arc<FakeSource>,
@@ -108,9 +111,10 @@ impl Fixture {
             read_only,
             set_aside: read_only.then(|| tmp.path().join("aside")),
         };
-        let root = OnDemandRoot::register(config, hydrator.clone()).expect("register a sync root");
+        let root = OnDemandRoot::register(config.clone(), hydrator.clone()).expect("register a sync root");
         drop(registering);
         Self {
+            config,
             id: root.id().to_owned(),
             path: root.root().to_path_buf(),
             root: Some(root),
@@ -118,6 +122,30 @@ impl Fixture {
             hydrator,
             _tmp: tmp,
         }
+    }
+
+    /// Wasl stops: the folder and its registration stay.
+    fn stop(&mut self) {
+        let _registering = lock(&REGISTERING);
+        drop(self.root.take());
+    }
+
+    /// Wasl starts again on the same folder.
+    fn start(&mut self) {
+        let _registering = lock(&REGISTERING);
+        let root = OnDemandRoot::register(self.config.clone(), self.hydrator.clone());
+        self.root = Some(root.expect("register the sync root again"));
+    }
+
+    /// Waits for `ok`; on a timeout, says what the root ran into.
+    fn wait_until(&self, what: &str, ok: impl FnMut() -> bool) {
+        if !holds_in_time(ok) {
+            panic!("timed out waiting for {what}: {:?}", self.root().problems());
+        }
+    }
+
+    fn on_disk(&self, rel: &str) -> u64 {
+        self.root().state(rel).unwrap().unwrap().on_disk
     }
 
     fn root(&self) -> &OnDemandRoot {
@@ -285,12 +313,15 @@ fn base64_decode(s: &str) -> Vec<u8> {
     out
 }
 
-fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+fn holds_in_time(mut ok: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !ok() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        if Instant::now() > deadline {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
+    true
 }
 
 fn attrib(flag: &str, p: &Path) {
@@ -499,18 +530,85 @@ fn explorer_pin_states_are_acted_on() {
     // `attrib +P` / `+U` set the same pin states as Explorer's "Always keep on this device" and
     // "Free up space".
     attrib("+P", &fx.p("e.bin"));
-    wait_until("the pinned file to be hydrated", || {
-        fx.root().state("e.bin").unwrap().unwrap().on_disk == f.size
-    });
+    fx.wait_until("the pinned file to be hydrated", || fx.on_disk("e.bin") == f.size);
     assert!(fx.hydrator.cache().is_pinned("ex"));
 
     attrib("-P", &fx.p("e.bin"));
     attrib("+U", &fx.p("e.bin"));
-    wait_until("the unpinned file to be dehydrated", || {
-        fx.root().state("e.bin").unwrap().unwrap().on_disk == 0
-    });
-    wait_until("the cache pin to end", || !fx.hydrator.cache().is_pinned("ex"));
+    fx.wait_until("the unpinned file to be dehydrated", || fx.on_disk("e.bin") == 0);
+    fx.wait_until("the cache pin to end", || !fx.hydrator.cache().is_pinned("ex"));
     assert!(fx.root().problems().is_empty(), "{:?}", fx.root().problems());
+}
+
+/// Explorer sets pin states whether Wasl runs or not; nobody is told of one set while it does not.
+#[test]
+fn pin_states_set_while_wasl_was_off_are_acted_on() {
+    let mut fx = Fixture::new("off", FakeSource::default());
+    let size = 2 * MIB + 5;
+    let tree = Tree::new([
+        file("keep.bin", "keep", "1", size, T0),
+        file("free.bin", "free", "1", size, T0),
+        file("dir/in.bin", "in", "1", size, T0),
+    ]);
+    fx.root().sync(&tree).unwrap();
+    fx.root().pin("free.bin").unwrap();
+    assert_eq!(size, fx.on_disk("free.bin"));
+
+    fx.stop();
+    attrib("+P", &fx.p("keep.bin"));
+    // Explorer sets a folder's state on everything in it too.
+    attrib("+P", &fx.p("dir"));
+    attrib("+P", &fx.p("dir/in.bin"));
+    attrib("-P", &fx.p("free.bin"));
+    attrib("+U", &fx.p("free.bin"));
+    fx.start();
+    fx.root().sync(&tree).unwrap();
+
+    fx.wait_until("the pinned file", || fx.on_disk("keep.bin") == size);
+    fx.wait_until("the pinned folder's file", || fx.on_disk("dir/in.bin") == size);
+    fx.wait_until("the freed file", || fx.on_disk("free.bin") == 0);
+    assert!(!fx.hydrator.cache().is_pinned("free"));
+}
+
+/// "Free up space" on one file of an "always keep" folder: later syncs leave it freed.
+#[test]
+fn a_file_freed_in_a_pinned_folder_stays_freed() {
+    let mut fx = Fixture::new("freed", FakeSource::default());
+    let tree = Tree::new([
+        file("dir/keep.bin", "keep", "1", MIB, T0),
+        file("dir/free.bin", "free", "1", MIB, T0),
+    ]);
+    fx.root().sync(&tree).unwrap();
+    fx.root().pin("dir").unwrap();
+    // Started again, so that the notice of the folder's own pin is not still on its way.
+    fx.stop();
+    fx.start();
+    fx.root().sync(&tree).unwrap();
+    fx.root().dehydrate("dir/free.bin").unwrap();
+    for _ in 0..2 {
+        fx.stop();
+        fx.start();
+        fx.root().sync(&tree).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!((MIB, 0), (fx.on_disk("dir/keep.bin"), fx.on_disk("dir/free.bin")));
+    }
+}
+
+/// A pin that could not be carried out (offline, say) is tried again by the next sync.
+#[test]
+fn a_pin_that_failed_is_tried_again_by_the_next_sync() {
+    let fx = Fixture::new("again", FakeSource::default());
+    let size = MIB + 5;
+    let tree = Tree::new([file("e.bin", "ex", "1", size, T0)]);
+    fx.root().sync(&tree).unwrap();
+    fx.source.offline.store(true, Ordering::SeqCst);
+    attrib("+P", &fx.p("e.bin"));
+    fx.wait_until("the pin to fail", || !fx.root().problems().is_empty());
+    assert!(fx.on_disk("e.bin") < size);
+
+    fx.source.offline.store(false, Ordering::SeqCst);
+    fx.root().sync(&tree).unwrap();
+    fx.wait_until("the pinned file to be hydrated", || fx.on_disk("e.bin") == size);
 }
 
 #[test]
