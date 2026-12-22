@@ -11,8 +11,8 @@ use zeroize::Zeroize;
 /// The longest line accepted: a request or a whole history page, never a file.
 pub const MAX_LINE: usize = 32 << 20;
 
-/// The longest line accepted before the handshake: a hello or a proof is under 200 bytes. Any
-/// process of any user may open the pipe, so before it has proven it knows the token it must not
+/// The longest line accepted before the handshake: a hello or a proof is under 200 bytes. A
+/// process that opened the pipe has not proven it knows the token yet, so until then it must not
 /// make the daemon buffer up to [`MAX_LINE`] (security review 2026-10).
 pub const MAX_HANDSHAKE_LINE: usize = 4 << 10;
 
@@ -139,6 +139,15 @@ pub async fn connect(paths: &Paths) -> io::Result<BoxStream> {
     }
 }
 
+/// Makes one instance of the daemon's pipe, with the options and name given, under an access rule.
+/// `wasld` passes `wasl_vfs_windows::pipe::create`: the calls it needs are `unsafe`, which this
+/// crate forbids.
+#[cfg(windows)]
+pub type MakePipe = fn(
+    &tokio::net::windows::named_pipe::ServerOptions,
+    &str,
+) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer>;
+
 /// The daemon's end.
 pub struct Listener {
     #[cfg(unix)]
@@ -146,16 +155,33 @@ pub struct Listener {
     #[cfg(windows)]
     name: String,
     #[cfg(windows)]
-    next: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
+    make: MakePipe,
+    /// The instance waiting for the next client. There always is one, so the name is never free
+    /// for another process to take.
+    #[cfg(windows)]
+    next: tokio::net::windows::named_pipe::NamedPipeServer,
+}
+
+#[cfg(windows)]
+fn pipe_options() -> tokio::net::windows::named_pipe::ServerOptions {
+    let mut o = tokio::net::windows::named_pipe::ServerOptions::new();
+    o.reject_remote_clients(true);
+    o
 }
 
 impl Listener {
-    /// Binds the socket. Fails if another daemon of this user already listens.
+    /// Binds the socket. Fails if another daemon of this user already listens. On Windows the
+    /// pipe has Windows' default access rule (other users may open it for reading): `wasld` uses
+    /// [`Listener::bind_with`].
     pub fn bind(paths: &Paths) -> io::Result<Listener> {
-        paths.ensure()?;
+        #[cfg(windows)]
+        {
+            Self::bind_with(paths, |options, name| options.create(name))
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            paths.ensure()?;
             let path = paths.socket();
             if path.exists() {
                 // A live daemon answers; a dead one left its socket behind.
@@ -171,33 +197,27 @@ impl Listener {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
             Ok(Listener { inner })
         }
-        #[cfg(windows)]
-        {
-            use tokio::net::windows::named_pipe::ServerOptions;
-            let name = paths.pipe_name();
-            // The first instance must be ours: if the name exists, someone else holds it.
-            //
-            // The pipe keeps Windows' default access list (the owner, SYSTEM and administrators
-            // get full access; other users may only open it for reading, so they cannot send a
-            // request). A narrower list would need unsafe Win32 calls, which this workspace
-            // forbids; the handshake (crate::auth) already refuses any process that cannot read
-            // this user's token file before it can make a single request.
-            let first = ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create(&name)
-                .map_err(|e| {
-                    if e.kind() == io::ErrorKind::PermissionDenied {
-                        io::Error::new(io::ErrorKind::AddrInUse, "wasld is already running")
-                    } else {
-                        e
-                    }
-                })?;
-            Ok(Listener {
-                name,
-                next: Some(first),
-            })
-        }
+    }
+
+    /// [`Listener::bind`] with every instance of the pipe made by `make`.
+    #[cfg(windows)]
+    pub fn bind_with(paths: &Paths, make: MakePipe) -> io::Result<Listener> {
+        paths.ensure()?;
+        let name = paths.pipe_name();
+        // The first instance must be ours: if the name exists, someone else holds it, and their
+        // access rule would apply to every instance added to it.
+        let first = make(pipe_options().first_pipe_instance(true), &name).map_err(|e| {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                io::Error::new(io::ErrorKind::AddrInUse, "wasld is already running")
+            } else {
+                e
+            }
+        })?;
+        Ok(Listener {
+            name,
+            make,
+            next: first,
+        })
     }
 
     pub async fn accept(&mut self) -> io::Result<BoxStream> {
@@ -208,20 +228,10 @@ impl Listener {
         }
         #[cfg(windows)]
         {
-            use tokio::net::windows::named_pipe::ServerOptions;
-            let server = match self.next.take() {
-                Some(s) => s,
-                None => ServerOptions::new()
-                    .reject_remote_clients(true)
-                    .create(&self.name)?,
-            };
-            // A listening instance always exists, even while this one connects or fails, so the
-            // name is never free for another process to take.
-            self.next = Some(
-                ServerOptions::new()
-                    .reject_remote_clients(true)
-                    .create(&self.name)?,
-            );
+            // The next instance exists before this one is given away. If it can't be made, this
+            // one stays and the caller tries again.
+            let next = (self.make)(&pipe_options(), &self.name)?;
+            let server = std::mem::replace(&mut self.next, next);
             server.connect().await?;
             Ok(Box::new(server))
         }
