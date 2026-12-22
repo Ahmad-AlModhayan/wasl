@@ -43,6 +43,7 @@ const STARTS: &[(&str, &str)] = &[
     ("This computer has no network address", "pair.no_network"),
     ("No pairing is waiting for you.", "pair.none_waiting"),
     ("no watch ", "refused.no_watch"),
+    ("Choose a port from ", "refused.bad_port"),
     ("This folder isn't shared yet.", "refused.share_first"),
     (
         "Another pair here already syncs this folder.",
@@ -139,6 +140,7 @@ mod tests {
                 "refused.watch_whole_disk",
             ),
             ("session c1 is not open", "refused.session_not_open"),
+            ("Choose a port from 1024 to 65535.", "refused.bad_port"),
             (
                 "D:\\a is in or around D:\\a\\b, which is watched already. Unwatch it first.",
                 "refused.watch_overlaps",

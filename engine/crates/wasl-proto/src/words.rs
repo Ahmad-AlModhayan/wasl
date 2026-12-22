@@ -1875,6 +1875,14 @@ pub const ENTRIES: &[Entry] = &[
         &[],
         "The file system extension asked about a view that is not mounted.",
     ),
+    e(
+        "refused.bad_port",
+        Forms::single("Choose a port from 1024 to 65535."),
+        Forms::single("اختر منفذًا من 1024 إلى 65535."),
+        None,
+        &[],
+        "Setting the device port below the lowest one allowed.",
+    ),
 ];
 
 /// The entry a coarse run error kind maps to.

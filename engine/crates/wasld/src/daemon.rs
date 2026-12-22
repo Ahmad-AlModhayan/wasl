@@ -1158,7 +1158,7 @@ impl Daemon {
             Request::DevicePort { lang } => ok(self.devices_or_off()?.port(lang)),
             Request::SetDevicePort { port, lang } => {
                 let d = self.devices_or_off()?;
-                d.set_port(port).map_err(invalid)?;
+                d.set_port(port).map_err(refusal)?;
                 self.emit(Event::Changed);
                 ok(d.port(lang))
             }

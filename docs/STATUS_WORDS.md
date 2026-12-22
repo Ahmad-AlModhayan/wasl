@@ -1456,6 +1456,14 @@ falling back to English.
 - English: Wasl isn't showing this view right now. Open Wasl to see why.
 - Arabic: لا يعرض وصل هذا العرض حاليًا. افتح وصل لمعرفة السبب.
 
+## `refused.bad_port`
+
+- Note: Setting the device port below the lowest one allowed.
+- Values: none
+- Fix: none
+- English: Choose a port from 1024 to 65535.
+- Arabic: اختر منفذًا من 1024 إلى 65535.
+
 # Suggested fixes
 
 The words of each `fix` a run item or a status carries (`fix_words` on a run item). The fix
