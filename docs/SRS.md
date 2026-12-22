@@ -115,6 +115,7 @@ Priority: **M** must, **S** should, **C** could. Milestones refer to PRD §8.
 | FR-G5 | Adding a rule never deletes copies that already exist elsewhere; removal from remote sides only through an explicit "Remove ignored from other sides" action with preview | M | |
 | FR-G6 | Ignored-items view: folders and files with counts, sizes and the rule (file and line) that matched; same data from `wasl ignore --explain <path>` | S | |
 | FR-G7 | `.waslignore` files sync like normal files so every device applies the same rules | M | |
+| FR-G9 | A folder that Syncthing kept in step is taken over in place: its `.stignore` becomes the pair's ordered rules (the first match decides, `!` keeps), every line not carried over is named with its reason, and Syncthing's own files never sync | S | Importer and two-device tests |
 | FR-G8 | The include/exclude glob patterns of 1.1.4 keep working and are shown as pair-level rules | M | Migration test |
 
 ### 3.5 Drive transport

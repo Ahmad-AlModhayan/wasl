@@ -21,13 +21,15 @@ use async_trait::async_trait;
 use wasl_chunk::{ChunkList, ChunkLocation, ChunkParams, ChunkSource, Hash, plan_fetch};
 use wasl_core::names::{NameRules, to_local_name_with};
 use wasl_core::nway::{ConflictMode, Index, Scanned, Step, Version, plan_with};
-use wasl_core::vv::ShortId;
+use wasl_core::vv::{Causality, ShortId};
+use wasl_core::{Action, LocalEntry, PlanSummary, RemoteEntry, SyncPlan};
 use wasl_fs::LocalFs;
 use wasl_ignore::IgnoreRules;
 use wasl_net::{DeviceId, IndexPage, Offer, PeerError, PeerLink, PeerResult, PeerService, ShareId};
 use wasl_store::{OVERWRITTEN, Pair, SharedStore};
 
 use crate::apply::Apply;
+use crate::engine::Preview;
 use crate::error::{EngineError, Result};
 use crate::support::{Clock, new_id};
 use futures_util::StreamExt;
@@ -345,11 +347,13 @@ impl DeviceSync {
         Ok(report)
     }
 
-    /// Applies what `link`'s device changed since the last pull from it.
-    pub async fn pull(&self, link: &dyn PeerLink) -> Result<PullReport> {
-        let peer = link.peer().to_string();
-        let start = self.store.lock().peer_since(&self.pair.id, &peer)?;
-        let mut since = start;
+    /// What `link` reports past `since`: the entries, the sequence they reach, and whether it has
+    /// more than one pull collects.
+    async fn collect(
+        &self,
+        link: &dyn PeerLink,
+        mut since: u64,
+    ) -> Result<(BTreeMap<String, Version>, u64, bool)> {
         let mut remote: BTreeMap<String, Version> = BTreeMap::new();
         let (max_entries, max_bytes) = self.pull_limit;
         let (mut collected, mut bytes, mut truncated) = (0usize, 0usize, false);
@@ -386,14 +390,19 @@ impl DeviceSync {
                 break;
             }
         }
-        // The pair's rules apply to what peers send as much as to what the scan finds: an
-        // ignored or internal path, or a file version without a valid hash, is never acted on.
+        Ok((remote, since, truncated))
+    }
+
+    /// Of what a peer sent, the entries this device acts on; the rest are counted in `report`.
+    /// The pair's rules apply to what peers send as much as to what the scan finds: an ignored or
+    /// internal path, or a file version without a valid hash, is never acted on.
+    fn allowed(
+        &self,
+        remote: BTreeMap<String, Version>,
+        report: &mut PullReport,
+    ) -> Result<Vec<(String, Version)>> {
         let rules = self.rules()?;
-        let mut report = PullReport {
-            truncated,
-            ..PullReport::default()
-        };
-        let remote: Vec<(String, Version)> = remote
+        Ok(remote
             .into_iter()
             .filter(|(k, v)| {
                 let ok = acceptable(&rules, k, v);
@@ -406,7 +415,237 @@ impl DeviceSync {
                 }
                 ok
             })
-            .collect();
+            .collect())
+    }
+
+    /// Every live name on either side once `steps` ran, by the name it has on this disk (mapped as
+    /// the disk needs): (spelling, on the peer's side). Two spellings there are one name.
+    fn names(&self, index: &Index, steps: &[Step]) -> BTreeMap<String, BTreeSet<(String, bool)>> {
+        let mut names: BTreeMap<String, BTreeSet<(String, bool)>> = BTreeMap::new();
+        for (k, e) in &index.entries {
+            if !e.version.deleted {
+                names
+                    .entry(self.local_key(k))
+                    .or_default()
+                    .insert((k.clone(), false));
+            }
+        }
+        for s in steps {
+            let (key, v) = match s {
+                Step::Take { key, version } => (key, version),
+                Step::Conflict { key, winner, .. } => (key, winner),
+                Step::Adopt { .. } => continue,
+            };
+            if !v.deleted {
+                names
+                    .entry(self.local_key(key))
+                    .or_default()
+                    .insert((key.clone(), true));
+            }
+        }
+        names
+    }
+
+    fn local_key(&self, key: &str) -> String {
+        wasl_core::identity::name_key(&self.lp(key))
+    }
+
+    /// Whether the name of `key`, or of a folder above it, is one of the `clashing` ones.
+    fn held(&self, clashing: &BTreeSet<String>, key: &str) -> bool {
+        !clashing.is_empty()
+            && (clashing.contains(&self.local_key(key))
+                || key
+                    .match_indices('/')
+                    .any(|(i, _)| clashing.contains(&self.local_key(&key[..i]))))
+    }
+
+    /// What a sync with `links` would do, from the last scan and what each device reports now.
+    /// Nothing in the folder changes and no file content is asked for. Also returns the devices
+    /// that report no file at all, which is what one still waiting for its own preview does.
+    pub async fn preview(&self, links: &[&dyn PeerLink]) -> Result<(Preview, Vec<DeviceId>)> {
+        let index = self.load_index()?;
+        let mine = |k: &str| index.entries.get(k).filter(|e| !e.version.deleted);
+        let file = |v: &Version| !v.deleted && !v.is_dir;
+        let mut out: BTreeMap<String, Action> = BTreeMap::new();
+        let mut same: BTreeSet<String> = BTreeSet::new();
+        let mut theirs: BTreeSet<String> = BTreeSet::new();
+        let (mut clashes, mut silent, mut notes) = (BTreeSet::new(), Vec::new(), Vec::new());
+        for link in links {
+            let (remote, _, truncated) = self.collect(*link, 0).await?;
+            let mut report = PullReport::default();
+            let remote = self.allowed(remote, &mut report)?;
+            if truncated {
+                notes.push(format!("Only the first {} items were compared.", remote.len()));
+            }
+            if !report.refused.is_empty() {
+                notes.push(format!(
+                    "This device can't hold these names, so they are left out: {}",
+                    report.refused.join(", ")
+                ));
+            }
+            if !remote.iter().any(|(_, v)| file(v)) {
+                silent.push(link.peer());
+            }
+            let steps = plan_with(&index, &remote, self.mode);
+            let live: HashMap<&str, &Version> = remote.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let mut clashing: BTreeSet<String> = BTreeSet::new();
+            for (name, spellings) in self.names(&index, &steps) {
+                let keys: BTreeSet<&String> = spellings.iter().map(|(k, _)| k).collect();
+                // One the peer renamed (the old spelling is gone there) is followed, not held.
+                let still = |k: &&&String| live.get(k.as_str()).is_none_or(|v| !v.deleted);
+                if keys.iter().filter(still).count() > 1 {
+                    clashes.extend(keys.into_iter().cloned());
+                    clashing.insert(name);
+                }
+            }
+            for (k, v) in remote.iter().filter(|(_, v)| file(v)) {
+                theirs.insert(k.clone());
+                if mine(k).is_some_and(|e| e.version.same_content(v)) {
+                    same.insert(k.clone());
+                }
+            }
+            for (k, e) in &index.entries {
+                if e.version.deleted || self.held(&clashing, k) {
+                    continue;
+                }
+                let here = local_entry(&self.lp(k), &e.version, e.local_size, e.local_mtime);
+                match live.get(k.as_str()) {
+                    // It has another version: ours is newer, or both changed and ours is kept.
+                    Some(v) if !v.deleted => {
+                        if !e.version.same_content(v) {
+                            let action = match e.version.vv.compare(&v.vv) {
+                                Causality::Dominates => sent(k, here, "changed here"),
+                                Causality::DominatedBy => continue,
+                                _ => Action::Conflict {
+                                    key: k.clone(),
+                                    local: here,
+                                    remote: peer_entry(k, v),
+                                    local_rel: self.lp(k),
+                                    parent_key: parent_of(k).unwrap_or("").to_owned(),
+                                },
+                            };
+                            out.insert(k.clone(), action);
+                        }
+                    }
+                    Some(v) if e.version.vv.compare(&v.vv) == Causality::DominatedBy => {}
+                    _ => {
+                        out.entry(k.clone()).or_insert_with(|| sent(k, here, "new here"));
+                    }
+                }
+            }
+            for step in steps {
+                let key = step_key(&step).to_owned();
+                if self.held(&clashing, &key) {
+                    continue;
+                }
+                let Step::Take { version, .. } = step else {
+                    continue;
+                };
+                let local_rel = self.lp(&key);
+                let action = if version.deleted {
+                    let Some(e) = mine(&key) else { continue };
+                    Action::DeleteLocal {
+                        key: key.clone(),
+                        local_rel,
+                        is_dir: e.version.is_dir,
+                        reason: "deleted on the other device".into(),
+                    }
+                } else if version.is_dir {
+                    if mine(&key).is_some_and(|e| e.version.is_dir) {
+                        continue;
+                    }
+                    Action::MkdirLocal {
+                        key: key.clone(),
+                        local_rel,
+                    }
+                } else {
+                    let overwrites = mine(&key).is_some();
+                    Action::Download {
+                        remote: peer_entry(&key, &version),
+                        local_rel,
+                        overwrites,
+                        reason: if overwrites {
+                            "changed on the other device"
+                        } else {
+                            "new on the other device"
+                        }
+                        .into(),
+                        key: key.clone(),
+                    }
+                };
+                out.insert(key, action);
+            }
+        }
+        for key in &clashes {
+            out.insert(
+                key.clone(),
+                Action::Skip {
+                    key: key.clone(),
+                    reason: "the same name is spelled in two ways".into(),
+                    warn: true,
+                },
+            );
+        }
+        if !clashes.is_empty() {
+            notes.push(same_names_note(&clashes));
+        }
+        let mut s = PlanSummary {
+            local_files: index.entries.values().filter(|e| file(&e.version)).count() as u32,
+            remote_files: theirs.len() as u32,
+            unchanged: same.iter().filter(|k| !out.contains_key(*k)).count() as u32,
+            warnings: notes.clone(),
+            ..PlanSummary::default()
+        };
+        let mut sizes = HashMap::new();
+        for a in out.values() {
+            match a {
+                Action::Upload { local, .. } => {
+                    s.uploads += 1;
+                    s.upload_bytes += local.size;
+                }
+                Action::Download { remote, .. } => {
+                    s.downloads += 1;
+                    s.download_bytes += remote.size.unwrap_or(0);
+                }
+                Action::Conflict { .. } => s.conflicts += 1,
+                Action::MkdirLocal { .. } | Action::MkdirRemote { .. } => s.mkdirs += 1,
+                Action::DeleteLocal { key, .. } => {
+                    s.delete_local += 1;
+                    sizes.insert(key.clone(), mine(key).map_or(0, |e| e.local_size));
+                }
+                Action::Skip { key, .. } => {
+                    s.skips += 1;
+                    if let Some(e) = mine(key) {
+                        sizes.insert(key.clone(), e.local_size);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let plan = SyncPlan {
+            actions: out.into_values().collect(),
+            summary: s,
+            blocked: false,
+        };
+        let preview = Preview {
+            plan,
+            notes,
+            infos: Vec::new(),
+            sizes,
+        };
+        Ok((preview, silent))
+    }
+
+    /// Applies what `link`'s device changed since the last pull from it.
+    pub async fn pull(&self, link: &dyn PeerLink) -> Result<PullReport> {
+        let peer = link.peer().to_string();
+        let start = self.store.lock().peer_since(&self.pair.id, &peer)?;
+        let (remote, since, truncated) = self.collect(link, start).await?;
+        let mut report = PullReport {
+            truncated,
+            ..PullReport::default()
+        };
+        let remote = self.allowed(remote, &mut report)?;
         let mut index = self.load_index()?;
         let steps = plan_with(&index, &remote, self.mode);
         let mut changed: Vec<String> = Vec::new();
@@ -503,17 +742,7 @@ impl DeviceSync {
         changed: &mut Vec<String>,
         report: &mut PullReport,
     ) -> Vec<Step> {
-        use wasl_core::identity::name_key;
-        // Every live name on either side, by name key: (spelling, on the peer's side).
-        let mut names: BTreeMap<String, BTreeSet<(String, bool)>> = BTreeMap::new();
-        // Keyed by the local name (mapped as this disk needs): two keys that the disk would give
-        // one name are one name, whatever they look like on the peer.
-        let local_key = |key: &str| name_key(&self.lp(key));
-        for (k, e) in &index.entries {
-            if !e.version.deleted {
-                names.entry(local_key(k)).or_default().insert((k.clone(), false));
-            }
-        }
+        let names = self.names(index, &steps);
         let gone: HashMap<&str, &Version> = steps
             .iter()
             .filter_map(|s| match s {
@@ -521,19 +750,6 @@ impl DeviceSync {
                 _ => None,
             })
             .collect();
-        for s in &steps {
-            let (key, v) = match s {
-                Step::Take { key, version } => (key, version),
-                Step::Conflict { key, winner, .. } => (key, winner),
-                Step::Adopt { .. } => continue,
-            };
-            if !v.deleted {
-                names
-                    .entry(local_key(key))
-                    .or_default()
-                    .insert((key.clone(), true));
-            }
-        }
         let live: HashMap<&str, &Version> = steps
             .iter()
             .filter_map(|s| match s {
@@ -590,21 +806,13 @@ impl DeviceSync {
         }
         report.clashes.sort();
         report.clashes.dedup();
-        // A key is held when its name, or a folder above it, clashes.
-        let held = |key: &str| {
-            !clashing.is_empty()
-                && (clashing.contains(&local_key(key))
-                    || key
-                        .match_indices('/')
-                        .any(|(i, _)| clashing.contains(&local_key(&key[..i]))))
-        };
         let mut kept = Vec::with_capacity(steps.len());
         for s in steps {
             let key = step_key(&s);
             if renamed.contains(key) {
                 continue;
             }
-            if held(key) {
+            if self.held(&clashing, key) {
                 report.deferred += 1;
                 continue;
             }
@@ -1081,6 +1289,63 @@ fn later<E: NameRefusal>(e: E) -> Deferred {
         Deferred::Refused
     } else {
         Deferred::Later
+    }
+}
+
+/// The names in `clashes` for a person: each is one name spelled in more than one way.
+pub fn same_names_note<S: AsRef<str>>(clashes: impl IntoIterator<Item = S>) -> String {
+    let names: Vec<String> = clashes.into_iter().map(|c| c.as_ref().to_owned()).collect();
+    format!(
+        "These names are the same name, so they don't sync until one is renamed: {}",
+        names.join(", ")
+    )
+}
+
+fn local_entry(rel: &str, v: &Version, size: u64, mtime: i64) -> LocalEntry {
+    LocalEntry {
+        rel: rel.to_owned(),
+        is_dir: v.is_dir,
+        size,
+        mtime,
+    }
+}
+
+/// A peer's version in the shape of a plan, which has no Drive ID here.
+fn peer_entry(key: &str, v: &Version) -> RemoteEntry {
+    RemoteEntry {
+        key: key.to_owned(),
+        id: String::new(),
+        name: key.rsplit('/').next().unwrap_or(key).to_owned(),
+        is_dir: v.is_dir,
+        size: (!v.is_dir).then_some(v.size),
+        md5: None,
+        mtime: v.mtime,
+        version: None,
+        google_mime: None,
+        parent_id: None,
+    }
+}
+
+/// What another device takes from here on its next pull.
+fn sent(key: &str, local: LocalEntry, reason: &str) -> Action {
+    let (parent_key, name) = (
+        parent_of(key).unwrap_or("").to_owned(),
+        key.rsplit('/').next().unwrap_or(key).to_owned(),
+    );
+    if local.is_dir {
+        return Action::MkdirRemote {
+            key: key.to_owned(),
+            parent_key,
+            name,
+        };
+    }
+    Action::Upload {
+        key: key.to_owned(),
+        local,
+        existing_remote_id: None,
+        parent_key,
+        name,
+        reason: reason.to_owned(),
     }
 }
 

@@ -748,7 +748,11 @@ impl Daemon {
                 ok(())
             }
             Request::Preview { id } => {
-                let mut preview = e.preview(&id).await.map_err(engine_err)?;
+                let mut preview = self
+                    .pairs
+                    .preview(e, self.devices.as_deref(), &id)
+                    .await
+                    .map_err(engine_err)?;
                 if let Some(lang) = wasl_ipc::server::request_lang() {
                     let summary = &mut preview.plan.summary;
                     summary.held = summary.held.take().map(|h| h.in_lang(lang));
@@ -1038,6 +1042,16 @@ impl Daemon {
                 e.agent_watch_ignores(&id, &ignores).map_err(watch_err)?;
                 self.emit(Event::Changed);
                 ok(())
+            }
+            Request::SyncthingFolder { folder, lang } => {
+                // Only read, so the bin is never used.
+                let fs = wasl_fs::StdFs::new(&folder, std::env::temp_dir());
+                let found = tokio::task::spawn_blocking(move || {
+                    wasl_engine::syncthing_folder(&fs, lang.unwrap_or(Lang::En))
+                })
+                .await
+                .map_err(|e| engine_err(wasl_engine::EngineError::Other(e.to_string())))?;
+                ok(found.map_err(engine_err)?)
             }
             Request::IgnoreExplain { pair_id, path } => {
                 let is_dir = self

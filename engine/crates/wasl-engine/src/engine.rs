@@ -20,6 +20,7 @@ use wasl_core::{
 };
 use wasl_fs::LocalFs;
 use wasl_ignore::legacy::PathFilter;
+use wasl_ignore::ordered::OrderedRules;
 use wasl_ignore::{IgnoreRules, Preset};
 use wasl_proto::devices::{UNNAMED_DEVICE, fit_name};
 use wasl_store::{BinSide, EventLevel, Pair, PairStatus, RunEvent, RunStats, SharedStore, Store};
@@ -1632,6 +1633,8 @@ pub struct IgnoreVerdict {
 }
 
 /// Explain's source for Wasl's own partial and temporary files: no setting changes it.
+/// As [`INTERNAL_SOURCE`], for the files Syncthing keeps for itself.
+pub const SYNCTHING_SOURCE: &str = "Syncthing's own files";
 pub const INTERNAL_SOURCE: &str = "Wasl's own temporary files";
 
 /// Explain's note for a path that is not on the device and was never synced: the planner also
@@ -1783,6 +1786,9 @@ impl Engine {
                         RuleOrigin::Preset { preset, line } => format!("preset {}:{line}", preset.id()),
                         RuleOrigin::PairPatterns if m.pair_rule == Some(PairRule::Internal) => {
                             INTERNAL_SOURCE.to_owned()
+                        }
+                        RuleOrigin::PairPatterns if m.pair_rule == Some(PairRule::Syncthing) => {
+                            SYNCTHING_SOURCE.to_owned()
                         }
                         RuleOrigin::PairPatterns => "pair settings".to_owned(),
                         RuleOrigin::Unknown => "unknown".to_owned(),
@@ -1939,12 +1945,7 @@ pub fn excluded_by_pair_settings(pair: &Pair, folder: &str) -> bool {
     if folder.is_empty() {
         return false;
     }
-    let filter = PathFilter::new(
-        &pair.include_patterns,
-        &pair.exclude_patterns,
-        &pair.excluded_subfolders,
-        pair.sync_hidden,
-    );
+    let filter = path_filter(pair);
     folder
         .match_indices('/')
         .map(|(i, _)| &folder[..i])
@@ -1958,10 +1959,18 @@ pub(crate) fn rules_builder(pair: &Pair) -> wasl_ignore::rules::IgnoreRulesBuild
     IgnoreRules::builder()
         .presets(presets)
         .honor_gitignore(pair.honor_gitignore)
-        .pair_patterns(PathFilter::new(
-            &pair.include_patterns,
-            &pair.exclude_patterns,
-            &pair.excluded_subfolders,
-            pair.sync_hidden,
-        ))
+        .pair_patterns(path_filter(pair))
+}
+
+/// The pair's own patterns and ordered rules.
+fn path_filter(pair: &Pair) -> PathFilter {
+    PathFilter::new(
+        &pair.include_patterns,
+        &pair.exclude_patterns,
+        &pair.excluded_subfolders,
+        pair.sync_hidden,
+    )
+    .with_ordered(OrderedRules::new(
+        pair.ordered_rules.as_deref().unwrap_or_default(),
+    ))
 }

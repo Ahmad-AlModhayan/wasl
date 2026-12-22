@@ -292,3 +292,25 @@ device. A folder that also syncs through Drive stays up to date and lists the de
    Linux network namespaces in CI. (`wasl-net`)
 6. **Clients**: `wasl device add|list|remove`, pairing screens in the tray app and on Android
    (QR), device reachability in Diagnostics (FR-B7), Android participation rules (FR-N12).
+
+## Taking over a folder from Syncthing
+
+`syncthing_folder` (the daemon's `SyncthingFolder`, the phone's binding) says whether a folder has
+Syncthing's mark (`.stfolder`) or rules (`.stignore`), and what the rules become. It only reads.
+
+- The rules become the pair's `ordered_rules`: the first that matches decides, and `!` keeps a path.
+  `#include`, `#escape=`, comments, `(?i)` and Windows's separator are resolved while reading. A line
+  that isn't carried over, or not wholly, is named with a typed reason and its words (`syncthing.*`).
+- A folder a rule leaves out is kept, empty, when an earlier `!` rule could keep something in it:
+  dropping it once it holds nothing would read as a deletion.
+- `(?d)` lets Syncthing delete an ignored file that is in the way of deleting its folder. Wasl never
+  deletes ignored files, so the rule is carried over without it and the folder stays.
+- Syncthing syncs hidden files; a pair that takes its folder over sets `sync_hidden`.
+- `.stfolder`, `.stversions`, `.stignore` and unfinished downloads (`.syncthing.*`, `~syncthing~*`)
+  never sync, in any pair.
+- The rules belong to the pair on this device, as `.stignore` does: they aren't sent to the others.
+
+The first preview of a pair that syncs only with devices compares the folder with what each connected
+device reports: files with the same content count as unchanged whatever their times, and none is sent.
+A device whose own folder still waits for its preview reports nothing, so it is started there first.
+Names that differ only in case or accents are one name (ADR-0004): they are listed and held.

@@ -65,12 +65,14 @@ fn runs_stored_before_the_migration_read_with_no_kind_and_the_store_opens() {
     // Put the file back as schema 13 left it: no kind column.
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch("ALTER TABLE runs DROP COLUMN error_kind;")
-            .unwrap();
+        conn.execute_batch(
+            "ALTER TABLE runs DROP COLUMN error_kind; ALTER TABLE pairs DROP COLUMN ordered_rules;",
+        )
+        .unwrap();
         conn.pragma_update(None, "user_version", 13).unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(14, s.schema_version().unwrap());
+    assert_eq!(15, s.schema_version().unwrap());
     let old = s.run("old").unwrap().unwrap();
     assert_eq!(RunStatus::Failed, old.status);
     assert_eq!(Some("The network dropped"), old.message.as_deref());

@@ -778,6 +778,70 @@ falling back to English.
 - English: That name is too long. Type a shorter one.
 - Arabic: هذا الاسم طويل. اكتب اسمًا أقصر.
 
+## `syncthing.bad_pattern`
+
+- Note: A line of `.stignore` that isn't a valid pattern.
+- Values: none
+- Fix: none
+- English: Syncthing can't read this rule either, so it wasn't carried over. Correct it, or leave it out.
+- Arabic: لا يستطيع Syncthing قراءة هذه القاعدة أيضًا، لذا لم تُنقل. صححها أو اتركها.
+
+## `syncthing.include_missing`
+
+- Note: `#include` in `.stignore` of a file that isn't there.
+- Values: none
+- Fix: none
+- English: The file this line includes isn't in the folder, so its rules weren't carried over.
+- Arabic: الملف الذي يضمّه هذا السطر ليس في المجلد، لذا لم تُنقل قواعده.
+
+## `syncthing.include_outside`
+
+- Note: `#include` in `.stignore` of a file outside the synced folder.
+- Values: none
+- Fix: none
+- English: This line includes a file outside the folder. Copy its rules into .stignore to carry them over.
+- Arabic: يضمّ هذا السطر ملفًا خارج المجلد. انسخ قواعده إلى .stignore حتى تُنقل.
+
+## `syncthing.include_twice`
+
+- Note: `#include` in `.stignore` of a file a second time.
+- Values: none
+- Fix: none
+- English: This file is already included, so its rules were carried over once.
+- Arabic: هذا الملف مضموم من قبل، لذا نُقلت قواعده مرة واحدة.
+
+## `syncthing.unreadable`
+
+- Note: `.stignore`, or a file it includes, that is too large or isn't text.
+- Values: none
+- Fix: none
+- English: Wasl can't read this file as text, so its rules weren't carried over.
+- Arabic: لا يستطيع وصل قراءة هذا الملف كنص، لذا لم تُنقل قواعده.
+
+## `syncthing.bad_escape`
+
+- Note: An `#escape=` line in `.stignore` that Syncthing refuses.
+- Values: none
+- Fix: none
+- English: This line doesn't name one escape character at the top of the file, so it was left out.
+- Arabic: لا يحدد هذا السطر رمز إلغاء واحدًا في أول الملف، لذا تُرك.
+
+## `syncthing.too_many`
+
+- Note: A line of `.stignore` past the most rules a folder can hold.
+- Values: none
+- Fix: none
+- English: This folder has more rules than Wasl can carry over, so this one was left out.
+- Arabic: في هذا المجلد قواعد أكثر مما يستطيع وصل نقله، لذا تُركت هذه القاعدة.
+
+## `syncthing.keeps_ignored`
+
+- Note: A `(?d)` rule in `.stignore`: carried over without the permission to delete.
+- Values: none
+- Fix: none
+- English: This rule was carried over. Wasl doesn't delete ignored files, so a deleted folder that still holds some stays.
+- Arabic: نُقلت هذه القاعدة. لا يحذف وصل الملفات المتجاهَلة، لذا يبقى المجلد المحذوف الذي ما زال يحتوي بعضها.
+
 ## `refused.bad_share_code`
 
 - Note: Joining a folder with a code that cannot be read.

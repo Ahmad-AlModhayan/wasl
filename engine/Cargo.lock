@@ -4193,6 +4193,7 @@ dependencies = [
  "ignore",
  "regex",
  "tempfile",
+ "unicode-normalization",
  "wasl-core",
  "wasl-proto",
 ]
