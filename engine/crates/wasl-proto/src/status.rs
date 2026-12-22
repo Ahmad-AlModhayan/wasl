@@ -78,7 +78,8 @@ pub struct FolderCounts {
     pub conflicts: u32,
     /// Items the last run did not move (a partial run); 0 otherwise.
     pub not_moved: u32,
-    /// Files the last run left alone on purpose; None before the first finished run.
+    /// What the last run left alone on purpose, ignore rules included (a left-out folder counts
+    /// once); None before the first finished run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped: Option<u32>,
 }

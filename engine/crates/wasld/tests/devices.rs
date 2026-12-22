@@ -55,6 +55,7 @@ fn config(data: PathBuf, secrets: Arc<MemorySecrets>, name: &str) -> DaemonConfi
         }),
         view_backend: None,
         view_refresh: Duration::from_secs(300),
+        user_folders: Some(Vec::new()),
     }
 }
 
@@ -856,6 +857,13 @@ async fn two_daemons_sync_a_pair_and_notify_each_other() {
     let (a, b) = pair_up().await;
     let mut b_notified = b.daemon.take_notifications().unwrap();
     std::fs::write(a.root.join("from-a.txt"), b"hello B").unwrap();
+    std::fs::write(a.root.join("left-out.log"), b"not for B").unwrap();
+    {
+        let s = a.daemon.store.lock();
+        let mut p = s.get_pair("p").unwrap().unwrap();
+        p.exclude_patterns = vec!["*.log".into()];
+        s.update_pair(&p).unwrap();
+    }
     std::fs::create_dir_all(a.root.join("نصوص")).unwrap();
     std::fs::write(a.root.join("نصوص/ملف.txt"), "مرحبا".as_bytes()).unwrap();
 
@@ -875,6 +883,11 @@ async fn two_daemons_sync_a_pair_and_notify_each_other() {
         "device runs are recorded"
     );
     assert!(status.last_success_at.is_some());
+    assert_eq!(
+        Some(1),
+        a.daemon.store.lock().last_skipped("p").unwrap(),
+        "a device run counts what the rules left out too"
+    );
     assert_eq!(
         b"hello B".to_vec(),
         std::fs::read(b.root.join("from-a.txt")).unwrap()

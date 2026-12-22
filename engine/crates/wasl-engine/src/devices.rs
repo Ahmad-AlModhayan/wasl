@@ -60,6 +60,8 @@ pub struct ScanReport {
     pub changed: usize,
     pub moves: usize,
     pub hashed: usize,
+    /// Entries of the folder the ignore rules left out ([`wasl_store::RunStats::ignored`]).
+    pub ignored: u32,
 }
 
 /// What a pull did.
@@ -262,7 +264,10 @@ impl DeviceSync {
                     scan.unreadable.len()
                 )));
             }
-            let mut report = ScanReport::default();
+            let mut report = ScanReport {
+                ignored: scan.ignored,
+                ..ScanReport::default()
+            };
             let scan_rules = Arc::new(scan.rules);
             let mut touched: Vec<String> = Vec::new();
             let mut scanned = Vec::with_capacity(scan.entries.len());
