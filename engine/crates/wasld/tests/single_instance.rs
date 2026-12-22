@@ -31,6 +31,7 @@ fn config(data: std::path::PathBuf) -> DaemonConfig {
         devices: None,
         view_backend: None,
         view_refresh: Duration::from_secs(300),
+        user_folders: Some(Vec::new()),
     }
 }
 

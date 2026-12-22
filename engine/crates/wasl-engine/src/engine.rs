@@ -21,6 +21,7 @@ use wasl_core::{
 use wasl_fs::LocalFs;
 use wasl_ignore::legacy::PathFilter;
 use wasl_ignore::{IgnoreRules, Preset};
+use wasl_proto::devices::{UNNAMED_DEVICE, fit_name};
 use wasl_store::{BinSide, EventLevel, Pair, PairStatus, RunEvent, RunStats, SharedStore, Store};
 
 /// What the platform provides.
@@ -232,6 +233,8 @@ pub(crate) struct Prepared {
     /// Device files left out of the plan because they couldn't be read, each with why: the run
     /// ends Partial, never a silent Success (#127).
     pub(crate) unreadable: Vec<String>,
+    /// Entries of this device's folder the ignore rules left out ([`RunStats::ignored`]).
+    pub(crate) ignored: u32,
 }
 
 /// The planner's result: the plan, how many files it hashed, the files it couldn't read and the
@@ -240,12 +243,12 @@ type Planned = (SyncPlan, usize, Vec<String>, Vec<(String, String)>, PlanInput);
 
 impl Engine {
     /// This device's name: the `device_name` setting, else the configured one.
-    pub(crate) fn device_name(&self) -> Result<String> {
-        Ok(self
-            .store
-            .lock()
-            .setting("device_name")?
-            .unwrap_or_else(|| self.config.device_name.clone()))
+    pub fn device_name(&self) -> Result<String> {
+        let chosen = self.store.lock().setting("device_name")?;
+        Ok(chosen
+            .and_then(|n| fit_name(&n))
+            .or_else(|| fit_name(&self.config.device_name))
+            .unwrap_or_else(|| UNNAMED_DEVICE.into()))
     }
 
     pub fn new(
@@ -852,6 +855,7 @@ impl Engine {
             return Err(EngineError::Cancelled);
         }
         let mut stats = exec.stats.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        stats.ignored = prepared.ignored;
         // Files the planner couldn't read count as items that couldn't sync.
         stats.errors = stats
             .errors
@@ -1223,6 +1227,7 @@ impl Engine {
                 input.local_rel_by_key.insert(k, rel);
             }
         }
+        let ignored = scan.ignored;
         let rules = scan.rules;
         let unreadable = scan.unreadable;
         // A file the pair no longer syncs keeps its row and is never deleted, so it holds nothing up.
@@ -1451,6 +1456,7 @@ impl Engine {
             hashes,
             input,
             unreadable,
+            ignored,
         })
     }
 

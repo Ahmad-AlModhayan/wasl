@@ -797,6 +797,24 @@ impl Engine {
         self.delete_bin_forever(&ids).await
     }
 
+    /// [`Engine::empty_bin`] only while the bin still holds the `expected` number of items: what
+    /// the person was shown. One read decides and names what is deleted, so a file binned while
+    /// it empties stays. `Ok(Err(count))`, with nothing deleted, when the bin holds `count`.
+    pub async fn empty_bin_expecting(&self, expected: u32) -> Result<std::result::Result<u32, u32>> {
+        let ids: Vec<String> = self
+            .store
+            .lock()
+            .bin_entries(None)?
+            .into_iter()
+            .map(|b| b.entry.id)
+            .collect();
+        let held = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+        if held != expected {
+            return Ok(Err(held));
+        }
+        Ok(Ok(self.delete_bin_forever(&ids).await?))
+    }
+
     /// The device copy's conflict name for a file, as the executor would make it now.
     pub fn conflict_copy_name(&self, name: &str) -> String {
         conflict_name(name, &self.config.device_name, &self.clock.stamp())

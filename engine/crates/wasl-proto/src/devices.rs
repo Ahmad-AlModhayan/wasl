@@ -198,6 +198,82 @@ pub enum LinkPath {
     Punched,
 }
 
+/// Longest device name, in characters.
+pub const MAX_DEVICE_NAME_CHARS: usize = 64;
+/// Longest device name, in bytes: what the group holds (docs/DEVICE_SYNC.md §3).
+pub const MAX_DEVICE_NAME_BYTES: usize = 128;
+/// The name of a device whose system gives none.
+pub const UNNAMED_DEVICE: &str = "Wasl device";
+
+/// This device's own name, known with device sync on or off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct DeviceName {
+    pub name: String,
+    /// The person chose it; false while it is the name the system gives this device.
+    pub chosen: bool,
+}
+
+/// Why a typed device name is not taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameRefused {
+    /// Nothing in it that can be seen.
+    Empty,
+    TooLong,
+}
+
+impl NameRefused {
+    /// Its entry in the error catalogue.
+    pub fn key(self) -> &'static str {
+        match self {
+            NameRefused::Empty => "refused.device_name_empty",
+            NameRefused::TooLong => "refused.device_name_long",
+        }
+    }
+}
+
+/// `name` without control characters, bidi controls (they could make a name read as another) and
+/// the spaces around it. `None` when nothing in it can be seen.
+fn visible_name(name: &str) -> Option<String> {
+    let bidi = |c| matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    let name: String = name.chars().filter(|c| !c.is_control() && !bidi(*c)).collect();
+    let name = name.trim();
+    // Joiners and selectors stay inside a name (emoji, Arabic); alone, they and the blank
+    // letters and symbols show nothing.
+    let unseen = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\u{00AD}' | '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+                    | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{2064}'
+                    | '\u{2800}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}'
+                    | '\u{E0000}'..='\u{E0FFF}'
+            )
+    };
+    (!name.chars().all(unseen)).then(|| name.to_owned())
+}
+
+/// A name a person typed for this device, as it is kept.
+pub fn typed_name(typed: &str) -> Result<String, NameRefused> {
+    let name = visible_name(typed).ok_or(NameRefused::Empty)?;
+    if name.chars().count() > MAX_DEVICE_NAME_CHARS || name.len() > MAX_DEVICE_NAME_BYTES {
+        return Err(NameRefused::TooLong);
+    }
+    Ok(name)
+}
+
+/// A name nobody can be asked to change (the system's, or one another device sent), cut to fit.
+pub fn fit_name(name: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in visible_name(name)?.chars().take(MAX_DEVICE_NAME_CHARS) {
+        if out.len() + c.len_utf8() > MAX_DEVICE_NAME_BYTES {
+            break;
+        }
+        out.push(c);
+    }
+    visible_name(&out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct DevicesInfo {
@@ -391,5 +467,56 @@ mod tests {
         let old = r#"{"id":"WASL-A","name":"Desktop","this_device":false,"connected":true,"path":"lan","added_at":1}"#;
         let old: DeviceInfo = serde_json::from_str(old).unwrap();
         assert_eq!((Some(LinkPath::Lan), true), (old.path, old.known));
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::{NameRefused, fit_name, typed_name};
+
+    #[test]
+    fn a_typed_name_is_trimmed_and_keeps_arabic_and_emoji() {
+        assert_eq!(Ok("حاسوب المكتب".into()), typed_name("  حاسوب المكتب \n"));
+        assert_eq!(Ok("👩‍💻 Desk".into()), typed_name("👩‍💻 Desk"));
+        assert_eq!(Ok("evil.exe".into()), typed_name("\u{202E}evil.exe\u{7}"));
+    }
+
+    #[test]
+    fn a_name_with_nothing_to_see_is_refused() {
+        for typed in ["", "   ", "\u{200F}\n", "\u{200D}\u{200B} \u{FEFF}"] {
+            assert_eq!(Err(NameRefused::Empty), typed_name(typed), "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn blank_looking_characters_alone_are_not_a_name() {
+        for typed in [
+            "\u{3164}",
+            "\u{2800}",
+            "\u{00AD}\u{034F}",
+            "\u{180E}",
+            "\u{FE0F}",
+            "\u{FFA0}",
+            "\u{E0041}",
+        ] {
+            assert_eq!(Err(NameRefused::Empty), typed_name(typed), "{typed:?}");
+        }
+        assert_eq!(Ok("❤\u{FE0F}".into()), typed_name("❤\u{FE0F}"));
+    }
+
+    #[test]
+    fn a_name_is_bounded_in_characters_and_in_bytes() {
+        assert!(typed_name(&"x".repeat(64)).is_ok());
+        assert!(typed_name(&"م".repeat(64)).is_ok());
+        assert_eq!(Err(NameRefused::TooLong), typed_name(&"x".repeat(65)));
+        // 33 four-byte characters pass the 64 characters and not the group's 128 bytes.
+        assert_eq!(Err(NameRefused::TooLong), typed_name(&"🎵".repeat(33)));
+    }
+
+    #[test]
+    fn a_name_nobody_typed_is_cut_to_fit() {
+        assert_eq!(Some("🎵".repeat(32)), fit_name(&"🎵".repeat(40)));
+        assert_eq!(Some("x".repeat(64)), fit_name(&"x".repeat(100)));
+        assert_eq!(None, fit_name(" \u{200F} "));
     }
 }

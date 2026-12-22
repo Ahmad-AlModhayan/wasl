@@ -37,6 +37,7 @@ async fn a_fresh_home_lists_the_same_no_accounts_in_status_and_the_account_list(
         devices: None,
         view_backend: None,
         view_refresh: Duration::from_secs(300),
+        user_folders: Some(Vec::new()),
     };
     let p = paths.clone();
     tokio::spawn(async move { wasld::serve(&p, cfg, Timing::default()).await });

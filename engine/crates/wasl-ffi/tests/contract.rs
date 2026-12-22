@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use wasl_core::conditions::{Conditions, DeviceState};
 use wasl_core::{RunStatus, SyncMode};
 use wasl_engine::Trigger;
-use wasl_mobile::{EngineInit, Platform, SafBridge, TokenSource, WaslEngine, WaslError};
+use wasl_mobile::{DeviceNameError, EngineInit, Platform, SafBridge, TokenSource, WaslEngine, WaslError};
+use wasl_proto::Lang;
 use wasl_store::{Pair, StorageMode};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -246,6 +247,16 @@ async fn the_binding_surface_runs_a_pair_end_to_end() {
         got.status.hold_for_preview,
         "the first run after the move is a preview"
     );
+    // This phone's own name, with device sync off.
+    let named = engine.device_name().unwrap();
+    assert_eq!(("Pixel", false), (named.name.as_str(), named.chosen));
+    let named = engine.set_device_name(" هاتفي 📱 ".into(), Lang::En).unwrap();
+    assert_eq!(("هاتفي 📱", true), (named.name.as_str(), named.chosen));
+    let Err(DeviceNameError::Refused { words }) = engine.set_device_name("  ".into(), Lang::Ar) else {
+        panic!("an empty name is refused in words")
+    };
+    assert_eq!("refused.device_name_empty", words.key);
+    assert!(engine.set_setting("device_name".into(), " ".into()).is_err());
     engine.set_setting("device_name".into(), "جهازي".into()).unwrap();
     assert_eq!(
         Some("جهازي".into()),
