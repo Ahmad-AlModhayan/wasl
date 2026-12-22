@@ -606,6 +606,9 @@ impl PeerLink for OneChunkAtATime {
     async fn offers(&self) -> wasl_net::PeerResult<Vec<wasl_net::Offer>> {
         self.link.offers().await
     }
+    async fn about(&self) -> wasl_net::PeerResult<wasl_net::peer::About> {
+        self.link.about().await
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1297,6 +1300,9 @@ impl PeerLink for HookLink {
     async fn offers(&self) -> wasl_net::PeerResult<Vec<wasl_net::Offer>> {
         self.inner.offers().await
     }
+    async fn about(&self) -> wasl_net::PeerResult<wasl_net::peer::About> {
+        self.inner.about().await
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1733,6 +1739,9 @@ impl PeerLink for TamperLink {
     }
     async fn offers(&self) -> wasl_net::PeerResult<Vec<wasl_net::Offer>> {
         self.inner.offers().await
+    }
+    async fn about(&self) -> wasl_net::PeerResult<wasl_net::peer::About> {
+        self.inner.about().await
     }
 }
 
