@@ -56,8 +56,8 @@ Android app) plus dependency audits; each finding was checked against the code b
   interface can be answered for a few seconds more. Limits: other people's Wi-Fi (a café, a hotel, an office) has
   private addresses too and counts, and so does a VPN or a mobile network with a private address, a larger network and
   a name not known here. On an interface that is left in, a question is answered whoever sent it, so a router that
-  forwards port 5353 to the device lets it in. Windows does not list a public IPv6 address it is about to give up. The
-  answer holds a random token, the port and the addresses on that network, never the device's ID or name.
+  forwards port 5353 to the device lets it in. On Windows a public IPv6 address marked
+  deprecated is not seen, so discovery may run over IPv6 beside it. The answer holds a random token, the port and the addresses on that network, never the device's ID or name.
 - Android: no cleartext traffic, every PendingIntent immutable, the automation receiver gated by a 128-bit secret, the
   Files-app provider read-only for vaults and protected by `MANAGE_DOCUMENTS`, keys wrapped by non-exportable Keystore keys.
 - Desktop app: strict CSP, no remote content, minimal Tauri capabilities.
