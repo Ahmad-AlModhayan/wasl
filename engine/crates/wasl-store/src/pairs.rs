@@ -128,6 +128,12 @@ pub fn repointed(before: &Pair, after: &Pair) -> bool {
         )
 }
 
+/// The settings row holding a pair's folder size. A row of `settings`, not a column, so a build
+/// without it opens the database unchanged.
+fn folder_bytes_key(pair_id: &str) -> String {
+    format!("folder_bytes:{pair_id}")
+}
+
 impl Store {
     /// Creates a pair with its options and status.
     pub fn create_pair(&self, p: &Pair) -> Result<()> {
@@ -213,15 +219,52 @@ impl Store {
             "UPDATE pairs SET hold_for_preview = 1, pending_approval = 0, approve_once = 0 WHERE id = ?1",
             [&p.id],
         )?;
+        tx.execute("DELETE FROM settings WHERE key = ?1", [folder_bytes_key(&p.id)])?;
         tx.commit()?;
         Ok(true)
     }
 
-    /// Bytes in the pair's folder at its last sync: the sizes its baseline records for this
-    /// device's side, or the devices index for a pair that only syncs with devices. Read from
-    /// what the last run saw, not from a new walk, so every status answer can carry it. None
-    /// before the first sync.
+    /// Bytes in the pair's folder at its last sync, as stored when that run ended
+    /// ([`Store::store_folder_bytes`]), so every status answer can carry it without adding up
+    /// every file. A pair with nothing stored yet has it added up here: one synced by an older
+    /// build has it stored too, one whose first run is still going does not, so its size keeps
+    /// growing with the run. None before the first sync.
     pub fn folder_bytes(&self, pair_id: &str) -> Result<Option<u64>> {
+        match self
+            .setting(&folder_bytes_key(pair_id))?
+            .and_then(|v| v.parse().ok())
+        {
+            Some(bytes) => Ok(Some(bytes)),
+            None if self.has_run(pair_id)? => self.store_folder_bytes(pair_id),
+            None => self.sum_folder_bytes(pair_id),
+        }
+    }
+
+    fn has_run(&self, pair_id: &str) -> Result<bool> {
+        let ran = self
+            .conn
+            .query_row(
+                "SELECT last_run_at IS NOT NULL FROM pairs WHERE id = ?1",
+                [pair_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(ran.unwrap_or(false))
+    }
+
+    /// Works the folder's size out and stores it for [`Store::folder_bytes`]: the sizes the
+    /// pair's baseline records for this device's side, or the devices index for a pair that only
+    /// syncs with devices. Called when a run ends.
+    pub fn store_folder_bytes(&self, pair_id: &str) -> Result<Option<u64>> {
+        let bytes = self.sum_folder_bytes(pair_id)?;
+        match bytes {
+            Some(b) => self.set_setting(&folder_bytes_key(pair_id), &b.to_string())?,
+            None => self.remove_setting(&folder_bytes_key(pair_id))?,
+        }
+        Ok(bytes)
+    }
+
+    fn sum_folder_bytes(&self, pair_id: &str) -> Result<Option<u64>> {
         let (rows, bytes): (i64, i64) = self.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_dir = 0 THEN size END), 0)
              FROM file_state WHERE pair_id = ?1 AND side = ?2",
@@ -304,6 +347,7 @@ impl Store {
         if deleted == 0 && self.pair_has_agent_changes(pair_id)? {
             return Err(StoreError::AgentChangesPending);
         }
+        self.remove_setting(&folder_bytes_key(pair_id))?;
         Ok(())
     }
 

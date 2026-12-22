@@ -948,6 +948,8 @@ impl Engine {
         // The kind is what a failed run's history words are made from (issue #57).
         let failure = kind.filter(|_| status == RunStatus::Failed);
         let _ = s.finish_run_with_kind(run_id, status, stats, message, failure, now);
+        // What the status line shows as the folder's size, whatever way the run ended.
+        let _ = s.store_folder_bytes(&pair.id);
         let Ok(Some(current)) = s.get_pair(&pair.id) else {
             return;
         };

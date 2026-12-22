@@ -576,3 +576,33 @@ fn a_forgotten_device_leaves_no_name_behind() {
     assert_eq!(None, s.setting("peer_name:WASL-BBBB").unwrap());
     assert_eq!(Some("Mine".into()), s.setting("device_name").unwrap());
 }
+
+/// Status reads the folder's size from what was stored at the end of the last run, not by adding
+/// up every file each time.
+#[test]
+fn a_folders_size_is_stored_at_the_end_of_a_run_and_read_from_there() {
+    let mut s = store_with(&["p"]);
+    assert_eq!(None, s.folder_bytes("p").unwrap());
+    s.put_baseline("p", &entry("a.txt")).unwrap();
+    assert_eq!(Some(1), s.store_folder_bytes("p").unwrap());
+    s.put_baseline("p", &entry("b.txt")).unwrap();
+    assert_eq!(
+        Some(1),
+        s.folder_bytes("p").unwrap(),
+        "the stored size, not a new sum"
+    );
+    assert_eq!(Some(2), s.store_folder_bytes("p").unwrap());
+    assert_eq!(Some(2), s.folder_bytes("p").unwrap());
+    // Nothing stored while a first run is going: added up each time, not kept half done.
+    s.remove_setting("folder_bytes:p").unwrap();
+    assert_eq!(Some(2), s.folder_bytes("p").unwrap());
+    assert_eq!(None, s.setting("folder_bytes:p").unwrap());
+    // Nothing stored after a run (a pair synced by an older build): worked out once.
+    let mut ran = s.get_pair("p").unwrap().unwrap().status;
+    ran.last_run_at = Some(1);
+    s.set_pair_status("p", &ran).unwrap();
+    assert_eq!(Some(2), s.folder_bytes("p").unwrap());
+    assert_eq!(Some("2".into()), s.setting("folder_bytes:p").unwrap());
+    s.delete_pair("p").unwrap();
+    assert_eq!(None, s.setting("folder_bytes:p").unwrap(), "gone with the pair");
+}

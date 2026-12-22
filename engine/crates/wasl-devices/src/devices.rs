@@ -1651,6 +1651,8 @@ impl Devices {
                 break;
             }
         }
+        // Also when no device answered: the scan alone may have changed what the folder holds.
+        let _ = self.store.lock().store_folder_bytes(&pair.id);
         if pair.route == wasl_core::Route::Devices {
             self.record(pair, &result, ignored, trigger);
         }
