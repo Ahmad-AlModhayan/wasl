@@ -160,6 +160,10 @@ pub struct PlanInput {
     /// Canonical key → local relative path, for keys whose local name is known.
     pub local_rel_by_key: BTreeMap<String, String>,
     pub remote: BTreeMap<String, RemoteEntry>,
+    /// Local paths of items that are not in this plan but keep their names, so no export is written
+    /// there: a device file a rule ignores, a name left out as a clash, a synced file held back.
+    #[serde(default)]
+    pub taken: std::collections::BTreeSet<String>,
 }
 
 impl PlanInput {
@@ -184,6 +188,8 @@ impl PlanInput {
             .map(|(k, _)| k)
             .collect();
         if !dropped.is_empty() {
+            let rows = self.baseline.iter().filter(|(k, _)| dropped.contains(*k));
+            self.taken.extend(rows.map(|(_, b)| b.local_rel.clone()));
             self.baseline.retain(|k, _| !dropped.contains(k));
             self.local.retain(|k, _| !dropped.contains(k));
             self.remote.retain(|k, _| !dropped.contains(k));

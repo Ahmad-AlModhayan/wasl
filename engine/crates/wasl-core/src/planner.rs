@@ -228,7 +228,7 @@ struct Ctx<'a> {
     n: Counts,
     missing: BTreeSet<String>,
     /// Local name under [`name_key`] -> the keys that hold it: items on Drive, on the device or in the
-    /// baseline. Built on the first export.
+    /// baseline, and the empty key for a name in [`PlanInput::taken`]. Built on the first export.
     claims: Option<HashMap<String, Vec<&'a str>>>,
 }
 
@@ -262,6 +262,9 @@ impl<'a> Ctx<'a> {
                 .chain(input.baseline.iter().map(|(k, b)| (k, &b.local_rel)));
             for (k, r) in rels {
                 m.entry(name_key(r)).or_default().push(k.as_str());
+            }
+            for r in &input.taken {
+                m.entry(name_key(r)).or_default().push("");
             }
             m
         });
@@ -640,6 +643,14 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
+    /// A Google file took the name of a synced real file and is not exported: the file's row goes, or
+    /// it would read as deleted on Drive once the Google file has another name.
+    fn forget_real_row(&mut self, key: &str, base: Option<&BaselineEntry>) {
+        if base.is_some_and(|b| b.export_mime.is_none()) {
+            self.forget(key);
+        }
+    }
+
     fn plan_export(
         &mut self,
         key: &str,
@@ -667,11 +678,14 @@ impl<'a> Ctx<'a> {
         }
         if !self.cfg.mode.downloads() || !self.cfg.docs_export {
             if r.is_some() {
+                self.forget_real_row(key, base);
                 self.skip(
                     key,
                     "Google Docs file ignored (export disabled or upload mode)",
                     false,
                 );
+            } else if l.is_none() {
+                self.forget(key);
             }
             return;
         }
@@ -686,6 +700,7 @@ impl<'a> Ctx<'a> {
         };
         let google_mime = r.google_mime.as_deref().unwrap_or_default();
         let Some(target) = export_target(google_mime, self.cfg.docs_format == DocsFormat::Pdf) else {
+            self.forget_real_row(key, base);
             self.skip(key, format!("no export format for {google_mime}"), false);
             return;
         };
