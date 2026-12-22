@@ -849,14 +849,13 @@ impl Executor {
             return Ok(ONLY_HERE);
         };
         // Rows of pairs that only download, written before those kept what was synced, may hold the
-        // edit instead. Its content is not Drive's; in a vault, where the two can't be compared,
-        // its time is not the one a download sets.
-        let recorded_edit = self.only_downloads()
-            && if self.remote.plaintext_hashes() {
-                matches!((&b.local_hash, &b.remote_md5), (Some(l), Some(r)) if !l.eq_ignore_ascii_case(r))
-            } else {
-                b.remote_mtime != Some(b.local_mtime)
-            };
+        // edit instead. Its content is not Drive's (the pair may have another method by now); in a
+        // vault, where the two can't be compared, its time is not the one a download sets.
+        let recorded_edit = if self.remote.plaintext_hashes() {
+            matches!((&b.local_hash, &b.remote_md5), (Some(l), Some(r)) if !l.eq_ignore_ascii_case(r))
+        } else {
+            self.only_downloads() && b.remote_mtime != Some(b.local_mtime)
+        };
         if recorded_edit {
             return Ok(ONLY_HERE);
         }

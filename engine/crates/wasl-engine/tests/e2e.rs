@@ -558,30 +558,34 @@ async fn an_edit_a_download_only_pair_replaced_later_is_not_pushed_out_of_the_bi
     }
 }
 
-/// Earlier versions recorded the edit itself as what was synced.
+/// Earlier versions recorded the edit itself as what was synced; the pair may mirror since.
 #[tokio::test]
 async fn an_edit_an_earlier_version_recorded_as_synced_is_not_pushed_out_of_the_bin() {
-    let w = World::with(|p| p.method = SyncMode::DownloadOnly, None);
-    keep_one_version(&w);
-    w.put_drive("a.txt", "v0");
-    assert_eq!(RunStatus::Success, w.sync().await.status);
-    w.write("a.txt", "only on this device");
-    let mtime = filetime::FileTime::from_last_modification_time(&std::fs::metadata(w.path("a.txt")).unwrap());
-    {
-        let store = w.engine.store();
-        let mut s = store.lock();
-        let mut row = s.baseline_entry(&w.pair_id, "a.txt").unwrap().unwrap();
-        row.local_size = 19;
-        row.local_mtime = mtime.unix_seconds() * 1000;
-        let hash = wasl_fs::hash_reader(&b"only on this device"[..]).unwrap();
-        row.local_hash = Some(hash.md5);
-        s.put_baseline(&w.pair_id, &row).unwrap();
-    }
-    for v in 1..=3 {
-        w.put_drive("a.txt", &format!("v{v}"));
+    for method in [SyncMode::DownloadOnly, SyncMode::DownloadMirror] {
+        let w = World::with(|p| p.method = SyncMode::DownloadOnly, None);
+        keep_one_version(&w);
+        w.put_drive("a.txt", "v0");
         assert_eq!(RunStatus::Success, w.sync().await.status);
+        w.write("a.txt", "only on this device");
+        let mtime =
+            filetime::FileTime::from_last_modification_time(&std::fs::metadata(w.path("a.txt")).unwrap());
+        {
+            let store = w.engine.store();
+            let mut s = store.lock();
+            let mut row = s.baseline_entry(&w.pair_id, "a.txt").unwrap().unwrap();
+            row.local_size = 19;
+            row.local_mtime = mtime.unix_seconds() * 1000;
+            let hash = wasl_fs::hash_reader(&b"only on this device"[..]).unwrap();
+            row.local_hash = Some(hash.md5);
+            s.put_baseline(&w.pair_id, &row).unwrap();
+        }
+        w.set_pair(|p| p.method = method);
+        for v in 1..=3 {
+            w.put_drive("a.txt", &format!("v{v}"));
+            assert_eq!(RunStatus::Success, w.sync().await.status);
+        }
+        assert_eq!(vec!["only on this device", "v2"], bin_contents(&w));
     }
-    assert_eq!(vec!["only on this device", "v2"], bin_contents(&w));
 }
 
 /// The row of an edited file still follows Drive: the same content under a new id is taken over.
