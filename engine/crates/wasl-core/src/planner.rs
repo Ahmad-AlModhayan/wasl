@@ -684,6 +684,8 @@ impl<'a> Ctx<'a> {
                     "Google Docs file ignored (export disabled or upload mode)",
                     false,
                 );
+            } else if l.is_none() {
+                self.forget(key);
             }
             return;
         }

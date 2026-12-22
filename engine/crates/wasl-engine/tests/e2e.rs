@@ -2843,6 +2843,49 @@ async fn with_exports_off_an_old_export_stays_when_its_google_doc_is_renamed_or_
     }
 }
 
+/// A device file titled exactly like a Google file syncs once that one is gone or renamed, also when
+/// its old export was deleted here first. Every run it doesn't sync in names it.
+#[tokio::test]
+async fn a_device_file_with_a_google_docs_title_syncs_once_the_doc_is_gone() {
+    for exports in [true, false] {
+        for export_deleted in [true, false] {
+            for renamed in [true, false] {
+                let ctx = format!("exports: {exports}, deleted: {export_deleted}, renamed: {renamed}");
+                let w = World::new();
+                w.put_drive("other.txt", "o");
+                w.drive.put_google_doc("Sync/Notes.docx", GOOGLE_DOC);
+                w.write("Notes.docx", "mine");
+                assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+                assert!(w.read("Notes (Google Doc).docx").is_some(), "{ctx}");
+                w.set_pair(|p| p.docs_export = exports);
+                if export_deleted {
+                    std::fs::remove_file(w.path("Notes (Google Doc).docx")).unwrap();
+                }
+                if renamed {
+                    assert!(w.drive.move_path("Sync/Notes.docx", "Sync/Minutes"));
+                } else {
+                    assert!(w.drive.trash_path("Sync/Notes.docx"));
+                }
+                for _ in 0..2 {
+                    let r = w.sync_from_preview().await;
+                    assert_eq!(RunStatus::Success, r.status, "{ctx}: {:?}", r.message);
+                    let said = said(&w, &r);
+                    assert!(
+                        w.drive.content("Sync/Notes.docx").is_some() || said.contains("Notes.docx"),
+                        "{ctx}: left out in silence: {said}"
+                    );
+                }
+                assert_eq!(
+                    Some(b"mine".to_vec()),
+                    w.drive.content("Sync/Notes.docx"),
+                    "{ctx}"
+                );
+                assert_eq!(Some("mine"), w.read("Notes.docx").as_deref(), "{ctx}");
+            }
+        }
+    }
+}
+
 /// A pair that stopped exporting, by its setting or its mode, keeps the row of an old export. Once
 /// the Google Doc has another name, that row doesn't hold back the device file with the old one.
 #[tokio::test]

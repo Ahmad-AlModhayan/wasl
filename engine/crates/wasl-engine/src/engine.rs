@@ -1147,6 +1147,7 @@ impl Engine {
         let mut local_by_key: BTreeMap<String, LocalEntry> = BTreeMap::new();
         let mut taken: std::collections::BTreeSet<String> = Default::default();
         let mut same_titles: Vec<String> = Vec::new();
+        let mut behind_exports: Vec<String> = Vec::new();
         // The exports on the device by every name a file titled like their Google file can have here.
         let mut exports_here: HashMap<String, wasl_core::BaselineEntry> = {
             let scanned: std::collections::HashSet<&str> =
@@ -1197,7 +1198,12 @@ impl Engine {
             // name. The export keeps the key, or it would be left behind as a file of its own.
             if let Some(b) = named_like(&e, &exports_here) {
                 let on_drive = remote_by_key.get(&b.key).is_some_and(|r| r.google_mime.is_some());
-                same_titles.extend(on_drive.then(|| b.key.clone()));
+                let to = if on_drive {
+                    &mut same_titles
+                } else {
+                    &mut behind_exports
+                };
+                to.push(b.key.clone());
                 taken.insert(e.rel);
                 continue;
             }
@@ -1288,6 +1294,14 @@ impl Engine {
                 same_titles.len(),
                 after_rename(pair.method),
                 same_titles.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !behind_exports.is_empty() {
+            behind_exports.sort();
+            notes.push(format!(
+                "{} file(s) on this device wait for a later sync: the Google file with exactly the same name is gone from its place on Drive, but its export is still on this device: {}",
+                behind_exports.len(),
+                behind_exports.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
             ));
         }
         if follow_renames && !(set_aside.is_empty() && checked.rekeyed.is_empty()) {
