@@ -221,10 +221,13 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
 
 ## 7. Finding each other (`wasl-net::discover`, `wasl-net::rendezvous`)
 
-- **LAN** (FR-N5): mDNS `_wasl._udp` announcing only a random per-boot token and port, never the
-  device ID. (Whoever starts a TLS handshake with the port is shown the certificate, and so the ID,
-  before they are refused.) A UDP broadcast probe on port 41414, for networks that block multicast, is
-  written but not used yet.
+- **LAN** (FR-N5): mDNS `_wasl._udp` announcing only a random per-boot token, the port and the
+  addresses on that network, never the device ID. (Whoever starts a TLS handshake with the port is
+  shown the certificate, and so the ID, before they are refused.) It runs on home networks alone: not
+  on mobile data, on Tailscale, on an IPv4 network of four addresses or fewer (many VPNs) or on an
+  interface with a public IPv4 address, and over IPv4 only where the router also gives out public
+  IPv6 addresses. The interfaces are looked at again every five seconds. A UDP broadcast probe on port
+  41414, for networks that block multicast, is written but not used yet.
 - **Internet** (reach `lan_and_internet`, FR-N6–N7): each device publishes a signed
   `peers/<id>.json` (LAN addresses, IPv6 addresses, the public address from STUN, a UPnP/NAT-PMP
   mapped port if obtained, expiry ≤ 10 min) in the app-data folder. To connect, a device writes a
