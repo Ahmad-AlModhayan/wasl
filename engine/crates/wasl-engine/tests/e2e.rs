@@ -275,6 +275,113 @@ async fn bin_retention_setting_decides_when_local_entries_expire() {
 }
 
 #[tokio::test]
+async fn an_unusable_bin_retention_value_keeps_the_default() {
+    for value in ["0", "soon", "-7"] {
+        let w = World::new();
+        w.engine
+            .store()
+            .lock()
+            .set_setting("bin_retention_days", value)
+            .unwrap();
+        w.write("a.txt", "v0");
+        w.sync().await;
+        w.put_drive("a.txt", "v1");
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+
+        w.clock.advance(29 * DAY);
+        assert_eq!(0, w.engine.purge_expired_bin().await.unwrap(), "{value}");
+        w.clock.advance(2 * DAY);
+        assert_eq!(1, w.engine.purge_expired_bin().await.unwrap(), "{value}");
+    }
+}
+
+#[tokio::test]
+async fn local_versions_kept_setting_decides_how_many_stay() {
+    for (value, kept) in [("7", 7), ("1", 1), ("0", 5), ("many", 5)] {
+        let w = World::new();
+        w.engine
+            .store()
+            .lock()
+            .set_setting("local_versions_kept", value)
+            .unwrap();
+        w.write("a.txt", "v0");
+        w.sync().await;
+        for v in 1..=9 {
+            w.put_drive("a.txt", &format!("v{v}"));
+            assert_eq!(RunStatus::Success, w.sync().await.status);
+        }
+        let stored = w.engine.store().lock().bin_versions(&w.pair_id, "a.txt").unwrap();
+        assert_eq!(kept, stored.len(), "{value}");
+        assert_eq!(kept, std::fs::read_dir(&w.env.bin).unwrap().count(), "{value}");
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_file_is_not_pushed_out_of_the_bin_by_later_versions() {
+    let w = World::new();
+    w.engine
+        .store()
+        .lock()
+        .set_setting("local_versions_kept", "1")
+        .unwrap();
+    w.write("a.txt", "deleted original");
+    w.sync().await;
+    let id = w.drive.id_of("Sync/a.txt").unwrap();
+    wasl_engine::Remote::trash(&*w.drive, &id).await.unwrap();
+    w.sync().await;
+    w.put_drive("a.txt", "v1");
+    w.sync().await;
+    w.put_drive("a.txt", "v2");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    let reasons: Vec<String> = w
+        .engine
+        .store()
+        .lock()
+        .bin_versions(&w.pair_id, "a.txt")
+        .unwrap()
+        .into_iter()
+        .map(|b| b.entry.reason)
+        .collect();
+    assert_eq!(2, reasons.len(), "{reasons:?}");
+    assert!(reasons.iter().any(|r| r == "DELETED"), "{reasons:?}");
+}
+
+/// A download that can't be swapped in must not cost the one earlier version kept.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_failed_overwrite_keeps_the_earlier_version() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let w = World::new();
+    w.engine
+        .store()
+        .lock()
+        .set_setting("local_versions_kept", "1")
+        .unwrap();
+    w.write("a.txt", "v0");
+    w.sync().await;
+    w.put_drive("a.txt", "v1");
+    w.sync().await;
+    // Shared for reading only: the file can be copied to the bin but not replaced.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(w.path("a.txt"))
+        .unwrap();
+    w.put_drive("a.txt", "v2");
+    assert_ne!(RunStatus::Success, w.sync().await.status);
+    drop(held);
+    assert_eq!(
+        1,
+        w.engine
+            .store()
+            .lock()
+            .bin_versions(&w.pair_id, "a.txt")
+            .unwrap()
+            .len()
+    );
+}
+
+#[tokio::test]
 async fn local_versions_are_capped_and_expire() {
     let w = World::new();
     w.write("a.txt", "v0");

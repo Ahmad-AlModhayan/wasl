@@ -19,6 +19,16 @@ pub const BIN_RETENTION_MS: i64 = 30 * 24 * 3600 * 1000;
 /// Overwritten versions kept per file in the local bin (FR-F5).
 pub const MAX_LOCAL_VERSIONS: u32 = 5;
 
+/// How many earlier versions of a file the bin keeps on this device: the `local_versions_kept` setting,
+/// or [`MAX_LOCAL_VERSIONS`] when it is unset, zero or not a number.
+pub(crate) fn local_versions_kept(store: &wasl_store::Store) -> wasl_store::Result<u32> {
+    Ok(store
+        .setting("local_versions_kept")?
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(MAX_LOCAL_VERSIONS))
+}
+
 /// Stops a test run at a named point (see `fault`); expands to nothing in a production build.
 #[cfg(any(test, feature = "test-support"))]
 macro_rules! kill_point {
@@ -223,12 +233,11 @@ impl Apply {
         };
         let rel_owned = rel.to_owned();
         let location = self.fs(move |fs| fs.move_to_bin(&rel_owned)).await?;
-        self.index_binned(key, rel, reason, location, st.size)
-            .await
-            .map(|_| ())
+        self.index_binned(key, rel, reason, location, st.size).await?;
+        self.trim_versions(key).await
     }
 
-    /// Adds a bin entry for `location` and trims old versions; returns the entry's id.
+    /// Adds a bin entry for `location`; returns the entry's id.
     async fn index_binned(
         &self,
         key: &str,
@@ -254,10 +263,15 @@ impl Apply {
             display_name: Some(name_of(rel).to_owned()),
             pair_name: Some(self.pair_name.clone()),
         };
+        self.store.lock().add_to_bin(&entry)?;
+        Ok(id)
+    }
+
+    /// Removes the earlier versions of `key` beyond the number kept.
+    async fn trim_versions(&self, key: &str) -> Result<()> {
         let excess = {
             let s = self.store.lock();
-            s.add_to_bin(&entry)?;
-            s.excess_local_versions(&self.pair_id, key, MAX_LOCAL_VERSIONS)?
+            s.excess_local_versions(&self.pair_id, key, local_versions_kept(&s)?)?
         };
         for old in excess {
             let loc = old.entry.location.clone();
@@ -265,7 +279,7 @@ impl Apply {
                 self.store.lock().remove_from_bin(&old.entry.id)?;
             }
         }
-        Ok(id)
+        Ok(())
     }
 
     /// Puts the staged file at `rel`: flushes it, copies the file it replaces to the bin (when
@@ -355,6 +369,9 @@ impl Apply {
             }
         };
         kill_point!(self, AfterRename);
+        // Only now that the new file is in place: a swap that failed must not have cost an earlier
+        // version. The file is installed, so a version that can't be removed waits for the next one.
+        let _ = self.trim_versions(key).await;
         Ok(Some(installed))
     }
 
