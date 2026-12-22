@@ -17,10 +17,15 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use mdns_sd::{ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
+use if_addrs::{IfAddr, Interface};
+use mdns_sd::{IfKind, IfPredicate, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
 use tokio::net::UdpSocket;
+
+use crate::nets::in_tailscale_range;
+use crate::rendezvous::is_lan_ip;
 
 /// The mDNS service type.
 pub const SERVICE_TYPE: &str = "_wasl._udp.local.";
@@ -91,19 +96,69 @@ pub struct Found {
     pub addrs: Vec<SocketAddr>,
 }
 
-/// mDNS announcing and browsing. Runs its own background thread until [`Lan::shutdown`] or drop.
+/// What systems call their mobile-data interfaces: Android (`rmnet`, `ccmni`, `seth_`, and `v4-` or
+/// `clat` for IPv4 over an IPv6 carrier), Apple (`pdp_ip`), Linux (`wwan`, `wwp`, `ppp`), Windows.
+const MOBILE_NAMES: [&str; 13] = [
+    "rmnet", "r_rmnet", "ccmni", "cc2mni", "ccemni", "seth_", "v4-", "clat", "pdp_ip", "wwan", "wwp", "ppp",
+    "cellular",
+];
+
+/// Whether discovery runs on `on`, one address of one interface among `all` of them: on this
+/// device itself and on home networks only. mDNS answers a question whoever asks it, so where
+/// someone beyond the home network could ask, it must not listen:
+/// - not on mobile data, a network without room for a second device beside the router (what
+///   carriers and VPNs often give), or Tailscale;
+/// - not on an interface with an IPv4 address that is not a home network's;
+/// - over IPv4 alone on one with a public IPv6 address, which home routers give every device.
+fn home_network(on: &Interface, all: &[Interface]) -> bool {
+    if on.is_loopback() {
+        return true;
+    }
+    let name = on.name.to_ascii_lowercase();
+    if MOBILE_NAMES.iter().any(|m| name.starts_with(m)) || name.contains("mobile broadband") {
+        return false;
+    }
+    let home = |i: &Interface| match &i.addr {
+        IfAddr::V4(v4) => is_lan_ip(i.ip()) && v4.prefixlen < 30,
+        IfAddr::V6(_) => is_lan_ip(i.ip()) && !in_tailscale_range(i.ip()),
+    };
+    // By name or index: Linux lists an address with a label under that name, and Windows may number
+    // IPv4 and IPv6 apart. The daemon tells questions apart by interface and family alone, so one
+    // address decides for the others.
+    let same = |i: &&Interface| i.index == on.index || i.name == on.name;
+    let mut same = all.iter().filter(same).chain([on]);
+    same.all(|i| home(i) || (i.ip().is_ipv6() && on.ip().is_ipv4()))
+}
+
+/// mDNS announcing and browsing on home networks alone. Runs its own background thread until [`Lan::shutdown`] or drop.
 pub struct Lan {
     daemon: ServiceDaemon,
 }
 
 impl Lan {
     pub fn new() -> Result<Self, DiscoverError> {
-        Ok(Self {
-            daemon: ServiceDaemon::new().map_err(mdns_error)?,
-        })
+        let daemon = ServiceDaemon::new().map_err(mdns_error)?;
+        // Before anything is announced. The daemon asks again about every interface each 5 s
+        // (`mdns_sd::IP_CHECK_INTERVAL_IN_SECS_DEFAULT`), so this follows the networks.
+        let seen: Mutex<Option<(Instant, Vec<Interface>)>> = Mutex::new(None);
+        let elsewhere = IfPredicate::new(move |on| {
+            let mut seen = seen.lock().unwrap_or_else(|p| p.into_inner());
+            // One look serves all the questions of one round.
+            if seen
+                .as_ref()
+                .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
+            {
+                *seen = if_addrs::get_if_addrs().ok().map(|all| (Instant::now(), all));
+            }
+            !seen.as_ref().is_some_and(|(_, all)| home_network(on, all))
+        });
+        daemon
+            .disable_interface(IfKind::Predicate(elsewhere))
+            .map_err(mdns_error)?;
+        Ok(Self { daemon })
     }
 
-    /// Announces `token` with the QUIC `port` on every interface.
+    /// Announces `token` with the QUIC `port` on every home network.
     pub fn announce(&self, token: Token, port: u16) -> Result<(), DiscoverError> {
         self.announce_as(SERVICE_TYPE, token, port)
     }
@@ -385,6 +440,100 @@ pub async fn probe(token: Token, targets: &[SocketAddr], wait: Duration) -> std:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One interface with these addresses (`ip/prefix`), as the system lists it.
+    fn iface(name: &str, addrs: &[&str]) -> Vec<Interface> {
+        let index = name.bytes().map(u32::from).sum();
+        let one = |a: &&str| {
+            let (ip, prefixlen) = a.split_once('/').unwrap();
+            let prefixlen: u8 = prefixlen.parse().unwrap();
+            let addr = match ip.parse().unwrap() {
+                IpAddr::V4(ip) => IfAddr::V4(if_addrs::Ifv4Addr {
+                    ip,
+                    netmask: Ipv4Addr::from(u32::MAX.checked_shl(32 - u32::from(prefixlen)).unwrap_or(0)),
+                    prefixlen,
+                    broadcast: None,
+                }),
+                IpAddr::V6(ip) => IfAddr::V6(if_addrs::Ifv6Addr {
+                    ip,
+                    netmask: std::net::Ipv6Addr::UNSPECIFIED,
+                    prefixlen,
+                    broadcast: None,
+                }),
+            };
+            Interface {
+                name: name.into(),
+                addr,
+                index: Some(index),
+                oper_status: if_addrs::IfOperStatus::Up,
+                is_p2p: false,
+                #[cfg(windows)]
+                adapter_name: String::new(),
+            }
+        };
+        addrs.iter().map(one).collect()
+    }
+
+    /// The addresses discovery runs on, of all these interfaces.
+    fn discovers_on(interfaces: &[Vec<Interface>]) -> Vec<String> {
+        let all = interfaces.concat();
+        let on = all.iter().filter(|i| home_network(i, &all));
+        on.map(|i| i.ip().to_string()).collect()
+    }
+
+    #[test]
+    fn discovery_runs_on_home_networks_alone() {
+        let home = iface("Wi-Fi", &["192.168.1.20/24", "fe80::20/64", "fd12:3456::20/64"]);
+        let at_home = ["192.168.1.20", "fe80::20", "fd12:3456::20"];
+        assert_eq!(discovers_on(std::slice::from_ref(&home)), at_home);
+
+        // Tailscale, another VPN, mobile data and a public address beside it change nothing.
+        let elsewhere = [
+            iface(
+                "Tailscale",
+                &["100.101.102.103/32", "fd7a:115c:a1e0::5/128", "fe80::5/64"],
+            ),
+            iface("tailscale0", &["fd7a:115c:a1e0::6/128"]),
+            iface("office vpn", &["10.8.0.2/32"]),
+            iface("rmnet_data1", &["10.90.1.2/16", "fe80::1/64"]),
+            iface("Cellular 2", &["10.90.1.2/16"]),
+            iface("wlan9", &["10.90.1.2/30"]),
+            iface("carrier", &["100.70.1.2/10", "fe80::2/64"]),
+            iface("eth0", &["203.0.113.7/24", "fe80::3/64", "10.0.0.3/24"]),
+            iface("eth1", &["2001:db8::4/64", "fe80::4/64"]),
+        ];
+        for other in &elsewhere {
+            assert_eq!(
+                discovers_on(std::slice::from_ref(other)),
+                [""; 0],
+                "{}",
+                other[0].name
+            );
+        }
+        let mut both = vec![home];
+        both.extend(elsewhere);
+        assert_eq!(discovers_on(&both), at_home);
+
+        // This device itself.
+        let own = iface("lo", &["127.0.0.1/8", "::1/128"]);
+        assert_eq!(discovers_on(&[own]), ["127.0.0.1", "::1"]);
+    }
+
+    #[test]
+    fn a_public_ipv6_address_at_home_leaves_discovery_over_ipv4() {
+        let addrs = ["192.168.1.20/24", "fe80::20/64", "fd12::20/64", "2001:db8::20/64"];
+        assert_eq!(discovers_on(&[iface("Wi-Fi", &addrs)]), ["192.168.1.20"]);
+        // It comes and goes with the network.
+        assert_eq!(discovers_on(&[iface("Wi-Fi", &addrs[..3])]).len(), 3);
+    }
+
+    #[test]
+    fn an_address_listed_under_an_alias_counts_for_its_interface() {
+        let mut alias = iface("eth0:1", &["203.0.113.7/24"]);
+        let eth0 = iface("eth0", &["192.168.1.20/24"]);
+        alias[0].index = eth0[0].index;
+        assert_eq!(discovers_on(&[eth0, alias]), [""; 0]);
+    }
 
     #[test]
     fn announced_names_are_parsed_without_ever_giving_up() {

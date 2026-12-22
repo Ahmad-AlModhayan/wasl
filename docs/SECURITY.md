@@ -48,6 +48,14 @@ Android app) plus dependency audits; each finding was checked against the code b
 - Local: the daemon's IPC uses a mutual HMAC challenge over a per-start token, a first-instance named pipe that refuses
   remote clients (Unix: 0600 socket in a 0700 folder); synced paths reject `..`, absolute paths, Windows device names,
   alternate data streams, symlinks and junctions.
+- Discovery on the local network (mDNS, UDP port 5353): runs on home networks alone. An interface is left out when its
+  name is one systems give mobile data (such as Android's `rmnet`), when it is point to point, Tailscale's, or an IPv4
+  network of four addresses or fewer, or when it holds an IPv4 address that is not private. When it holds a public IPv6
+  address, discovery runs there over IPv4 only. This is checked again every 5 seconds, so a network that changes under a
+  running interface can be answered for a few seconds more. Limits: on an interface that is left in, a question is
+  answered whoever sent it, so a router that forwards port 5353 to the device lets it in; and a VPN or a mobile
+  network with a private address, a larger network and a name not known here counts as a home network. The answer holds a random
+  token, the port and the addresses on that network, never the device's ID or name.
 - Android: no cleartext traffic, every PendingIntent immutable, the automation receiver gated by a 128-bit secret, the
   Files-app provider read-only for vaults and protected by `MANAGE_DOCUMENTS`, keys wrapped by non-exportable Keystore keys.
 - Desktop app: strict CSP, no remote content, minimal Tauri capabilities.
