@@ -20,7 +20,7 @@ mod support;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
-use support::{CURRENT, Device, PAIR_ID, expect_file, id_of, pair, share_folder};
+use support::{CURRENT, Device, PAIR_ID, eventually, expect_file, id_of, pair, share_folder};
 use wasl_core::{Reach, Route};
 use wasl_store::Pair;
 

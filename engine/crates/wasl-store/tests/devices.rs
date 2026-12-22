@@ -509,9 +509,11 @@ fn moving_a_pair_drops_its_device_state_vault_records_and_share() {
         "the share went, so devices no longer sync it"
     );
     assert!(got.status.hold_for_preview);
-    let idx = s.load_index("p").unwrap().unwrap();
-    assert!(idx.entries.is_empty());
-    assert_eq!(seq, idx.seq, "other devices keep reading this device's index");
+    assert_eq!(None, s.load_index("p").unwrap());
+    assert!(
+        s.next_index_start(0).unwrap() > seq,
+        "other devices keep reading this device's index"
+    );
     assert_eq!(0, s.peer_since("p", "peer").unwrap());
     assert_eq!(None, s.chunk_list("p", "big.bin", &[9; 32]).unwrap());
     assert!(s.locate_chunks("p", &[1; 32]).unwrap().is_empty());
