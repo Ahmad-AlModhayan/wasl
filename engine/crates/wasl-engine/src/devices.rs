@@ -331,7 +331,8 @@ impl DeviceSync {
                     .collect()
             };
             // Gone here while a rule left it out, and the rule is gone too: that was no deletion for
-            // the others. It is forgotten, and comes back from whoever has it.
+            // the others. It is marked gone without a new version, told to no one: it comes back
+            // from whoever has it, and a new file here goes on from its history.
             let forgotten: Vec<String> = {
                 let kept: HashSet<&str> = scanned.iter().chain(&aside).map(|s| s.key.as_str()).collect();
                 index
@@ -342,7 +343,7 @@ impl DeviceSync {
                     .collect()
             };
             for k in &forgotten {
-                index.entries.remove(k);
+                index.forget_quietly(k, now);
                 store.lock().forget_chunks(&pair_id, k)?;
             }
             let back: Vec<String> = scanned
@@ -373,14 +374,14 @@ impl DeviceSync {
                 }
             }
             let before = now - TOMBSTONE_RETENTION_MS;
-            let mut pruned: Vec<String> = index
+            let pruned: Vec<String> = index
                 .entries
                 .iter()
                 .filter(|(_, e)| e.version.deleted && e.version.mtime < before)
                 .map(|(k, _)| k.clone())
                 .collect();
             index.prune_tombstones(before);
-            pruned.extend(forgotten);
+            touched.extend(forgotten);
             touched.extend(changes.changed);
             store
                 .lock()

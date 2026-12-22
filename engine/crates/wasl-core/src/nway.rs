@@ -141,6 +141,18 @@ impl Index {
             .is_some_and(|e| std::mem::replace(&mut e.seq, 0) != 0)
     }
 
+    /// Marks an entry that was set aside as gone here, at `now` (ms), without a new version and
+    /// still reported to no one: any live version of another participant brings it back.
+    pub fn forget_quietly(&mut self, key: &str, now: i64) {
+        if let Some(e) = self.entries.get_mut(key) {
+            e.version.deleted = true;
+            e.version.hash = None;
+            e.version.size = 0;
+            e.version.mtime = now.max(e.version.mtime);
+            e.seq = 0;
+        }
+    }
+
     /// Whether the entry at `key` was [set aside](Index::set_aside).
     pub fn is_aside(&self, key: &str) -> bool {
         self.entries.get(key).is_some_and(|e| e.seq == 0)

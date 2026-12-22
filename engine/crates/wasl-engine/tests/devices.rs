@@ -2007,3 +2007,32 @@ async fn a_rule_that_goes_brings_back_what_the_other_device_has() {
     assert_eq!(3, a.files().len());
     assert_eq!(b.files(), a.files());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_file_where_a_rule_was_is_never_replaced_by_an_old_one() {
+    // `x.txt` was changed there, and deleted here under a rule. The rule goes while the other
+    // device is away, and a new `x.txt` is made here: both contents are kept.
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("x.txt", b"first");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    a.pair.ordered_rules = Some(vec!["x.txt".into()]);
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    std::fs::remove_file(a.root.join("x.txt")).unwrap();
+    a.pair.ordered_rules = None;
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    b.write("x.txt", b"edited there");
+    b.sync.scan().await.unwrap();
+    a.write("x.txt", b"new here");
+    a.pull_from(&b).await;
+    b.pull_from(&a).await;
+    a.pull_from(&b).await;
+    assert_eq!(a.files(), b.files());
+    let kept: Vec<Vec<u8>> = a.files().into_values().collect();
+    assert!(
+        kept.contains(&b"new here".to_vec()) && kept.contains(&b"edited there".to_vec()),
+        "{kept:?}"
+    );
+}
