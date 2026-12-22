@@ -674,6 +674,14 @@ falling back to English.
 - English: {folder} is syncing right now. Let it finish or stop it, then change its folders.
 - Arabic: {folder} قيد المزامنة الآن. دعها تنتهِ أو أوقفها، ثم غيّر مجلداتها.
 
+## `pair.bad_rule`
+
+- Note: Saving a folder with an ordered ignore rule that isn't valid. `{other}` is the rule.
+- Values: other
+- Fix: none
+- English: Wasl can't read the rule {other}. Correct it or delete it.
+- Arabic: لا يستطيع وصل قراءة القاعدة {other}. صححها أو احذفها.
+
 ## `pair.agent_changes`
 
 - Note: Refusing to remove a folder, or point it at other files, while an agent's changes on it wait. Review is where the person accepts or reverts them.
@@ -783,8 +791,8 @@ falling back to English.
 - Note: A line of `.stignore` that isn't a valid pattern.
 - Values: none
 - Fix: none
-- English: Syncthing can't read this rule either, so it wasn't carried over. Correct it, or leave it out.
-- Arabic: لا يستطيع Syncthing قراءة هذه القاعدة أيضًا، لذا لم تُنقل. صححها أو اتركها.
+- English: Syncthing can't read this rule either, so it wasn't carried over. Correct it or delete it.
+- Arabic: لا يستطيع Syncthing قراءة هذه القاعدة أيضًا، لذا لم تُنقل. صححها أو احذفها.
 
 ## `syncthing.include_missing`
 
@@ -812,11 +820,11 @@ falling back to English.
 
 ## `syncthing.unreadable`
 
-- Note: `.stignore`, or a file it includes, that is too large or isn't text.
+- Note: `.stignore`, or a file it includes, that is too large, isn't text or is a link.
 - Values: none
 - Fix: none
-- English: Wasl can't read this file as text, so its rules weren't carried over.
-- Arabic: لا يستطيع وصل قراءة هذا الملف كنص، لذا لم تُنقل قواعده.
+- English: Wasl can't read this file, so its rules weren't carried over.
+- Arabic: لا يستطيع وصل قراءة هذا الملف، لذا لم تُنقل قواعده.
 
 ## `syncthing.bad_escape`
 
@@ -824,7 +832,7 @@ falling back to English.
 - Values: none
 - Fix: none
 - English: This line doesn't name one escape character at the top of the file, so it was left out.
-- Arabic: لا يحدد هذا السطر رمز إلغاء واحدًا في أول الملف، لذا تُرك.
+- Arabic: لا يحدد هذا السطر رمز إفلات واحدًا في أول الملف، لذا تُرك.
 
 ## `syncthing.too_many`
 
@@ -840,7 +848,7 @@ falling back to English.
 - Values: none
 - Fix: none
 - English: This rule was carried over. Wasl doesn't delete ignored files, so a deleted folder that still holds some stays.
-- Arabic: نُقلت هذه القاعدة. لا يحذف وصل الملفات المتجاهَلة، لذا يبقى المجلد المحذوف الذي ما زال يحتوي بعضها.
+- Arabic: نُقلت هذه القاعدة. لا يحذف وصل الملفات المتجاهَلة، لذا يبقى المجلد المحذوف الذي ما زال يحتوي على بعضها.
 
 ## `refused.bad_share_code`
 

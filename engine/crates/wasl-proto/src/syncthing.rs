@@ -47,7 +47,7 @@ pub enum SyncthingRuleReason {
     IncludeOutside,
     /// It includes a file a second time.
     IncludeTwice,
-    /// The file is too large, or isn't text.
+    /// The file is too large, isn't text or is a link.
     Unreadable,
     /// It sets the escape character in a way Syncthing refuses.
     BadEscape,

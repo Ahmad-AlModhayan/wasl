@@ -223,11 +223,12 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Files and bytes in this device's index of a pair (deleted entries and folders left out).
+    /// Files and bytes in this device's index of a pair (deleted entries, folders and what a rule
+    /// leaves out, at sequence 0, not counted).
     pub fn index_totals(&self, pair_id: &str) -> Result<(u64, u64)> {
         let (files, bytes): (i64, i64) = self.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM device_index
-             WHERE pair_id = ?1 AND deleted = 0 AND is_dir = 0",
+             WHERE pair_id = ?1 AND deleted = 0 AND is_dir = 0 AND seq > 0",
             [pair_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;

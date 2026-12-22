@@ -306,6 +306,10 @@ async fn a_syncthing_folder_says_what_its_rules_become() {
     let mut taken = pair(&at, StorageMode::Files);
     taken.route = wasl_core::Route::Devices;
     taken.ordered_rules = Some(en.rules.clone());
+    let mut bad = taken.clone();
+    bad.ordered_rules = Some(vec!["![a-".into(), "*".into()]);
+    let e = engine.create_pair(bad).unwrap_err();
+    assert!(e.to_string().contains("![a-"), "{e}");
     engine.create_pair(taken).unwrap();
     assert_eq!(
         Some(en.rules),

@@ -286,6 +286,9 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
     // Schema v14 adds runs.error_kind (NULL for runs stored before it), so the table's SQL differs.
     before.remove("runs");
     after.remove("runs");
+    // Schema v15 adds pairs.ordered_rules (NULL for every pair stored before it).
+    before.remove("pairs");
+    after.remove("pairs");
     assert_eq!(before, after);
     assert!(changesets.1.is_empty() && ops.1.is_empty());
 }

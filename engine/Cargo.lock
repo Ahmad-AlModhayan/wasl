@@ -4259,6 +4259,7 @@ dependencies = [
  "wasl-devices",
  "wasl-engine",
  "wasl-fs",
+ "wasl-ignore",
  "wasl-net",
  "wasl-proto",
  "wasl-store",

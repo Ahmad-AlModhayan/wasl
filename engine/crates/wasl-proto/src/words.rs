@@ -1009,6 +1009,14 @@ pub const ENTRIES: &[Entry] = &[
         "Refusing to point a folder at other files (another device folder, Drive folder or vault) while it syncs. `{folder}` is the pair's name. The words say \"folders\" because the change is to its device folder or its Drive folder.",
     ),
     e(
+        "pair.bad_rule",
+        Forms::single("Wasl can't read the rule {other}. Correct it or delete it."),
+        Forms::single("لا يستطيع وصل قراءة القاعدة {other}. صححها أو احذفها."),
+        None,
+        &[Other],
+        "Saving a folder with an ordered ignore rule that isn't valid. `{other}` is the rule.",
+    ),
+    e(
         "pair.agent_changes",
         Forms::single(
             "This folder has an agent's changes waiting for your review. Accept or revert them in the Wasl app first.",
@@ -1131,9 +1139,9 @@ pub const ENTRIES: &[Entry] = &[
     e(
         "syncthing.bad_pattern",
         Forms::single(
-            "Syncthing can't read this rule either, so it wasn't carried over. Correct it, or leave it out.",
+            "Syncthing can't read this rule either, so it wasn't carried over. Correct it or delete it.",
         ),
-        Forms::single("لا يستطيع Syncthing قراءة هذه القاعدة أيضًا، لذا لم تُنقل. صححها أو اتركها."),
+        Forms::single("لا يستطيع Syncthing قراءة هذه القاعدة أيضًا، لذا لم تُنقل. صححها أو احذفها."),
         None,
         &[],
         "A line of `.stignore` that isn't a valid pattern.",
@@ -1166,18 +1174,18 @@ pub const ENTRIES: &[Entry] = &[
     ),
     e(
         "syncthing.unreadable",
-        Forms::single("Wasl can't read this file as text, so its rules weren't carried over."),
-        Forms::single("لا يستطيع وصل قراءة هذا الملف كنص، لذا لم تُنقل قواعده."),
+        Forms::single("Wasl can't read this file, so its rules weren't carried over."),
+        Forms::single("لا يستطيع وصل قراءة هذا الملف، لذا لم تُنقل قواعده."),
         None,
         &[],
-        "`.stignore`, or a file it includes, that is too large or isn't text.",
+        "`.stignore`, or a file it includes, that is too large, isn't text or is a link.",
     ),
     e(
         "syncthing.bad_escape",
         Forms::single(
             "This line doesn't name one escape character at the top of the file, so it was left out.",
         ),
-        Forms::single("لا يحدد هذا السطر رمز إلغاء واحدًا في أول الملف، لذا تُرك."),
+        Forms::single("لا يحدد هذا السطر رمز إفلات واحدًا في أول الملف، لذا تُرك."),
         None,
         &[],
         "An `#escape=` line in `.stignore` that Syncthing refuses.",
@@ -1196,7 +1204,7 @@ pub const ENTRIES: &[Entry] = &[
             "This rule was carried over. Wasl doesn't delete ignored files, so a deleted folder that still holds some stays.",
         ),
         Forms::single(
-            "نُقلت هذه القاعدة. لا يحذف وصل الملفات المتجاهَلة، لذا يبقى المجلد المحذوف الذي ما زال يحتوي بعضها.",
+            "نُقلت هذه القاعدة. لا يحذف وصل الملفات المتجاهَلة، لذا يبقى المجلد المحذوف الذي ما زال يحتوي على بعضها.",
         ),
         None,
         &[],

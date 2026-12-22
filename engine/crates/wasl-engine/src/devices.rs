@@ -316,9 +316,40 @@ impl DeviceSync {
                 });
             }
             scanned.append(&mut held_seen);
+            // What a rule leaves out isn't in the scan, and must not read as deleted: the others
+            // would delete their copies (SRS FR-G5). Its entry stays as it is, told to no one.
+            let aside: Vec<Scanned> = {
+                let seen: HashSet<&str> = scanned.iter().map(|s| s.key.as_str()).collect();
+                index
+                    .entries
+                    .iter()
+                    .filter(|(k, e)| !e.version.deleted && !seen.contains(k.as_str()))
+                    .filter(|(k, e)| scan_rules.is_ignored(k, e.version.is_dir))
+                    .filter_map(|(k, _)| as_indexed(k))
+                    .collect()
+            };
+            let back: Vec<String> = scanned
+                .iter()
+                .filter(|s| index.is_aside(&s.key))
+                .map(|s| s.key.clone())
+                .collect();
+            for s in &aside {
+                if index.set_aside(&s.key) {
+                    touched.push(s.key.clone());
+                }
+            }
+            scanned.extend(aside);
             let changes = index.apply_scan(&scanned, now);
             report.changed = changes.changed.len();
             report.moves = changes.moves.len();
+            for k in back {
+                // One that also changed is reported as its new version already.
+                if index.is_aside(&k) {
+                    index.report_again(&k);
+                    report.changed += 1;
+                }
+                touched.push(k);
+            }
             for k in &changes.changed {
                 if index.get(k).is_some_and(|v| v.deleted) {
                     store.lock().forget_chunks(&pair_id, k)?;
@@ -462,6 +493,10 @@ impl DeviceSync {
     /// What a sync with `links` would do, from the last scan and what each device reports now.
     /// Nothing in the folder changes and no file content is asked for. Also returns the devices
     /// that report no file at all, which is what one still waiting for its own preview does.
+    ///
+    /// Each device is compared with this one, not with the others: one name spelled in two ways on
+    /// two of them shows when it is pulled. A file only renamed to another spelling there shows as
+    /// a download and a deletion; the pull renames it in place.
     pub async fn preview(&self, links: &[&dyn PeerLink]) -> Result<(Preview, Vec<DeviceId>)> {
         let index = self.load_index()?;
         let mine = |k: &str| index.entries.get(k).filter(|e| !e.version.deleted);
@@ -505,7 +540,7 @@ impl DeviceSync {
                 }
             }
             for (k, e) in &index.entries {
-                if e.version.deleted || self.held(&clashing, k) {
+                if e.version.deleted || e.seq == 0 || self.held(&clashing, k) {
                     continue;
                 }
                 let here = local_entry(&self.lp(k), &e.version, e.local_size, e.local_mtime);
@@ -590,7 +625,11 @@ impl DeviceSync {
             notes.push(same_names_note(&clashes));
         }
         let mut s = PlanSummary {
-            local_files: index.entries.values().filter(|e| file(&e.version)).count() as u32,
+            local_files: index
+                .entries
+                .values()
+                .filter(|e| e.seq > 0 && file(&e.version))
+                .count() as u32,
             remote_files: theirs.len() as u32,
             unchanged: same.iter().filter(|k| !out.contains_key(*k)).count() as u32,
             warnings: notes.clone(),

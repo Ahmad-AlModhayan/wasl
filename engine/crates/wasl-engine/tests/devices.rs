@@ -1909,3 +1909,71 @@ async fn a_name_the_disk_refuses_is_skipped_and_named_and_not_tried_again() {
     let again = pull_tampered(&b, &a, "REPORT_1.DOC", "REPORT~1.DOC").await;
     assert_eq!((0, 0), (again.deferred, again.received), "{again:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_added_later_deletes_nothing_on_the_other_device() {
+    // SRS FR-G5: what the new rule covers stays where it is on every device.
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("Songs/a.flac", b"a");
+    a.write("Podcasts/news.mp3", b"news");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    a.pull_from(&b).await;
+
+    a.pair.ordered_rules = Some(vec!["/Podcasts".into()]);
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    let r = b.pull_from(&a).await;
+    assert_eq!((0, 0), (r.deleted, b.bin_count()), "{r:?}");
+    assert_eq!(a.files(), b.files());
+
+    // A device that joins now is not told of it.
+    let c = Device::new(3);
+    c.pull_from(&a).await;
+    assert_eq!(vec!["Songs/a.flac"], c.files().into_keys().collect::<Vec<_>>());
+
+    // Changed while left out: nothing travels. Once the rule goes, the newer content wins and
+    // everyone has it.
+    a.write("Podcasts/news.mp3", b"newer");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    assert_eq!(b"news".to_vec(), b.files()["Podcasts/news.mp3"]);
+    a.pair.ordered_rules = None;
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    for d in [&b, &c] {
+        let r = d.pull_from(&a).await;
+        assert_eq!((0, 0), (r.conflicts, r.deleted), "{r:?}");
+        assert_eq!(a.files(), d.files());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unchanged_file_is_reported_again_once_its_rule_goes() {
+    let mut a = Device::new(1);
+    a.write("x.txt", b"x");
+    a.sync.scan().await.unwrap();
+    for rules in [Some(vec!["x.txt".to_owned()]), None] {
+        a.pair.ordered_rules = rules;
+        a.restart(None);
+        a.sync.scan().await.unwrap();
+    }
+    let c = Device::new(3);
+    c.pull_from(&a).await;
+    assert_eq!(a.files(), c.files());
+}
+
+/// Links in the folder aren't followed, and rules behind one are named, not lost.
+#[cfg(unix)]
+#[test]
+fn rules_behind_a_link_are_named_as_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Music");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(dir.path().join("rules"), "*.tmp").unwrap();
+    std::os::unix::fs::symlink("../rules", root.join(".stignore")).unwrap();
+    let fs = StdFs::new(&root, dir.path().join("bin"));
+    let got = wasl_engine::syncthing_folder(&fs, wasl_proto::Lang::En).unwrap();
+    assert!(got.is_syncthing && got.rules.is_empty());
+    assert_eq!("syncthing.unreadable", got.problems[0].words.key);
+}

@@ -1633,9 +1633,9 @@ pub struct IgnoreVerdict {
 }
 
 /// Explain's source for Wasl's own partial and temporary files: no setting changes it.
+pub const INTERNAL_SOURCE: &str = "Wasl's own temporary files";
 /// As [`INTERNAL_SOURCE`], for the files Syncthing keeps for itself.
 pub const SYNCTHING_SOURCE: &str = "Syncthing's own files";
-pub const INTERNAL_SOURCE: &str = "Wasl's own temporary files";
 
 /// Explain's note for a path that is not on the device and was never synced: the planner also
 /// skips a regular Drive file over the size limit, and explain does not list Drive.

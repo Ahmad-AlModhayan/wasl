@@ -308,6 +308,8 @@ Syncthing's mark (`.stfolder`) or rules (`.stignore`), and what the rules become
 - Syncthing syncs hidden files; a pair that takes its folder over sets `sync_hidden`.
 - `.stfolder`, `.stversions`, `.stignore` and unfinished downloads (`.syncthing.*`, `~syncthing~*`)
   never sync, in any pair.
+- Adding a rule deletes nothing anywhere: what it covers keeps its last version in the index at
+  sequence 0, which no device is told of, and goes on from there once the rule goes.
 - The rules belong to the pair on this device, as `.stignore` does: they aren't sent to the others.
 
 The first preview of a pair that syncs only with devices compares the folder with what each connected

@@ -132,6 +132,28 @@ impl Index {
         self.put(key, version);
     }
 
+    /// Keeps the entry at `key` as it is without reporting it to anyone (sequence 0): a rule leaves
+    /// it out now. Its version stays, so once the rule goes its history goes on from there.
+    /// Returns whether that changed anything.
+    pub fn set_aside(&mut self, key: &str) -> bool {
+        self.entries
+            .get_mut(key)
+            .is_some_and(|e| std::mem::replace(&mut e.seq, 0) != 0)
+    }
+
+    /// Whether the entry at `key` was [set aside](Index::set_aside).
+    pub fn is_aside(&self, key: &str) -> bool {
+        self.entries.get(key).is_some_and(|e| e.seq == 0)
+    }
+
+    /// Reports an entry that was set aside to the others again, as the version it is.
+    pub fn report_again(&mut self, key: &str) {
+        self.seq += 1;
+        if let Some(e) = self.entries.get_mut(key) {
+            e.seq = self.seq;
+        }
+    }
+
     /// Entries changed after `seq` (what a peer asks for).
     pub fn changes_since(&self, seq: u64) -> Vec<(String, Version)> {
         let mut out: Vec<(u64, String, Version)> = self

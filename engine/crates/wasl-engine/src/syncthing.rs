@@ -12,10 +12,11 @@ const MAX_FILE: u64 = 1 << 20;
 
 /// Reads the folder's `.stignore`, with the reasons in `lang`. Nothing in the folder is changed.
 pub fn syncthing_folder(fs: &dyn LocalFs, lang: Lang) -> Result<SyncthingFolder> {
+    let text = read_text(fs, STIGNORE);
     // The folder itself must be there: one that can't be read isn't "not Syncthing's".
     let names: Vec<String> = fs.list("")?.into_iter().map(|e| e.name).collect();
     let has = |name: &str| names.iter().any(|n| n == name);
-    let is_syncthing = has(STFOLDER) || has(STIGNORE);
+    let is_syncthing = has(STFOLDER) || text != Err(ReadError::Missing);
     if !is_syncthing {
         return Ok(SyncthingFolder::default());
     }
@@ -30,7 +31,14 @@ pub fn syncthing_folder(fs: &dyn LocalFs, lang: Lang) -> Result<SyncthingFolder>
 fn read_text(fs: &dyn LocalFs, rel: &str) -> std::result::Result<String, ReadError> {
     match fs.stat(rel) {
         Ok(Some(e)) if !e.is_dir => {}
-        Ok(None) => return Err(ReadError::Missing),
+        // A link isn't followed: `stat` shows none, and opening it is refused as invalid input. Any
+        // other failure to open what isn't there is a file that isn't there (Android has its own).
+        Ok(None) => {
+            return Err(match fs.open_read(rel) {
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => ReadError::Unreadable,
+                _ => ReadError::Missing,
+            });
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ReadError::Missing),
         _ => return Err(ReadError::Unreadable),
     }
