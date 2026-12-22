@@ -240,11 +240,20 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   the other its own home-network and Tailscale addresses with the port it really listens on, and
   keeps the other's. They are kept under the ID the sender's key proved, so a member speaks for
   itself only, and only home and Tailscale addresses are kept (at most 8). A device also keeps the
-  address that last worked and the ones its person typed. Members without a connection are dialed at start, every
-  minute, and at once when they send their addresses: home addresses first, then Tailscale while it
-  is up here, then typed ones; a typed address beyond both networks only while a pair may use the
-  internet. The device that answers must hold that member's key. Removing a device deletes what is
+  address that last worked and the ones its person typed. A round of dials goes to home addresses
+  first, then Tailscale while it is up here, then typed ones; a typed address beyond both networks
+  only while a pair may use the internet. This device's own address and a broadcast address are
+  left out. The device that answers must hold that member's key. Removing a device deletes what is
   kept about it. A device from before this answers the request with a protocol error and is found as before.
+- **When a device that is away is dialed** (`wasl-devices::rounds`): at start, then 1, 2, 5 and
+  15 minutes after each round that reached nobody, and every 15 minutes from then on. The waits start again from one
+  minute when the device is heard from by any route. The waits start again with a round now when a person
+  presses Sync now or Connect, when an app says that it was opened (`LookForDevices`), and when this device's own
+  addresses change, which is noticed within a minute. On a metered network home addresses are left out, and without any network nothing is dialed.
+  A member that sends its addresses is dialed at once, at up to 4 of them and at most 4 times a minute (SECURITY.md S2-5).
+- **One connection to each device:** when a handshake shows that a device is connected already, the
+  new connection is closed and the old one stays, since a transfer may be running on it. The old one gives way
+  when it no longer answers (2 seconds), or when it goes beyond the home network and the new one does not.
 - **Tailscale counts as the home network** (`wasl-net::nets`): a pair with reach `lan` also syncs over
   a link to an address in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, on both ends, but only while this
   device has Tailscale's own adapter up and reaches that address through it. Mobile carriers use the same IPv4 range for their customers,

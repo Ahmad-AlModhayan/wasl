@@ -229,6 +229,9 @@ pub enum Request {
     RemoveDevice {
         id: String,
     },
+    /// Looks for the devices that are not connected now: an app was opened. One that stays away is
+    /// otherwise looked for less and less often.
+    LookForDevices,
     /// Connects to a group member at a typed address (`host:port`), where discovery cannot.
     ConnectDevice {
         address: String,

@@ -3,27 +3,38 @@
 //! Discovery does not cross Tailscale, or a home network that blocks multicast. So each device
 //! tells the members it is connected to its own addresses, and keeps theirs in its store: the ones
 //! the member sent, the one that last worked and the ones its person typed. They are dialed at
-//! start, every minute, and at once when a member that is not connected from here sends its own.
+//! start, then less and less often while the device stays away ([`Rounds`]), and at once when a
+//! member that is not connected from here sends its own.
 //!
 //! What a member sends is kept for that member alone, under the ID its key proved, and only home
 //! and Tailscale addresses are kept. Dialing one trusts nobody new: the device that answers must
-//! hold that member's key, checked before this device shows its own certificate.
+//! hold that member's key, checked before this device shows its own certificate. A member could
+//! still make this device send packets to addresses it chooses (docs/SECURITY.md S2-5), so what a
+//! message starts is as small as a hole punch: [`MAX_ANSWER_TARGETS`] addresses, one round at a
+//! time, a few a minute.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
+use tokio::time::Instant;
+use wasl_net::holepunch::MAX_ANSWER_TARGETS;
 use wasl_net::proto::MAX_ADDRESSES;
 use wasl_net::{DeviceId, NetKind, Nets};
 use wasl_store::SharedStore;
+
+use crate::rounds::Rounds;
 
 /// Typed addresses kept for one device, the newest first.
 const MAX_TYPED: usize = 4;
 /// A member that sends its addresses again sooner than this is answered but not listened to.
 const HEAR_EVERY: Duration = Duration::from_secs(2);
+
+/// The longest time between two looks at whether this device's networks changed.
+pub(crate) const LOOK_EVERY: Duration = Duration::from_secs(60);
 
 /// What is kept about where one device is.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,8 +56,25 @@ pub(crate) struct AddressBook {
     listen: Option<SocketAddr>,
     /// When each member last sent its addresses, and whether a dial was asked for since.
     heard: Mutex<HashMap<DeviceId, (Instant, bool)>>,
-    /// Told when `heard` grows.
+    rounds: Mutex<Rounds>,
+    /// This device's addresses at the last round.
+    joined: Mutex<Vec<IpAddr>>,
+    /// Told when there may be a device to dial before the next minute.
     pub(crate) news: Notify,
+}
+
+/// Addresses to dial, group by group: at home, over Tailscale, typed.
+pub(crate) type Groups = [Vec<SocketAddr>; 3];
+
+/// The first of each group, then the next in order: [`MAX_ANSWER_TARGETS`] in all.
+fn few(mut groups: Groups) -> Groups {
+    let mut room = MAX_ANSWER_TARGETS - groups.iter().filter(|g| !g.is_empty()).count();
+    for g in &mut groups {
+        let more = room.min(g.len().saturating_sub(1));
+        g.truncate(1 + more);
+        room -= more;
+    }
+    groups
 }
 
 fn plain(a: SocketAddr) -> SocketAddr {
@@ -63,6 +91,8 @@ impl AddressBook {
             nets,
             listen,
             heard: Mutex::default(),
+            rounds: Mutex::default(),
+            joined: Mutex::default(),
             news: Notify::new(),
         }
     }
@@ -146,9 +176,16 @@ impl AddressBook {
 
     /// Where to look for `id` now, group by group: at home, then over Tailscale while it is up
     /// here, then at typed addresses, those beyond both networks only with `internet`. Within a
-    /// group the address that last worked is first.
-    pub(crate) fn to_dial(&self, id: DeviceId, internet: bool) -> [Vec<SocketAddr>; 3] {
-        let saved = self.load(id);
+    /// group the address that last worked is first. On a `metered` network, which is not a home
+    /// one, home addresses are left out: nothing there would answer, and asking costs data.
+    fn to_dial(&self, id: DeviceId, internet: bool, metered: bool) -> Groups {
+        let mut saved = self.load(id);
+        let skip = |a: &SocketAddr| {
+            self.nets.is_nobodys(*a, self.listen) || (metered && self.nets.kind(a.ip()) == NetKind::Home)
+        };
+        saved.shared.retain(|a| !skip(a));
+        saved.typed.retain(|a| !skip(a));
+        saved.worked = saved.worked.filter(|a| !skip(a));
         let (mut home, mut private, mut typed) = (Vec::new(), Vec::new(), Vec::new());
         let shared = |a: &SocketAddr| saved.shared.contains(a);
         let known = saved.worked.iter().chain(&saved.shared).copied();
@@ -183,8 +220,63 @@ impl AddressBook {
             return false;
         }
         heard.insert(id, (Instant::now(), true));
+        self.rounds().heard(id);
         self.news.notify_one();
         true
+    }
+
+    fn rounds(&self) -> MutexGuard<'_, Rounds> {
+        self.rounds.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// `id` is there, by whatever sign: if it goes away again, it is looked for within a minute.
+    pub(crate) fn heard_from(&self, id: DeviceId) {
+        self.rounds().heard(id);
+    }
+
+    /// A person wants the devices now: all that are not connected are dialed at once.
+    pub(crate) fn ask(&self) {
+        self.rounds().asked(Instant::now());
+        self.news.notify_one();
+    }
+
+    /// Whether this device is on any network. One it was not on before starts every wait over.
+    pub(crate) fn on_a_network(&self) -> bool {
+        let Some(now) = self.nets.joined() else {
+            return true;
+        };
+        let on = !now.is_empty();
+        let mut before = self.joined.lock().unwrap_or_else(|p| p.into_inner());
+        if *before != now {
+            *before = now;
+            self.rounds().restart();
+        }
+        on
+    }
+
+    /// When the next round for any of `ids` is due, a minute from now at the latest.
+    pub(crate) fn next_round(&self, ids: &[DeviceId]) -> Instant {
+        let (now, rounds) = (Instant::now(), self.rounds());
+        let next = ids.iter().map(|id| rounds.next(*id).unwrap_or(now));
+        next.min().map_or(now + LOOK_EVERY, |t| t.min(now + LOOK_EVERY))
+    }
+
+    /// Where to dial `id` in the round that starts now, if it takes part: all it may be at when
+    /// its wait is over, a few addresses when only its own message (`heard`) says to try.
+    pub(crate) fn round(&self, id: DeviceId, heard: bool, internet: bool, metered: bool) -> Option<Groups> {
+        let now = Instant::now();
+        let full = {
+            let mut rounds = self.rounds();
+            let due = rounds.due(id, now);
+            if due {
+                rounds.started(id, now);
+            } else if !heard || !rounds.answer(id, now) {
+                return None;
+            }
+            due
+        };
+        let groups = self.to_dial(id, internet, metered);
+        Some(if full { groups } else { few(groups) })
     }
 
     /// The devices heard from since the last call.
@@ -220,6 +312,7 @@ mod tests {
             name: "Tailscale".into(),
             ip: "100.64.0.1".parse().unwrap(),
             up: tailscale,
+            broadcast: None,
         };
         let nets = Nets::new(
             Arc::new(move || Ok(vec![up.clone()])),
@@ -248,19 +341,19 @@ mod tests {
         let (near, far) = (a("192.168.9.9:3333"), a("203.0.113.5:3333"));
         assert_eq!(
             [home.clone(), private.clone(), vec![near]],
-            b.to_dial(id(), false)
+            b.to_dial(id(), false, false)
         );
         // A public address the person typed is dialed on its own only when a pair may use the
         // internet.
-        assert_eq!([home, private, vec![near, far]], b.to_dial(id(), true));
+        assert_eq!([home, private, vec![near, far]], b.to_dial(id(), true, false));
         // A typed address that is also the device's own takes its place there.
         b.note_typed(id(), a("192.168.1.2:2222"));
-        let [home, _, typed] = b.to_dial(id(), false);
+        let [home, _, typed] = b.to_dial(id(), false, false);
         assert!(home.contains(&a("192.168.1.2:2222")) && typed == vec![near]);
         // One that worked but was only typed stays with the typed ones, first.
         b.note_typed(id(), a("192.168.8.8:3333"));
         b.note_worked(id(), near);
-        let [home, _, typed] = b.to_dial(id(), false);
+        let [home, _, typed] = b.to_dial(id(), false, false);
         assert!(!home.contains(&near));
         assert_eq!(vec![near, a("192.168.8.8:3333")], typed);
     }
@@ -270,7 +363,7 @@ mod tests {
         let b = book(false);
         b.take_shared(id(), &[a("100.64.0.9:1111")]);
         b.note_worked(id(), a("100.64.0.9:1111"));
-        assert!(b.to_dial(id(), true).concat().is_empty());
+        assert!(b.to_dial(id(), true, false).concat().is_empty());
         // News from home without Tailscale keeps the address for later, and replaces the rest.
         b.take_shared(id(), &[a("192.168.1.2:1111")]);
         b.take_shared(id(), &[a("192.168.1.3:1111")]);
@@ -287,8 +380,51 @@ mod tests {
         // Sent and typed, on a network this device cannot tell for Tailscale's: still dialed as
         // typed when a pair may use the internet.
         b.note_typed(id(), a("100.64.0.9:2222"));
-        assert_eq!(vec![a("100.64.0.9:2222")], b.to_dial(id(), true)[2]);
-        assert!(b.to_dial(id(), false)[2].is_empty());
+        assert_eq!(vec![a("100.64.0.9:2222")], b.to_dial(id(), true, false)[2]);
+        assert!(b.to_dial(id(), false, false)[2].is_empty());
+    }
+
+    #[test]
+    fn a_members_message_dials_a_few_of_each_kind() {
+        let list = |port: u16, n: u8| -> Vec<SocketAddr> {
+            (0..n).map(|i| SocketAddr::from(([10, 0, 0, i], port))).collect()
+        };
+        let sizes =
+            |home, private, typed| few([list(1, home), list(2, private), list(3, typed)]).map(|g| g.len());
+        assert_eq!([4, 0, 0], sizes(8, 0, 0));
+        assert_eq!([2, 1, 1], sizes(8, 8, 4));
+        assert_eq!([1, 3, 0], sizes(1, 7, 0));
+        assert_eq!([1, 1, 1], sizes(1, 1, 1));
+        assert_eq!([0, 0, 0], sizes(0, 0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_members_messages_cause_few_dials() {
+        let b = book(true);
+        let mut dialed = 0;
+        // Eight new addresses every 2 seconds, for a minute.
+        for m in 0..30u8 {
+            let sent: Vec<SocketAddr> = (0..8).map(|i| SocketAddr::from(([10, 0, m, i], 4000))).collect();
+            assert!(b.hear(id()));
+            b.take_shared(id(), &sent);
+            let heard = b.take_heard().contains(&id());
+            if let Some(groups) = b.round(id(), heard, false, false) {
+                dialed += groups.iter().map(Vec::len).sum::<usize>();
+            }
+            tokio::time::advance(HEAR_EVERY).await;
+        }
+        // The one round this device makes anyway, and four of four addresses for the messages.
+        assert_eq!(8 + 4 * MAX_ANSWER_TARGETS, dialed);
+    }
+
+    #[test]
+    fn home_addresses_are_left_out_on_a_metered_network() {
+        let b = book(true);
+        b.take_shared(id(), &[a("192.168.1.2:4000"), a("100.64.0.2:4000")]);
+        b.note_worked(id(), a("192.168.1.2:4000"));
+        b.note_typed(id(), a("10.0.0.7:4000"));
+        let tailscale = vec![a("100.64.0.2:4000")];
+        assert_eq!([Vec::new(), tailscale, Vec::new()], b.to_dial(id(), true, true));
     }
 
     #[test]

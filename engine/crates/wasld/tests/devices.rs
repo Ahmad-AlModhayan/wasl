@@ -146,6 +146,7 @@ fn at(ip: &str, tailscale: bool) -> wasl_net::Nets {
         name: "tun0".into(),
         ip: ip.parse().unwrap(),
         up: true,
+        broadcast: None,
     });
     let route = adapter.clone().map(|a| a.ip);
     wasl_net::Nets::new(
@@ -185,10 +186,17 @@ async fn a_pair_kept_to_the_lan_syncs_over_tailscale_while_its_adapter_is_up() {
     }
 }
 
-/// A loopback port nothing uses now.
+/// A loopback port nothing uses now. Below those the system hands out, or a test running beside this one could be
+/// given it before it is used.
 fn free_port() -> u16 {
-    let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    s.local_addr().unwrap().port()
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    loop {
+        let n = std::process::id() + NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = u16::try_from(12_000 + n % 16_000).unwrap();
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -364,6 +372,166 @@ async fn a_device_that_fell_back_to_a_free_port_sends_its_real_one() {
         "{kept}"
     );
     linked(&a.daemon, &b.daemon).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_found_again_during_a_transfer_does_not_cut_it() {
+    let (a, b) = pair_up().await;
+    let mut noise = vec![0u8; 40 << 20];
+    for (i, w) in noise.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let mixed = (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        w.copy_from_slice(
+            &(mixed ^ (mixed >> 29))
+                .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                .to_le_bytes(),
+        );
+    }
+    std::fs::write(b.root.join("big.bin"), &noise).unwrap();
+    b.daemon.run("p", Trigger::Manual).await;
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    let run = {
+        let a = a.daemon.clone();
+        tokio::spawn(async move { a.run("p", Trigger::Manual).await })
+    };
+    // Discovery finds B over and over, from the start of the run to its end.
+    let mut found = 0;
+    while !run.is_finished() {
+        assert_eq!(Some(db.id()), da.connect_found(&[db.local_addr().unwrap()]).await);
+        found += 1;
+    }
+    let out = run.await.unwrap();
+    assert_eq!(RunStatus::Success, out.status, "{out:?}");
+    assert!(
+        std::fs::read(a.root.join("big.bin")).unwrap() == noise,
+        "all of it"
+    );
+    assert!(found > 1, "found during the run");
+}
+
+/// Passes packets between whoever sends to it and `to`, until it is told to stop: then both ends
+/// hear nothing any more, as when a device loses its power or its network.
+fn passage(to: std::net::SocketAddr) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
+    let front = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+    let back = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+    let addr = front.local_addr().unwrap();
+    let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let from = Arc::new(std::sync::Mutex::new(None));
+    for (rx, tx, out) in [(front.clone(), back.clone(), true), (back, front, false)] {
+        rx.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let (cut, from) = (cut.clone(), from.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0; 65536];
+            while !cut.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok((n, sender)) = rx.recv_from(&mut buf) else {
+                    continue;
+                };
+                if cut.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let target = if out {
+                    *from.lock().unwrap() = Some(sender);
+                    Some(to)
+                } else {
+                    *from.lock().unwrap()
+                };
+                let _ = target.map(|t| tx.send_to(&buf[..n], t));
+            }
+        });
+    }
+    (addr, cut)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_connection_gives_way_to_the_new_one() {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    let (through, cut) = passage(db.local_addr().unwrap());
+    da.connect(through).await.unwrap();
+    std::fs::write(b.root.join("new.txt"), b"x").unwrap();
+    b.daemon.run("p", Trigger::Manual).await;
+    cut.store(true, std::sync::atomic::Ordering::Relaxed);
+    // The connection still looks open, and would for half a minute.
+    assert_eq!(vec![db.id()], da.connected());
+    let start = std::time::Instant::now();
+    assert_eq!(Some(db.id()), da.connect_found(&[db.local_addr().unwrap()]).await);
+    a.daemon.run("p", Trigger::Manual).await;
+    assert!(a.root.join("new.txt").exists() && start.elapsed() < Duration::from_secs(10));
+}
+
+/// A device that takes long to say what it shares.
+struct Slow(Arc<tokio::sync::Notify>);
+
+#[async_trait::async_trait]
+impl wasl_net::PeerService for Slow {
+    async fn shared(&self, _: wasl_net::DeviceId) -> Vec<ShareId> {
+        self.0.notify_one();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        Vec::new()
+    }
+    async fn changes_since(
+        &self,
+        _: wasl_net::DeviceId,
+        _: ShareId,
+        _: u64,
+        _: usize,
+    ) -> wasl_net::PeerResult<wasl_net::IndexPage> {
+        Err(wasl_net::PeerError::NotShared)
+    }
+    async fn chunk_list(
+        &self,
+        _: wasl_net::DeviceId,
+        _: ShareId,
+        _: &str,
+        _: wasl_chunk::Hash,
+    ) -> wasl_net::PeerResult<wasl_chunk::ChunkList> {
+        Err(wasl_net::PeerError::NotShared)
+    }
+    async fn chunk(
+        &self,
+        _: wasl_net::DeviceId,
+        _: ShareId,
+        _: wasl_chunk::Hash,
+    ) -> wasl_net::PeerResult<Vec<u8>> {
+        Err(wasl_net::PeerError::NotShared)
+    }
+    async fn notify(&self, _: wasl_net::DeviceId, _: ShareId, _: u64) {}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_whose_connection_is_replaced_leaves_the_new_one() {
+    let a = node("Laptop");
+    let da = a.daemon.devices.clone().unwrap();
+    let key = wasl_net::DeviceKey::generate().unwrap();
+    da.add_member(key.public(), "Desktop", 1).unwrap();
+    let loopback = "127.0.0.1:0".parse().unwrap();
+    let b = wasl_net::Endpoint::bind(loopback, &key, Arc::new(|_| true)).unwrap();
+    let asked = Arc::new(tokio::sync::Notify::new());
+    b.serve(Arc::new(Slow(asked.clone())));
+    let at = b.local_addr().unwrap();
+    let mut pair = a.daemon.store.lock().get_pair("p").unwrap().unwrap();
+    pair.reach = wasl_core::Reach::LanAndInternet;
+    a.daemon.store.lock().update_pair(&pair).unwrap();
+    // A connection beyond the home network, which gives way to the one discovery makes.
+    let far = da.endpoint().connect(at, Some(b.id())).await.unwrap();
+    da.adopt_link(far, wasl_devices::LinkPath::Punched).await;
+    let run = {
+        let da = da.clone();
+        tokio::spawn(async move { da.sync_pair(&pair, Trigger::Schedule).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), asked.notified())
+        .await
+        .unwrap();
+    assert_eq!(Some(b.id()), da.connect_found(&[at]).await);
+    let _ = run.await.unwrap();
+    assert_eq!(vec![b.id()], da.connected());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1028,18 +1196,21 @@ async fn a_removal_and_an_addition_reach_the_other_members() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pair_kept_to_the_lan_never_syncs_over_a_link_beyond_it() {
-    let (a, b) = pair_up().await;
+    let (a, b) = (node("Laptop"), node("Desktop"));
     let (da, db) = (
         a.daemon.devices.clone().unwrap(),
         b.daemon.devices.clone().unwrap(),
     );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    db.connect(da.local_addr().unwrap()).await.unwrap();
     // A's link to B is one made over the internet (as a hole punch would be).
     let link = da
         .endpoint()
         .connect(db.local_addr().unwrap(), Some(db.id()))
         .await
         .unwrap();
-    da.adopt_link(link, wasl_devices::LinkPath::Punched);
+    da.adopt_link(link, wasl_devices::LinkPath::Punched).await;
     std::fs::write(b.root.join("far.txt"), b"x").unwrap();
     b.daemon.run("p", Trigger::Manual).await;
     // Reach "LAN" (the default): nothing comes over it.

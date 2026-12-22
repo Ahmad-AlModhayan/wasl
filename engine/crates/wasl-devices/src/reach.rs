@@ -249,7 +249,7 @@ pub async fn run(
         {
             for (_, link) in answered {
                 if let Ok((link, candidate)) = link {
-                    devices.adopt_link(link, path_of(&devices, &candidate));
+                    devices.adopt_link(link, path_of(&devices, &candidate)).await;
                 }
             }
         }
@@ -272,7 +272,7 @@ pub async fn run(
                 )
                 .await
                 {
-                    devices.adopt_link(link, path_of(&devices, &candidate));
+                    devices.adopt_link(link, path_of(&devices, &candidate)).await;
                 }
             }
         }

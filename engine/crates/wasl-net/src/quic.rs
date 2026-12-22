@@ -371,6 +371,37 @@ impl QuicLink {
         self.conn.close_reason().is_none()
     }
 
+    /// Whether this and `other` are one connection.
+    pub fn is_same(&self, other: &QuicLink) -> bool {
+        self.conn.stable_id() == other.conn.stable_id()
+    }
+
+    /// Whether the peer still answers on this connection. One that lost its power or its network
+    /// closes nothing, and the connection looks open until it idles out. Asks something small, and
+    /// is true at the first sign of the peer, which during a transfer comes at once.
+    ///
+    /// Only what the peer encrypted for this connection counts: a device that started again at the
+    /// same address sends back packets of no connection.
+    pub async fn answers(&self, within: Duration) -> bool {
+        let heard = || {
+            let f = self.conn.stats().frame_rx;
+            f.acks + f.stream
+        };
+        let before = heard();
+        let sign = async {
+            while heard() == before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let asked = async {
+            tokio::select! {
+                _ = self.exchange(&Request::Shared) => {}
+                _ = sign => {}
+            }
+        };
+        tokio::time::timeout(within, asked).await.is_ok() && self.is_open()
+    }
+
     /// Resolves when the connection closes, for any reason.
     pub async fn closed(&self) {
         self.conn.closed().await;
