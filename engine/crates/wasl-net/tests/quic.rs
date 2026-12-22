@@ -380,3 +380,16 @@ async fn a_closed_endpoint_gives_its_port_back() {
     assert!(dial.await.unwrap());
     drop(endpoint);
 }
+
+/// Another program on one address of this computer gets everything sent there, answers to this
+/// device included, so the port is in use although Windows would open it for all addresses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_port_held_on_one_address_is_in_use() {
+    let key = DeviceKey::generate().unwrap();
+    let held = std::net::UdpSocket::bind(loopback()).unwrap();
+    let every = SocketAddr::from(([0, 0, 0, 0], held.local_addr().unwrap().port()));
+    match Endpoint::bind(every, &key, trusting(&[])) {
+        Err(wasl_net::QuicError::Bind(e)) => assert_eq!(std::io::ErrorKind::AddrInUse, e.kind()),
+        other => panic!("opened: {other:?}"),
+    }
+}

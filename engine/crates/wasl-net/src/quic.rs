@@ -20,7 +20,8 @@
 //! is not greased, so QUIC packets never look like STUN (RFC 9443).
 
 use std::fmt;
-use std::net::SocketAddr;
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
@@ -110,6 +111,47 @@ impl From<QuicError> for PeerError {
     }
 }
 
+/// Opens the UDP socket at `addr`.
+///
+/// Windows opens a port on every address (`0.0.0.0`) also while another program holds it on one of
+/// them, and that program then gets all that is sent there. Other systems refuse. So on Windows the
+/// port is opened on each address first, and those are let go once the real socket is open.
+/// (`SO_EXCLUSIVEADDRUSE` would do it in one step, but needs unsafe code here.)
+fn open_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    let _held = if cfg!(windows) && addr.ip().is_unspecified() && addr.port() != 0 {
+        hold_each(addr)?
+    } else {
+        Vec::new()
+    };
+    UdpSocket::bind(addr)
+}
+
+/// The port of `every` opened on each address of this computer; an error if one is in use.
+fn hold_each(every: SocketAddr) -> std::io::Result<Vec<UdpSocket>> {
+    let loopback: IpAddr = match every {
+        SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+        SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+    };
+    let mut ips = vec![loopback];
+    for i in if_addrs::get_if_addrs().unwrap_or_default() {
+        if i.ip().is_ipv4() == every.is_ipv4() && !ips.contains(&i.ip()) {
+            ips.push(i.ip());
+        }
+    }
+    let mut held = Vec::new();
+    for ip in ips {
+        match UdpSocket::bind(SocketAddr::new(ip, every.port())) {
+            Ok(s) => held.push(s),
+            Err(e) if matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) => {
+                return Err(e);
+            }
+            // An address that is gone or not ready: nothing can be sent there either.
+            Err(_) => {}
+        }
+    }
+    Ok(held)
+}
+
 /// A device's QUIC endpoint: serves its [`PeerService`] and connects to peers.
 ///
 /// Must be created inside a Tokio runtime.
@@ -138,7 +180,7 @@ impl Endpoint {
         let (cert, private) = certificate(key)?;
         let server = server_config(cert.clone(), private.clone_key(), Verifier::new(trust.clone()))?;
         let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
-        let udp = std::net::UdpSocket::bind(addr).map_err(QuicError::Bind)?;
+        let udp = open_udp(addr).map_err(QuicError::Bind)?;
         let inner = runtime.wrap_udp_socket(udp).map_err(QuicError::Bind)?;
         let (socket, mux) = MuxSocket::new(inner).map_err(QuicError::Bind)?;
         let mut config = quinn::EndpointConfig::default();
