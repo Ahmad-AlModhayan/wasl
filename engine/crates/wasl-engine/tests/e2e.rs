@@ -558,6 +558,53 @@ async fn an_edit_a_download_only_pair_replaced_later_is_not_pushed_out_of_the_bi
     }
 }
 
+/// Earlier versions recorded the edit itself as what was synced.
+#[tokio::test]
+async fn an_edit_an_earlier_version_recorded_as_synced_is_not_pushed_out_of_the_bin() {
+    let w = World::with(|p| p.method = SyncMode::DownloadOnly, None);
+    keep_one_version(&w);
+    w.put_drive("a.txt", "v0");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    w.write("a.txt", "only on this device");
+    let mtime = filetime::FileTime::from_last_modification_time(&std::fs::metadata(w.path("a.txt")).unwrap());
+    {
+        let store = w.engine.store();
+        let mut s = store.lock();
+        let mut row = s.baseline_entry(&w.pair_id, "a.txt").unwrap().unwrap();
+        row.local_size = 19;
+        row.local_mtime = mtime.unix_seconds() * 1000;
+        let hash = wasl_fs::hash_reader(&b"only on this device"[..]).unwrap();
+        row.local_hash = Some(hash.md5);
+        s.put_baseline(&w.pair_id, &row).unwrap();
+    }
+    for v in 1..=3 {
+        w.put_drive("a.txt", &format!("v{v}"));
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+    }
+    assert_eq!(vec!["only on this device", "v2"], bin_contents(&w));
+}
+
+/// The row of an edited file still follows Drive: the same content under a new id is taken over.
+#[tokio::test]
+async fn an_edited_file_in_a_download_only_pair_still_follows_its_drive_file() {
+    let w = World::with(|p| p.method = SyncMode::DownloadOnly, None);
+    w.put_drive("a.txt", "v0");
+    w.put_drive("b.txt", "stays");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    let id = || {
+        let store = w.engine.store();
+        let row = store.lock().baseline_entry(&w.pair_id, "a.txt").unwrap();
+        row.unwrap().remote_id.unwrap()
+    };
+    let first = id();
+    w.write("a.txt", "edited here");
+    assert!(w.drive.trash_path("Sync/a.txt"));
+    w.put_drive("a.txt", "v0");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert_ne!(first, id());
+    assert_eq!(Some("edited here".to_owned()), w.read("a.txt"));
+}
+
 /// Same size as what was synced, so only its content tells it apart from Wasl's own copy.
 #[tokio::test]
 async fn a_replaced_edit_of_the_same_size_is_kept_but_a_touched_copy_is_not() {
