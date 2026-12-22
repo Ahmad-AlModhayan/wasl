@@ -242,3 +242,37 @@ async fn a_rename_followed_from_drive_never_loses_the_file() {
     })
     .await;
 }
+
+/// A folder trashed on Drive while the device added a file in it is made again there. Stopped
+/// anywhere in that run, and with the old folder then back from Drive's bin next to the new one,
+/// the device's file stays here and on Drive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_made_again_then_restored_never_loses_the_new_file() {
+    let old = std::sync::Mutex::new(String::new());
+    let make = || {
+        let w = World::new();
+        w.write("D/a.txt", "a");
+        w.write("other.txt", "o");
+        futures_block(w.sync());
+        *old.lock().unwrap() = w.drive.id_of("Sync/D").unwrap();
+        w.write("D/new.txt", "only here");
+        assert!(w.drive.trash_path("Sync/D"));
+        w
+    };
+    for_each_kill_point(make, |seen| {
+        let at = format!("{:?}", seen.point);
+        let w = &seen.world;
+        assert!(w.drive.restore(&old.lock().unwrap(), true));
+        let run = futures_block(w.sync());
+        assert_eq!(RunStatus::Success, run.status, "{at}: {:?}", run.message);
+        assert_eq!(Some("only here".to_owned()), w.read("D/new.txt"), "{at}");
+        let drive = w.drive_files();
+        assert_eq!(
+            Some("only here"),
+            drive.get("D/new.txt").map(String::as_str),
+            "{at}"
+        );
+        assert_eq!(Some("a"), drive.get("D/a.txt").map(String::as_str), "{at}");
+    })
+    .await;
+}

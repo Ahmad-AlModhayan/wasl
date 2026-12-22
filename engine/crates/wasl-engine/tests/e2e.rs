@@ -1926,6 +1926,114 @@ async fn a_folder_deleted_on_drive_with_a_file_edited_here_is_recreated_with_the
     assert_eq!(RunStatus::Success, r.status, "the pair settles: {:?}", r.message);
 }
 
+/// `D` was trashed on Drive while the device added `D/new.txt`, so Wasl made `D` again there for it.
+/// Then `restored` comes back out of Drive's bin next to it: two folders named `D`.
+async fn restored_next_to_the_recreated(touched: bool) -> World {
+    let w = World::new();
+    w.put_drive("D/a.txt", "a");
+    w.put_drive("other.txt", "o");
+    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+    let old = w.drive.id_of("Sync/D").unwrap();
+    w.write("D/new.txt", "only here");
+    assert!(w.drive.trash_path("Sync/D"));
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert_eq!(
+        Some("only here"),
+        w.drive_files().get("D/new.txt").map(String::as_str)
+    );
+    assert!(w.drive.restore(&old, touched));
+    w
+}
+
+/// Everything the last run said.
+fn said(w: &World, r: &wasl_engine::RunOutcome) -> String {
+    let events = w.engine.store().lock().run_events(&r.run_id).unwrap();
+    events
+        .iter()
+        .map(|e| e.message.clone())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A folder restored from Drive's bin next to the one Wasl made in its place, and listed first: it
+/// is not the folder this device syncs, so nothing in that folder reads as deleted on Drive.
+#[tokio::test]
+async fn a_folder_restored_next_to_the_recreated_one_never_bins_the_files_here() {
+    let w = restored_next_to_the_recreated(true).await;
+    w.write("later.txt", "elsewhere");
+    let r = w.sync().await;
+    assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    assert_eq!(Some("only here".to_owned()), w.read("D/new.txt"), "stays here");
+    let drive = w.drive_files();
+    assert_eq!(Some("only here"), drive.get("D/new.txt").map(String::as_str));
+    assert_eq!(Some("a"), drive.get("D/a.txt").map(String::as_str));
+    assert_eq!(
+        Some("elsewhere"),
+        drive.get("later.txt").map(String::as_str),
+        "the rest syncs"
+    );
+    let said = said(&w, &r);
+    assert!(
+        said.contains("1 folder(s) weren't synced") && said.contains("picks them up: D"),
+        "{said}"
+    );
+
+    // The person puts the restored one's files under another name: both folders sync again.
+    assert!(w.drive.move_path("Sync/D", "Sync/D old"));
+    let r = w.sync().await;
+    assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    let all = map(&[
+        ("D/new.txt", "only here"),
+        ("D old/a.txt", "a"),
+        ("later.txt", "elsewhere"),
+        ("other.txt", "o"),
+    ]);
+    assert_eq!(all, w.local_files());
+    assert_eq!(all, w.drive_files());
+}
+
+/// The same with the recreated folder listed first: it keeps syncing, and the run names the other.
+#[tokio::test]
+async fn the_recreated_folder_keeps_syncing_next_to_a_restored_one() {
+    let w = restored_next_to_the_recreated(false).await;
+    w.write("D/more.txt", "more");
+    let r = w.sync().await;
+    assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    assert_eq!(Some("only here".to_owned()), w.read("D/new.txt"));
+    assert_eq!(
+        Some("more"),
+        w.drive_files().get("D/more.txt").map(String::as_str)
+    );
+    let said = said(&w, &r);
+    assert!(
+        said.contains("another item in the same Drive folder has the same name"),
+        "{said}"
+    );
+}
+
+/// A second device that synced the recreated folder knows it by its new id, so the restored one
+/// does not pass for it there either.
+#[tokio::test]
+async fn a_second_device_does_not_take_the_restored_folder_for_the_recreated_one() {
+    let w = World::new();
+    w.put_drive("D/a.txt", "a");
+    w.put_drive("other.txt", "o");
+    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+    let phone = w.another_device(None);
+    assert_eq!(RunStatus::Success, phone.sync_from_preview().await.status);
+    let old = w.drive.id_of("Sync/D").unwrap();
+    w.write("D/new.txt", "only here");
+    assert!(w.drive.trash_path("Sync/D"));
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert_eq!(RunStatus::Success, phone.sync().await.status);
+    assert_eq!(Some("only here".to_owned()), phone.read("D/new.txt"));
+
+    assert!(w.drive.restore(&old, true));
+    let r = phone.sync().await;
+    assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    assert_eq!(Some("only here".to_owned()), phone.read("D/new.txt"));
+}
+
 /// #139, the other order: the export already holds `Report.docx` when a real `Report.docx` appears
 /// on Drive. The real file takes the name; the export moves to its own.
 #[tokio::test]

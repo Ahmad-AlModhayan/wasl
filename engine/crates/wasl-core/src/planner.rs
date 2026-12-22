@@ -577,7 +577,9 @@ impl<'a> Ctx<'a> {
         let base_dir = base.is_some_and(|b| b.is_dir);
         match (l, r) {
             (Some(l), Some(r)) if l.is_dir && r.is_dir => {
-                if !base_dir {
+                // Also when Drive has the folder under a new id (made again after it was trashed): the
+                // row names the folder that syncs, so another of the same name is not taken for it.
+                if !base_dir || base.is_some_and(|b| b.remote_id.as_ref() != Some(&r.id)) {
                     self.refresh(key, Some(l), Some(r), local_rel);
                 }
             }
