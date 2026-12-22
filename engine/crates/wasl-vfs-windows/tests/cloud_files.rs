@@ -631,6 +631,39 @@ fn stopping_does_not_wait_for_pinned_files() {
     }
 }
 
+/// What a pin fetched before it was given up is not fetched again.
+#[test]
+fn a_pin_given_up_goes_on_where_it_was() {
+    let slow = FakeSource {
+        mbit: Some(80),
+        ..FakeSource::default()
+    };
+    let mut fx = Fixture::new("resume", slow);
+    let size = 40 * MIB;
+    let tree = Tree::new([file("big.bin", "big", "1", size, T0)]);
+    fx.root().sync(&tree).unwrap();
+    attrib("+P", &fx.p("big.bin"));
+    fx.wait_until("part of the file", || fx.requests() > 2);
+    fx.stop();
+    let log = |fx: &Fixture| lock(&fx.source.log).clone();
+    let first = log(&fx);
+
+    fx.start();
+    fx.root().sync(&tree).unwrap();
+    fx.wait_until("the whole file", || fx.on_disk("big.bin") == size);
+    // All but the last request before the stop had arrived.
+    let again: Vec<_> = log(&fx)[first.len()..]
+        .iter()
+        .filter(|(_, at, _)| {
+            first[..first.len() - 1]
+                .iter()
+                .any(|(_, a, n)| (*a..a + n).contains(at))
+        })
+        .cloned()
+        .collect();
+    assert!(again.is_empty(), "fetched twice: {again:?}");
+}
+
 /// A pin that could not be carried out (offline, say) is tried again by the next sync.
 #[test]
 fn a_pin_that_failed_is_tried_again_by_the_next_sync() {
