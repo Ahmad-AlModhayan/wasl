@@ -2003,6 +2003,9 @@ async fn a_rule_that_goes_brings_back_what_the_other_device_has() {
     a.sync.scan().await.unwrap();
     let r = b.pull_from(&a).await;
     assert_eq!((0, 0), (r.deleted, b.bin_count()), "{r:?}");
+    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let s = p.plan.summary;
+    assert_eq!((3, 0, 0), (s.downloads, s.conflicts, s.delete_local), "{s:?}");
     a.pull_from(&b).await;
     assert_eq!(3, a.files().len());
     assert_eq!(b.files(), a.files());

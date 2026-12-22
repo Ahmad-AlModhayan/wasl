@@ -603,8 +603,11 @@ impl DeviceSync {
                 if self.held(&clashing, &key) {
                     continue;
                 }
-                let Step::Take { version, .. } = step else {
-                    continue;
+                let version = match step {
+                    Step::Take { version, .. } => version,
+                    // Gone here without anyone told (a rule left it out): it comes back.
+                    Step::Conflict { winner, .. } if mine(&key).is_none() => winner,
+                    _ => continue,
                 };
                 let local_rel = self.lp(&key);
                 let action = if version.deleted {
