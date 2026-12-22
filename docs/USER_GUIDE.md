@@ -5,12 +5,13 @@ and Mac apps are free.
 
 ## First run
 
-On Android, open the app and follow the setup: allow All files access and notifications, and turn off battery
-optimization for Wasl. Location is optional. Wasl needs it only for rules that name Wi-Fi networks.
+On Android, open the app and follow the setup. It asks you to sign in to Google; **Set up later** skips that. All
+files access, notifications and turning off battery optimization are optional. Without All files access, you choose
+folders with Android's own folder picker.
 
 On a computer, open Wasl after installing it.
 
-To sync with Google Drive, add your Google account. Syncing only between your own devices needs no Google account.
+Today you need a Google account to add a folder, even one that will also sync with your devices.
 
 ## Add a device
 
@@ -22,9 +23,9 @@ To sync with Google Drive, add your Google account. Syncing only between your ow
 
 Wasl calls a synced folder a **folder pair**.
 
-1. Choose **New pair** on Android, or **Add folder pair** on a computer.
-2. Choose the folder and where it syncs: a Drive folder, your devices, or both.
-3. For a Drive folder, choose a method:
+1. Choose **New pair**.
+2. Choose the folder on this device and the Drive folder.
+3. Choose a method:
 
 | Method | Use it for |
 |---|---|
@@ -37,24 +38,26 @@ Wasl calls a synced folder a **folder pair**.
 | Download mirror | This folder always matches Drive |
 
 4. Check the preview and start the sync. A new pair moves nothing before that.
+5. To sync it with your devices too, turn on **Sync with my devices** for the pair.
 
 Mirror and "then delete" methods remove files. Read the preview first.
 
 ## Folder settings
 
-Each pair can have rules for when it runs (Wi-Fi, metered network, roaming, charging, battery level), which files it
-takes (patterns, subfolders, size), and what to do in a conflict.
+On Android, each pair can have rules for when it runs (Wi-Fi, metered network, roaming, charging, battery level),
+which files it takes (patterns, subfolders, size), and what to do in a conflict. On a computer, you can set the method
+and which files to skip.
 
 Google Docs, Sheets and Slides are saved as Office files or PDF. These copies are never uploaded back.
 
 ## Keeping your files safe
 
-- **Conflicts:** when a file changed on both sides, the default is to keep both. One gets a name like
-  `report (conflicted copy from Pixel, 2026-09-30 14-03).docx`. Look under **Problems**.
+- **Conflicts:** when a file changed on both sides, the default is to keep both. One gets a new name, with
+  "conflicted copy" in it for Drive, or "conflict" between your devices. Look under **Problems**.
 - **Recycle bin:** a file that a sync removes or replaces on your device goes to Wasl's recycle bin first. It stays
-  there for the time you set. Files removed on Drive go to Drive's own bin.
+  there for 30 days; on Android you can change that. Files removed on Drive go to Drive's own bin.
 - **Large deletions:** if a sync would delete many files, it stops and asks you first.
-- **Versions:** on Android, a file in Drive has a **Versions** screen where you can restore an older one.
+- **Versions:** on Android, a file in Drive has a **Versions** screen where you can save an older one as a copy.
 
 ## Status
 
@@ -75,17 +78,12 @@ is lost. There is no recovery. See [ENCRYPTION.md](ENCRYPTION.md).
 
 ## AI agents (computer)
 
-Connect an AI agent to Wasl and its changes in a synced folder stay **on this computer** until you decide. Connect
-Claude Code from the **Agent changes** screen. Start any other command-line agent through Wasl, in the folder it
-should work in:
+Connect an AI agent to Wasl and its changes in a synced folder stay **on this computer** until you decide. On the
+**Agent changes** screen, connect Claude Code, or copy the command that starts another agent through Wasl.
 
-```sh
-wasl agent run --as gemini -- gemini
-```
+Then look through the changed files and choose for the whole set from that session:
 
-Then, under **Agent changes**, look at each file and choose:
-
-- **Accept:** the changes sync everywhere.
+- **Accept:** all its changes sync everywhere.
 - **Revert:** the files go back to how they were. The agent's versions go to the recycle bin. A file you changed
   after the agent finished is left alone.
 

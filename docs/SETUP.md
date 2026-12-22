@@ -7,7 +7,8 @@ need none of this to use them. Their source is not in this repository.
 
 - [rustup](https://rustup.rs/). It picks up the pinned toolchain in `engine/rust-toolchain.toml`.
 - A C compiler (on Windows, the MSVC Build Tools).
-- For Google Drive: a Google account. Syncing only between your own devices needs none.
+- A Google account and your own Google Cloud project (below). Adding a folder needs an account today, even one that
+  will also sync with your devices.
 
 ## Google Cloud project
 
@@ -35,16 +36,18 @@ export WASL_GOOGLE_CLIENT_SECRET=<your client secret>
 cargo build --release -p wasld --bin wasld -p wasl-cli --bin wasl
 ```
 
-The programs are in `engine/target/release`. A release build reads these two values only at build time.
+In PowerShell, set the two values with `$env:WASL_GOOGLE_CLIENT_ID = "<your client id>"` and the same for the
+secret. A release build reads them only at build time. The programs are in `engine/target/release`, which is not on
+your `PATH`.
 
 3. Start the daemon, sign in (your browser opens), and add a folder:
 
 ```sh
-wasl daemon start
-wasl account add
-wasl pair add ~/Documents "My Drive/Documents" --method two-way
-wasl pair preview Documents --start
-wasl status
+./target/release/wasl daemon start
+./target/release/wasl account add
+./target/release/wasl pair add ~/Documents "My Drive/Documents" --create-drive-folder --method two-way
+./target/release/wasl pair preview Documents --start
+./target/release/wasl status
 ```
 
 ## Your own Android client
@@ -70,13 +73,13 @@ rustup target add aarch64-linux-android x86_64-linux-android
 cargo ndk -t arm64-v8a -t x86_64 -P 30 -o <your app>/src/main/jniLibs build --release -p wasl-ffi
 ```
 
-3. Generate the Kotlin bindings from a build for your computer (`libwasl_ffi.so`, `libwasl_ffi.dylib` or
-   `wasl_ffi.dll`):
+3. Generate the Kotlin bindings from a build for your computer (`libwasl_mobile.so`, `libwasl_mobile.dylib` or
+   `wasl_mobile.dll`):
 
 ```sh
 cargo build --release -p wasl-ffi
 cargo run --release -p wasl-ffi --features bindgen --bin uniffi-bindgen -- \
-  generate --library target/release/libwasl_ffi.so --language kotlin --out-dir <your app>/src/main/java
+  generate --library target/release/libwasl_mobile.so --language kotlin --out-dir <your app>/src/main/java
 ```
 
 ### Signing keys
