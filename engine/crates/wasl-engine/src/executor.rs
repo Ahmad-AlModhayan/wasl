@@ -1227,7 +1227,10 @@ impl Executor {
             }
             _ => false,
         };
-        if !left {
+        // This folder is the only one it is in, and is itself in several places: the item can't go
+        // from one of them. It comes back here with the next sync, unless every copy was deleted.
+        let kept = !left && self.missing.stays_elsewhere(remote_id);
+        if !left && !kept {
             self.remote.trash(remote_id).await?;
         }
         let now = self.clock.now_ms();
@@ -1249,7 +1252,7 @@ impl Executor {
                 display_name: Some(name_of(key).to_owned()),
                 pair_name: Some(self.pair.name.clone()),
             };
-            if !left {
+            if !left && !kept {
                 s.add_to_bin(&binned)?;
             }
             if is_dir {
@@ -1257,6 +1260,12 @@ impl Executor {
             } else {
                 s.remove_baseline(&self.pair.id, key)?;
             }
+        }
+        if kept {
+            self.lock(&self.stats).skipped += 1;
+            let why = "Kept on Drive: its folder is in several places, and it was deleted in one only";
+            self.event(EventLevel::Warn, "SKIP", Some(key), why, None, 0);
+            return Ok(());
         }
         self.lock(&self.stats).deleted_remote += 1;
         self.event(

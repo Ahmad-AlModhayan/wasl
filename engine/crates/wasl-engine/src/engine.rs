@@ -271,8 +271,9 @@ pub(crate) struct Prepared {
     pub(crate) local: Arc<dyn LocalFs>,
     pub(crate) remote: Arc<dyn Remote>,
     pub(crate) remote_ids: HashMap<String, String>,
-    /// Ids of everything Drive listed, what the rules leave out too, and of the folders it is in.
-    pub(crate) listed: HashSet<String>,
+    /// Ids of everything Drive listed, what the rules leave out too, with in how many places, and of
+    /// the folders it is in.
+    pub(crate) listed: HashMap<String, usize>,
     pub(crate) hashes: Arc<HashCache>,
     /// The trees the plan was made from (ignored and unreadable keys already removed).
     pub(crate) input: PlanInput,
@@ -966,7 +967,7 @@ impl Engine {
             if let Some(b) = prepared.input.baseline.get(key)
                 && b.is_dir
                 // Still listed elsewhere, the old one tells where the files of this folder went.
-                && b.remote_id.as_ref().is_some_and(|id| *id != r.id && !prepared.listed.contains(id))
+                && b.remote_id.as_ref().is_some_and(|id| *id != r.id && !prepared.listed.contains_key(id))
             {
                 let b = wasl_core::BaselineEntry {
                     remote_id: Some(r.id.clone()),
@@ -1293,12 +1294,13 @@ impl Engine {
             }
         };
 
-        let listed_ids = listing
-            .entries
-            .iter()
-            .flat_map(|e| [Some(e.id.clone()), e.parent_id.clone()])
-            .flatten()
-            .collect();
+        let mut listed_ids: HashMap<String, usize> = HashMap::new();
+        for e in &listing.entries {
+            *listed_ids.entry(e.id.clone()).or_default() += 1;
+            if let Some(folder) = &e.parent_id {
+                listed_ids.entry(folder.clone()).or_default();
+            }
+        }
         let listed = started.elapsed();
         tracker.update(|p| p.phase = Phase::ScanningLocal);
         let builder = rules_builder(pair);

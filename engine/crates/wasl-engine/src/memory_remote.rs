@@ -785,7 +785,10 @@ impl Remote for MemoryRemote {
             .nodes
             .get_mut(id)
             .ok_or_else(|| DriveError::NotFound(id.into()))?;
-        let more = !n.trashed && !n.also_in.is_empty() && n.is_in(folder);
+        if n.trashed || !n.is_in(folder) {
+            return Ok(true);
+        }
+        let more = !n.also_in.is_empty();
         if more {
             n.leave(folder);
         }

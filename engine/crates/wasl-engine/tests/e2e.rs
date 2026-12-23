@@ -1028,6 +1028,74 @@ async fn deleting_one_of_two_copies_here_leaves_the_other_on_drive() {
     assert_eq!(map(&[("two/D/f.txt", "f"), ("two/y.txt", "y")]), w.drive_files());
 }
 
+/// What is in a folder that is in two places has that one folder only. Deleted here in one place, it
+/// never takes the other place's copy along: it goes when it is deleted in both.
+#[tokio::test]
+async fn a_file_in_a_folder_that_is_in_two_places_goes_only_when_both_copies_do() {
+    let w = World::new();
+    w.drive.put_file("Sync/one/D/f.txt", b"f");
+    w.drive.put_file("Sync/one/D/S/g.txt", b"g");
+    w.drive.put_file("Sync/two/y.txt", b"y");
+    assert!(w.drive.also_in("Sync/one/D", "Sync/two"));
+    w.sync().await;
+
+    // Deleted in one place and edited in the other, a folder inside it too.
+    std::fs::remove_file(w.path("one/D/f.txt")).unwrap();
+    std::fs::remove_dir_all(w.path("one/D/S")).unwrap();
+    w.write("two/D/f.txt", "f, edited");
+    w.write("two/D/S/new.txt", "new");
+    for _ in 0..3 {
+        w.sync().await;
+    }
+    let mut all = map(&[("two/y.txt", "y")]);
+    for (name, text) in [("f.txt", "f, edited"), ("S/g.txt", "g"), ("S/new.txt", "new")] {
+        for dir in ["one", "two"] {
+            all.insert(format!("{dir}/D/{name}"), text.to_owned());
+        }
+    }
+    assert_eq!(all, w.local_files());
+    assert_eq!(all, w.drive_files());
+
+    // The whole folder deleted in one place, while Drive has something new in it.
+    std::fs::remove_dir_all(w.path("one/D")).unwrap();
+    w.drive.put_file("Sync/two/D/late.txt", b"late");
+    for _ in 0..3 {
+        w.sync().await;
+    }
+    assert_eq!(w.drive_files(), w.local_files());
+    for (name, text) in [("f.txt", "f, edited"), ("S/g.txt", "g"), ("late.txt", "late")] {
+        let there = w.drive.content(&format!("Sync/two/D/{name}"));
+        assert_eq!(Some(text.as_bytes().to_vec()), there, "{name}");
+    }
+
+    std::fs::remove_file(w.path("two/D/f.txt")).unwrap();
+    let _ = std::fs::remove_file(w.path("one/D/f.txt"));
+    for _ in 0..2 {
+        w.sync().await;
+    }
+    assert_eq!(None, w.drive.content("Sync/two/D/f.txt"));
+    assert_eq!(w.drive_files(), w.local_files());
+}
+
+/// Another device took the item out of the folder first, and this one's listing lags behind.
+#[tokio::test]
+async fn a_copy_another_device_deleted_first_does_not_take_the_other_one_along() {
+    let w = World::new();
+    w.drive.put_file("Sync/one/x.txt", b"x");
+    w.drive.put_file("Sync/two/y.txt", b"y");
+    assert!(w.drive.also_in("Sync/one/x.txt", "Sync/two"));
+    w.sync().await;
+    w.drive.lag_listing(true);
+    assert!(w.drive.leave_folder("Sync/one/x.txt"));
+    std::fs::remove_file(w.path("one/x.txt")).unwrap();
+    w.sync().await;
+    w.drive.lag_listing(false);
+    w.sync().await;
+    let left = map(&[("two/x.txt", "x"), ("two/y.txt", "y")]);
+    assert_eq!(left, w.local_files());
+    assert_eq!(left, w.drive_files());
+}
+
 /// The folder around one of two copies has a new name on Drive: nothing stays here under the old one.
 #[tokio::test]
 async fn a_renamed_folder_with_an_item_that_is_in_another_too_leaves_nothing_behind() {

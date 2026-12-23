@@ -327,10 +327,21 @@ impl Remote for DriveRemote {
 
     async fn leave_folder(&self, id: &str, folder: &str) -> Result<bool> {
         let folder = self.real_id(folder).await?;
-        let f = self.client.get_file(&self.account, id).await?;
-        let folders = f.parents.unwrap_or_default();
-        if f.trashed || folders.len() < 2 || !folders.contains(&folder) {
-            return Ok(false);
+        let f = match self.client.get_file(&self.account, id).await {
+            Err(wasl_drive::DriveError::NotFound(_)) => return Ok(true),
+            other => other?,
+        };
+        if f.trashed {
+            return Ok(true);
+        }
+        match f.parents.as_deref() {
+            // Another device was quicker, and this listing is from before that.
+            Some(folders) if !folders.contains(&folder) => {
+                self.cache.remember(&self.account, &f).await?;
+                return Ok(true);
+            }
+            Some([_, _, ..]) => {}
+            _ => return Ok(false),
         }
         let same = wasl_drive::PatchFileMetadata::default();
         let f = self

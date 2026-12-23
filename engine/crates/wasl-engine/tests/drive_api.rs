@@ -1004,7 +1004,8 @@ async fn a_live_and_a_cached_listing_have_an_item_in_each_of_its_folders() {
         .mount(&server)
         .await;
     assert!(remote.leave_folder("X", "1").await.unwrap());
-    assert!(!remote.leave_folder("X", "1").await.unwrap());
+    // It is out already, as when another device was quicker: no second request.
+    assert!(remote.leave_folder("X", "1").await.unwrap());
     assert!(!remote.leave_folder("F", "D").await.unwrap());
     let left: Vec<&str> = all.into_iter().filter(|k| *k != "one/x.txt").collect();
     assert_eq!(left, keys().await);

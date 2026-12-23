@@ -27,10 +27,12 @@ pub(crate) struct Asked {
 pub(crate) struct Missing {
     /// Key of a deletion → what to ask before it.
     ask: HashMap<String, Asked>,
-    /// Ids of everything listed, what the rules leave out too, and of the pair's own folder.
-    listed: HashSet<String>,
-    /// Ids of the items Drive lists in more than one place of the pair.
-    several: HashSet<String>,
+    /// Ids of everything listed, what the rules leave out too, with in how many places, and of the
+    /// pair's own folder.
+    listed: HashMap<String, usize>,
+    /// Ids of the items Drive lists in more than one place of the pair, and whether this plan leaves
+    /// them in one of those.
+    several: HashMap<String, bool>,
     /// Keys of those folders this plan deletes on Drive.
     leaving: HashSet<String>,
 }
@@ -52,7 +54,7 @@ impl Missing {
         plan: &SyncPlan,
         baseline: &BTreeMap<String, BaselineEntry>,
         at: &BTreeMap<String, RemoteEntry>,
-        listed: HashSet<String>,
+        listed: HashMap<String, usize>,
         root: &str,
     ) -> Missing {
         // Synced in more than one place of the pair, and still listed in one of them.
@@ -78,7 +80,7 @@ impl Missing {
             if at.contains_key(k) {
                 return None;
             }
-            let folder = if !listed.contains(id) {
+            let folder = if !listed.contains_key(id) {
                 None
             } else if elsewhere.contains(id.as_str()) {
                 let folder = match k.rsplit_once('/') {
@@ -108,11 +110,22 @@ impl Missing {
                 Some((key.to_owned(), above.or_else(|| missing(key))?))
             })
             .collect();
-        let mut once: HashSet<&str> = HashSet::new();
-        let several: HashSet<String> = at
-            .values()
-            .filter(|r| !once.insert(&r.id))
-            .map(|r| r.id.clone())
+        let mut deleted: HashMap<&str, usize> = HashMap::new();
+        for a in &plan.actions {
+            if let Action::DeleteRemote { remote_id, .. } = a {
+                *deleted.entry(remote_id).or_default() += 1;
+            }
+        }
+        // For each item in several places, whether this plan leaves it in one.
+        let several: HashMap<String, bool> = listed
+            .iter()
+            .filter(|(_, places)| **places > 1)
+            .map(|(id, places)| {
+                (
+                    id.clone(),
+                    *places > deleted.get(id.as_str()).copied().unwrap_or(0),
+                )
+            })
             .collect();
         let leaving = plan
             .actions
@@ -123,7 +136,7 @@ impl Missing {
                     remote_id,
                     is_dir: true,
                     ..
-                } if several.contains(remote_id) => Some(key.clone()),
+                } if several.contains_key(remote_id) => Some(key.clone()),
                 _ => None,
             })
             .collect();
@@ -137,7 +150,13 @@ impl Missing {
 
     /// Whether Drive lists the item in more than one place of the pair.
     pub(crate) fn in_several(&self, id: &str) -> bool {
-        self.several.contains(id)
+        self.several.contains_key(id)
+    }
+
+    /// Whether one of those places stays after this plan: then the item must not go to Drive's bin,
+    /// which would take it from there too.
+    pub(crate) fn stays_elsewhere(&self, id: &str) -> bool {
+        self.several.get(id).copied().unwrap_or(false)
     }
 
     /// Whether `key` is in a folder this plan takes out of one place while it stays in another: what
@@ -247,7 +266,7 @@ impl Executor {
             };
             for folder in above {
                 let known = self.lock(folders).get(&folder).copied();
-                match known.or_else(|| self.missing.listed.contains(&folder).then_some(true)) {
+                match known.or_else(|| self.missing.listed.contains_key(&folder).then_some(true)) {
                     Some(true) => {
                         let mut below = at.1;
                         while let Some(i) = below {
