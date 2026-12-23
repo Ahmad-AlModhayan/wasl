@@ -65,8 +65,8 @@ impl Missing {
 }
 
 impl Executor {
-    /// Asks Drive about every missing item, several at once. After an error that ends the run, or
-    /// a stop, the rest have no answer.
+    /// Asks Drive about every missing item, several at once. After a stop, or once Drive can't be
+    /// reached, the rest have no answer: asking on would wait and fail for each of them.
     pub(crate) async fn ask_about_missing(self: &Arc<Self>) -> HashMap<String, Answer> {
         let mut answers = HashMap::new();
         let ids: HashSet<String> = self.missing.ask.values().cloned().collect();
@@ -112,9 +112,9 @@ impl Executor {
             }
             let Some(done) = open.join_next().await else { break };
             let Ok((id, answer)) = done else { continue };
-            let fatal = answer
+            let over = answer
                 .as_ref()
-                .is_err_and(|e| e.is_fatal() || matches!(e, EngineError::Cancelled));
+                .is_err_and(|e| e.is_fatal() || e.kind().transient() || matches!(e, EngineError::Cancelled));
             let answer = match answer {
                 Ok(true) => Answer::Still,
                 Ok(false) => Answer::Gone,
@@ -123,7 +123,7 @@ impl Executor {
             answers.insert(id, answer);
             // The run moves on, though no file did: thousands of answers can take a while.
             self.tracker.update(|_| {});
-            if fatal {
+            if over {
                 break;
             }
         }

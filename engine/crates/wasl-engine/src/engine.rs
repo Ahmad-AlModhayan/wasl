@@ -910,6 +910,20 @@ impl Engine {
         .expecting(prepared.input.local.values());
         #[cfg(any(test, feature = "test-support"))]
         let apply = apply.with_fault(self.fault.clone());
+        // A folder replaced on Drive by another of its name: the one that is there now is the one to
+        // ask about if a later listing lacks it.
+        for (key, r) in prepared.input.remote.iter().filter(|(_, r)| r.is_dir) {
+            if let Some(b) = prepared.input.baseline.get(key)
+                && b.is_dir
+                && b.remote_id.as_ref().is_some_and(|id| *id != r.id)
+            {
+                let b = wasl_core::BaselineEntry {
+                    remote_id: Some(r.id.clone()),
+                    ..b.clone()
+                };
+                self.store.lock().put_baseline(&pair.id, &b)?;
+            }
+        }
         let missing = Missing::new(
             &prepared.plan,
             &prepared.input.baseline,

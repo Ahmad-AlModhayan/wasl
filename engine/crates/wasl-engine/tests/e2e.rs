@@ -915,10 +915,54 @@ async fn nothing_is_deleted_here_while_drive_cannot_be_asked() {
     assert_eq!(1, w.local_files().len(), "{:?}", run.message);
 }
 
+/// The connection is lost while many files are asked about: the rest aren't tried one by one, and
+/// it is reported once.
+#[tokio::test]
+async fn a_lost_connection_while_asking_is_one_error() {
+    let w = World::with(|p| p.mass_delete_guard = false, None);
+    for i in 0..100 {
+        w.write(&format!("f{i}.txt"), "x");
+    }
+    w.sync().await;
+    for i in 0..100 {
+        assert!(w.drive.trash_path(&format!("Sync/f{i}.txt")));
+        w.drive
+            .fail_next(Op::Whereabouts, DriveError::Network("no answer".into()));
+    }
+
+    let run = w.sync_from_preview().await;
+    assert_eq!(100, w.local_files().len(), "{:?}", run.message);
+    assert_eq!(1, stats(&w, &run).errors);
+    assert!(w.drive.calls("Whereabouts") < 40);
+}
+
+/// A folder replaced on Drive by another of the same name is asked about as the one it is now.
+#[tokio::test]
+async fn a_folder_replaced_on_drive_is_asked_about_as_the_new_one() {
+    let w = World::new();
+    w.write("keep.txt", "keep");
+    w.write("d/a.txt", "a");
+    w.sync().await;
+    assert!(w.drive.move_path("Sync/d", "old"));
+    w.put_drive("d/b.txt", "b");
+    assert!(w.drive.move_path("old/a.txt", "Sync/d/a.txt"));
+    assert!(w.drive.trash_path("old"));
+    w.sync().await;
+    let all = map(&[("d/a.txt", "a"), ("d/b.txt", "b"), ("keep.txt", "keep")]);
+    assert_eq!(all, w.local_files());
+
+    // A later listing lacks the folder.
+    assert!(w.drive.move_path("Sync/d", "away"));
+    w.drive.lag_listing(true);
+    assert!(w.drive.move_path("away", "Sync/d"));
+    let run = w.sync_from_preview().await;
+    assert_eq!(all, w.local_files(), "{:?}", run.message);
+}
+
 /// Many files deleted one by one on Drive are asked about side by side.
 #[tokio::test]
 async fn a_big_deletion_on_drive_is_not_asked_about_one_file_after_another() {
-    let delay = Duration::from_millis(40);
+    let delay = Duration::from_millis(100);
     let w = World::with(
         |p| p.mass_delete_guard = false,
         Some(Box::new(move |m| {
@@ -946,7 +990,7 @@ async fn a_big_deletion_on_drive_is_not_asked_about_one_file_after_another() {
     assert_eq!(160, w.drive.calls("Whereabouts"));
     assert!(
         took < delay * 160 / 2,
-        "one after another would take 6.4 s: {took:?}"
+        "one after another would take 16 s: {took:?}"
     );
 }
 
