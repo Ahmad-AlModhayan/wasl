@@ -696,6 +696,39 @@ mod tests {
     }
 
     #[test]
+    fn each_failure_in_a_row_waits_longer_up_to_a_limit() {
+        let minute = Duration::from_secs(60);
+        let waits: Vec<u64> = (1..=6).map(|n| backoff(minute, n).as_secs() / 60).collect();
+        assert_eq!(vec![1, 2, 5, 15, 15, 15], waits);
+        assert_eq!(15 * minute, backoff(minute, u32::MAX));
+    }
+
+    #[test]
+    fn a_wait_ends_with_what_a_person_does_and_not_with_a_failed_run() {
+        let none = HashSet::new();
+        let mut p = pair(5, Some(1_000));
+        p.account_id = Some("a".into());
+        let before = Standing::of(&p, &none);
+
+        p.status.last_run_at = Some(2_000);
+        p.status.last_error = Some("failed again".into());
+        assert!(before == Standing::of(&p, &none), "a failed run changes nothing");
+
+        assert!(before != Standing::of(&p, &HashSet::from(["a".to_owned()])));
+        assert!(before == Standing::of(&p, &HashSet::from(["other".to_owned()])));
+        for change in [
+            (|p: &mut Pair| p.updated_at += 1) as fn(&mut Pair),
+            |p| p.paused = true,
+            |p| p.status.approve_once = true,
+            |p| p.status.last_success_at = Some(3_000),
+        ] {
+            let mut q = p.clone();
+            change(&mut q);
+            assert!(before != Standing::of(&q, &none));
+        }
+    }
+
+    #[test]
     fn a_skip_for_a_run_already_in_flight_does_not_make_the_pair_wait() {
         let start = Instant::now();
         let mut s = seen(&[("a.txt", start - Duration::from_secs(1))], None);

@@ -342,7 +342,8 @@ impl Engine {
     /// edit made after the run wrote the file does not (issue #88). A file recorded within
     /// `RACY_MS` of its own modification, or modified within `RACY_MS` of the pair's last run,
     /// counts as changed: a coarse file clock (FAT 2 s, HFS+ 1 s) can give an edit made just after
-    /// that the very time recorded (git's racy-clean rule). An edit that keeps both the size and an older time (`cp -p`, `touch -r`) is not seen.
+    /// that the very time recorded (git's racy-clean rule). An edit that keeps both the size and an
+    /// older time (`cp -p`, `touch -r`) is not seen.
     /// The pair's folder itself, and anything that can't be read, count as changed.
     pub fn as_last_synced(&self, pair_id: &str, rel: &str) -> bool {
         if rel.is_empty() {
