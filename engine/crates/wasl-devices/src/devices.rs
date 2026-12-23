@@ -3282,6 +3282,7 @@ async fn exchange_groups(devices: Weak<Devices>, mut changed: mpsc::UnboundedRec
             }
             _ = every.tick() => {
                 let Some(d) = devices.upgrade() else { return };
+                let _ = d.looks.send(news::Look::Again);
                 d.exchange_groups().await;
             }
         }

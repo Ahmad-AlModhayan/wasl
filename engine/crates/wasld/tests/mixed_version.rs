@@ -456,7 +456,14 @@ async fn what_changed_while_one_of_three_was_away_comes_and_then_all_are_quiet()
             ca.connect_device(&listens[1]).await.unwrap();
         }
         expect_file_with(away, &[&third], &name, Some("x"), false).await;
-        println!("{name}: after {} ms", back.elapsed().as_millis());
+        let after = back.elapsed();
+        println!("{name}: after {} ms", after.as_millis());
+        // Any service that has just started runs its folders once after about 7 seconds, and that
+        // brings the change in the other three cases: 0.5.0 tells only who is connected as it
+        // changes, and forgets what it is told before it has a connection of its own.
+        if away_is_old && away_dials_first {
+            assert!(after < Duration::from_secs(5), "told as it connects: {after:?}");
+        }
         let third_listens = listen_of(&third).await;
         ca.connect_device(&third_listens).await.unwrap();
         third.client().await.connect_device(&listens[0]).await.unwrap();

@@ -9,16 +9,15 @@ use tokio::task::JoinSet;
 /// How long a device may take to take a message in before it is left for later.
 const TELL_WAIT: Duration = Duration::from_secs(5);
 
-/// How often what couldn't be told is tried again, for a connection that stayed open meanwhile.
-/// Nothing is sent when there is no news.
-const TELL_EVERY: Duration = Duration::from_secs(60);
-
 /// What makes [`follow_news`] look again.
 pub(super) enum Look {
     /// A connection to this device was made.
     Connected(DeviceId),
     /// A folder was saved: another connection may take it now.
     Saved,
+    /// Groups are compared now, as every [`GROUP_EVERY`]: what couldn't be told over a connection
+    /// that stayed open is tried again. No timer of its own, so an idle device wakes no more often.
+    Again,
 }
 
 impl Devices {
@@ -98,27 +97,18 @@ impl Devices {
     }
 }
 
-/// Tells and reads news when a connection is made or a folder is saved, and tells what is left
-/// every [`TELL_EVERY`]. Ends with the devices.
+/// Tells and reads news when a connection is made or a folder is saved, and tells what is left at
+/// [`Look::Again`]. With no news nothing is sent. Ends with the devices.
 pub(super) async fn follow_news(devices: Weak<Devices>, mut looks: mpsc::UnboundedReceiver<Look>) {
-    let mut every = tokio::time::interval(TELL_EVERY);
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Beside each other: one that doesn't answer holds up nobody else.
     let mut telling = JoinSet::new();
-    loop {
-        let look = tokio::select! {
-            look = looks.recv() => match look {
-                Some(look) => Some(look),
-                None => return,
-            },
-            _ = every.tick() => None,
-        };
+    while let Some(look) = looks.recv().await {
         while telling.try_join_next().is_some() {}
         let Some(d) = devices.upgrade() else { return };
         match look {
-            Some(Look::Connected(id)) => d.read_news_of(id),
-            Some(Look::Saved) => d.connected().into_iter().for_each(|id| d.read_news_of(id)),
-            None => {}
+            Look::Connected(id) => d.read_news_of(id),
+            Look::Saved => d.connected().into_iter().for_each(|id| d.read_news_of(id)),
+            Look::Again => {}
         }
         telling.spawn(async move { d.tell_news(None).await });
     }
