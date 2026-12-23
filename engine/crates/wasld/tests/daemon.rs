@@ -624,9 +624,8 @@ async fn several_changes_during_a_run_give_one_follow_up_run() {
 }
 
 /// Issue #88: a sync the person started is followed like the watcher's runs, and its own file
-/// doesn't run the pair again. The sync starts as the pair is set to sync on change, before the
-/// new watcher's catch-up run (wasl#38) is due, so no run of the watcher's own starts ahead of the
-/// manual sync and leaves it skipped.
+/// doesn't run the pair again. The pair is set to sync on change only once that sync is on its way, so
+/// no run of the watcher's own starts ahead of it and leaves it skipped.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_during_a_manual_sync_gets_one_follow_up_run() {
     let g = google().await;
@@ -638,9 +637,6 @@ async fn a_change_during_a_manual_sync_gets_one_follow_up_run() {
         c.sync("p1", Trigger::Preview).await.unwrap().status
     );
     std::fs::write(d.root.join("slow.txt"), "held").unwrap();
-    let mut p = c.pair("p1").await.unwrap().unwrap();
-    p.instant_sync = true;
-    c.update_pair(p).await.unwrap();
 
     let manual = {
         let c = Client::connect(&d.paths).await.unwrap();
@@ -661,8 +657,13 @@ async fn a_change_during_a_manual_sync_gets_one_follow_up_run() {
         uploaded(&g, "slow.txt", Duration::from_secs(15)).await,
         "the manual sync reached the slow upload"
     );
-    // That sync is now held on the slow upload, past its scan, and the watcher is up.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // That sync is now held on the slow upload, past its scan. Instant sync is turned on only
+    // now, so no event left over from writing slow.txt can start a watcher run first.
+    let mut p = c.pair("p1").await.unwrap().unwrap();
+    p.instant_sync = true;
+    c.update_pair(p).await.unwrap();
+    // A few ticks, for the watcher to be up.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     std::fs::write(d.root.join("during.txt"), "written mid-sync").unwrap();
 
     assert_eq!(RunStatus::Success, manual.await.unwrap());
@@ -2437,5 +2438,33 @@ async fn diagnostics_over_the_socket_name_no_account_folder_or_file() {
     }
     let file = std::fs::read_to_string(d.paths.data.join("logs").join("wasl.log")).unwrap();
     assert!(text.ends_with(&file), "{text}\n---\n{file}");
+    c.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_that_lasts_is_tried_less_and_less_often() {
+    let g = google().await;
+    let timing = Timing {
+        skip_wait: Duration::from_millis(300),
+        ..test_timing()
+    };
+    let d = start_timed(&g, true, None, None, None, timing).await;
+    let c = Client::connect(&d.paths).await.unwrap();
+    c.create_pair(pair(&d.root)).await.unwrap();
+    assert_eq!(
+        RunStatus::Success,
+        c.sync("p1", Trigger::Preview).await.unwrap().status
+    );
+    // The folder on this computer goes, with a change still waiting: every run fails the same way.
+    let mut p = c.pair("p1").await.unwrap().unwrap();
+    p.instant_sync = true;
+    c.update_pair(p).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let before = c.runs(Some("p1"), 100).await.unwrap().len();
+    std::fs::remove_dir_all(&d.root).unwrap();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let failed = c.runs(Some("p1"), 100).await.unwrap().len() - before;
+    // Waits of 0.3, 0.6, 1.5 and 4.5 s: at most five runs in six seconds, not twenty.
+    assert!((1..=5).contains(&failed), "{failed} runs");
     c.shutdown().await.unwrap();
 }

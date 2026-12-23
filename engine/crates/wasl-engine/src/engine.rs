@@ -77,9 +77,7 @@ impl Default for EngineConfig {
     }
 }
 pub use wasl_proto::engine::{ALREADY_RUNNING, HOLD_MESSAGE, INTERRUPTED, SAVING_MESSAGE, STALLED, STOPPED};
-/// How near a file's modification time may be to the pair's last run before `as_last_synced`
-/// stops trusting it: the coarsest file clock Wasl meets (FAT's 2 s).
-pub const RACY_MS: i64 = 2_000;
+pub use wasl_store::RACY_MS;
 
 struct Active {
     cancel: Arc<CancelToken>,
@@ -341,10 +339,11 @@ impl Engine {
     /// Whether the local path `rel` (local names, `/`-separated) is as the last sync left it: a
     /// file with the size and mtime the baseline holds, a folder the baseline holds, or nothing
     /// where the baseline has nothing. A run's own writes pass once the run has recorded them; an
-    /// edit made after the run wrote the file does not (issue #88). A file modified within
-    /// `RACY_MS` of the pair's last run counts as changed: a coarse file clock (FAT 2 s, HFS+ 1 s)
-    /// can give an edit made just after the run the very time the run recorded (git's racy-clean
-    /// rule). An edit that keeps both the size and an older time (`cp -p`, `touch -r`) is not seen.
+    /// edit made after the run wrote the file does not (issue #88). A file recorded within
+    /// `RACY_MS` of its own modification, or modified within `RACY_MS` of the pair's last run,
+    /// counts as changed: a coarse file clock (FAT 2 s, HFS+ 1 s) can give an edit made just after
+    /// that the very time recorded (git's racy-clean rule). An edit that keeps both the size and an
+    /// older time (`cp -p`, `touch -r`) is not seen.
     /// The pair's folder itself, and anything that can't be read, count as changed.
     pub fn as_last_synced(&self, pair_id: &str, rel: &str) -> bool {
         if rel.is_empty() {
@@ -366,7 +365,12 @@ impl Engine {
                 let racy = pair
                     .status
                     .last_run_at
-                    .is_none_or(|run| d.mtime_ms > run - RACY_MS);
+                    .is_none_or(|run| d.mtime_ms > run - RACY_MS)
+                    || self
+                        .store
+                        .lock()
+                        .baseline_was_racy(pair_id, &b.key)
+                        .unwrap_or(true);
                 !b.is_dir && d.size == b.local_size && d.mtime_ms == b.local_mtime && !racy
             }
             _ => false,
