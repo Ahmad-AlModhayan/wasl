@@ -897,7 +897,7 @@ impl Devices {
     }
 
     /// Ends a join that a stop cut short ([`Store::start_join`](wasl_store::Store::start_join)): the
-    /// other device stays known only if the group that has it was saved. Otherwise it would be known
+    /// other device stays known only if the saved group has it. Otherwise it would be known
     /// here, without the person keeping it, once another device brings it in.
     fn finish_stopped_join(&self) {
         // Before the store is locked: the members' names come from it.
