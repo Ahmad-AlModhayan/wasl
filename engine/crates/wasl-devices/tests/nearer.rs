@@ -157,11 +157,13 @@ async fn a_device_linked_beyond_home_is_looked_for_at_home_at_once() {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_announced_address_that_is_not_at_home_starts_no_dials() {
     let mut silent = Silent::new(8);
     let t = two(silent.addrs());
     assert_eq!(t.desktop, t.phone.connect_any(&[t.far]).await.unwrap().unwrap());
+    // Only now: a stopped clock runs ahead of the packets of a handshake.
+    tokio::time::pause();
     let mut minutes = Vec::new();
     for _ in 0..10 {
         for _ in 0..60 {
