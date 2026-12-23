@@ -34,11 +34,11 @@ fn info(f: &DriveFile) -> RemoteInfo {
     }
 }
 
-/// Not in the bin, and directly in the folder `parent_id` ("root" is an alias Drive never answers
-/// with).
+/// Not in the bin, and directly in the folder `parent_id`. Drive leaves the parents out when this
+/// account can't see them: then the item is not known to be there.
 fn is_in(f: &DriveFile, parent_id: &str) -> bool {
-    let here = |p: &Vec<String>| parent_id == "root" || p.iter().any(|p| p == parent_id);
-    !f.trashed && f.parents.as_ref().is_none_or(here)
+    let here = |p: &Vec<String>| p.iter().any(|p| p == parent_id);
+    !f.trashed && f.parents.as_ref().is_some_and(here)
 }
 
 fn listing(l: wasl_drive::SubtreeListing) -> Listing {

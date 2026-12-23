@@ -9,7 +9,7 @@ use crate::remote::Remote;
 use crate::support::{CancelToken, Clock, HashCache, Phase, Progress, ProgressListener, Tracker, new_id};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use wasl_core::conditions::{Blocker, DeviceState, blocker};
 use wasl_core::guards::GuardConfig;
@@ -247,6 +247,8 @@ pub struct Engine {
     /// Previews in progress, apart from runs: a preview is not a sync, but its screen shows which
     /// step it is on and leaving the screen stops it.
     previews: Mutex<HashMap<String, Arc<Active>>>,
+    /// Starts that wait for another run of their pair to end ([`Engine::wait_turn`]).
+    waiting: Mutex<Vec<(String, Weak<CancelToken>)>>,
     /// Each pair's file hashes, kept between runs: the sync started from a preview reuses the
     /// preview's hashes instead of reading every file again.
     hash_memos: Mutex<HashMap<String, Arc<HashCache>>>,
@@ -316,6 +318,7 @@ impl Engine {
             pair_locks: crate::PairLocks::default(),
             saving: Mutex::new(HashMap::new()),
             previews: Mutex::new(HashMap::new()),
+            waiting: Mutex::new(Vec::new()),
             hash_memos: Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "test-support"))]
             fault: None,
@@ -431,14 +434,41 @@ impl Engine {
             .map(|a| a.tracker.snapshot())
     }
 
-    /// Stops a pair's run. Files done so far stay synced.
+    /// Waits, at most `limit`, for the run of the pair that is on now. `false` when the person
+    /// stopped the pair meanwhile: the start that waits is stopped too.
+    pub async fn wait_turn(&self, pair_id: &str, limit: Duration) -> bool {
+        let stop = Arc::new(CancelToken::default());
+        {
+            let mut waiting = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
+            waiting.retain(|(_, w)| w.strong_count() > 0);
+            waiting.push((pair_id.to_owned(), Arc::downgrade(&stop)));
+        }
+        let locks = self.pair_locks();
+        tokio::select! {
+            _ = stop.cancelled() => {}
+            _ = locks.acquire_within(pair_id, limit) => {}
+        }
+        !stop.is_cancelled()
+    }
+
+    fn stop_waiting(&self, stops: impl Fn(&str) -> bool) {
+        for (id, w) in self.waiting.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+            if let Some(w) = w.upgrade().filter(|_| stops(id)) {
+                w.cancel();
+            }
+        }
+    }
+
+    /// Stops a pair's run, and a start of it that waits. Files done so far stay synced.
     pub fn cancel(&self, pair_id: &str) {
+        self.stop_waiting(|id| id == pair_id);
         if let Some(a) = self.active.lock().unwrap_or_else(|p| p.into_inner()).get(pair_id) {
             a.cancel.cancel();
         }
     }
 
     pub fn cancel_all(&self) {
+        self.stop_waiting(|_| true);
         for a in self.active.lock().unwrap_or_else(|p| p.into_inner()).values() {
             a.cancel.cancel();
         }

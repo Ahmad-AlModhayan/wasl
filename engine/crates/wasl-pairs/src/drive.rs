@@ -39,7 +39,7 @@ impl Pairs {
     ) -> Result<(), PairError> {
         let mut pair = self.can_add_drive(engine, id)?;
         side(&mut pair, parent);
-        self.check_drive_folder(engine, &pair, false).await
+        self.check_drive_folder(engine, &pair, false).await.map(drop)
     }
 
     /// Adds Drive to a pair that syncs with devices only. The devices side stays as it is (its
@@ -56,7 +56,9 @@ impl Pairs {
             return Err(Problem::NoDriveFolder.into());
         }
         self.check(&wanted)?;
-        self.check_drive_folder(engine, &wanted, true).await?;
+        // My Drive itself is chosen by its alias; the pair keeps the ID Drive's listings name.
+        let folder_id = self.check_drive_folder(engine, &wanted, true).await?;
+        wanted.drive_folder_id = Some(folder_id.clone());
         // The last remote call, as in `create`: a refusal before it leaves no vault linked.
         self.env.link_vault(&mut wanted).await.map_err(PairError::Vault)?;
 
@@ -67,6 +69,7 @@ impl Pairs {
         // The pair as it is now: its options may have been changed meanwhile.
         let mut pair = ready(&s, id, lock.is_some())?;
         side(&mut pair, &to);
+        pair.drive_folder_id = Some(folder_id);
         pair.vault_id = wanted.vault_id;
         pair.updated_at = SystemClock.now_ms();
         check_in_store(&s, &pair)?;
@@ -81,8 +84,14 @@ impl Pairs {
     }
 
     /// Asks Drive for the chosen folder and where it is: refused when the account can't open it, or
-    /// when another pair's Drive folder is the same, above it or (`below`) below it.
-    async fn check_drive_folder(&self, engine: &Engine, pair: &Pair, below: bool) -> Result<(), PairError> {
+    /// when another pair's Drive folder is the same, above it or (`below`) below it. Returns the
+    /// folder's own ID.
+    async fn check_drive_folder(
+        &self,
+        engine: &Engine,
+        pair: &Pair,
+        below: bool,
+    ) -> Result<String, PairError> {
         let above = engine
             .drive_folders_above(pair)
             .await
@@ -101,7 +110,10 @@ impl Pairs {
                 return Err(overlaps(pair, other));
             }
         }
-        Ok(())
+        above
+            .into_iter()
+            .next()
+            .ok_or_else(|| Problem::DriveNoAccess.into())
     }
 }
 

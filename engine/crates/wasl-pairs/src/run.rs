@@ -3,7 +3,7 @@
 use crate::Pairs;
 use wasl_core::{Route, RunStatus};
 use wasl_devices::Devices;
-use wasl_engine::{Engine, EngineError, HOLD_MESSAGE, Preview, RunOutcome, Trigger};
+use wasl_engine::{Engine, EngineError, HOLD_MESSAGE, Preview, RunOutcome, STOPPED, Trigger};
 use wasl_store::Pair;
 
 /// Why a Devices-only pair didn't run: this device takes no part in device sync now.
@@ -66,12 +66,11 @@ impl Pairs {
             // The devices sync all the while: a start pressed during one of their runs takes its
             // turn after it.
             if drive_waits {
-                drop(
-                    engine
-                        .pair_locks()
-                        .acquire_within(pair_id, DEVICES_RUN_WAIT)
-                        .await,
-                );
+                if !engine.wait_turn(pair_id, DEVICES_RUN_WAIT).await {
+                    let mut stopped = skipped(STOPPED);
+                    stopped.status = RunStatus::Cancelled;
+                    return PairRun::drive(stopped);
+                }
                 // The start was for what the person saw: not for a folder turned off, paused or
                 // given another Drive folder while it waited.
                 let now = self.store.lock().get_pair(pair_id).ok().flatten();

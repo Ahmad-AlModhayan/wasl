@@ -495,7 +495,9 @@ async fn an_item_found_by_name_is_in_the_next_listing_though_the_change_list_is_
     for (p, body) in answers {
         get(p).respond_with(json(body)).mount(&server).await;
     }
-    // The search still shows one that is in the bin and one that was moved away.
+    // The search still shows one that is in the bin, one that was moved away,
+    // and one whose folder this account can no longer see.
+    let hidden = late("F", r#""trashed":false"#);
     let (binned, moved) = (
         late("D", r#""parents":["A"],"trashed":true"#),
         late("E", r#""parents":["ROOT"]"#),
@@ -505,7 +507,7 @@ async fn an_item_found_by_name_is_in_the_next_listing_though_the_change_list_is_
             "q",
             "'A' in parents and name = 'late.txt' and trashed = false",
         ))
-        .respond_with(json(format!(r#"{{"files":[{binned},{moved},{c}]}}"#)))
+        .respond_with(json(format!(r#"{{"files":[{binned},{hidden},{moved},{c}]}}"#)))
         .mount(&server)
         .await;
     get("files")
@@ -552,4 +554,6 @@ async fn an_item_found_by_name_is_in_the_next_listing_though_the_change_list_is_
         listed.iter().map(|e| &e.key).collect::<Vec<_>>()
     );
     assert_eq!(vec!["A", "ROOT"], remote.folders_above("A").await.unwrap());
+    // My Drive's alias is answered with its own ID.
+    assert_eq!(vec!["ROOT"], remote.folders_above("root").await.unwrap());
 }

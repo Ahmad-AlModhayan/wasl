@@ -480,7 +480,8 @@ async fn a_start_pressed_while_the_devices_sync_takes_its_turn() {
 async fn a_start_that_waited_is_dropped_when_the_folder_was_paused_or_moved_meanwhile() {
     let paused = |p: &mut Pair| p.paused = true;
     let moved = |p: &mut Pair| p.drive_folder_id = Some("elsewhere".into());
-    for change in [&paused as &(dyn Fn(&mut Pair) + Sync), &moved] {
+    let off = |p: &mut Pair| p.enabled = false;
+    for change in [&paused as &(dyn Fn(&mut Pair) + Sync), &moved, &off] {
         let (a, b, drive) = two().await;
         a.write("here.txt", "here");
         settle(&a, &b).await;
@@ -497,6 +498,24 @@ async fn a_start_that_waited_is_dropped_when_the_folder_was_paused_or_moved_mean
         assert!(a.pair().status.hold_for_preview && !a.pair().status.approve_once);
         assert!(on_drive(&drive).is_empty());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_also_stops_a_start_that_waits_for_the_devices() {
+    let (a, b, drive) = two().await;
+    a.write("here.txt", "here");
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    let run = a.engine.pair_locks().try_acquire("p").unwrap();
+    let (r, ()) = tokio::join!(a.run(Trigger::Preview), async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        a.engine.cancel("p");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(run);
+    });
+    assert_eq!(RunStatus::Cancelled, r.status, "{r:?}");
+    assert!(a.pair().status.only_drive_waits());
+    assert!(on_drive(&drive).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
