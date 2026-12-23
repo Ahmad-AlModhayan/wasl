@@ -139,6 +139,18 @@ pub struct PullReport {
     pub bytes_local: u64,
 }
 
+impl PullReport {
+    /// Whether the other devices are to be told: something came, or only this device's index says
+    /// something anew. What is just announced again, for the others to read once more, waits while
+    /// something else does: the next pull reads the same again, and says the same, so two devices
+    /// could go on for ever.
+    fn news(&self) -> bool {
+        self.taken + self.conflicts > 0
+            || self.adopted > self.said_again
+            || (self.said_again > 0 && self.deferred == 0)
+    }
+}
+
 /// One pair's device sync on this device.
 pub struct DeviceSync {
     store: SharedStore,
@@ -544,7 +556,15 @@ impl DeviceSync {
                 let before = s.setting(&rules_key)?;
                 let read_again = back || before.is_some_and(|b| b != rules_now);
                 let note = (rules_key.as_str(), rules_now.as_str());
-                s.save_scan(&pair_id, &index, &touched, &pruned, note, read_again)?;
+                s.save_scan(
+                    &pair_id,
+                    &index,
+                    &touched,
+                    &pruned,
+                    note,
+                    read_again,
+                    report.changed > 0,
+                )?;
                 save_unused(&s, &pair_id, &unused, now)?;
                 s.remove_setting(&arriving_key(&pair_id))?;
             }
@@ -1217,11 +1237,9 @@ impl DeviceSync {
         changed.extend(on_the_way.filter(|k| !waiting.keys.contains(k)));
         {
             let mut s = self.store.lock();
-            s.save_index(&self.pair.id, &index, Some(&changed), &[])?;
             // Read again from the same point next time unless everything was applied.
-            if report.deferred == 0 {
-                s.set_peer_since(&self.pair.id, &peer, since)?;
-            }
+            let since = (report.deferred == 0).then_some(since);
+            s.save_pull(&self.pair.id, &index, &changed, &peer, since, report.news())?;
             if !made_again.is_empty() {
                 let now = self.clock.now_ms();
                 unused.extend(load_unused(&s, &self.pair.id, now)?);

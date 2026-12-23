@@ -59,6 +59,8 @@ use wasl_store::{LogValue, NewOffer, OfferState, Pair, RunStats, SharedStore};
 use crate::addresses::AddressBook;
 use crate::status::{DeviceInfo, DevicePort, LinkPath, OfferInfo, OfferStatus, PairSharing};
 
+mod news;
+
 /// An offer this device no longer has from that device: withdrawn, or the device left the group.
 pub const NO_LONGER_OFFERED: &str =
     "That device no longer offers this folder. Ask on that device to share it with this one again.";
@@ -396,8 +398,6 @@ struct Retry {
 /// What a run still has to do when a round of it ends.
 #[derive(Default)]
 struct Rest {
-    /// Something changed here that not every device could be told.
-    untold: bool,
     /// Something was brought here, in any round.
     moved: bool,
     /// The last round left something that a later run may take, or read.
@@ -446,6 +446,10 @@ pub struct Devices {
     retries: Arc<Mutex<HashMap<String, Retry>>>,
     /// Says that a pair is to run, as another device's news does.
     run_pair: mpsc::UnboundedSender<String>,
+    /// Wakes the task that tells and reads news ([`news::follow_news`]).
+    looks: mpsc::UnboundedSender<news::Look>,
+    /// One device is told by one task at a time.
+    telling: Mutex<HashMap<DeviceId, Arc<tokio::sync::Mutex<()>>>>,
     token: Token,
     lan: Mutex<Option<Lan>>,
     /// Background work (group exchange, discovery), stopped by [`Devices::close`].
@@ -562,10 +566,15 @@ impl Devices {
         let on_change: Arc<Mutex<Option<OnChange>>> = Arc::new(Mutex::new(None));
         let folders = open_folder.clone();
         let saved = Arc::new(tokio::sync::watch::Sender::new(()));
+        let (g, s) = (group.clone(), store.clone());
         let service = DeviceService::new(
             store.clone(),
             move |p| folders(p),
-            move |_, pair_id, _| {
+            move |peer, pair_id, _| {
+                let g = g.lock().unwrap_or_else(|p| p.into_inner());
+                keep_about(&g, &s, peer, |s| {
+                    let _ = s.note_news_from(&pair_id, &peer.to_string());
+                });
                 let _ = tx.send(pair_id);
             },
         )
@@ -585,6 +594,7 @@ impl Devices {
             default_name: default_name.to_owned(),
             on_change: on_change.clone(),
         }));
+        let (looks, looked) = mpsc::unbounded_channel();
         let devices = Arc::new_cyclic(|me| Devices {
             me: me.clone(),
             saved: saved.clone(),
@@ -612,6 +622,8 @@ impl Devices {
             again: Mutex::new(HashSet::new()),
             retries: Arc::default(),
             run_pair,
+            looks,
+            telling: Mutex::default(),
             token: Token::random(),
             lan: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
@@ -624,7 +636,8 @@ impl Devices {
         let exchange = tokio::spawn(exchange_groups(Arc::downgrade(&devices), group_rx));
         let redial = tokio::spawn(redial_saved(Arc::downgrade(&devices), devices.addresses.clone()));
         let internet = tokio::spawn(follow_internet(Arc::downgrade(&devices)));
-        devices.tasks().extend([exchange, redial, internet]);
+        let news = tokio::spawn(news::follow_news(Arc::downgrade(&devices), looked));
+        devices.tasks().extend([exchange, redial, internet, news]);
         if cfg.discover {
             devices.clone().start_discovery();
         }
@@ -1369,6 +1382,7 @@ impl Devices {
     /// it leaves the rows; every list filters by the group, so they stay out of sight.
     fn forget_device(&self, id: DeviceId) {
         let _ = self.store.lock().forget_device(&id.to_string());
+        self.telling.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
     }
 
     /// Takes in operations another member sent or a member's group file held (each screened by
@@ -1495,6 +1509,7 @@ impl Devices {
     /// their way over a connection its choice no longer takes are stopped, in both directions.
     pub fn folder_saved(&self) {
         self.saved.send_replace(());
+        let _ = self.looks.send(news::Look::Saved);
         self.addresses.news.notify_one();
     }
 
@@ -2178,12 +2193,14 @@ impl Devices {
         }
     }
 
-    /// When `link` closes, notes the device as seen until now, drops the link and tells the app, so
+    /// Tells and reads what waited for a connection to the device ([`news::follow_news`]). When
+    /// `link` closes, notes the device as seen until now, drops the link and tells the app, so
     /// a device that went away is shown as offline at once and not at the next check.
     fn watch_link(&self, link: &QuicLink) {
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        let _ = self.looks.send(news::Look::Connected(link.peer()));
         let (me, link) = (self.me.clone(), link.clone());
         rt.spawn(async move {
             link.closed().await;
@@ -2790,7 +2807,6 @@ impl Devices {
             Ok(s) => s,
             Err(e) => return (failed(e), 0),
         };
-        rest.untold |= scan.changed > 0;
         let unread = scan.unread_notes();
         rest.waits |= !unread.is_empty();
         let links = self.links_for(pair);
@@ -2830,11 +2846,17 @@ impl Devices {
                     continue;
                 }
             }
+            let peer = link.peer().to_string();
+            let said = self.store.lock().news_from(&peer).unwrap_or_default();
             let pulled = sync.pull(link).await;
+            if matches!(&pulled, Ok(r) if r.deferred == 0 && !r.truncated) {
+                for (id, n) in said.iter().filter(|(id, _)| *id == pair.id) {
+                    let _ = self.store.lock().news_read(id, &peer, *n);
+                }
+            }
             if self.group().state().device(&link.peer()).is_none() {
                 // Removed while its files came: how far its index was read went back in. Only that: a
                 // group joined again may not list a device yet that is still one of the person's.
-                let peer = link.peer().to_string();
                 let _ = self.store.lock().forget_progress_of(&pair.id, &peer);
             }
             // What was cut short by a choice on either side is no mistake: files that came stay, and
@@ -2848,12 +2870,7 @@ impl Devices {
             match pulled {
                 Err(_) if cut => synced_with -= 1,
                 Ok(mut r) => {
-                    // Also what only this device's index says anew. What is just announced again, for
-                    // the others to read once more, waits while something else does: the next pull
-                    // reads the same again, and says the same, so two devices could go on for ever.
                     let moved = r.taken + r.conflicts > 0;
-                    let anew = r.adopted > r.said_again || (r.said_again > 0 && r.deferred == 0);
-                    rest.untold |= moved || anew;
                     if cut {
                         (r.deferred, r.held) = (0, 0);
                     }
@@ -2872,23 +2889,9 @@ impl Devices {
                 Err(e) => failures.push(format!("{}: {e}", link.peer())),
             }
         }
-        if rest.untold {
-            // Tell the others to pull; a pull here is enough to learn our new sequence.
-            let seq = self
-                .store
-                .lock()
-                .load_index(&pair.id)
-                .ok()
-                .flatten()
-                .map(|i| i.seq);
-            if let Some(seq) = seq {
-                for link in &links {
-                    let _ = link.notify(share, seq).await;
-                }
-            }
-            // One left on the way here is told in the next round.
-            rest.untold = left.load(Ordering::Relaxed);
-        }
+        // What changed here since each device was last told, in this run or an earlier one. Waited for:
+        // a phone may stop this app as soon as the run is over.
+        self.tell_news(Some(&pair.id)).await;
         if synced_with == 0 && failures.is_empty() {
             // Nothing was synced: no device that has this folder is connected (#148).
             return (outcome(RunStatus::Skipped, Some(NO_PEER.into())), scan.ignored);

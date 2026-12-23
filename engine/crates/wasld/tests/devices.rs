@@ -3634,6 +3634,7 @@ fn rows_about(n: &Node, id: &str) -> Vec<(&'static str, i64)> {
         ("pair_share_devices", "device_id"),
         ("received_offers", "from_device"),
         ("peer_progress", "peer"),
+        ("device_news", "device_id"),
     ]
     .into_iter()
     .map(|(table, col)| {
@@ -3694,6 +3695,7 @@ async fn removing_a_device_clears_every_row_kept_about_it() {
         .unwrap();
         s.set_peer_since("p", &idb, 7).unwrap();
         s.note_device_seen(&idb, 5).unwrap();
+        s.note_news_from("p", &idb).unwrap();
     }
     let before: Vec<_> = rows_about(&a, &idb).into_iter().map(|(t, _)| t).collect();
     for t in [
@@ -3702,6 +3704,7 @@ async fn removing_a_device_clears_every_row_kept_about_it() {
         "pair_share_devices",
         "received_offers",
         "peer_progress",
+        "device_news",
     ] {
         assert!(before.contains(&t), "A holds a {t} row about B: {before:?}");
     }
@@ -4626,6 +4629,8 @@ async fn a_code_leads_to_this_device_the_way_that_was_chosen() {
 
 // macOS has no loopback address but 127.0.0.1.
 #[cfg(not(target_os = "macos"))]
+#[path = "devices/news.rs"]
+mod news;
 #[path = "devices/ways.rs"]
 mod ways;
 

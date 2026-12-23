@@ -35,7 +35,7 @@ fn entry(key: &str) -> BaselineEntry {
     }
 }
 
-const TABLES: [&str; 44] = [
+const TABLES: [&str; 45] = [
     "accounts",
     "agent_changesets",
     "agent_entries",
@@ -56,6 +56,7 @@ const TABLES: [&str; 44] = [
     "conflicts",
     "device_index",
     "device_index_meta",
+    "device_news",
     "device_notes",
     "device_seen",
     "devices",
@@ -85,7 +86,7 @@ const TABLES: [&str; 44] = [
 #[test]
 fn migration_creates_every_table_of_the_srs() {
     let s = Store::open_in_memory().unwrap();
-    assert_eq!(17, s.schema_version().unwrap());
+    assert_eq!(18, s.schema_version().unwrap());
     let mut stmt = s
         .connection()
         .prepare(
