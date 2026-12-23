@@ -217,6 +217,10 @@ pub struct RunStats {
     pub errors: u32,
     pub bytes_up: u64,
     pub bytes_down: u64,
+    /// Files and folders in this device's folder the ignore rules left out, a folder once: the
+    /// run never enters it. None of these are in `skipped`.
+    #[cfg_attr(feature = "ffi", uniffi(default = 0))]
+    pub ignored: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

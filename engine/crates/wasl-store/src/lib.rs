@@ -34,7 +34,7 @@ mod views;
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 pub use agent::{
     AgentEntry, Changeset, ChangesetExt, ChangesetStatus, EarlierVersion, EntryKind, ManifestRow, SavedCopy,
@@ -386,6 +386,15 @@ impl SharedStore {
     /// Locks the store. A panic in another holder does not make the data unusable.
     pub fn lock(&self) -> MutexGuard<'_, Store> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The store, if nobody else holds it now: for code that must not wait.
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, Store>> {
+        match self.0.try_lock() {
+            Ok(s) => Some(s),
+            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
     }
 }
 

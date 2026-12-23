@@ -98,6 +98,7 @@ fn release_config(paths: &Paths) -> DaemonConfig {
         }),
         view_backend: None,
         view_refresh: wasld::views::REFRESH_EVERY,
+        user_folders: None,
     }
 }
 

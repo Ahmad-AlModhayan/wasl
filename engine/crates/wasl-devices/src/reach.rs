@@ -249,7 +249,7 @@ pub async fn run(
         {
             for (_, link) in answered {
                 if let Ok((link, candidate)) = link {
-                    devices.adopt_link(link, path_of(&devices, &candidate));
+                    devices.adopt_link(link, path_of(&devices, &candidate)).await;
                 }
             }
         }
@@ -272,7 +272,7 @@ pub async fn run(
                 )
                 .await
                 {
-                    devices.adopt_link(link, path_of(&devices, &candidate));
+                    devices.adopt_link(link, path_of(&devices, &candidate)).await;
                 }
             }
         }
@@ -286,6 +286,20 @@ fn path_of(devices: &Devices, candidate: &holepunch::Candidate) -> crate::status
         holepunch::Via::Ipv6 | holepunch::Via::Mapped => LinkPath::Direct,
         holepunch::Via::Punch => LinkPath::Punched,
     }
+}
+
+/// Whether an enabled pair shared with devices has reach "LAN and internet", a paused one only with
+/// `paused`. A store that cannot say counts as no.
+pub(crate) fn uses_internet(s: &wasl_store::Store, paused: bool) -> bool {
+    s.list_pairs().is_ok_and(|pairs| {
+        pairs.iter().any(|p| {
+            p.enabled
+                && (paused || !p.paused)
+                && p.route != wasl_core::Route::Drive
+                && p.reach == Reach::LanAndInternet
+                && s.share_id(&p.id).ok().flatten().is_some()
+        })
+    })
 }
 
 /// Decides each round whether this device should use the internet, and through which account.
@@ -311,14 +325,7 @@ impl ReachPolicy {
     pub fn current(&self) -> Option<Arc<dyn Rendezvous>> {
         let (wants, account) = {
             let s = self.store.lock();
-            let wants = s.list_pairs().ok()?.iter().any(|p| {
-                p.enabled
-                    && !p.paused
-                    && p.route != wasl_core::Route::Drive
-                    && p.reach == Reach::LanAndInternet
-                    && s.share_id(&p.id).ok().flatten().is_some()
-            });
-            (wants, Self::account(&s))
+            (uses_internet(&s, false), Self::account(&s))
         };
         self.store_for(account.filter(|_| wants)?)
     }

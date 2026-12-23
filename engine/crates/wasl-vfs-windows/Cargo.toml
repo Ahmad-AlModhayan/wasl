@@ -16,7 +16,7 @@ wasl-vfs.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net"] }
 windows-registry.workspace = true
 windows = { workspace = true, features = [
     "Foundation",

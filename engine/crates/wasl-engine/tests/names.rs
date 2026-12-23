@@ -561,3 +561,26 @@ async fn a_name_the_disk_refuses_is_reported_with_its_code() {
         "{items:?}"
     );
 }
+
+/// A Google Doc whose name this disk maps onto a synced real file's name: the export goes beside it,
+/// and the real file never reads as deleted here.
+#[tokio::test]
+async fn a_google_doc_mapped_onto_a_synced_files_name_never_deletes_it_on_drive() {
+    let w = windows_world();
+    let real = "Plan\u{ff1a} A.docx";
+    w.put_drive(real, "real");
+    w.put_drive("other.txt", "o");
+    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+    w.drive
+        .put_google_doc("Sync/Plan: A.docx", wasl_core::docs::GOOGLE_DOC);
+    for run in 1..=3 {
+        let r = w.sync().await;
+        assert_eq!(RunStatus::Success, r.status, "{run}: {:?}", r.message);
+        assert_eq!(Some("real".to_owned()), w.read(real), "{run}");
+        assert_eq!(
+            Some("real"),
+            w.drive_files().get(real).map(String::as_str),
+            "{run}"
+        );
+    }
+}

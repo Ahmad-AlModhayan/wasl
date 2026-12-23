@@ -88,6 +88,8 @@ pub fn config(paths: &Paths) -> Result<DaemonConfig, String> {
         // real install; a test daemon must not take it.
         view_backend: Some(Arc::new(crate::views::Unsupported)),
         view_refresh: crate::views::REFRESH_EVERY,
+        // Never the person's own folders from a test build.
+        user_folders: Some(Vec::new()),
     })
 }
 

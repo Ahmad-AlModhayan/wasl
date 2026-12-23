@@ -228,7 +228,7 @@ struct Ctx<'a> {
     n: Counts,
     missing: BTreeSet<String>,
     /// Local name under [`name_key`] -> the keys that hold it: items on Drive, on the device or in the
-    /// baseline. Built on the first export.
+    /// baseline, and the empty key for a name in [`PlanInput::taken`]. Built on the first export.
     claims: Option<HashMap<String, Vec<&'a str>>>,
 }
 
@@ -263,11 +263,53 @@ impl<'a> Ctx<'a> {
             for (k, r) in rels {
                 m.entry(name_key(r)).or_default().push(k.as_str());
             }
+            for r in &input.taken {
+                m.entry(name_key(r)).or_default().push("");
+            }
             m
         });
         claims
             .get(&name_key(rel))
             .is_some_and(|keys| keys.iter().any(|k| *k != key))
+    }
+
+    /// Whether `key` has the row of an export at `rel` (a [`name_key`]), and its Google file is on Drive.
+    fn exported_at(&self, key: &str, rel: &str) -> (bool, bool) {
+        let row = self.input.baseline.get(key);
+        let google = |r: &RemoteEntry| r.google_mime.is_some();
+        (
+            row.is_some_and(|b| b.export_mime.is_some() && name_key(&b.local_rel) == rel),
+            self.input.remote.get(key).is_some_and(google),
+        )
+    }
+
+    /// Whether the export of `key` keeps the name `rel` its row shares with other exports: an earlier
+    /// version could give two one name. The first whose Google file is on Drive keeps it and the
+    /// others move, so the shared file is never left behind as a new one.
+    fn keeps_shared(&self, key: &str, rel: &str) -> bool {
+        let rel = name_key(rel);
+        let others = self.claims.as_ref().and_then(|c| c.get(&rel));
+        self.exported_at(key, &rel).0
+            && others.into_iter().flatten().filter(|k| **k != key).all(|k| {
+                let (shares, on_drive) = self.exported_at(k, &rel);
+                shares && (*k > key || !on_drive)
+            })
+    }
+
+    /// Whether another Google file on Drive has the file of this export's row `b` as its export too.
+    fn shared_with_a_live_export(&self, key: &str, b: &BaselineEntry) -> bool {
+        let rel = name_key(&b.local_rel);
+        self.input
+            .baseline
+            .keys()
+            .any(|k| k != key && self.exported_at(k, &rel) == (true, true))
+    }
+
+    /// Holds `rel` for the export of `key` for the rest of the plan.
+    fn claim(&mut self, key: &'a str, rel: &str) {
+        if let Some(claims) = &mut self.claims {
+            claims.entry(name_key(rel)).or_default().push(key);
+        }
     }
 
     /// The local name of a Google file's export: its plain name unless another item holds it, else
@@ -290,12 +332,12 @@ impl<'a> Ctx<'a> {
                 google_mime,
                 target,
             )
-            && !self.claimed_by_other(key, &b.local_rel)
+            && (!self.claimed_by_other(key, &b.local_rel) || self.keeps_shared(key, &b.local_rel))
         {
             return b.local_rel.clone();
         }
         let plain = export_local_rel(parent, name, target, self.cfg.name_rules);
-        if !self.claimed_by_other(key, &plain) {
+        if !self.claimed_by_other(key, &plain) || self.keeps_shared(key, &plain) {
             return plain;
         }
         let mut n = 1;
@@ -542,7 +584,7 @@ impl<'a> Ctx<'a> {
         });
     }
 
-    fn plan_key(&mut self, key: &str) -> Result<(), NeedHash> {
+    fn plan_key(&mut self, key: &'a str) -> Result<(), NeedHash> {
         let input = self.input;
         let base = input.baseline.get(key);
         let l = input.local.get(key);
@@ -640,9 +682,17 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
+    /// A Google file took the name of a synced real file and is not exported: the file's row goes, or
+    /// it would read as deleted on Drive once the Google file has another name.
+    fn forget_real_row(&mut self, key: &str, base: Option<&BaselineEntry>) {
+        if base.is_some_and(|b| b.export_mime.is_none()) {
+            self.forget(key);
+        }
+    }
+
     fn plan_export(
         &mut self,
-        key: &str,
+        key: &'a str,
         base: Option<&BaselineEntry>,
         l: Option<&LocalEntry>,
         r: Option<&RemoteEntry>,
@@ -653,7 +703,7 @@ impl<'a> Ctx<'a> {
         {
             // A regular file now sits where a Google Doc used to be: drop the export mirror; the file
             // syncs normally on the next run.
-            if l.is_some() && base.is_some() {
+            if l.is_some() && base.is_some_and(|b| !self.shared_with_a_live_export(key, b)) {
                 self.delete_local(
                     key,
                     local_rel,
@@ -667,17 +717,20 @@ impl<'a> Ctx<'a> {
         }
         if !self.cfg.mode.downloads() || !self.cfg.docs_export {
             if r.is_some() {
+                self.forget_real_row(key, base);
                 self.skip(
                     key,
                     "Google Docs file ignored (export disabled or upload mode)",
                     false,
                 );
+            } else if l.is_none() {
+                self.forget(key);
             }
             return;
         }
         let Some(r) = r else {
             // The doc was removed on Drive: remove the local export too (it is never the source of truth).
-            if l.is_some() && base.is_some() {
+            if l.is_some() && base.is_some_and(|b| !self.shared_with_a_live_export(key, b)) {
                 self.delete_local(key, local_rel, false, "exported Google Doc removed on Drive");
             } else {
                 self.forget(key);
@@ -686,6 +739,7 @@ impl<'a> Ctx<'a> {
         };
         let google_mime = r.google_mime.as_deref().unwrap_or_default();
         let Some(target) = export_target(google_mime, self.cfg.docs_format == DocsFormat::Pdf) else {
+            self.forget_real_row(key, base);
             self.skip(key, format!("no export format for {google_mime}"), false);
             return;
         };
@@ -693,6 +747,8 @@ impl<'a> Ctx<'a> {
         // file here and then read as its edit and be uploaded over it on Drive (#139).
         self.note_export_under_a_real_row(key, base);
         let export_rel = self.pick_export_rel(key, base, parent_of(local_rel), google_mime, target);
+        // Two exports of one run never share a name either.
+        self.claim(key, &export_rel);
         let drifted = match (l, base) {
             (Some(l), Some(b)) => l.size != b.local_size || l.mtime != b.local_mtime,
             _ => false,
@@ -707,8 +763,29 @@ impl<'a> Ctx<'a> {
             }
         };
         if drifted {
+            let was = base.map_or(export_rel.as_str(), |b| b.local_rel.as_str());
+            let claimed = self
+                .claims
+                .as_ref()
+                .and_then(|c| c.get(&name_key(was)))
+                .is_some_and(|keys| keys.iter().any(|k| *k != key && !k.is_empty()));
+            let becomes = if name_key(was) == name_key(&export_rel) {
+                "the edited copy goes to the recycle bin and the Drive version is exported again".to_owned()
+            } else if claimed {
+                format!(
+                    "the edited copy goes to the recycle bin if another file takes that name here, and stays otherwise. The Drive version is exported to '{export_rel}'"
+                )
+            } else if self.cfg.mode == SyncMode::DownloadMirror {
+                format!(
+                    "the Drive version is exported to '{export_rel}'. This pair mirrors Drive, so the next sync moves the edited copy to the recycle bin"
+                )
+            } else {
+                format!(
+                    "it stays there as a file of its own and the Drive version is exported to '{export_rel}'"
+                )
+            };
             self.warnings.push(format!(
-                "Local copy of exported doc '{export_rel}' was modified on the device; the edited copy goes to the recycle bin and the Drive version is exported again (Google Docs cannot be uploaded back)."
+                "Local copy of exported doc '{was}' was modified on the device; {becomes} (Google Docs cannot be uploaded back)."
             ));
         }
         if changed || drifted {

@@ -110,7 +110,7 @@ Both pipelines change local files through `wasl-engine`'s apply module. New cont
 
 ## The local protocol
 
-`wasl-ipc` is one JSON value per line, over a Unix domain socket or a Windows named pipe. Before anything else, both ends prove they know the per-user token, which only the current user can read. The protocol has a version number, so a client and a daemon can check they understand each other.
+`wasl-ipc` is one JSON value per line, over a Unix domain socket or a Windows named pipe. Only the current user can reach either one: the socket is private to the user in a private folder, and `wasld` gives the pipe an access rule for that user and SYSTEM. Before anything else, both ends prove they know the per-user token, which only the current user can read. The protocol has a version number, so a client and a daemon can check they understand each other.
 
 ## The command line
 
