@@ -21,6 +21,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio::time::Instant;
+use wasl_core::FindBy;
 use wasl_net::holepunch::MAX_ANSWER_TARGETS;
 use wasl_net::proto::MAX_ADDRESSES;
 use wasl_net::{DeviceId, NetKind, Nets};
@@ -63,7 +64,8 @@ pub(crate) struct AddressBook {
     listen: Option<SocketAddr>,
     /// When each member last sent its addresses, and whether a dial was asked for since.
     heard: Mutex<HashMap<DeviceId, (Instant, bool)>>,
-    rounds: Mutex<Rounds>,
+    /// One set of waits for each way devices are looked for: a folder may ask for one of its own.
+    rounds: Mutex<HashMap<FindBy, Rounds>>,
     /// This device's addresses at the last round.
     joined: Mutex<Vec<IpAddr>>,
     /// Told when there may be a device to dial before the next minute.
@@ -98,7 +100,7 @@ impl AddressBook {
             nets,
             listen,
             heard: Mutex::default(),
-            rounds: Mutex::default(),
+            rounds: Mutex::new(HashMap::from([(FindBy::Automatic, Rounds::default())])),
             joined: Mutex::default(),
             news: Notify::new(),
         }
@@ -160,7 +162,7 @@ impl AddressBook {
             s.shared = list;
         });
         if kept && new {
-            self.rounds().moved(id);
+            self.rounds().values_mut().for_each(|r| r.moved(id));
             if let Some((_, new)) = self.heard.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&id) {
                 *new = true;
                 self.news.notify_one();
@@ -192,6 +194,26 @@ impl AddressBook {
     pub(crate) fn keep_only(&self, members: &[DeviceId]) {
         let ids: Vec<String> = members.iter().map(ToString::to_string).collect();
         let _ = self.store.lock().keep_device_addresses_of(&ids);
+    }
+
+    /// [`AddressBook::to_dial`] narrowed to the way a folder asks for. A typed address is dialed as
+    /// typed, whoever's it is: only `id` is accepted there.
+    fn to_dial_by(&self, id: DeviceId, by: &FindBy, internet: bool, metered: bool) -> Groups {
+        if let FindBy::Address { .. } = by {
+            let may = |a: &SocketAddr| {
+                let kind = self.nets.kind(a.ip());
+                !self.nets.is_nobodys(*a, self.listen)
+                    && !(metered && kind == NetKind::Home)
+                    && (internet || kind != NetKind::Public)
+            };
+            let typed = by.socket_addr(crate::DEFAULT_PORT).filter(may);
+            return [Vec::new(), Vec::new(), typed.into_iter().collect()];
+        }
+        let mut groups = self.to_dial(id, internet, metered);
+        for g in &mut groups {
+            g.retain(|a| self.nets.takes(by, a.ip()));
+        }
+        groups
     }
 
     /// Where to look for `id` now, group by group: at home, then over Tailscale while it is up
@@ -241,9 +263,12 @@ impl AddressBook {
         }
         let now = Instant::now();
         let mut rounds = self.rounds();
-        rounds.heard(id, now);
-        // While it stays connected the same message comes every minute, and says nothing new.
-        let back = rounds.came_back(id);
+        let mut back = false;
+        for r in rounds.values_mut() {
+            r.heard(id, now);
+            // While it stays connected the same message comes every minute, and says nothing new.
+            back |= r.came_back(id);
+        }
         heard.insert(id, (now, back));
         if back {
             self.news.notify_one();
@@ -251,29 +276,31 @@ impl AddressBook {
         true
     }
 
-    fn rounds(&self) -> MutexGuard<'_, Rounds> {
+    fn rounds(&self) -> MutexGuard<'_, HashMap<FindBy, Rounds>> {
         self.rounds.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// `id` sent something over a connection of its own.
     pub(crate) fn heard_from(&self, id: DeviceId) {
-        self.rounds().heard(id, Instant::now());
+        let now = Instant::now();
+        self.rounds().values_mut().for_each(|r| r.heard(id, now));
     }
 
     /// A link to `id` was made or lost, or the one it made here was lost: from now on it is looked for within a minute.
     pub(crate) fn linked(&self, id: DeviceId) {
-        self.rounds().linked(id);
+        self.rounds().values_mut().for_each(|r| r.linked(id));
     }
 
     /// All that are not connected are dialed now, and the waits start over.
     pub(crate) fn start_over(&self) {
-        self.rounds().restart();
+        self.rounds().values_mut().for_each(Rounds::restart);
         self.news.notify_one();
     }
 
     /// A person wants the devices now: all that are not connected are dialed at once.
     pub(crate) fn ask(&self) {
-        self.rounds().asked(Instant::now());
+        let now = Instant::now();
+        self.rounds().values_mut().for_each(|r| r.asked(now));
         self.news.notify_one();
     }
 
@@ -298,24 +325,42 @@ impl AddressBook {
         let mut before = self.joined.lock().unwrap_or_else(|p| p.into_inner());
         if *before != now {
             *before = now;
-            self.rounds().restart();
+            self.rounds().values_mut().for_each(Rounds::restart);
         }
         on
     }
 
-    /// When the next round for any of `ids` is due, a minute from now at the latest.
-    pub(crate) fn next_round(&self, ids: &[DeviceId]) -> Instant {
+    /// When the next round for any of `ids`, each looked for one way, is due, a minute from now at
+    /// the latest.
+    pub(crate) fn next_round(&self, ids: &[(DeviceId, FindBy)]) -> Instant {
         let (now, rounds) = (Instant::now(), self.rounds());
-        let next = ids.iter().map(|id| rounds.next(*id).unwrap_or(now));
+        let next = ids
+            .iter()
+            .map(|(id, by)| rounds.get(by).and_then(|r| r.next(*id)).unwrap_or(now));
         next.min().map_or(now + LOOK_EVERY, |t| t.min(now + LOOK_EVERY))
     }
 
-    /// Where to dial `id` in the round that starts now, if it takes part: all it may be at when
-    /// its wait is over, a few addresses when only its own message (`heard`) says to try.
-    pub(crate) fn round(&self, id: DeviceId, heard: bool, internet: bool, metered: bool) -> Option<Groups> {
+    /// Forgets the waits of the ways no folder asks for any more.
+    pub(crate) fn keep_ways(&self, ways: &[(DeviceId, FindBy)]) {
+        self.rounds()
+            .retain(|by, _| by.is_automatic() || ways.iter().any(|(_, w)| w == by));
+    }
+
+    /// Where to dial `id`, looked for `by` one way, in the round that starts now, if it takes part:
+    /// all it may be at when its wait is over, a few addresses when only its own message (`heard`)
+    /// says to try.
+    pub(crate) fn round(
+        &self,
+        id: DeviceId,
+        by: &FindBy,
+        heard: bool,
+        internet: bool,
+        metered: bool,
+    ) -> Option<Groups> {
         let now = Instant::now();
         let full = {
-            let mut rounds = self.rounds();
+            let mut all = self.rounds();
+            let rounds = all.entry(by.clone()).or_default();
             let due = rounds.due(id, now);
             if due {
                 rounds.started(id, now);
@@ -324,7 +369,7 @@ impl AddressBook {
             }
             due
         };
-        let groups = self.to_dial(id, internet, metered);
+        let groups = self.to_dial_by(id, by, internet, metered);
         Some(if full { groups } else { few(groups) })
     }
 
@@ -399,12 +444,14 @@ mod tests {
                 b.take_shared(id(), &[sent(m)]);
             }
             let heard = b.take_heard();
-            if b.round(id(), heard.contains(&id()), false, false).is_some() {
+            if b.round(id(), &FindBy::Automatic, heard.contains(&id()), false, false)
+                .is_some()
+            {
                 out.push(m);
             }
             // The round by the clock, if the message did not start one.
             tokio::time::sleep(Duration::from_secs(30)).await;
-            if b.round(id(), false, false, false).is_some() {
+            if b.round(id(), &FindBy::Automatic, false, false, false).is_some() {
                 out.push(m);
             }
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -435,7 +482,8 @@ mod tests {
         assert!(b.hear(id()));
         b.take_shared(id(), sent);
         let heard = b.take_heard();
-        b.round(id(), heard.contains(&id()), false, false).is_some()
+        b.round(id(), &FindBy::Automatic, heard.contains(&id()), false, false)
+            .is_some()
     }
 
     #[tokio::test(start_paused = true)]
@@ -540,7 +588,7 @@ mod tests {
             assert!(b.hear(id()));
             b.take_shared(id(), &sent);
             let heard = b.take_heard().contains(&id());
-            if let Some(groups) = b.round(id(), heard, false, false) {
+            if let Some(groups) = b.round(id(), &FindBy::Automatic, heard, false, false) {
                 dialed += groups.iter().map(Vec::len).sum::<usize>();
             }
             tokio::time::advance(HEAR_EVERY).await;

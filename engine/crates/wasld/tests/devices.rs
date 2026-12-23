@@ -3111,3 +3111,226 @@ async fn a_computer_with_no_name_has_one_name_everywhere() {
     let devices = n.daemon.devices.as_ref().unwrap();
     assert_eq!(devices.name(), named["name"].as_str().unwrap());
 }
+
+/// Sets how the folder's devices find each other on `n`, as an app does.
+async fn find_by(n: &Node, by: &str) -> Result<(), String> {
+    let patch = wasl_ipc::Request::PatchPair {
+        id: "p".into(),
+        changes: serde_json::json!({ "find_by": by }),
+        lang: None,
+    };
+    let done = n.daemon.handle(patch).await;
+    done.map(|_| ()).map_err(|e| format!("{e:?}"))
+}
+
+/// What the folder on `n` says about its way, when it leads to no device.
+fn note(n: &Node) -> Option<String> {
+    let pair = n.daemon.store.lock().get_pair("p").unwrap().unwrap();
+    let facts = wasl_proto::Facts {
+        pair: &pair,
+        running: false,
+        open_conflicts: 0,
+        signed_out: false,
+        sign_in_cause: None,
+        blocker: None,
+        free_bytes: None,
+        skipped: None,
+        runs: &[],
+    };
+    let status = wasl_proto::folder_status(&facts, Lang::En, &mut |_| {});
+    let d = n.daemon.devices.as_ref().unwrap();
+    let status = d.with_peers(vec![status], Lang::En).remove(0);
+    assert_eq!(pair.find_by, status.find_by);
+    status.route_note.map(|n| n.key)
+}
+
+/// Puts `file` in `from`'s folder, runs both, and tells whether it reached `to`.
+async fn crosses(from: &Node, to: &Node, file: &str) -> bool {
+    std::fs::write(from.root.join(file), b"x").unwrap();
+    from.daemon.run("p", Trigger::Manual).await;
+    to.daemon.run("p", Trigger::Manual).await;
+    to.root.join(file).exists()
+}
+
+/// Whether B's file reaches A, and what A's folder then says about its way, when each sees the
+/// other at `ip` with Tailscale up, and the folder's devices find each other `on_a` and `on_b`.
+async fn comes(ip: &str, on_a: &str, on_b: &str) -> (bool, Option<String>) {
+    let a = node_with("Phone", |c| c.nets = at(ip, true));
+    let b = node_with("Desktop", |c| c.nets = at(ip, true));
+    find_by(&a, on_a).await.unwrap();
+    find_by(&b, on_b).await.unwrap();
+    meet(&a, &b).await;
+    (crosses(&b, &a, "song.txt").await, note(&a))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_syncs_only_the_way_it_asks_for_on_both_ends() {
+    let (home, tailscale) = ("192.168.1.9", "100.101.2.3");
+    for (ip, on_a, on_b, reaches, says) in [
+        (home, "home_network", "automatic", true, None),
+        (home, "automatic", "home_network", true, None),
+        (
+            home,
+            "tailscale",
+            "automatic",
+            false,
+            Some("folder.none_on_tailscale"),
+        ),
+        // The one that answers keeps to its choice too.
+        (home, "automatic", "tailscale", false, None),
+        (tailscale, "tailscale", "tailscale", true, None),
+        (
+            tailscale,
+            "home_network",
+            "automatic",
+            false,
+            Some("folder.none_at_home"),
+        ),
+        (tailscale, "automatic", "home_network", false, None),
+    ] {
+        let (came, said) = comes(ip, on_a, on_b).await;
+        assert_eq!((reaches, says), (came, said.as_deref()), "{ip}: {on_a}, {on_b}");
+    }
+}
+
+/// Passes packets between whoever sends to the returned address and `to`, until dropped.
+#[cfg(not(target_os = "macos"))]
+struct Relay(std::net::SocketAddr, tokio::task::JoinHandle<()>);
+
+#[cfg(not(target_os = "macos"))]
+impl Relay {
+    async fn new(to: std::net::SocketAddr) -> Relay {
+        let front = tokio::net::UdpSocket::bind("127.0.0.2:0").await.unwrap();
+        let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = front.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut out, mut home) = (vec![0; 65_536], vec![0; 65_536]);
+            let mut asker = None;
+            loop {
+                tokio::select! {
+                    Ok((n, from)) = front.recv_from(&mut out) => {
+                        asker = Some(from);
+                        let _ = back.send_to(&out[..n], to).await;
+                    }
+                    Ok((n, _)) = back.recv_from(&mut home) => {
+                        if let Some(asker) = asker {
+                            let _ = front.send_to(&home[..n], asker).await;
+                        }
+                    }
+                }
+            }
+        });
+        Relay(addr, task)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.1.abort();
+    }
+}
+
+// macOS has no loopback address but 127.0.0.1.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_typed_address_gets_a_connection_of_its_own_beside_the_usual_one() {
+    let (a, b) = pair_up().await;
+    let da = a.daemon.devices.clone().unwrap();
+    let db = b.daemon.devices.clone().unwrap();
+    find_by(&a, "127.0.0.3:9").await.unwrap();
+    assert_eq!(Some("folder.none_at_address"), note(&a).as_deref());
+    assert!(!crosses(&b, &a, "one.txt").await, "not over the usual connection");
+
+    // Dialed now, not at the next minute, while the usual connection stays.
+    let typed = Relay::new(db.local_addr().unwrap()).await;
+    find_by(&a, &typed.0.to_string()).await.unwrap();
+    eventually("a connection to the typed address", || note(&a).is_none()).await;
+    assert_eq!(Some(wasl_devices::LinkPath::Lan), da.path_of(&db.id()));
+    assert!(crosses(&b, &a, "two.txt").await);
+
+    // An address that can't be one is refused, and the folder keeps the one it had.
+    let refused = find_by(&a, "my desk").await.unwrap_err();
+    assert!(refused.contains("pair.bad_address"), "{refused}");
+    let kept = a.daemon.store.lock().get_pair("p").unwrap().unwrap().find_by;
+    assert_eq!(typed.0.to_string(), kept.as_str());
+
+    // Being asked for by a folder keeps nobody in: a removed device loses this connection too.
+    da.remove_member(db.id()).unwrap();
+    assert_eq!(0, da.further_connections());
+    assert!(!crosses(&b, &a, "three.txt").await);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_no_folder_asks_for_any_more_is_closed() {
+    let (a, b) = pair_up().await;
+    let da = a.daemon.devices.clone().unwrap();
+    let to = b.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    let typed = Relay::new(to).await;
+    find_by(&a, &typed.0.to_string()).await.unwrap();
+    eventually("a connection to the typed address", || {
+        da.further_connections() == 1
+    })
+    .await;
+    find_by(&a, "automatic").await.unwrap();
+    eventually("that connection to end", || da.further_connections() == 0).await;
+    assert!(crosses(&b, &a, "song.txt").await, "over the usual connection");
+}
+
+/// Asks `n` for a code that leads to it `by` one way. An error is the catalogue's key.
+async fn invited(n: &Node, by: &str) -> Result<wasl_ipc::PairingStatus, String> {
+    let ask = wasl_ipc::Request::InviteDevice {
+        find_by: by.to_owned().into(),
+    };
+    match n.daemon.handle(ask).await {
+        Ok(v) => Ok(serde_json::from_value(v).unwrap()),
+        Err(e) => Err(e.entry.unwrap().key),
+    }
+}
+
+fn code_addrs(s: &wasl_ipc::PairingStatus) -> Vec<std::net::SocketAddr> {
+    let code = wasl_net::PairingCode::from_qr(s.code.as_deref().unwrap()).unwrap();
+    code.addrs.clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_leads_to_this_device_the_way_that_was_chosen() {
+    use wasl_ipc::PairingStage::*;
+    let own = |n: &Node| n.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    let home = node("Laptop");
+    let pairing = home.daemon.pairing.clone().unwrap();
+    for (by, key) in [
+        ("tailscale", "pair.tailscale_off"),
+        ("my desk", "pair.bad_address"),
+        ("203.0.113.5:4242", "pair.address_too_far"),
+    ] {
+        assert_eq!(key, invited(&home, by).await.unwrap_err(), "{by}");
+        assert_eq!(Idle, pairing.status().stage, "no code was made");
+    }
+    // A typed address without a port gets this device's own.
+    for by in ["automatic", "home_network", "127.0.0.1"] {
+        let s = invited(&home, by).await.unwrap();
+        assert_eq!((vec![own(&home)], by), (code_addrs(&s), s.find_by.as_str()));
+        assert_eq!(9, s.short_code.unwrap().len(), "the letters stay as they are");
+        pairing.cancel();
+    }
+
+    // Over Tailscale, to the end.
+    let on = |c: &mut DeviceConfig| c.nets = at("100.101.2.3", true);
+    let (a, b) = (node_with("Laptop", on), node_with("Phone", on));
+    assert_eq!("pair.no_network", invited(&a, "home_network").await.unwrap_err());
+    let s = invited(&a, "tailscale").await.unwrap();
+    assert_eq!(vec![own(&a)], code_addrs(&s));
+    let (pa, pb) = (
+        a.daemon.pairing.clone().unwrap(),
+        b.daemon.pairing.clone().unwrap(),
+    );
+    pb.join(s.code.as_deref().unwrap()).unwrap();
+    assert_eq!(Confirm, until(&a, Confirm).await.stage);
+    assert_eq!(Confirm, until(&b, Confirm).await.stage);
+    pa.confirm(true).unwrap();
+    pb.confirm(true).unwrap();
+    assert_eq!(Paired, until(&a, Paired).await.stage);
+    assert_eq!(Paired, until(&b, Paired).await.stage);
+}

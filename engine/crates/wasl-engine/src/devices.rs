@@ -1326,7 +1326,8 @@ impl DeviceService {
     /// known on this device: a member another device added stays "new" here and gets nothing until
     /// its person keeps it. The check uses the peer the transport authenticated, on every request.
     /// A pair whose reach is the LAN is never served to a request from beyond it and this device's
-    /// Tailscale network (security review 2026-10, FR-N11).
+    /// Tailscale network (security review 2026-10, FR-N11), nor one whose devices are to find each
+    /// other another way ([`Pair::find_by`]) to a request that didn't come that way.
     fn pair(&self, share: ShareId, peer: DeviceId) -> PeerResult<Pair> {
         // Asked before the store is locked: it may look at the network interfaces.
         let beyond = self
@@ -1346,6 +1347,15 @@ impl DeviceService {
             return Err(PeerError::NotShared);
         }
         if pair.reach == wasl_core::Reach::Lan && beyond {
+            return Err(PeerError::NotShared);
+        }
+        // A chosen way narrows that further, on this end too: a request that came another way is
+        // answered as if the pair were not shared.
+        drop(s);
+        if self
+            .remote
+            .is_some_and(|a| !self.nets.takes(&pair.find_by, a.ip()))
+        {
             return Err(PeerError::NotShared);
         }
         Ok(pair)

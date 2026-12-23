@@ -156,6 +156,30 @@ falling back to English.
 - English: Wasl can't reach {device}, so {folder} isn't synced there.
 - Arabic: لا يستطيع وصل الوصول إلى {device}، لذلك لم تتم مزامنة {folder} هناك.
 
+## `folder.none_at_home`
+
+- Note: The folder's devices are to find each other on the home network only, and none is there.
+- Values: folder
+- Fix: none
+- English: None of the devices {folder} syncs with is on your home network now.
+- Arabic: لا يوجد الآن على شبكة منزلك أي من الأجهزة التي تتزامن معها {folder}.
+
+## `folder.none_on_tailscale`
+
+- Note: The folder's devices are to find each other over Tailscale only, and none is reached that way: Tailscale is off here or there, or the device is.
+- Values: folder
+- Fix: none
+- English: None of the devices {folder} syncs with can be reached over Tailscale now.
+- Arabic: لا يمكن الآن الوصول عبر Tailscale إلى أي من الأجهزة التي تتزامن معها {folder}.
+
+## `folder.none_at_address`
+
+- Note: The folder's devices are to find each other at a typed address, and nobody is reached there. `{device}` is the address.
+- Values: folder, device
+- Fix: none
+- English: No device answers at {device}, so {folder} isn't syncing with your devices.
+- Arabic: لا يستجيب أي جهاز على العنوان {device}، لذلك لا تتم مزامنة {folder} مع أجهزتك.
+
 ## `device.online`
 
 - Note: Status of a device in the list of the person's devices: connected now and not syncing.
@@ -1175,6 +1199,30 @@ falling back to English.
 - Fix: none
 - English: {device} is not an address like 192.168.1.5:4242.
 - Arabic: {device} ليس عنوانًا على صورة 192.168.1.5:4242.
+
+## `pair.tailscale_off`
+
+- Note: Making a code to add a device over Tailscale while Tailscale is off on this device.
+- Values: none
+- Fix: `retry`
+- English: Tailscale isn't on here. Turn it on and try again, or choose another way to reach this device.
+- Arabic: Tailscale غير مفعّل هنا. فعّله وأعد المحاولة، أو اختر طريقة أخرى للوصول إلى هذا الجهاز.
+
+## `pair.address_too_far`
+
+- Note: Making a code with a typed address on the internet while no folder uses the internet. `{device}` is the address.
+- Values: device
+- Fix: none
+- English: {device} is outside your home network and Tailscale, so a new device can't be added there.
+- Arabic: {device} خارج شبكة منزلك وخارج Tailscale، لذلك لا يمكن إضافة جهاز جديد عبره.
+
+## `pair.address_needs_internet`
+
+- Note: Saving a typed address on the internet for a folder that is kept to the home network. `{device}` is the address.
+- Values: folder, device
+- Fix: none
+- English: {device} is outside your home network and Tailscale. Let {folder} sync over the internet first, or type another address.
+- Arabic: {device} خارج شبكة منزلك وخارج Tailscale. اسمح أولًا بمزامنة {folder} عبر الإنترنت، أو اكتب عنوانًا آخر.
 
 ## `plan.held_delete_drive`
 

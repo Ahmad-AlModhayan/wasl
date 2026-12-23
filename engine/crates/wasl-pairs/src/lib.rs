@@ -17,7 +17,7 @@ pub use run::{DEVICES_OFF, PairRun};
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use wasl_core::Route;
+use wasl_core::{FindBy, Reach, Route};
 use wasl_engine::{Engine, EngineError, Guarded};
 use wasl_proto::words::{self, Lang, Rendered, Values};
 use wasl_store::{Pair, SharedStore, Store, StoreError};
@@ -32,6 +32,10 @@ pub enum Problem {
     /// No folder on this device was chosen (neither a full path nor a folder picked with the
     /// system's folder picker).
     NoFolder,
+    /// The address typed for the pair's devices can't be one.
+    BadAddress { address: String },
+    /// The address typed for the pair's devices is on the internet, which the pair doesn't use.
+    AddressNeedsInternet { pair: String, address: String },
     /// A pair that syncs with Drive needs its account and Drive folder.
     NoDriveFolder,
     /// The folder is in or around one where Wasl keeps its own data (its database, key files,
@@ -70,6 +74,8 @@ impl Problem {
             Problem::InvalidId => "pair.invalid_id",
             Problem::NoFolder => "pair.no_folder",
             Problem::NoDriveFolder => "pair.no_drive_folder",
+            Problem::BadAddress { .. } => "pair.bad_address",
+            Problem::AddressNeedsInternet { .. } => "pair.address_needs_internet",
             Problem::OwnData { .. } => "pair.own_data",
             Problem::AroundView { .. } => "pair.around_view",
             Problem::Overlaps { .. } => "pair.overlaps",
@@ -93,6 +99,8 @@ impl Problem {
             | Problem::AgentChanges
             | Problem::OfferGone
             | Problem::OfferShared { .. } => Values::default(),
+            Problem::BadAddress { address } => Values::default().device(address),
+            Problem::AddressNeedsInternet { pair, address } => Values::default().folder(pair).device(address),
             Problem::CantUseFolder { folder, .. } => Values::default().folder(folder),
             Problem::OwnData { folder, .. } => Values::default().folder(folder),
             Problem::AroundView { folder, view } => Values::default().folder(folder).other(view),
@@ -264,6 +272,19 @@ fn check_without_store(pair: &Pair, own_dirs: &[PathBuf]) -> Result<(), Problem>
     };
     if pair.route != Route::Devices && !has_drive(pair) {
         return Err(Problem::NoDriveFolder);
+    }
+    if let FindBy::Address { address } = &pair.find_by {
+        if pair.find_by.socket_addr(wasl_devices::DEFAULT_PORT).is_none() {
+            return Err(Problem::BadAddress {
+                address: address.clone(),
+            });
+        }
+        if pair.reach == Reach::Lan && wasl_net::nets::may_leave_home(&pair.find_by) {
+            return Err(Problem::AddressNeedsInternet {
+                pair: pair.name.clone(),
+                address: address.clone(),
+            });
+        }
     }
     for own in own_dirs {
         for own_form in forms(own) {

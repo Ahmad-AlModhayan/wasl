@@ -21,7 +21,7 @@ pub use devices::{
     ConnectError, DEFAULT_PORT, DeviceConfig, Devices, MAX_OFFERS_KEPT, MAX_OFFERS_PER_DEVICE, NAME_SETTING,
     NO_LONGER_OFFERED, NO_PEER, NOT_IN_GROUP, NOT_SHARED, OpenFolder, clean_name,
 };
-pub use pairing::Pairing;
+pub use pairing::{NotInvited, Pairing};
 pub use reach::{DriveRendezvous, ReachPolicy, ReachTiming};
 pub use status::{
     DeviceInfo, DevicePort, DevicesInfo, LinkPath, OfferInfo, OfferStatus, PairSharing, PairingStage,

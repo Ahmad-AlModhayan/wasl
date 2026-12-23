@@ -14,6 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use tokio::time::Instant;
+use wasl_core::FindBy;
 
 use crate::rendezvous::is_lan_ip;
 
@@ -65,6 +66,18 @@ fn system_route(ip: IpAddr) -> Option<IpAddr> {
     let socket = UdpSocket::bind(SocketAddr::new(any, 0)).ok()?;
     socket.connect(SocketAddr::new(ip, 9)).ok()?;
     Some(socket.local_addr().ok()?.ip().to_canonical())
+}
+
+/// Whether `by` may lead beyond the home network and Tailscale. An address in Tailscale's range
+/// counts as Tailscale's whether or not it is on: it is never looked for on the internet.
+pub fn may_leave_home(by: &FindBy) -> bool {
+    match by {
+        FindBy::Automatic => true,
+        FindBy::HomeNetwork | FindBy::Tailscale => false,
+        FindBy::Address { .. } => by
+            .socket_addr(1)
+            .is_some_and(|a| !is_lan_ip(a.ip()) && !in_tailscale_range(a.ip())),
+    }
 }
 
 /// Whether `ip` is in one of the ranges Tailscale numbers devices from. True for carrier-grade
@@ -364,6 +377,20 @@ impl Nets {
             known.again.asked.clear();
             known.new.asked.clear();
             known.waiting.clear();
+        }
+    }
+
+    /// Whether a connection to or from `ip` is made the way `by` asks for. Automatic is any way;
+    /// whether the internet may be used at all is asked separately. A typed address is compared
+    /// without its port: a device behind a router may send from another one.
+    pub fn takes(&self, by: &FindBy, ip: IpAddr) -> bool {
+        match by {
+            FindBy::Automatic => true,
+            FindBy::HomeNetwork => self.kind(ip) == NetKind::Home,
+            FindBy::Tailscale => self.kind(ip) == NetKind::Private,
+            FindBy::Address { .. } => by
+                .socket_addr(1)
+                .is_some_and(|a| self.seen_as(a.ip()) == self.seen_as(ip)),
         }
     }
 

@@ -423,6 +423,30 @@ pub const ENTRIES: &[Entry] = &[
         &[Folder, Device],
         "A folder that syncs only between devices has a device Wasl hasn't reached for a long time (or never). {device} is that device's name.",
     ),
+    e(
+        "folder.none_at_home",
+        Forms::single("None of the devices {folder} syncs with is on your home network now."),
+        Forms::single("لا يوجد الآن على شبكة منزلك أي من الأجهزة التي تتزامن معها {folder}."),
+        None,
+        &[Folder],
+        "The folder's devices are to find each other on the home network only, and none is there.",
+    ),
+    e(
+        "folder.none_on_tailscale",
+        Forms::single("None of the devices {folder} syncs with can be reached over Tailscale now."),
+        Forms::single("لا يمكن الآن الوصول عبر Tailscale إلى أي من الأجهزة التي تتزامن معها {folder}."),
+        None,
+        &[Folder],
+        "The folder's devices are to find each other over Tailscale only, and none is reached that way: Tailscale is off here or there, or the device is.",
+    ),
+    e(
+        "folder.none_at_address",
+        Forms::single("No device answers at {device}, so {folder} isn't syncing with your devices."),
+        Forms::single("لا يستجيب أي جهاز على العنوان {device}، لذلك لا تتم مزامنة {folder} مع أجهزتك."),
+        None,
+        &[Folder, Device],
+        "The folder's devices are to find each other at a typed address, and nobody is reached there. `{device}` is the address.",
+    ),
     // ---- a device in "my devices"
     e(
         "device.online",
@@ -1561,6 +1585,40 @@ pub const ENTRIES: &[Entry] = &[
         None,
         &[Device],
         "A typed address that cannot be read. `{device}` is what was typed.",
+    ),
+    e(
+        "pair.tailscale_off",
+        Forms::single(
+            "Tailscale isn't on here. Turn it on and try again, or choose another way to reach this device.",
+        ),
+        Forms::single(
+            "Tailscale غير مفعّل هنا. فعّله وأعد المحاولة، أو اختر طريقة أخرى للوصول إلى هذا الجهاز.",
+        ),
+        Some(Retry),
+        &[],
+        "Making a code to add a device over Tailscale while Tailscale is off on this device.",
+    ),
+    e(
+        "pair.address_too_far",
+        Forms::single(
+            "{device} is outside your home network and Tailscale, so a new device can't be added there.",
+        ),
+        Forms::single("{device} خارج شبكة منزلك وخارج Tailscale، لذلك لا يمكن إضافة جهاز جديد عبره."),
+        None,
+        &[Device],
+        "Making a code with a typed address on the internet while no folder uses the internet. `{device}` is the address.",
+    ),
+    e(
+        "pair.address_needs_internet",
+        Forms::single(
+            "{device} is outside your home network and Tailscale. Let {folder} sync over the internet first, or type another address.",
+        ),
+        Forms::single(
+            "{device} خارج شبكة منزلك وخارج Tailscale. اسمح أولًا بمزامنة {folder} عبر الإنترنت، أو اكتب عنوانًا آخر.",
+        ),
+        None,
+        &[Folder, Device],
+        "Saving a typed address on the internet for a folder that is kept to the home network. `{device}` is the address.",
     ),
     e(
         "plan.held_delete_drive",

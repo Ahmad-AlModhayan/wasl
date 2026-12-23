@@ -20,7 +20,12 @@ research only. Each section names the crate that implements it.
   Keychain, Secret Service). **Device ID** = first 16 bytes of BLAKE3(public key), written as
   base32 in groups (`WASL-ABCD-EFGH-…`). Short ID (version vectors) = its first 8 bytes as u64.
 - **Pairing** (FR-N2). The existing device shows a code: QR or 8 characters from a 32-symbol
-  alphabet without look-alikes. It encodes `(device ID, a 20-byte one-time secret, LAN addresses)`.
+  alphabet without look-alikes. It encodes `(device ID, a 20-byte one-time secret, addresses)`.
+  The person can choose how the other device is to reach this one (`InviteDevice.find_by`, `FindBy`): automatic
+  (the default: home addresses, then Tailscale's), home network, Tailscale, or a typed `ip:port`. The QR carries
+  the addresses that fit, at most 8, in the format earlier releases read; the 8 characters carry none and do not
+  change. A way that isn't there is refused before a code is made (`pair.tailscale_off`, `pair.no_network`,
+  `pair.bad_address`, `pair.address_too_far`).
   The new device connects (LAN, or a rendezvous offer through Drive when both use the same Google
   account) and both run a PAKE-free proof:
   1. Each side sends its public key and a random nonce over a TLS connection whose certificate is
@@ -290,6 +295,19 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
 - **One connection to each device:** when a handshake shows that a device is connected already, the
   new connection is closed and the old one stays, since a transfer may be running on it. The old one gives way
   when it no longer answers (2 seconds), or when it goes beyond the home network and the new one does not.
+- **How a folder's devices find each other** (`Pair.find_by`, the same four choices, saved with `PatchPair`). Automatic
+  is all of the above. With another choice the folder syncs only over a connection that is made that way: home
+  network, Tailscale, or the typed address (compared without its port, since a router may change it). It is kept on
+  each device for itself and holds on both ends: this device dials and pulls that way only, and answers a request
+  for the folder that came another way as if it were not shared. So when the two devices choose differently, nothing
+  moves in at least one direction: choose the same on both, except that a typed address is where the *other* device is.
+  The choice only narrows. Members alone are answered, and a typed address on the internet needs reach
+  `lan_and_internet` (`pair.address_needs_internet` otherwise). A folder kept to the home network, Tailscale or an address there no longer
+  counts as using the internet. A typed address is an IP address, not a name; without a port it gets the usual one.
+  When the one connection to a device does not take a folder's way, a further one is made for such folders, with
+  waits of its own (`Devices::redial`), and closed within a minute of no folder asking for it. Membership news,
+  names and addresses keep going over the usual connection. A folder whose way leads to none of its devices says so in one sentence
+  (`FolderStatus.route_note`: `folder.none_at_home`, `folder.none_on_tailscale`, `folder.none_at_address`).
 - **Tailscale counts as the home network** (`wasl-net::nets`): a pair with reach `lan` also syncs over
   a link to an address in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, on both ends, but only while this
   device has Tailscale's own adapter up and reaches that address through it. Mobile carriers use the same IPv4 range for their customers,

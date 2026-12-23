@@ -14,7 +14,7 @@ const COLUMNS: &str =
     propagate_deletions, mass_delete_guard, docs_export, docs_format, preserve_mtime, vault_id,
     gitignore, presets_json, interval_minutes, instant_sync, created_at, updated_at,
     last_run_at, last_success_at, last_status, last_error, last_error_kind, consecutive_failures,
-    pending_approval, approve_once, hold_for_preview";
+    pending_approval, approve_once, hold_for_preview, find_by";
 
 fn lines(v: &[String]) -> String {
     v.join("\n")
@@ -67,6 +67,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Pair> {
         } else {
             Reach::Lan
         },
+        find_by: r.get::<_, String>(42)?.into(),
         method: parse_mode(&method).ok_or_else(|| corrupt("method", &method))?,
         conflict_policy: parse_policy(&policy).ok_or_else(|| corrupt("policy", &policy))?,
         enabled: r.get(12)?,
@@ -135,7 +136,7 @@ impl Store {
         self.conn.execute(
             &format!("INSERT INTO pairs ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
                 ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
-                ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42)"),
+                ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43)"),
             rusqlite::params_from_iter(values(p)),
         )?;
         Ok(())
@@ -402,9 +403,9 @@ fn save_options(conn: &rusqlite::Connection, p: &Pair) -> Result<()> {
             exclude_patterns = ?18, excluded_subfolders = ?19, sync_hidden = ?20, size_limit = ?21,
             propagate_deletions = ?22, mass_delete_guard = ?23, docs_export = ?24, docs_format = ?25,
             preserve_mtime = ?26, vault_id = ?27, gitignore = ?28, presets_json = ?29, interval_minutes = ?30,
-            instant_sync = ?31, updated_at = ?33
+            instant_sync = ?31, updated_at = ?33, find_by = ?34
          WHERE id = ?1",
-        rusqlite::params_from_iter(v.into_iter().take(33)),
+        rusqlite::params_from_iter(v.into_iter().take(33).chain([p.find_by.as_str().to_owned().into()])),
     )?;
     Ok(())
 }
@@ -464,6 +465,7 @@ fn values(p: &Pair) -> Vec<rusqlite::types::Value> {
         flag(s.pending_approval),
         flag(s.approve_once),
         flag(s.hold_for_preview),
+        text(p.find_by.as_str()),
     ];
     v
 }

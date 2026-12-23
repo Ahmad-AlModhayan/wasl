@@ -3,8 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 use wasl_proto::{
-    BinEntry, ConflictChoice, ConflictUndo, DeviceStatus, FolderStatus, Lang, OplogStatus, OverallState,
-    OverallStatus, Pair, Progress, RunOutcome, SignInCause, Trigger, VersionRef,
+    BinEntry, ConflictChoice, ConflictUndo, DeviceStatus, FindBy, FolderStatus, Lang, OplogStatus,
+    OverallState, OverallStatus, Pair, Progress, RunOutcome, SignInCause, Trigger, VersionRef,
 };
 pub use wasl_proto::{
     DeviceInfo, DevicePort, DevicesInfo, LinkPath, OfferInfo, OfferStatus, PairSharing, PairingStage,
@@ -313,7 +313,12 @@ pub enum Request {
         id: String,
     },
     /// Opens a pairing code for a new device to join this computer's group.
-    InviteDevice,
+    InviteDevice {
+        /// How that device is to reach this one: `automatic` (also when absent, as an older app
+        /// asks), `home_network`, `tailscale` or a typed address.
+        #[serde(default, skip_serializing_if = "FindBy::is_automatic")]
+        find_by: FindBy,
+    },
     /// Joins the device whose code was scanned or pasted.
     JoinDevice {
         code: String,
@@ -1122,7 +1127,23 @@ pub enum Frame {
 #[cfg(test)]
 mod tests {
     use super::{DaemonStatus, ErrorKind, OPLOG_LIST_MAX, Overall, RemoteError, Request};
+    use wasl_proto::FindBy;
     use wasl_proto::OverallState;
+
+    #[test]
+    fn an_older_apps_request_for_a_code_still_asks_for_automatic() {
+        let old = r#"{"op":"invite_device"}"#;
+        let Request::InviteDevice { find_by } = serde_json::from_str(old).unwrap() else {
+            panic!("another request");
+        };
+        assert_eq!(FindBy::Automatic, find_by);
+        // And automatic is asked for as an older daemon reads it.
+        let sent = serde_json::to_string(&Request::InviteDevice { find_by }).unwrap();
+        assert_eq!(old, sent);
+        let find_by = FindBy::Tailscale;
+        let chosen = serde_json::to_value(Request::InviteDevice { find_by }).unwrap();
+        assert_eq!("tailscale", chosen["find_by"]);
+    }
 
     #[test]
     fn an_oplog_list_request_without_limit_gets_the_daemon_cap() {

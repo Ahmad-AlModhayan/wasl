@@ -18,8 +18,8 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use wasl_proto::devices::DeviceName;
 use wasl_proto::{
     BinEntry, Changeset, ChangesetDetails, ConflictChoice, ConflictDetails, ConflictRecord, ConflictUndo,
-    DeletionReview, FileVersions, JournalReport, Lang, OplogFilter, OplogPage, Pair, Preview, RestoreResult,
-    RevertReport, RunEvent, RunItem, RunOutcome, RunRecord, Trigger, VersionRef, Watch,
+    DeletionReview, FileVersions, FindBy, JournalReport, Lang, OplogFilter, OplogPage, Pair, Preview,
+    RestoreResult, RevertReport, RunEvent, RunItem, RunOutcome, RunRecord, Trigger, VersionRef, Watch,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -635,7 +635,11 @@ impl Client {
         self.call(Request::KeepDevice { id: id.into() }).await
     }
     pub async fn invite_device(&self) -> Result<PairingStatus, ClientError> {
-        self.call(Request::InviteDevice).await
+        self.invite_device_by(FindBy::Automatic).await
+    }
+    /// [`Client::invite_device`] with a code that leads to this computer one chosen way.
+    pub async fn invite_device_by(&self, find_by: FindBy) -> Result<PairingStatus, ClientError> {
+        self.call(Request::InviteDevice { find_by }).await
     }
     pub async fn join_device(&self, code: &str) -> Result<(), ClientError> {
         self.join_device_at(code, &[]).await

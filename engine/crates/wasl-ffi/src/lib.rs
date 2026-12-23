@@ -13,7 +13,7 @@ mod saf;
 mod status;
 mod vaults;
 
-pub use devices::{ConnectError, DeviceEvents, DeviceKeyStore, DevicesInit, WaslDevices};
+pub use devices::{ConnectError, DeviceEvents, DeviceKeyStore, DevicesInit, InviteError, WaslDevices};
 pub use on_demand::{
     CacheUsage, DEFAULT_CACHE_LIMIT, OnDemandFile, OnDemandOrigin, OnDemandReader, OnDemandRemotes,
     VaultItem, VaultLocks,

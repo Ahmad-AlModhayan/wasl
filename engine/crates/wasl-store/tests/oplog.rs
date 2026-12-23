@@ -257,7 +257,7 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
     };
     let (before, changesets_before) = before;
     let s = Store::open(&path).unwrap();
-    assert_eq!(14, s.schema_version().unwrap());
+    assert_eq!(15, s.schema_version().unwrap());
     assert_eq!(changesets_before, changeset_rows(s.connection()));
     let mut after = dump(s.connection());
     let changesets = after.remove("oplog_changesets").unwrap();
@@ -286,6 +286,12 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
     // Schema v14 adds runs.error_kind (NULL for runs stored before it), so the table's SQL differs.
     before.remove("runs");
     after.remove("runs");
+    // Migration 0017 adds pairs.find_by: automatic for every pair from before it, the rest as it was.
+    let (_, old_pairs) = before.remove("pairs").unwrap();
+    let (_, new_pairs) = after.remove("pairs").unwrap();
+    let with_choice = |r: &String| r.replacen(']', ", Text(\"automatic\")]", usize::from(r.ends_with(']')));
+    assert!(!old_pairs.is_empty() && old_pairs.iter().all(|r| r.matches(']').count() == 2));
+    assert_eq!(old_pairs.iter().map(with_choice).collect::<Vec<_>>(), new_pairs);
     assert_eq!(before, after);
     assert!(changesets.1.is_empty() && ops.1.is_empty());
 }
