@@ -412,6 +412,7 @@ impl Handler for Fake {
                         added_at: 1,
                         added_by: None,
                         known: true,
+                        kind: Some(wasl_ipc::DeviceKind::Laptop),
                     },
                     wasl_ipc::DeviceInfo {
                         id: "WASL-BBBB".into(),
@@ -422,6 +423,7 @@ impl Handler for Fake {
                         added_at: 2,
                         added_by: Some("WASL-AAAA".into()),
                         known: true,
+                        kind: Some(wasl_ipc::DeviceKind::Phone),
                     },
                     wasl_ipc::DeviceInfo {
                         id: "WASL-CCCC".into(),
@@ -432,6 +434,7 @@ impl Handler for Fake {
                         added_at: 3,
                         added_by: Some("WASL-BBBB".into()),
                         known: false,
+                        kind: None,
                     },
                 ],
             }),
@@ -1963,9 +1966,19 @@ async fn devices_are_listed_in_both_languages() {
         r.stdout
     );
     assert!(r.stdout.contains("port 51820"), "{}", r.stdout);
+    for (name, kind) in [
+        ("Laptop", " laptop "),
+        ("هاتفي", " phone "),
+        ("Work laptop", " - "),
+    ] {
+        let row = r.stdout.lines().find(|l| l.contains(name) && l.contains("WASL-"));
+        assert!(row.is_some_and(|l| l.contains(kind)), "{name}: {}", r.stdout);
+    }
+    let r = wasl(d.dir.path(), "en", &["device", "list", "--json"]).await;
+    assert!(r.stdout.contains(r#""kind": "phone""#), "{}", r.stdout);
     let r = wasl(d.dir.path(), "ar", &["device", "list"]).await;
     assert!(
-        r.stdout.contains("هذا الحاسوب") && r.stdout.contains("متصل"),
+        r.stdout.contains("هذا الحاسوب") && r.stdout.contains("متصل") && r.stdout.contains("هاتف "),
         "{}",
         r.stdout
     );

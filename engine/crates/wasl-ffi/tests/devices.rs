@@ -164,6 +164,14 @@ async fn two_phones_pair_share_and_sync_through_the_binding() {
             .iter()
             .any(|d| d.connected && d.path.is_some())
     );
+    for _ in 0..100 {
+        if a.devices.info().devices.iter().all(|d| d.kind.is_some()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let kinds: Vec<_> = a.devices.info().devices.iter().map(|d| d.kind).collect();
+    assert_eq!(vec![Some(wasl_proto::DeviceKind::Phone); 2], kinds);
 
     std::fs::write(a.root.join("photo.jpg"), b"pixels").unwrap();
     let r = a.devices.sync_pair("p".into()).await.unwrap();

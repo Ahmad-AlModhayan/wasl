@@ -7,8 +7,8 @@ use wasl_proto::{
     OverallStatus, Pair, Progress, RunOutcome, SignInCause, Trigger, VersionRef,
 };
 pub use wasl_proto::{
-    DeviceInfo, DevicePort, DevicesInfo, LinkPath, OfferInfo, OfferStatus, PairSharing, PairingStage,
-    PairingStatus, View,
+    DeviceInfo, DeviceKind, DevicePort, DevicesInfo, LinkPath, OfferInfo, OfferStatus, PairSharing,
+    PairingStage, PairingStatus, View,
 };
 
 /// The most changesets one [`Request::OplogList`] answer holds, and its `limit` when a request
