@@ -24,8 +24,8 @@ research only. Each section names the crate that implements it.
   The person can choose how the other device is to reach this one (`InviteDevice.find_by`, `FindBy`): automatic
   (the default: home addresses, then Tailscale's), home network, Tailscale, or a typed `ip:port`. The QR carries
   the addresses that fit, at most 8, in the format earlier releases read; the 8 characters carry none and do not
-  change. A way that isn't there is refused before a code is made (`pair.tailscale_off`, `pair.no_network`,
-  `pair.bad_address`, `pair.address_too_far`).
+  change. A way that isn't there is refused before a code is made (`pair.tailscale_off`, `pair.not_at_home`,
+  `pair.no_network`, `pair.bad_address`, `pair.address_too_far`).
   The new device connects (LAN, or a rendezvous offer through Drive when both use the same Google
   account) and both run a PAKE-free proof:
   1. Each side sends its public key and a random nonce over a TLS connection whose certificate is
@@ -301,11 +301,15 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   each device for itself and holds on both ends: this device dials and pulls that way only, and answers a request
   for the folder that came another way as if it were not shared. So when the two devices choose differently, nothing
   moves in at least one direction: choose the same on both, except that a typed address is where the *other* device is.
+  An answer goes to the whole network a typed address is on, since a device may send from another of its addresses.
+  A folder is still offered to a new device over any connection it may use.
   The choice only narrows. Members alone are answered, and a typed address on the internet needs reach
   `lan_and_internet` (`pair.address_needs_internet` otherwise). A folder kept to the home network, Tailscale or an address there no longer
   counts as using the internet. A typed address is an IP address, not a name; without a port it gets the usual one.
   When the one connection to a device does not take a folder's way, a further one is made for such folders, with
-  waits of its own (`Devices::redial`), and closed within a minute of no folder asking for it. Membership news,
+  waits of its own and after the automatic round (`Devices::redial`), and closed within a minute of no folder
+  asking for it. Those waits also start again when the device sends an address it left out the time before, as when
+  its Tailscale is back on. If the usual connection ends, a further one takes its place. Membership news,
   names and addresses keep going over the usual connection. A folder whose way leads to none of its devices says so in one sentence
   (`FolderStatus.route_note`: `folder.none_at_home`, `folder.none_on_tailscale`, `folder.none_at_address`).
 - **Tailscale counts as the home network** (`wasl-net::nets`): a pair with reach `lan` also syncs over

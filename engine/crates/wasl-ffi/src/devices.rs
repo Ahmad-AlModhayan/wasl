@@ -253,6 +253,8 @@ impl WaslDevices {
     /// [`WaslDevices::invite`] with a code that leads to this phone one chosen way. A way that
     /// isn't there now (Tailscale is off, the address can't be one) is refused with the
     /// catalogue's words in `lang`, before a code is made.
+    // A uniffi error enum can't box a record, and the refusal is returned once per tap.
+    #[allow(clippy::result_large_err)]
     pub fn invite_by(
         &self,
         find_by: wasl_core::FindBy,

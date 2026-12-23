@@ -289,8 +289,8 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
     // Migration 0017 adds pairs.find_by: automatic for every pair from before it, the rest as it was.
     let (_, old_pairs) = before.remove("pairs").unwrap();
     let (_, new_pairs) = after.remove("pairs").unwrap();
-    let with_choice = |r: &String| r.replacen(']', ", Text(\"automatic\")]", usize::from(r.ends_with(']')));
-    assert!(!old_pairs.is_empty() && old_pairs.iter().all(|r| r.matches(']').count() == 2));
+    let with_choice = |r: &String| format!("{}, Text(\"automatic\")]", r.strip_suffix(']').unwrap());
+    assert!(!old_pairs.is_empty());
     assert_eq!(old_pairs.iter().map(with_choice).collect::<Vec<_>>(), new_pairs);
     assert_eq!(before, after);
     assert!(changesets.1.is_empty() && ops.1.is_empty());

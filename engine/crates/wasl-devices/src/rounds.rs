@@ -108,6 +108,12 @@ impl Rounds {
         may
     }
 
+    /// `id` is looked for again at once, and the waits start again. False if it never was looked for.
+    pub(crate) fn again(&mut self, id: DeviceId) -> bool {
+        let r = self.0.get_mut(&id).filter(|r| r.last.is_some());
+        r.map(|r| (r.last, r.failed) = (None, 0)).is_some()
+    }
+
     /// Everything starts over, with a round now: this device's networks changed, or what they cost.
     pub(crate) fn restart(&mut self) {
         for r in self.0.values_mut() {

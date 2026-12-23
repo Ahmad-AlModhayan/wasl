@@ -1329,6 +1329,17 @@ impl DeviceService {
     /// Tailscale network (security review 2026-10, FR-N11), nor one whose devices are to find each
     /// other another way ([`Pair::find_by`]) to a request that didn't come that way.
     fn pair(&self, share: ShareId, peer: DeviceId) -> PeerResult<Pair> {
+        let pair = self.pair_any_way(share, peer)?;
+        let other_way = |a: SocketAddr| !self.nets.answers(&pair.find_by, a.ip());
+        if self.remote.is_some_and(other_way) {
+            return Err(PeerError::NotShared);
+        }
+        Ok(pair)
+    }
+
+    /// [`DeviceService::pair`] whichever way the request came, for the list of folders offered:
+    /// that is asked for over the usual connection only.
+    fn pair_any_way(&self, share: ShareId, peer: DeviceId) -> PeerResult<Pair> {
         // Asked before the store is locked: it may look at the network interfaces.
         let beyond = self
             .remote
@@ -1347,15 +1358,6 @@ impl DeviceService {
             return Err(PeerError::NotShared);
         }
         if pair.reach == wasl_core::Reach::Lan && beyond {
-            return Err(PeerError::NotShared);
-        }
-        // A chosen way narrows that further, on this end too: a request that came another way is
-        // answered as if the pair were not shared.
-        drop(s);
-        if self
-            .remote
-            .is_some_and(|a| !self.nets.takes(&pair.find_by, a.ip()))
-        {
             return Err(PeerError::NotShared);
         }
         Ok(pair)
@@ -1397,7 +1399,7 @@ impl PeerService for DeviceService {
             let Some(share) = ShareId::from_hex(&share) else {
                 continue;
             };
-            let Ok(pair) = self.pair(share, peer) else {
+            let Ok(pair) = self.pair_any_way(share, peer) else {
                 continue;
             };
             let (files, bytes) = self.store.lock().index_totals(&pair.id).unwrap_or((0, 0));

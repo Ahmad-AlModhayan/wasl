@@ -394,6 +394,16 @@ impl Nets {
         }
     }
 
+    /// Whether a request from `ip` came the way `by` asks for. As [`Nets::takes`], except that a
+    /// typed address stands for the network it is on: a device with several addresses there (IPv6,
+    /// or cable beside Wi-Fi) may send from another one than it is dialed at.
+    pub fn answers(&self, by: &FindBy, ip: IpAddr) -> bool {
+        match by.socket_addr(1) {
+            Some(typed) => self.kind(typed.ip()) == self.kind(ip),
+            None => self.takes(by, ip),
+        }
+    }
+
     /// Whether `ip` is on this device's Tailscale network.
     pub fn is_private_net(&self, ip: IpAddr) -> bool {
         self.kind(ip) == NetKind::Private

@@ -343,7 +343,9 @@ impl ReachPolicy {
             let wants = s.list_pairs().ok()?.iter().any(|p| {
                 p.enabled
                     && (p.route == wasl_core::Route::DriveAndDevices
-                        || (p.route == wasl_core::Route::Devices && p.reach == Reach::LanAndInternet))
+                        || (p.route == wasl_core::Route::Devices
+                            && p.reach == Reach::LanAndInternet
+                            && wasl_net::nets::may_leave_home(&p.find_by)))
             });
             (wants, Self::account(&s))
         };

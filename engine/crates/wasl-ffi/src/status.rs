@@ -177,6 +177,14 @@ impl WaslEngine {
         })
     }
 
+    /// A folder's options were saved: a way of finding devices it now asks for is looked for at once.
+    pub(crate) fn folder_saved(&self) {
+        if let Some(d) = self.devices() {
+            d.folder_saved();
+        }
+        self.touched();
+    }
+
     /// This phone in the group, while it takes part.
     pub(crate) fn devices(&self) -> Option<Arc<Devices>> {
         self.devices

@@ -1599,6 +1599,18 @@ pub const ENTRIES: &[Entry] = &[
         "Making a code to add a device over Tailscale while Tailscale is off on this device.",
     ),
     e(
+        "pair.not_at_home",
+        Forms::single(
+            "This device isn't on a home network now. Connect it to one and try again, or choose another way to reach it.",
+        ),
+        Forms::single(
+            "هذا الجهاز غير متصل بشبكة منزلية الآن. صِله بواحدة وأعد المحاولة، أو اختر طريقة أخرى للوصول إليه.",
+        ),
+        Some(Retry),
+        &[],
+        "Making a code to add a device over the home network while this device is on none.",
+    ),
+    e(
         "pair.address_too_far",
         Forms::single(
             "{device} is outside your home network and Tailscale, so a new device can't be added there.",

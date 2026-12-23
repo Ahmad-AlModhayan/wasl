@@ -66,6 +66,9 @@ pub(crate) struct AddressBook {
     heard: Mutex<HashMap<DeviceId, (Instant, bool)>>,
     /// One set of waits for each way devices are looked for: a folder may ask for one of its own.
     rounds: Mutex<HashMap<FindBy, Rounds>>,
+    /// What each member last sent, as sent: an address back in it (its Tailscale is on again) is
+    /// news for the ways folders chose, though it was kept all along.
+    sent: Mutex<HashMap<DeviceId, Vec<SocketAddr>>>,
     /// This device's addresses at the last round.
     joined: Mutex<Vec<IpAddr>>,
     /// Told when there may be a device to dial before the next minute.
@@ -101,6 +104,7 @@ impl AddressBook {
             listen,
             heard: Mutex::default(),
             rounds: Mutex::new(HashMap::from([(FindBy::Automatic, Rounds::default())])),
+            sent: Mutex::default(),
             joined: Mutex::default(),
             news: Notify::new(),
         }
@@ -142,6 +146,20 @@ impl AddressBook {
         for a in sent.iter().map(|a| plain(*a)) {
             if list.len() < MAX_ADDRESSES && self.nets.may_keep(a) && !list.contains(&a) {
                 list.push(a);
+            }
+        }
+        let before = {
+            let mut sent = self.sent.lock().unwrap_or_else(|p| p.into_inner());
+            sent.insert(id, list.clone())
+        };
+        if before.is_some_and(|b| list.iter().any(|a| !b.contains(a))) {
+            let now = Instant::now();
+            let mut again = false;
+            for (_, r) in self.rounds().iter_mut().filter(|(by, _)| !by.is_automatic()) {
+                again |= r.answer(id, now) && r.again(id);
+            }
+            if again {
+                self.news.notify_one();
             }
         }
         let mut new = false;
@@ -204,7 +222,7 @@ impl AddressBook {
                 let kind = self.nets.kind(a.ip());
                 !self.nets.is_nobodys(*a, self.listen)
                     && !(metered && kind == NetKind::Home)
-                    && (internet || kind != NetKind::Public)
+                    && (kind != NetKind::Public || (internet && wasl_net::nets::may_leave_home(by)))
             };
             let typed = by.socket_addr(crate::DEFAULT_PORT).filter(may);
             return [Vec::new(), Vec::new(), typed.into_iter().collect()];
@@ -457,6 +475,45 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
         out
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_chosen_way_is_tried_again_when_the_device_says_it_is_back_on_it() {
+        let b = book(true);
+        let (home, far) = (a("192.168.1.2:2222"), a("100.64.0.9:2222"));
+        let by = FindBy::Tailscale;
+        let tries = |b: &AddressBook| b.round(id(), &by, false, false, false);
+        b.take_shared(id(), &[home, far]);
+        assert_eq!(Some([vec![], vec![far], vec![]]), tries(&b), "that way only");
+        // Its Tailscale goes off, and the waits grow.
+        b.take_shared(id(), &[home]);
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let _ = tries(&b);
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(None, tries(&b));
+        // The same again says nothing; Tailscale back on does.
+        b.take_shared(id(), &[home]);
+        assert_eq!(None, tries(&b));
+        b.take_shared(id(), &[home, far]);
+        assert!(tries(&b).is_some());
+        // The usual way's waits are as they were: nothing new was kept.
+        assert_eq!(None, b.rounds().get(&FindBy::Automatic).unwrap().next(id()));
+    }
+
+    #[test]
+    fn a_typed_address_is_dialed_as_far_as_the_folder_may_go() {
+        let b = book(false);
+        let typed = |s: &str, internet| {
+            let by = FindBy::from(s.to_owned());
+            b.to_dial_by(id(), &by, internet, false)[2].clone()
+        };
+        assert_eq!(vec![a("192.168.1.2:29275")], typed("192.168.1.2", false));
+        assert!(typed("203.0.113.5:4242", false).is_empty());
+        assert_eq!(vec![a("203.0.113.5:4242")], typed("203.0.113.5:4242", true));
+        // Tailscale is off here: a carrier's network may use the same address.
+        assert!(typed("100.64.0.9:4242", true).is_empty());
     }
 
     #[tokio::test(start_paused = true)]

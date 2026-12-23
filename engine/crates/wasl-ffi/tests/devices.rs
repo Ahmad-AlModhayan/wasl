@@ -638,6 +638,7 @@ async fn a_device_needing_an_update_comes_back_typed_through_the_binding() {
     a.devices.shutdown();
 }
 
+#[allow(clippy::result_large_err)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_code_for_one_way_is_refused_with_words_when_that_way_is_not_there() {
     let a = phone("Pixel").await;

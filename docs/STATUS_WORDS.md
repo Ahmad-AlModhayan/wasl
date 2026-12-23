@@ -1208,6 +1208,14 @@ falling back to English.
 - English: Tailscale isn't on here. Turn it on and try again, or choose another way to reach this device.
 - Arabic: Tailscale غير مفعّل هنا. فعّله وأعد المحاولة، أو اختر طريقة أخرى للوصول إلى هذا الجهاز.
 
+## `pair.not_at_home`
+
+- Note: Making a code to add a device over the home network while this device is on none.
+- Values: none
+- Fix: `retry`
+- English: This device isn't on a home network now. Connect it to one and try again, or choose another way to reach it.
+- Arabic: هذا الجهاز غير متصل بشبكة منزلية الآن. صِله بواحدة وأعد المحاولة، أو اختر طريقة أخرى للوصول إليه.
+
 ## `pair.address_too_far`
 
 - Note: Making a code with a typed address on the internet while no folder uses the internet. `{device}` is the address.

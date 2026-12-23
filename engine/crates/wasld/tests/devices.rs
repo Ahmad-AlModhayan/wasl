@@ -3255,10 +3255,56 @@ async fn a_typed_address_gets_a_connection_of_its_own_beside_the_usual_one() {
     let kept = a.daemon.store.lock().get_pair("p").unwrap().unwrap().find_by;
     assert_eq!(typed.0.to_string(), kept.as_str());
 
+    // A paused folder can still be synced by hand, so its connection stays.
+    a.daemon.store.lock().set_paused("p", true, None).unwrap();
+    da.look_for_devices();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(1, da.further_connections());
+    a.daemon.store.lock().set_paused("p", false, None).unwrap();
+
     // Being asked for by a folder keeps nobody in: a removed device loses this connection too.
     da.remove_member(db.id()).unwrap();
     assert_eq!(0, da.further_connections());
     assert!(!crosses(&b, &a, "three.txt").await);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folders_own_connection_takes_over_when_the_usual_one_ends() {
+    let (a, b) = pair_up().await;
+    let da = a.daemon.devices.clone().unwrap();
+    let db = b.daemon.devices.clone().unwrap();
+    // The usual connection goes through a relay of its own, so it can be cut alone.
+    let far = Relay::new(db.local_addr().unwrap()).await;
+    find_by(&a, &far.0.to_string()).await.unwrap();
+    eventually("a connection to the typed address", || {
+        da.further_connections() == 1
+    })
+    .await;
+    da.end_usual_connection(&db.id());
+    eventually("the other to take its place", || da.further_connections() == 0).await;
+    assert!(da.connected().contains(&db.id()), "still online");
+    assert!(crosses(&b, &a, "song.txt").await);
+}
+
+/// A folder is offered to the others whichever way its devices are to find each other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_with_a_chosen_way_is_still_offered() {
+    let (a, b) = pair_up().await;
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    db.share_with("p", false, &[da.id()]).unwrap();
+    find_by(&b, "tailscale").await.unwrap();
+    let addr = db.local_addr().unwrap();
+    let link = da.endpoint().connect(addr, Some(db.id())).await.unwrap();
+    use wasl_net::PeerLink as _;
+    assert!(
+        !link.shared().await.unwrap().contains(&SHARE),
+        "not served this way"
+    );
+    assert_eq!(1, link.offers().await.unwrap().len());
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -3302,6 +3348,7 @@ async fn a_code_leads_to_this_device_the_way_that_was_chosen() {
     let pairing = home.daemon.pairing.clone().unwrap();
     for (by, key) in [
         ("tailscale", "pair.tailscale_off"),
+        ("100.64.0.7:4242", "pair.tailscale_off"),
         ("my desk", "pair.bad_address"),
         ("203.0.113.5:4242", "pair.address_too_far"),
     ] {
@@ -3319,7 +3366,7 @@ async fn a_code_leads_to_this_device_the_way_that_was_chosen() {
     // Over Tailscale, to the end.
     let on = |c: &mut DeviceConfig| c.nets = at("100.101.2.3", true);
     let (a, b) = (node_with("Laptop", on), node_with("Phone", on));
-    assert_eq!("pair.no_network", invited(&a, "home_network").await.unwrap_err());
+    assert_eq!("pair.not_at_home", invited(&a, "home_network").await.unwrap_err());
     let s = invited(&a, "tailscale").await.unwrap();
     assert_eq!(vec![own(&a)], code_addrs(&s));
     let (pa, pb) = (

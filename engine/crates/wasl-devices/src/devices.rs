@@ -1216,6 +1216,9 @@ impl Devices {
         let bound = self.local_addr().map_err(|_| "pair.no_network")?;
         if let FindBy::Address { .. } = by {
             let addr = by.socket_addr(bound.port()).ok_or("pair.bad_address")?;
+            if wasl_net::nets::in_tailscale_range(addr.ip()) && !self.nets.is_private_net(addr.ip()) {
+                return Err("pair.tailscale_off");
+            }
             // Nobody from there is let in then, so the code would lead nowhere.
             let far = wasl_net::nets::may_leave_home(by);
             if far && !crate::reach::uses_internet(&self.store.lock(), true) {
@@ -1227,8 +1230,14 @@ impl Devices {
         match by {
             _ if !addrs.is_empty() => Ok(addrs),
             FindBy::Tailscale => Err("pair.tailscale_off"),
+            FindBy::HomeNetwork => Err("pair.not_at_home"),
             _ => Err("pair.no_network"),
         }
+    }
+
+    /// A folder was saved: a way it asks for from now on is looked for at once.
+    pub fn folder_saved(&self) {
+        self.addresses.news.notify_one();
     }
 
     /// Looks for the devices that are not connected now, not when their wait is over: a person
@@ -1245,7 +1254,6 @@ impl Devices {
         if !self.addresses.on_a_network() {
             return self.addresses.next_round(&[]);
         }
-        let connected = self.connected();
         let mut others = self.members();
         self.addresses.expect(&others);
         others.retain(|m| m.id != self.id());
@@ -1253,17 +1261,27 @@ impl Devices {
         // The ways folders ask for, where no connection takes them yet.
         let mut ways = self.chosen_ways(&others);
         self.drop_unasked(&ways);
+        self.promote();
         let asked: Vec<(DeviceId, FindBy)> = ways.iter().map(|w| (w.0, w.1.clone())).collect();
         self.addresses.keep_ways(&asked);
         ways.retain(|(id, by, internet)| self.link_by(*id, by, *internet).is_none());
         let internet = crate::reach::uses_internet(&self.store.lock(), false);
+        let connected = self.connected();
         let missing = others.into_iter().filter(|id| !connected.contains(id));
-        let mut looked_for: Vec<_> = missing.map(|id| (id, FindBy::Automatic, internet)).collect();
-        looked_for.extend(ways);
-        let ids: Vec<(DeviceId, FindBy)> = looked_for.iter().map(|w| (w.0, w.1.clone())).collect();
-        if looked_for.is_empty() {
-            return self.addresses.next_round(&ids);
-        }
+        let missing: Vec<_> = missing.map(|id| (id, FindBy::Automatic, internet)).collect();
+        let looked_for = missing.iter().chain(&ways);
+        let ids: Vec<(DeviceId, FindBy)> = looked_for.map(|w| (w.0, w.1.clone())).collect();
+        self.dial_round(missing, &heard).await;
+        // Only then, and where that led nowhere they can use: the usual connection is made the
+        // automatic way, not the way of one folder.
+        ways.retain(|(id, by, internet)| self.link_by(*id, by, *internet).is_none());
+        self.dial_round(ways, &heard).await;
+        self.addresses.next_round(&ids)
+    }
+
+    /// Dials each of `looked_for`, one way each and with the internet or not, that takes part in
+    /// the round starting now.
+    async fn dial_round(&self, looked_for: Vec<(DeviceId, FindBy, bool)>, heard: &[DeviceId]) {
         let metered = self.metered.load(Ordering::Relaxed);
         let round = looked_for.into_iter().filter_map(|(id, by, internet)| {
             let addrs = self
@@ -1281,7 +1299,6 @@ impl Devices {
                 }
             })
             .await;
-        self.addresses.next_round(&ids)
     }
 
     /// Dials `id` at `addrs`, each a moment after the one before, and keeps the first connection
@@ -1378,6 +1395,15 @@ impl Devices {
         self.routed.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Tests only: ends the usual connection to `id`, as a network that went away would.
+    #[doc(hidden)]
+    pub fn end_usual_connection(&self, id: &DeviceId) {
+        let link = self.links().get(id).cloned();
+        if let Some(link) = link {
+            link.close();
+        }
+    }
+
     /// How many connections are open beside the usual ones, for folders that ask for their own way.
     pub fn further_connections(&self) -> usize {
         self.routed().iter().filter(|(l, _)| l.is_open()).count()
@@ -1389,11 +1415,12 @@ impl Devices {
         let s = self.store.lock();
         let mut out: Vec<(DeviceId, FindBy, bool)> = Vec::new();
         for p in s.list_pairs().unwrap_or_default() {
-            let syncs = p.enabled && !p.paused && p.route != wasl_core::Route::Drive;
+            // A paused one too: a person may still press Sync now. The internet is not used for it.
+            let syncs = p.enabled && p.route != wasl_core::Route::Drive;
             if p.find_by.is_automatic() || !syncs || s.share_id(&p.id).ok().flatten().is_none() {
                 continue;
             }
-            let internet = p.reach == wasl_core::Reach::LanAndInternet;
+            let internet = p.reach == wasl_core::Reach::LanAndInternet && !p.paused;
             for id in ids {
                 if !s.share_allows(&p.id, &id.to_string()).unwrap_or(false) {
                     continue;
@@ -1455,6 +1482,26 @@ impl Devices {
         self.tune(link, path);
         self.routed().push((link.clone(), path));
         self.watch_link(link);
+    }
+
+    /// Makes a further connection the usual one where a device has no other: everything but one
+    /// folder's files goes over the usual one, and the device reads as offline without it. With the
+    /// group locked, so that a removal finds the connection in one place or the other.
+    fn promote(&self) {
+        let _g = self.group();
+        let mut routed = self.routed();
+        routed.retain(|(l, _)| l.is_open());
+        let mut links = self.links();
+        let mut paths = self.paths.lock().unwrap_or_else(|p| p.into_inner());
+        routed.retain(|(link, path)| {
+            let id = link.peer();
+            if links.get(&id).is_some_and(QuicLink::is_open) {
+                return true;
+            }
+            links.insert(id, link.clone());
+            paths.insert(id, *path);
+            false
+        });
     }
 
     /// Closes further connections whose way no folder asks for any more.
@@ -1752,7 +1799,7 @@ impl Devices {
             d.note_seen(link.peer());
             d.addresses.linked(link.peer());
             d.links().retain(|_, l| l.is_open());
-            d.routed().retain(|(l, _)| l.is_open());
+            d.promote();
             d.changed();
         });
     }
@@ -2037,7 +2084,13 @@ impl Devices {
                 Err(_) => {
                     // Only this one: a newer connection may have taken its place meanwhile.
                     self.links().retain(|_, l| !l.is_same(link));
-                    self.routed().retain(|(l, _)| !l.is_same(link));
+                    self.routed().retain(|(l, _)| {
+                        let other = !l.is_same(link);
+                        if !other {
+                            l.close();
+                        }
+                        other
+                    });
                     continue;
                 }
             }

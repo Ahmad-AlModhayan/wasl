@@ -687,7 +687,7 @@ impl WaslEngine {
         let saved = right_away(self.pairs.update(&self.engine, pair))?
             .map(|_| ())
             .map_err(pair_err);
-        self.touched();
+        self.folder_saved();
         saved
     }
 
@@ -708,7 +708,7 @@ impl WaslEngine {
             .map_err(failed)?
             .map(|_| ())
             .map_err(|e| pair_rule_err(e, lang));
-        self.touched();
+        self.folder_saved();
         saved
     }
 

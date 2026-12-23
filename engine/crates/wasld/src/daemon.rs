@@ -755,14 +755,12 @@ impl Daemon {
                             format!("No pair {id}"),
                         )
                     })?;
-                let changed = patched(&pair, changes)?;
-                let another_way = changed.find_by != pair.find_by;
                 self.pairs
-                    .update(e, changed)
+                    .update(e, patched(&pair, changes)?)
                     .await
                     .map_err(|err| pair_err(err, lang))?;
-                if another_way && let Some(d) = &self.devices {
-                    d.look_for_devices();
+                if let Some(d) = &self.devices {
+                    d.folder_saved();
                 }
                 self.emit(Event::Changed);
                 ok(())
@@ -775,6 +773,9 @@ impl Daemon {
                     .update(e, pair)
                     .await
                     .map_err(|err| pair_err(err, lang))?;
+                if let Some(d) = &self.devices {
+                    d.folder_saved();
+                }
                 self.emit(Event::Changed);
                 ok(())
             }
@@ -1361,7 +1362,7 @@ impl Daemon {
             }
             Request::InviteDevice { find_by } => {
                 ok(self.pairing_or_off()?.invite_by(&find_by).map_err(|e| {
-                    RemoteError::refused(ErrorKind::Invalid, e.key, e.values.clone(), e.to_string())
+                    RemoteError::refused(ErrorKind::Invalid, e.key, (*e.values).clone(), e.to_string())
                 })?)
             }
             Request::JoinDevice { code, addresses } => {

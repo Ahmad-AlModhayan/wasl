@@ -83,14 +83,14 @@ fn idle() -> PairingStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotInvited {
     pub key: &'static str,
-    pub values: Values,
+    pub values: Box<Values>,
 }
 
 impl NotInvited {
     fn new(key: &'static str) -> Self {
         Self {
             key,
-            values: Values::default(),
+            values: Box::default(),
         }
     }
 
@@ -162,7 +162,7 @@ impl Pairing {
         let addrs = self.devices.invite_addrs(find_by, MAX_ADDRS).map_err(|key| {
             let mut e = NotInvited::new(key);
             if let FindBy::Address { address } = find_by {
-                e.values = e.values.device(address.clone());
+                *e.values = Values::default().device(address.clone());
             }
             e
         })?;
