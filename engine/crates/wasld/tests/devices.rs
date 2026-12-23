@@ -1640,6 +1640,50 @@ async fn a_devices_only_preview_can_be_watched_and_stopped() {
     preview_of(&a).await.unwrap();
 }
 
+/// The service's requests report and stop the preview of a folder that syncs with devices only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_devices_only_preview_is_watched_and_stopped_by_request() {
+    use wasl_ipc::Request;
+    let (a, _b) = pair_up().await;
+    let progress = async || {
+        let v = a
+            .daemon
+            .handle(Request::PreviewProgress { id: "p".into() })
+            .await
+            .unwrap();
+        serde_json::from_value::<Option<wasl_proto::Progress>>(v).unwrap()
+    };
+    // A run holds the folder: the preview waits for it.
+    let held = a.daemon.engine.pair_locks().try_acquire("p").unwrap();
+    let waiting = {
+        let d = a.daemon.clone();
+        tokio::spawn(async move { d.handle(Request::Preview { id: "p".into() }).await })
+    };
+    let seen = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(seen) = progress().await {
+                break seen;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the preview is not reported");
+    assert_eq!("p", seen.pair_id);
+    a.daemon
+        .handle(Request::CancelPreview { id: "p".into() })
+        .await
+        .unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("cancel did not end the preview")
+        .unwrap()
+        .unwrap_err();
+    assert!(e.message.contains("cancelled"), "{}", e.message);
+    drop(held);
+    assert_eq!(None, progress().await);
+}
+
 /// The removed device's own connection, on which it asks nothing, ends with the removal: also while
 /// a pairing code is open, when any other device may be connected.
 #[tokio::test(flavor = "multi_thread")]

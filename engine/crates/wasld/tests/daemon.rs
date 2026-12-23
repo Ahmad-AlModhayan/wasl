@@ -8,7 +8,7 @@ use wasl_core::conditions::Conditions;
 use wasl_drive::DriveEndpoints;
 use wasl_engine::Trigger;
 use wasl_ipc::{Client, ErrorKind, Event, Overall, Paths};
-use wasl_proto::{FolderState, FolderStatus, Lang, OverallState, WaitReason};
+use wasl_proto::{FolderState, FolderStatus, Lang, OverallState, Phase, WaitReason};
 use wasl_store::{ChangesetExt, Pair, StorageMode};
 use wasld::daemon::DaemonConfig;
 use wasld::oauth::OAuthConfig;
@@ -1576,6 +1576,59 @@ async fn folder(c: &Client, id: &str) -> FolderStatus {
 
 fn keys(s: &FolderStatus) -> Vec<&str> {
     s.needs_you.iter().map(|r| r.key.as_str()).collect()
+}
+
+/// A slow preview with Drive can be watched and stopped by the same client that asked for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_preview_can_be_watched_and_stopped() {
+    let g = google().await;
+    let d = start(&g, true).await;
+    let c = Arc::new(Client::connect(&d.paths).await.unwrap());
+    let mut p = pair(&d.root);
+    p.status.hold_for_preview = true;
+    c.create_pair(p).await.unwrap();
+    // The account's first read is behind it; from here Drive takes long to answer what changed,
+    // until this guard is dropped.
+    c.preview("p1").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let slow = Mock::given(method("GET"))
+        .and(path("/drive/v3/changes"))
+        .respond_with(
+            json(r#"{"newStartPageToken":"7","changes":[]}"#.into()).set_delay(Duration::from_secs(20)),
+        )
+        .with_priority(1)
+        .mount_as_scoped(&g.server)
+        .await;
+    assert_eq!(None, c.preview_progress("p1").await.unwrap());
+
+    let preview = tokio::spawn({
+        let c = c.clone();
+        async move { c.preview("p1").await }
+    });
+    let seen = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match c.preview_progress("p1").await.unwrap() {
+                Some(seen) if seen.phase == Phase::ListingRemote => break seen,
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .expect("the preview is not reported");
+    assert_eq!("p1", seen.pair_id);
+
+    c.cancel_preview("p1").await.unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(10), preview)
+        .await
+        .expect("cancel did not end the preview")
+        .unwrap()
+        .unwrap_err();
+    assert!(e.to_string().contains("cancelled"), "{e}");
+    assert_eq!(None, c.preview_progress("p1").await.unwrap());
+    // With no preview being made, there is nothing to stop.
+    c.cancel_preview("p1").await.unwrap();
+    drop(slow);
+    c.preview("p1").await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
