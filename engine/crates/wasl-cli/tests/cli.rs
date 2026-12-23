@@ -28,6 +28,13 @@ struct Fake {
     removed_views: Mutex<Vec<(String, bool)>>,
     /// Vault requests as (op, vault id or folder, passphrase).
     vault_calls: Mutex<Vec<(String, String, String)>>,
+    /// When set, every other run that succeeds says this about itself, as a run between devices
+    /// does.
+    success_note: Mutex<Option<String>>,
+    /// When set, sharing with devices is refused.
+    share_refused: std::sync::atomic::AtomicBool,
+    /// When set, removing a pair is refused.
+    delete_refused: std::sync::atomic::AtomicBool,
     /// Introductions requests, as text (docs/INTRODUCTIONS.md).
     introductions: Mutex<Vec<String>>,
     /// Op-log requests, as JSON.
@@ -344,7 +351,20 @@ impl Handler for Fake {
                     }),
                 })
             }
-            Request::Pairs => ok(pairs()),
+            Request::Pairs => {
+                let mut all = pairs();
+                // A pair made here for the devices alone is listed with the others.
+                let made = self.created.lock().unwrap().clone();
+                all.extend(made.filter(|p| p.route == wasl_proto::Route::Devices));
+                ok(all)
+            }
+            Request::DeletePair { .. } if self.delete_refused.load(std::sync::atomic::Ordering::SeqCst) => {
+                Err(RemoteError::new(ErrorKind::Other, "disk is full"))
+            }
+            Request::DeletePair { id, .. } => {
+                self.introductions.lock().unwrap().push(format!("delete {id}"));
+                ok(())
+            }
             Request::Accounts => {
                 if self.accounts_empty.load(std::sync::atomic::Ordering::SeqCst) {
                     ok(Vec::<Account>::new())
@@ -483,6 +503,9 @@ impl Handler for Fake {
                 self.introductions.lock().unwrap().push(format!("share {id}"));
                 ok("00112233445566778899aabbccddeeff")
             }
+            Request::ShareWith { .. } if self.share_refused.load(std::sync::atomic::Ordering::SeqCst) => {
+                Err(RemoteError::new(ErrorKind::Invalid, "not a device of yours"))
+            }
             Request::ShareWith { id, all, devices } => {
                 self.introductions
                     .lock()
@@ -581,6 +604,10 @@ impl Handler for Fake {
                 let mut o = outcome(status, Some(&message));
                 o.error_kind = Some(kind);
                 ok(o)
+            }
+            Request::Sync { .. } if self.success_note.lock().unwrap().is_some() => {
+                let note = self.success_note.lock().unwrap().clone();
+                ok(outcome(RunStatus::Success, note.as_deref()))
             }
             Request::Sync { id, .. } => {
                 if let Some(tx) = self.events.get() {
@@ -2711,4 +2738,158 @@ async fn a_device_that_needs_an_update_or_was_reset_is_worded_in_both_languages(
         assert!(r.stderr.contains(want), "{lang} {address}: {}", r.stderr);
         assert!(!r.stderr.contains("Details:"), "{}", r.stderr);
     }
+}
+
+/// A folder to add, in its own temporary folder.
+fn camera() -> (tempfile::TempDir, String) {
+    let local = tempfile::tempdir().unwrap();
+    let folder = local.path().join("Camera");
+    std::fs::create_dir(&folder).unwrap();
+    let folder = folder.display().to_string();
+    (local, folder)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pair_add_without_drive_shares_the_folder_with_the_devices_named() {
+    let d = start();
+    // No account at all: none is needed.
+    d.fake
+        .accounts_empty
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_local, folder) = camera();
+    let r = wasl(
+        d.dir.path(),
+        "en",
+        &[
+            "pair",
+            "add",
+            &folder,
+            "--with",
+            "Work laptop",
+            "--with",
+            "WASL-BBBB",
+        ],
+    )
+    .await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    let p = d.fake.created.lock().unwrap().clone().unwrap();
+    assert_eq!("Camera", p.name);
+    assert_eq!(wasl_proto::Route::Devices, p.route);
+    assert_eq!(None, p.account_id);
+    assert_eq!(None, p.drive_folder_id);
+    assert_eq!("", p.remote_path);
+    assert!(d.fake.resolved.lock().unwrap().is_empty());
+    assert_eq!(
+        vec![
+            format!("share {}", p.id),
+            format!("with {} false WASL-CCCC,WASL-BBBB", p.id)
+        ],
+        *d.fake.introductions.lock().unwrap()
+    );
+    assert!(r.stdout.contains("your devices"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("offered to: Work laptop, هاتفي"),
+        "{}",
+        r.stdout
+    );
+    assert!(r.stdout.contains("wasl pair preview"), "{}", r.stdout);
+    // It reads the same where folders are listed.
+    let r = wasl(d.dir.path(), "en", &["pair", "list"]).await;
+    let row = r.stdout.lines().find(|l| l.contains("Camera")).unwrap();
+    assert!(row.contains(" - "), "{row}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pair_add_shares_with_all_devices_and_with_a_drive_folder_too() {
+    let d = start();
+    let (_local, folder) = camera();
+    let r = wasl(d.dir.path(), "en", &["pair", "add", &folder, "--all-devices"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    let p = d.fake.created.lock().unwrap().clone().unwrap();
+    assert_eq!(wasl_proto::Route::Devices, p.route);
+    assert!(r.stdout.contains("all your devices"), "{}", r.stdout);
+    assert_eq!(
+        format!("with {} true ", p.id),
+        d.fake.introductions.lock().unwrap()[1]
+    );
+    let r = wasl(d.dir.path(), "ar", &["pair", "add", &folder, "--all-devices"]).await;
+    assert!(r.stdout.contains("كل أجهزتك"), "{}", r.stdout);
+
+    // Both: a Drive folder, and the devices named. The daemon turns the route into both.
+    d.fake.introductions.lock().unwrap().clear();
+    let r = wasl(
+        d.dir.path(),
+        "en",
+        &["pair", "add", &folder, "Backups/Camera", "--with", "هاتفي"],
+    )
+    .await;
+    assert_eq!(0, r.code, "{}{}", r.stdout, r.stderr);
+    let p = d.fake.created.lock().unwrap().clone().unwrap();
+    assert_eq!("My Drive/Backups/Camera", p.remote_path);
+    assert_eq!(Some("acc1".into()), p.account_id);
+    assert_eq!(2, d.fake.introductions.lock().unwrap().len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pair_add_that_cannot_share_leaves_no_folder_behind() {
+    let d = start();
+    let (_local, folder) = camera();
+    // A device nobody has: nothing is made.
+    let r = wasl(d.dir.path(), "en", &["pair", "add", &folder, "--with", "nobody"]).await;
+    assert_eq!(4, r.code, "{}{}", r.stdout, r.stderr);
+    assert!(d.fake.created.lock().unwrap().is_none());
+    assert!(d.fake.introductions.lock().unwrap().is_empty());
+
+    d.fake
+        .share_refused
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = wasl(d.dir.path(), "en", &["pair", "add", &folder, "--all-devices"]).await;
+    assert_eq!(2, r.code, "{}{}", r.stdout, r.stderr);
+    assert!(!r.stdout.contains("Added"), "{}", r.stdout);
+    let p = d.fake.created.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        format!("delete {}", p.id),
+        *d.fake.introductions.lock().unwrap().last().unwrap()
+    );
+
+    // And when it cannot be taken back either, that is said too.
+    d.fake
+        .delete_refused
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = wasl(d.dir.path(), "en", &["pair", "add", &folder, "--all-devices"]).await;
+    assert_eq!(2, r.code, "{}{}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("wasl pair remove \"Camera\""), "{}", r.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pair_add_needs_somewhere_to_sync_to() {
+    let d = start();
+    let (_local, folder) = camera();
+    for args in [
+        &["pair", "add", &folder][..],
+        &[
+            "pair",
+            "add",
+            &folder,
+            "--all-devices",
+            "--account",
+            "me@example.com",
+        ],
+        &["pair", "add", &folder, "--all-devices", "--create-drive-folder"],
+        &["pair", "add", &folder, "--all-devices", "--with", "WASL-BBBB"],
+    ] {
+        let r = wasl(d.dir.path(), "en", args).await;
+        assert_eq!(2, r.code, "{args:?}: {}{}", r.stdout, r.stderr);
+    }
+    assert!(d.fake.created.lock().unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_successful_runs_note_is_not_read_as_an_error() {
+    let d = start();
+    *d.fake.success_note.lock().unwrap() = Some("1 change(s) here, 0 received from 1 device(s)".into());
+    let r = wasl(d.dir.path(), "en", &["sync", "Work"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert!(r.stdout.contains("Work: synced"), "{}", r.stdout);
+    assert_eq!("", r.stderr);
 }
