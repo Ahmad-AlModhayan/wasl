@@ -1811,17 +1811,21 @@ async fn a_waiting_deletion_at_the_end_of_the_index_costs_no_second_reading() {
     a.sync.scan().await.unwrap();
     a.write("z.txt", b"z");
     a.sync.scan().await.unwrap();
-    b.pull_from(&a).await;
     let hash = blake3::hash(b"z").to_hex().to_string();
-    let put_off = serde_json::json!({ "another": { "z.txt": hash } }).to_string();
+    let put_off = serde_json::json!({ b.id().to_string(): { "z.txt": hash } }).to_string();
     a.store
         .lock()
         .set_setting("put_off_deletions:p", &put_off)
         .unwrap();
+    b.pull_from(&a).await;
+    assert_eq!(1, b.files().len());
     let asked = Arc::new(Mutex::new(Vec::new()));
     let link = AskedFrom(b.link_to(&a), asked.clone());
     b.sync.pull(&link).await.unwrap();
     assert!(!asked.lock().unwrap().contains(&0), "{asked:?}");
+    // The deletion is given up: the file is heard of, though nothing was recorded since.
+    a.store.lock().remove_setting("put_off_deletions:p").unwrap();
+    b.pull_from(&a).await;
     assert_eq!(2, b.files().len());
 }
 
@@ -2686,4 +2690,109 @@ async fn a_new_file_where_a_rule_was_is_never_replaced_by_an_old_one() {
         kept.contains(&b"new here".to_vec()) && kept.contains(&b"edited there".to_vec()),
         "{kept:?}"
     );
+}
+
+/// A renamed `Docs` to `docs` and moved a.txt out of it. B's pull of that stopped right after the
+/// rename, and B has started again. C has only seen the folder as it was.
+async fn stopped_after_the_rename() -> (Device, Device, Device) {
+    let (a, mut b, c) = (Device::new(1), Device::new(2), Device::new(3));
+    a.write("Docs/a.txt", b"old text");
+    a.write("Docs/b.txt", b"b");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    c.pull_from(&a).await;
+    std::fs::rename(a.root.join("Docs"), a.root.join("docs")).unwrap();
+    std::fs::rename(a.root.join("docs/a.txt"), a.root.join("moved.txt")).unwrap();
+    a.sync.scan().await.unwrap();
+    let plan = FaultPlan::stop_at(1);
+    b.restart(Some(plan.clone()));
+    b.sync.scan().await.unwrap();
+    b.sync.pull(&b.link_to(&a)).await.unwrap_err();
+    assert_eq!(Some(Point::AfterRename), plan.stopped_at());
+    b.restart(None);
+    b.sync.scan().await.unwrap();
+    (a, b, c)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_file_under_the_name_of_a_waiting_deletion_reaches_every_device() {
+    let (a, b, c) = stopped_after_the_rename().await;
+    // An older file put there, as a copy from a backup keeps its time.
+    a.write("docs/a.txt", b"another text");
+    std::fs::File::options()
+        .write(true)
+        .open(a.root.join("docs/a.txt"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+        .unwrap();
+    c.pull_from(&a).await;
+    for _ in 0..8 {
+        for (to, from) in [(&c, &b), (&a, &b), (&b, &c), (&b, &a), (&a, &c), (&c, &a)] {
+            to.pull_from(from).await;
+        }
+    }
+    assert_eq!(a.files(), c.files());
+    assert_eq!(a.files(), b.files());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_deletion_does_not_hide_the_file_when_the_renaming_device_is_gone() {
+    let (_gone, b, c) = stopped_after_the_rename().await;
+    for _ in 0..8 {
+        c.pull_from(&b).await;
+        b.pull_from(&c).await;
+    }
+    // B still has it, and nobody deleted it: C had it before these pulls.
+    assert!(b.files().values().any(|t| t == b"old text"));
+    assert!(c.files().values().any(|t| t == b"old text"));
+}
+
+/// C heard of the file from B and told the renaming device before B came back to it: the file is
+/// still only a moved one, and goes from its old place on every device.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_deletion_told_to_a_third_device_still_goes_everywhere() {
+    let (a, b, c) = stopped_after_the_rename().await;
+    c.pull_from(&b).await;
+    a.pull_from(&c).await;
+    for _ in 0..4 {
+        for (to, from) in [(&b, &a), (&c, &b), (&a, &c), (&a, &b), (&b, &c), (&c, &a)] {
+            to.pull_from(from).await;
+        }
+    }
+    for d in [&a, &b, &c] {
+        assert_eq!(["docs/b.txt", "moved.txt"], names_of(d)[..]);
+    }
+}
+
+/// The folder inside was renamed, the outer one is held by an open file: the moved file is still
+/// remembered as one to delete when the outer folder follows.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moved_file_does_not_come_back_when_only_the_folder_inside_could_be_renamed() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("Docs/Sub/a.txt", b"moved");
+    a.write("Docs/open.txt", b"open");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    std::fs::rename(a.root.join("Docs"), a.root.join("docs")).unwrap();
+    std::fs::rename(a.root.join("docs/Sub"), a.root.join("docs/sub")).unwrap();
+    std::fs::rename(a.root.join("docs/sub/a.txt"), a.root.join("moved.txt")).unwrap();
+    a.sync.scan().await.unwrap();
+    let open = std::fs::File::open(b.root.join("Docs/open.txt")).unwrap();
+    let r = b.pull_from(&a).await;
+    assert!(r.deferred > 0, "{r:?}");
+    assert!(
+        names_of(&b).contains(&"Docs/sub/a.txt".to_owned()),
+        "{:?}",
+        names_of(&b)
+    );
+    b.pull_from(&a).await;
+    drop(open);
+    for _ in 0..4 {
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+    }
+    for d in [&a, &b] {
+        assert_eq!(["docs/open.txt", "moved.txt"], names_of(d)[..]);
+    }
 }

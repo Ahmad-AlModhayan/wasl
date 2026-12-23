@@ -1046,8 +1046,8 @@ impl DeviceSync {
     }
 
     /// The deletions put off by a rename followed from `peer` that still stand: the item is here
-    /// with the content it had, and the peer has nothing under its name. They wait for that peer:
-    /// only its page says where the content went.
+    /// with the content it had, and the peer has nothing of its own under its name. They wait for
+    /// that peer: only its page says where the content went.
     fn put_off(
         &self,
         index: &Index,
@@ -1057,13 +1057,35 @@ impl DeviceSync {
         let mut all = load_put_off(&self.store, &self.pair.id)
             .remove(peer)
             .unwrap_or_default();
-        all.retain(|k, hash| {
-            // One a rule leaves out by now is not touched.
-            index
-                .entries
-                .get(k)
-                .is_some_and(|e| e.seq > 0 && still_put_off(&e.version, hash))
-                && theirs.get(k.as_str()).is_none_or(|t| t.deleted)
+        let elsewhere: HashSet<&str> = theirs
+            .iter()
+            .filter(|(k, t)| !t.deleted && !all.contains_key(**k))
+            .filter_map(|(_, t)| t.hash.as_deref())
+            .collect();
+        all.retain(|k, hash| match index.entries.get(k) {
+            Some(e) if !e.version.deleted => {
+                // Another device passed this very version on to the peer: no news of its own, as
+                // long as it has the content under another name too.
+                let passed_on = |t: &Version| {
+                    (hash.is_empty() || elsewhere.contains(hash.as_str()))
+                        && matches!(
+                            t.vv.compare(&e.version.vv),
+                            Causality::DominatedBy | Causality::Equal
+                        )
+                };
+                // One a rule leaves out by now is not touched.
+                e.seq > 0
+                    && still_put_off(&e.version, hash)
+                    && theirs.get(k.as_str()).is_none_or(|t| t.deleted || passed_on(t))
+            }
+            // Its folder still waits for the rename: the item is here under the old spelling.
+            _ => {
+                let name = self.local_key(k);
+                index
+                    .entries
+                    .iter()
+                    .any(|(old, e)| still_put_off(&e.version, hash) && self.local_key(old) == name)
+            }
         });
         all
     }
@@ -2167,18 +2189,27 @@ impl PeerService for DeviceService {
             .lock()
             .index_changes_since(&pair.id, since, limit)
             .map_err(|e| PeerError::Remote(e.to_string()))?;
-        let next_since = rows.last().map_or(since, |(_, _, seq)| *seq);
-        // A file about to be deleted here is not offered: a peer that took it would bring it back.
-        let put_off = load_put_off(&self.store, &pair.id);
-        let going = |k: &str, v: &Version| {
-            put_off
-                .values()
-                .any(|m| m.get(k).is_some_and(|hash| still_put_off(v, hash)))
-        };
+        let mut next_since = rows.last().map_or(since, |(_, _, seq)| *seq);
+        // A deletion that waits for this peer is not offered to it: it would take the file back.
+        // The others hear of the file, or they would take it for deleted.
+        let put_off = load_put_off(&self.store, &pair.id)
+            .remove(&peer.to_string())
+            .unwrap_or_default();
+        if !more {
+            // Read on from before the first one kept back, so it is heard of if it stays after all.
+            for (k, hash) in &put_off {
+                let seq = self
+                    .store
+                    .lock()
+                    .live_index_seq(&pair.id, k, hash)
+                    .map_err(|e| PeerError::Remote(e.to_string()))?;
+                next_since = seq.map_or(next_since, |seq| next_since.min(seq.saturating_sub(1)));
+            }
+        }
         Ok(IndexPage {
             entries: rows
                 .into_iter()
-                .filter(|(k, v, _)| !going(k, v))
+                .filter(|(k, v, _)| !put_off.get(k).is_some_and(|hash| still_put_off(v, hash)))
                 .map(|(k, v, _)| (k, v))
                 .collect(),
             next_since,

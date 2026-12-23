@@ -356,6 +356,20 @@ impl Store {
         Ok((out, more))
     }
 
+    /// The sequence number of the item at `key`, if it is there with the content `hash` (nothing
+    /// for a folder).
+    pub fn live_index_seq(&self, pair_id: &str, key: &str, hash: &str) -> Result<Option<u64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT seq FROM device_index
+                 WHERE pair_id = ?1 AND key = ?2 AND deleted = 0 AND COALESCE(hash, '') = ?3",
+                [pair_id, key, hash],
+                |r| r.get(0).map(to_u64),
+            )
+            .optional()?)
+    }
+
     /// A local file of the pair whose content is `blake3`, and its chunk list (wire form).
     pub fn chunk_list_by_content(
         &self,

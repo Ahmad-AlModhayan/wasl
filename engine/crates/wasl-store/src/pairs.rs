@@ -343,6 +343,7 @@ impl Store {
             return Err(StoreError::AgentChangesPending);
         }
         self.remove_setting(&folder_bytes_key(pair_id))?;
+        self.remove_setting(&format!("put_off_deletions:{pair_id}"))?;
         Ok(())
     }
 
