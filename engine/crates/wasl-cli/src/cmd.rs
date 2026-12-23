@@ -12,7 +12,7 @@ use wasl_ipc::{
     RemoteError,
 };
 use wasl_proto::{
-    Action, BinSide, Pair, Phase, PlanSummary, Progress, RunOutcome, RunStatus, SyncMode, Trigger,
+    Action, BinSide, Pair, Phase, PlanSummary, Progress, Route, RunOutcome, RunStatus, SyncMode, Trigger,
 };
 use wasl_proto::{Rendered, Values};
 
@@ -166,6 +166,8 @@ pub async fn run(cmd: Cmd) -> R<u8> {
         Cmd::Pair(PairCmd::Add {
             local_folder,
             drive_path,
+            with,
+            all_devices,
             account,
             name,
             method,
@@ -179,16 +181,14 @@ pub async fn run(cmd: Cmd) -> R<u8> {
                 presets,
                 hidden,
             };
-            pair_add(
-                &local_folder,
-                &drive_path,
-                account.as_deref(),
-                name,
-                method.mode(),
-                create_drive_folder,
-                rules,
-            )
-            .await
+            let to = Destination {
+                drive_path,
+                account,
+                create: create_drive_folder,
+                with,
+                all_devices,
+            };
+            pair_add(&local_folder, to, name, method.mode(), rules).await
         }
         Cmd::Pair(PairCmd::Remove { pair, yes }) => pair_remove(&pair, yes).await,
         Cmd::Pair(PairCmd::Preview { pair, limit, start }) => pair_preview(&pair, limit, start).await,
@@ -353,7 +353,12 @@ fn arrow(m: SyncMode) -> &'static str {
 }
 
 fn folders(p: &Pair) -> String {
-    format!("{} {} {}", p.local_root, arrow(p.method), p.remote_path)
+    let other = if p.remote_path.is_empty() {
+        t!(YourDevices)
+    } else {
+        p.remote_path.clone()
+    };
+    format!("{} {} {}", p.local_root, arrow(p.method), other)
 }
 
 fn overall_label(o: Overall) -> (String, Tone) {
@@ -600,6 +605,8 @@ fn outcome_code(o: &RunOutcome) -> u8 {
 /// A run's line and, behind `--details`, the redacted cause: the raw text stays out of the line.
 fn outcome_line(name: &str, o: &RunOutcome) -> (String, Option<String>) {
     let (msg, details) = match &o.message {
+        // A successful run's message counts what moved between devices; nothing went wrong.
+        Some(raw) if o.status == RunStatus::Success => (String::new(), Some(words::plain(raw))),
         Some(raw) => {
             let r = words::run_cause(o.status == RunStatus::Partial, o.error_kind, raw, name);
             (r.text, r.details)
@@ -822,7 +829,12 @@ async fn pair_list(json: bool) -> R<u8> {
             p.name.clone(),
             method_label(p.method),
             p.local_root.clone(),
-            p.remote_path.clone(),
+            // A folder of your devices alone has none.
+            if p.remote_path.is_empty() {
+                "-".to_owned()
+            } else {
+                p.remote_path.clone()
+            },
             state,
         ]);
     }
@@ -887,13 +899,20 @@ struct Rules {
     hidden: bool,
 }
 
+/// Where `pair add` syncs the folder to.
+struct Destination {
+    drive_path: Option<String>,
+    account: Option<String>,
+    create: bool,
+    with: Vec<String>,
+    all_devices: bool,
+}
+
 async fn pair_add(
     local: &str,
-    drive_path: &str,
-    account: Option<&str>,
+    to: Destination,
     name: Option<String>,
     method: SyncMode,
-    create: bool,
     rules: Rules,
 ) -> R<u8> {
     for p in &rules.presets {
@@ -906,10 +925,13 @@ async fn pair_add(
     if !folder.is_dir() {
         return Err(Fail::new(NOT_FOUND, t!(NoSuchFolder, folder.display())));
     }
-    let accounts = c.accounts().await?;
-    let account = pick_account(&accounts, account)?;
-    let drive_path = normalise_drive_path(drive_path);
-    let drive = c.resolve_drive_path(&account.id, &drive_path, create).await?;
+    // Before anything is made, so that a wrong name leaves nothing behind.
+    let shared = to.all_devices || !to.with.is_empty();
+    let devices = if to.all_devices {
+        other_devices(&c).await?
+    } else {
+        named_devices(&c, &to.with).await?
+    };
     let name = name.unwrap_or_else(|| {
         folder
             .file_name()
@@ -918,10 +940,18 @@ async fn pair_add(
     });
     let root = folder.display().to_string();
     let mut pair = Pair::new(&new_id()?, &name, &root);
-    pair.account_id = Some(account.id.clone());
-    pair.drive_folder_id = Some(drive.id);
-    pair.drive_id = drive.drive_id;
-    pair.remote_path = drive_path;
+    if let Some(drive_path) = &to.drive_path {
+        let accounts = c.accounts().await?;
+        let account = pick_account(&accounts, to.account.as_deref())?;
+        let drive_path = normalise_drive_path(drive_path);
+        let drive = c.resolve_drive_path(&account.id, &drive_path, to.create).await?;
+        pair.account_id = Some(account.id.clone());
+        pair.drive_folder_id = Some(drive.id);
+        pair.drive_id = drive.drive_id;
+        pair.remote_path = drive_path;
+    } else {
+        pair.route = Route::Devices;
+    }
     pair.method = method;
     pair.honor_gitignore = rules.gitignore;
     pair.presets = rules.presets;
@@ -930,10 +960,22 @@ async fn pair_add(
     pair.created_at = now;
     pair.updated_at = now;
     c.create_pair(pair.clone()).await?;
+    if shared && let Err(e) = share(&c, &pair.id, to.all_devices, &devices).await {
+        // A folder that reaches no device is not what was asked for: taken back.
+        if c.delete_pair(&pair.id).await.is_err() {
+            eprintln!("{}", t!(PairStays, pair.name));
+        }
+        return Err(e.into());
+    }
     println!(
         "{}",
         t!(PairAdded, pair.name, folders(&pair), method_label(method))
     );
+    if to.all_devices {
+        println!("{}", t!(PairForAll, pair.name, names_of(&devices)));
+    } else if shared {
+        println!("{}", t!(PairOffered, pair.name, names_of(&devices)));
+    }
     println!("{}", t!(PairAddedNext, pair.name));
     Ok(OK)
 }
@@ -1394,6 +1436,54 @@ fn find_device<'a>(info: &'a wasl_ipc::DevicesInfo, reference: &str) -> R<&'a wa
     }
 }
 
+/// The devices a `--with` names, as (ID, name to print).
+async fn named_devices(c: &Client, with: &[String]) -> R<Vec<(String, String)>> {
+    if with.is_empty() {
+        return Ok(Vec::new());
+    }
+    let info = c.devices().await?;
+    with.iter()
+        .map(|w| {
+            let d = find_device(&info, w)?;
+            if d.this_device {
+                return Err(Fail::new(USAGE, t!(PickOtherDevice)));
+            }
+            Ok((d.id.clone(), i18n::clean(&d.name)))
+        })
+        .collect()
+}
+
+/// The devices `--all-devices` offers the folder to: every other one kept here. A folder is
+/// offered only to devices listed by name, so they are listed.
+async fn other_devices(c: &Client) -> R<Vec<(String, String)>> {
+    let info = c.devices().await?;
+    let others: Vec<(String, String)> = info
+        .devices
+        .iter()
+        .filter(|d| !d.this_device && d.known)
+        .map(|d| (d.id.clone(), i18n::clean(&d.name)))
+        .collect();
+    if others.is_empty() {
+        return Err(Fail::new(NOT_FOUND, t!(OnlyThisDevice)));
+    }
+    Ok(others)
+}
+
+fn ids_of(devices: &[(String, String)]) -> Vec<String> {
+    devices.iter().map(|(id, _)| id.clone()).collect()
+}
+
+fn names_of(devices: &[(String, String)]) -> String {
+    let names: Vec<&str> = devices.iter().map(|(_, n)| n.as_str()).collect();
+    names.join(", ")
+}
+
+/// Shares a new folder with all your devices, or with the ones named.
+async fn share(c: &Client, pair: &str, all: bool, devices: &[(String, String)]) -> Result<(), ClientError> {
+    c.share_pair(pair, None).await?;
+    c.share_with(pair, all, ids_of(devices)).await
+}
+
 async fn device_keep(reference: &str) -> R<u8> {
     let c = connect().await?;
     let info = c.devices().await?;
@@ -1652,20 +1742,11 @@ async fn device_connect(address: &str) -> R<u8> {
 async fn pair_share(reference: &str, code: Option<&str>, with: &[String]) -> R<u8> {
     let c = connect().await?;
     let p = resolve(&c, reference).await?;
-    let devices = if with.is_empty() {
-        Vec::new()
-    } else {
-        let info = c.devices().await?;
-        with.iter()
-            .map(|w| find_device(&info, w).map(|d| (d.id.clone(), i18n::clean(&d.name))))
-            .collect::<R<Vec<_>>>()?
-    };
+    let devices = named_devices(&c, with).await?;
     let share = c.share_pair(&p.id, code).await?;
     if !devices.is_empty() {
-        let ids = devices.iter().map(|(id, _)| id.clone()).collect();
-        c.share_with(&p.id, false, ids).await?;
-        let names: Vec<&str> = devices.iter().map(|(_, n)| n.as_str()).collect();
-        println!("{}", t!(PairOffered, p.name, names.join(", ")));
+        c.share_with(&p.id, false, ids_of(&devices)).await?;
+        println!("{}", t!(PairOffered, p.name, names_of(&devices)));
         return Ok(OK);
     }
     if code.is_some() {

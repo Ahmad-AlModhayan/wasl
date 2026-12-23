@@ -157,14 +157,25 @@ pub enum PairCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Pairs a folder on this computer with a Drive folder.
+    /// Adds a folder to sync: with a Drive folder, with your other devices, or both.
+    ///
+    /// Example: wasl pair add ~/Notes --all-devices
     Add {
         /// The folder on this computer.
         local_folder: String,
         /// The Drive folder, e.g. "My Drive/Photos" (a path without "My Drive/" is taken under it).
-        drive_path: String,
-        /// The Google account (email). Needed only when more than one is signed in.
+        /// Leave it out to sync with your devices only, with --with or --all-devices; no account
+        /// is needed then.
+        #[arg(required_unless_present_any = ["with", "all_devices"])]
+        drive_path: Option<String>,
+        /// A device to share the folder with and offer it to (ID or name); repeat for more.
+        #[arg(long = "with", value_name = "DEVICE", conflicts_with = "all_devices")]
+        with: Vec<String>,
+        /// Share with all your devices, and offer it to the ones you have now.
         #[arg(long)]
+        all_devices: bool,
+        /// The Google account (email). Needed only when more than one is signed in.
+        #[arg(long, requires = "drive_path")]
         account: Option<String>,
         /// The pair's name. Defaults to the folder's name.
         #[arg(long)]
@@ -173,7 +184,7 @@ pub enum PairCmd {
         #[arg(long, value_enum, default_value_t = Method::TwoWay)]
         method: Method,
         /// Create the Drive folder when it does not exist yet.
-        #[arg(long)]
+        #[arg(long, requires = "drive_path")]
         create_drive_folder: bool,
         /// Leave out what the folder's .gitignore files leave out of git.
         #[arg(long)]
