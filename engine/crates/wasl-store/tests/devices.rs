@@ -137,12 +137,14 @@ fn deleting_a_pair_clears_its_device_state() {
     s.set_peer_since("p", "WASL-X", 3).unwrap();
     s.put_chunk_list("p", "a.txt", &[1; 32], b"l", &[([1; 32], 0, 3)])
         .unwrap();
+    s.note_news_from("p", "WASL-X").unwrap();
     s.delete_pair("p").unwrap();
     for table in [
         "pair_shares",
         "device_index",
         "device_index_meta",
         "peer_progress",
+        "device_news",
         "chunk_lists",
         "chunks",
     ] {
@@ -152,6 +154,52 @@ fn deleting_a_pair_clears_its_device_state() {
             .unwrap();
         assert_eq!(0, n, "{table}");
     }
+}
+
+#[test]
+fn news_stays_until_each_device_was_told_of_the_last_of_it() {
+    let mut s = store();
+    s.set_share_id("p", "aa").unwrap();
+    let mut idx = Index::new(1);
+    idx.apply_scan(&[file("a.txt", "h", 1)], 1);
+    let notes = |news| wasl_store::ScanNotes {
+        rules: ("rules", "none"),
+        read_again: false,
+        news,
+    };
+    s.save_scan("p", &idx, &[], &[], notes(false)).unwrap();
+    assert!(s.device_news(None).unwrap().is_empty(), "nothing changed");
+    s.save_scan("p", &idx, &["a.txt".into()], &[], notes(true))
+        .unwrap();
+    // Only for the devices the folder is shared with.
+    s.note_device("X", true).unwrap();
+    s.note_device("Y", true).unwrap();
+    s.note_device("Z", false).unwrap();
+    let members = ["X", "Y", "Z"].map(String::from);
+    s.spread_device_news(None, &members).unwrap();
+    let row = |d: &str, n| ("p".to_owned(), d.to_owned(), n);
+    assert_eq!(vec![row("X", 1), row("Y", 1)], s.device_news(Some("p")).unwrap());
+    assert!(s.device_news(Some("q")).unwrap().is_empty());
+
+    // Something more comes up while X is being told.
+    s.save_pull("p", &idx, &[], "Y", Some(4), true).unwrap();
+    assert_eq!(4, s.peer_since("p", "Y").unwrap());
+    s.spread_device_news(None, &members).unwrap();
+    s.device_told("p", "X", 1).unwrap();
+    assert_eq!(vec![row("X", 2), row("Y", 2)], s.device_news(None).unwrap());
+    s.device_told("p", "X", 2).unwrap();
+    assert_eq!(vec![row("Y", 2)], s.device_news(None).unwrap());
+
+    // What X says of its own folder is kept apart from what it is told.
+    s.note_news_from("p", "X").unwrap();
+    s.note_news_from("p", "X").unwrap();
+    s.device_told("p", "X", 9).unwrap();
+    s.news_read("p", "X", 1).unwrap();
+    assert_eq!(vec![("p".to_owned(), 2)], s.news_from("X").unwrap());
+    s.news_read("p", "X", 2).unwrap();
+    assert!(s.news_from("X").unwrap().is_empty());
+    s.remove_share_id("p").unwrap();
+    assert!(s.device_news(None).unwrap().is_empty(), "no longer shared");
 }
 
 #[test]

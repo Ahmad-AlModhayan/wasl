@@ -59,6 +59,8 @@ use wasl_store::{LogValue, NewOffer, OfferState, Pair, RunStats, SharedStore};
 use crate::addresses::AddressBook;
 use crate::status::{DeviceInfo, DevicePort, LinkPath, OfferInfo, OfferStatus, PairSharing};
 
+mod news;
+
 /// An offer this device no longer has from that device: withdrawn, or the device left the group.
 pub const NO_LONGER_OFFERED: &str =
     "That device no longer offers this folder. Ask on that device to share it with this one again.";
@@ -415,8 +417,6 @@ struct Rest {
     failed: BTreeMap<DeviceId, (ErrorKind, String)>,
     /// The files a program here has open that each device has another version of.
     open_here: BTreeMap<DeviceId, Vec<String>>,
-    /// Something changed here that not every device could be told.
-    untold: bool,
     /// Something was brought here, in any round.
     moved: bool,
     /// The last round left a file that a program here has open.
@@ -467,6 +467,10 @@ pub struct Devices {
     retries: Arc<Mutex<HashMap<String, Retry>>>,
     /// Says that a pair is to run, as another device's news does.
     run_pair: mpsc::UnboundedSender<String>,
+    /// Wakes the task that tells and reads news ([`news::follow_news`]).
+    looks: mpsc::UnboundedSender<news::Look>,
+    /// One device is told by one task at a time.
+    telling: Mutex<HashMap<DeviceId, Arc<tokio::sync::Mutex<()>>>>,
     token: Token,
     lan: Mutex<Option<Lan>>,
     /// Background work (group exchange, discovery), stopped by [`Devices::close`].
@@ -583,11 +587,23 @@ impl Devices {
         let on_change: Arc<Mutex<Option<OnChange>>> = Arc::new(Mutex::new(None));
         let folders = open_folder.clone();
         let saved = Arc::new(tokio::sync::watch::Sender::new(()));
+        let (g, s) = (group.clone(), store.clone());
+        let (looks, looked) = mpsc::unbounded_channel();
+        let look = looks.clone();
         let service = DeviceService::new(
             store.clone(),
             move |p| folders(p),
-            move |_, pair_id, _| {
-                let _ = tx.send(pair_id);
+            move |peer, pair_id, now| {
+                let g = g.lock().unwrap_or_else(|p| p.into_inner());
+                keep_about(&g, &s, peer, |s| {
+                    let _ = s.note_news_from(&pair_id, &peer.to_string());
+                });
+                if now {
+                    let _ = tx.send(pair_id);
+                } else {
+                    // Read over another connection, if there is one the folder may use.
+                    let _ = look.send(news::Look::Connected(peer));
+                }
             },
         )
         .with_nets(cfg.nets.clone())
@@ -633,6 +649,8 @@ impl Devices {
             again: Mutex::new(HashSet::new()),
             retries: Arc::default(),
             run_pair,
+            looks,
+            telling: Mutex::default(),
             token: Token::random(),
             lan: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
@@ -645,7 +663,8 @@ impl Devices {
         let exchange = tokio::spawn(exchange_groups(Arc::downgrade(&devices), group_rx));
         let redial = tokio::spawn(redial_saved(Arc::downgrade(&devices), devices.addresses.clone()));
         let internet = tokio::spawn(follow_internet(Arc::downgrade(&devices)));
-        devices.tasks().extend([exchange, redial, internet]);
+        let news = tokio::spawn(news::follow_news(Arc::downgrade(&devices), looked));
+        devices.tasks().extend([exchange, redial, internet, news]);
         if cfg.discover {
             devices.clone().start_discovery();
         }
@@ -1393,6 +1412,7 @@ impl Devices {
     /// it leaves the rows; every list filters by the group, so they stay out of sight.
     fn forget_device(&self, id: DeviceId) {
         let _ = self.store.lock().forget_device(&id.to_string());
+        self.telling.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
     }
 
     /// Takes in operations another member sent or a member's group file held (each screened by
@@ -1519,6 +1539,7 @@ impl Devices {
     /// their way over a connection its choice no longer takes are stopped, in both directions.
     pub fn folder_saved(&self) {
         self.saved.send_replace(());
+        let _ = self.looks.send(news::Look::Saved);
         self.addresses.news.notify_one();
     }
 
@@ -2202,12 +2223,14 @@ impl Devices {
         }
     }
 
-    /// When `link` closes, notes the device as seen until now, drops the link and tells the app, so
+    /// Tells and reads what waited for a connection to the device ([`news::follow_news`]). When
+    /// `link` closes, notes the device as seen until now, drops the link and tells the app, so
     /// a device that went away is shown as offline at once and not at the next check.
     fn watch_link(&self, link: &QuicLink) {
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        let _ = self.looks.send(news::Look::Connected(link.peer()));
         let (me, link) = (self.me.clone(), link.clone());
         rt.spawn(async move {
             link.closed().await;
@@ -2632,11 +2655,15 @@ impl Devices {
     }
 
     /// The member at the other end of `link` leaves the folder out of what it shares: asks whether
-    /// that is only for the way this device asked (a connection it closed can say so too), keeps the answer for the folder's status and
-    /// returns it. A member on an earlier version doesn't know the question, and nothing is said.
-    async fn ask_other_way(&self, link: &RunLink<'_>, share: ShareId, pair: &Pair) -> bool {
-        let asked = link.link.other_way(share).await;
-        let refused = asked.unwrap_or_else(|_| link.link.closed_for_other_way(share));
+    /// that is only for the way this device asked, keeps the answer for the folder's status and
+    /// returns it. A connection it closed can say so too. A member on an earlier version doesn't
+    /// know the question, and nothing is said: `None`, as when it doesn't answer.
+    async fn ask_other_way(&self, link: &RunLink<'_>, share: ShareId, pair: &Pair) -> Option<bool> {
+        let answer = match link.link.other_way(share).await {
+            Ok(answer) => Some(answer),
+            Err(_) => link.link.closed_for_other_way(share).then_some(true),
+        };
+        let refused = answer == Some(true);
         let key = (pair.id.clone(), link.peer());
         let new = if refused {
             self.refused_by().insert(key, pair.find_by.clone()).is_none()
@@ -2646,7 +2673,7 @@ impl Devices {
         if new {
             self.changed();
         }
-        refused
+        answer
     }
 
     /// Keeps what the other device said when it closed `link`: which folders it serves another way.
@@ -2891,7 +2918,9 @@ impl Devices {
                     }
                     links.push(link);
                 }
-                Ok(_) if self.ask_other_way(&link, share, pair).await => another_way.push(link.peer()),
+                Ok(_) if self.ask_other_way(&link, share, pair).await == Some(true) => {
+                    another_way.push(link.peer())
+                }
                 Ok(_) => without.push(link.peer()),
                 Err(_) if link.link.closed_for_other_way(share) => another_way.push(link.peer()),
                 // A connection that no longer answers is no connection.
@@ -2960,7 +2989,6 @@ impl Devices {
             Ok(s) => s,
             Err(e) => return (failed(e), 0),
         };
-        rest.untold |= scan.changed > 0;
         rest.changed += scan.changed;
         let unread = scan.unread_notes();
         rest.waits |= !unread.is_empty();
@@ -2976,6 +3004,13 @@ impl Devices {
         let mut changed_since_planned: Vec<String> = Vec::new();
         for link in &links {
             let peer = link.peer();
+            let from = peer.to_string();
+            let said = self.store.lock().news_from(&from).unwrap_or_default();
+            let read = || {
+                for (id, n) in said.iter().filter(|(id, _)| *id == pair.id) {
+                    let _ = self.store.lock().news_read(id, &from, *n);
+                }
+            };
             match link.shared().await {
                 Ok(shared) if shared.contains(&share) => {
                     self.refused_by().remove(&(pair.id.clone(), peer));
@@ -2983,7 +3018,12 @@ impl Devices {
                 // The person chose another way: the next round goes that way.
                 _ if link.left() => continue,
                 Ok(_) => {
-                    self.ask_other_way(link, share, pair).await;
+                    let other_way = self.ask_other_way(link, share, pair).await;
+                    if other_way == Some(false) && self.on_lan(&link.link) {
+                        // Nothing of it is given to this device any more, so there is nothing to
+                        // read. A folder kept to the home network is only not given over the internet.
+                        read();
+                    }
                     // It has the folder no more, or not this way: nothing of it is left to do.
                     rest.open_here.remove(&peer);
                     match sync.not_shared_by(peer) {
@@ -3009,11 +3049,19 @@ impl Devices {
                 }
             }
             let pulled = sync.pull(link).await;
+            // Names that clash wait for a person, and don't run the folder at every connection.
+            if matches!(&pulled, Ok(r) if !r.truncated && r.deferred == r.held) {
+                read();
+            } else if pulled.is_err() || !link.link.is_open() {
+                // Broken off: read again as soon as there is a connection to it, not a while later.
+                keep_about(&self.group(), &self.store, peer, |s| {
+                    let _ = s.note_news_from(&pair.id, &from);
+                });
+            }
             if self.group().state().device(&link.peer()).is_none() {
                 // Removed while its files came: how far its index was read went back in. Only that: a
                 // group joined again may not list a device yet that is still one of the person's.
-                let peer = link.peer().to_string();
-                let _ = self.store.lock().forget_progress_of(&pair.id, &peer);
+                let _ = self.store.lock().forget_progress_of(&pair.id, &from);
             }
             // What was cut short by a choice on either side is no mistake: files that came stay, and
             // the rest comes the way that was chosen.
@@ -3030,12 +3078,7 @@ impl Devices {
                 Ok(mut r) => {
                     rest.synced_with.insert(peer);
                     rest.failed.remove(&peer);
-                    // Also what only this device's index says anew. What is just announced again, for
-                    // the others to read once more, waits while something else does: the next pull
-                    // reads the same again, and says the same, so two devices could go on for ever.
                     let moved = r.taken + r.conflicts > 0;
-                    let anew = r.adopted > r.said_again || (r.said_again > 0 && r.deferred == 0);
-                    rest.untold |= moved || anew;
                     if cut {
                         (r.deferred, r.held) = (0, 0);
                         r.open_here.clear();
@@ -3059,23 +3102,9 @@ impl Devices {
                 }
             }
         }
-        if rest.untold {
-            // Tell the others to pull; a pull here is enough to learn our new sequence.
-            let seq = self
-                .store
-                .lock()
-                .load_index(&pair.id)
-                .ok()
-                .flatten()
-                .map(|i| i.seq);
-            if let Some(seq) = seq {
-                for link in &links {
-                    let _ = link.notify(share, seq).await;
-                }
-            }
-            // One left on the way here is told in the next round.
-            rest.untold = left.load(Ordering::Relaxed);
-        }
+        // What changed here since each device was last told, in this run or an earlier one. Waited for:
+        // a phone may stop this app as soon as the run is over.
+        self.tell_news(Some(&pair.id)).await;
         if rest.synced_with.is_empty() && rest.failed.is_empty() {
             // Nothing was synced: no device that has this folder is connected (#148).
             return (outcome(RunStatus::Skipped, Some(NO_PEER.into())), scan.ignored);
@@ -3509,6 +3538,7 @@ async fn exchange_groups(devices: Weak<Devices>, mut changed: mpsc::UnboundedRec
             }
             _ = every.tick() => {
                 let Some(d) = devices.upgrade() else { return };
+                let _ = d.looks.send(news::Look::Again);
                 d.exchange_groups().await;
             }
         }

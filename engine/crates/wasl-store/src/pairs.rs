@@ -279,6 +279,7 @@ impl Store {
                 "device_index",
                 "device_index_meta",
                 "peer_progress",
+                "device_news",
                 "chunk_lists",
                 "chunks",
                 "ignore_hits",

@@ -30,7 +30,7 @@ use wasl_ignore::{FileKind, IgnoreRules};
 use wasl_net::{DeviceId, IndexPage, Offer, PeerError, PeerLink, PeerResult, PeerService, ShareId};
 use wasl_proto::words::{Lang, Values};
 use wasl_proto::{Note, PlanReason, ReasonWords};
-use wasl_store::{OLD_INDEX_LIMIT, OVERWRITTEN, Pair, SharedStore, Store};
+use wasl_store::{OLD_INDEX_LIMIT, OVERWRITTEN, Pair, ScanNotes, SharedStore, Store};
 
 use crate::apply::Apply;
 use crate::engine::{Preview, PreviewWatch};
@@ -141,6 +141,18 @@ pub struct PullReport {
     pub changed_since_planned: Vec<String>,
     pub bytes_fetched: u64,
     pub bytes_local: u64,
+}
+
+impl PullReport {
+    /// Whether the other devices are to be told: something came, or only this device's index says
+    /// something anew. What is just announced again, for the others to read once more, waits while
+    /// something else does: the next pull reads the same again, and says the same, so two devices
+    /// could go on for ever.
+    fn news(&self) -> bool {
+        self.taken + self.conflicts > 0
+            || self.adopted > self.said_again
+            || (self.said_again > 0 && self.deferred == 0)
+    }
 }
 
 /// One pair's device sync on this device.
@@ -548,7 +560,17 @@ impl DeviceSync {
                 let before = s.setting(&rules_key)?;
                 let read_again = back || before.is_some_and(|b| b != rules_now);
                 let note = (rules_key.as_str(), rules_now.as_str());
-                s.save_scan(&pair_id, &index, &touched, &pruned, note, read_again)?;
+                s.save_scan(
+                    &pair_id,
+                    &index,
+                    &touched,
+                    &pruned,
+                    ScanNotes {
+                        rules: note,
+                        read_again,
+                        news: report.changed > 0,
+                    },
+                )?;
                 save_unused(&s, &pair_id, &unused, now)?;
                 s.remove_setting(&arriving_key(&pair_id))?;
             }
@@ -1228,11 +1250,9 @@ impl DeviceSync {
         changed.extend(on_the_way.filter(|k| !waiting.keys.contains(k)));
         {
             let mut s = self.store.lock();
-            s.save_index(&self.pair.id, &index, Some(&changed), &[])?;
             // Read again from the same point next time unless everything was applied.
-            if report.deferred == 0 {
-                s.set_peer_since(&self.pair.id, &peer, since)?;
-            }
+            let since = (report.deferred == 0).then_some(since);
+            s.save_pull(&self.pair.id, &index, &changed, &peer, since, report.news())?;
             if !made_again.is_empty() {
                 let now = self.clock.now_ms();
                 unused.extend(load_unused(&s, &self.pair.id, now)?);
@@ -2381,7 +2401,7 @@ type OpenFolder = dyn Fn(&Pair) -> Result<Arc<dyn LocalFs>> + Send + Sync;
 pub struct DeviceService {
     store: SharedStore,
     local_fs: Arc<OpenFolder>,
-    on_notify: Arc<dyn Fn(DeviceId, String, u64) + Send + Sync>,
+    on_notify: Arc<dyn Fn(DeviceId, String, bool) + Send + Sync>,
     /// Where the request being answered came from (`None`: in process, or not known).
     remote: Option<SocketAddr>,
     nets: wasl_net::Nets,
@@ -2448,12 +2468,12 @@ fn count_folder(fs: &dyn LocalFs, pair: &Pair) -> std::io::Result<(u64, u64)> {
 type RefusedWays = std::sync::Mutex<HashMap<(String, DeviceId), SocketAddr>>;
 
 impl DeviceService {
-    /// `local_fs` opens a pair's folder; `on_notify(peer, pair_id, seq)` is called when a peer
+    /// `local_fs` opens a pair's folder; `on_notify(peer, pair_id, now)` is called when a peer
     /// says a pair changed (start a pull).
     pub fn new(
         store: SharedStore,
         local_fs: impl Fn(&Pair) -> Result<Arc<dyn LocalFs>> + Send + Sync + 'static,
-        on_notify: impl Fn(DeviceId, String, u64) + Send + Sync + 'static,
+        on_notify: impl Fn(DeviceId, String, bool) + Send + Sync + 'static,
     ) -> Self {
         Self {
             store,
@@ -2786,9 +2806,12 @@ impl PeerService for DeviceService {
         }
     }
 
-    async fn notify(&self, peer: DeviceId, pair: ShareId, seq: u64) {
-        if let Ok(p) = self.pair(pair, peer) {
-            (self.on_notify)(peer, p.id, seq);
+    /// News that came another way than the folder takes is passed on too: the sender has no reason to
+    /// say it again once there is a connection the folder may use.
+    async fn notify(&self, peer: DeviceId, pair: ShareId, _seq: u64) {
+        if let Ok(p) = self.pair_from_anywhere(pair, peer) {
+            let now = self.pair(pair, peer).is_ok();
+            (self.on_notify)(peer, p.id, now);
         }
     }
 

@@ -77,6 +77,8 @@ impl Store {
             .execute("DELETE FROM pair_shares WHERE pair_id = ?1", [pair_id])?;
         self.conn
             .execute("DELETE FROM pair_share_devices WHERE pair_id = ?1", [pair_id])?;
+        self.conn
+            .execute("DELETE FROM device_news WHERE pair_id = ?1", [pair_id])?;
         // Without devices beside it, a Drive side that waits is the whole folder waiting.
         crate::pairs::forget_drive_marks(&self.conn, pair_id)
     }
@@ -169,27 +171,138 @@ impl Store {
         Ok(())
     }
 
-    /// [`Store::save_index`] for a scan, with what must not be saved without it: the note of the
-    /// rules it went by (a setting: its key and value), and with `read_again` that every peer's
-    /// index is read from its start. All of it is saved or none: a stop can't leave files set aside
-    /// for a rule while the note says otherwise.
+    /// [`Store::save_index`] for a scan, with what must not be saved without it. All of it is saved
+    /// or none: a stop can't leave files set aside for a rule while the note says otherwise.
     pub fn save_scan(
         &mut self,
         pair_id: &str,
         index: &Index,
         only: &[String],
         removed: &[String],
-        rules: (&str, &str),
-        read_again: bool,
+        notes: ScanNotes<'_>,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
         write_index(&tx, pair_id, index, Some(only), removed)?;
-        if read_again {
+        if notes.read_again {
             forget_progress(&tx, pair_id)?;
         }
-        crate::settings::put(&tx, rules.0, rules.1)?;
+        crate::settings::put(&tx, notes.rules.0, notes.rules.1)?;
+        if notes.news {
+            put_news(&tx, pair_id, EVERYONE, false)?;
+        }
         tx.commit()?;
         Ok(())
+    }
+
+    /// [`Store::save_index`] for a pull from `from`: also how far its index was read, unless some of
+    /// it waits (`since`), and that the others are to be told (`news`). All of it or nothing.
+    pub fn save_pull(
+        &mut self,
+        pair_id: &str,
+        index: &Index,
+        only: &[String],
+        from: &str,
+        since: Option<u64>,
+        news: bool,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        write_index(&tx, pair_id, index, Some(only), &[])?;
+        if let Some(since) = since {
+            put_since(&tx, pair_id, from, since)?;
+        }
+        if news {
+            put_news(&tx, pair_id, EVERYONE, false)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Writes news that is for everyone down for each of `members` the folder is shared with.
+    /// `pair_id`: of this folder only.
+    pub fn spread_device_news(&mut self, pair_id: Option<&str>, members: &[String]) -> Result<()> {
+        let mut rows = Vec::new();
+        for (pair, device, _) in self.device_news(pair_id)? {
+            if device == EVERYONE {
+                let mut told = Vec::new();
+                for m in members {
+                    if self.share_allows(&pair, m)? {
+                        told.push(m);
+                    }
+                }
+                rows.push((pair, told));
+            }
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        for (pair, told) in rows {
+            for m in told {
+                put_news(&tx, &pair, m, false)?;
+            }
+            tx.execute(
+                "DELETE FROM device_news WHERE pair_id = ?1 AND device_id = ?2",
+                [pair.as_str(), EVERYONE],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The devices still to be told that a folder changed here: (pair, device, count). `pair_id`: of
+    /// this folder only.
+    pub fn device_news(&self, pair_id: Option<&str>) -> Result<Vec<(String, String, i64)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT pair_id, device_id, n FROM device_news
+             WHERE theirs = 0 AND (?1 IS NULL OR pair_id = ?1) ORDER BY pair_id, device_id",
+        )?;
+        let rows = stmt.query_map([pair_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// `device` was told of the pair's news up to `n`; what came up since then stays.
+    pub fn device_told(&self, pair_id: &str, device: &str, n: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM device_news WHERE pair_id = ?1 AND device_id = ?2 AND theirs = 0 AND n <= ?3",
+            params![pair_id, device, n],
+        )?;
+        Ok(())
+    }
+
+    /// `device` said that the pair changed there: kept until it was read ([`Store::news_read`]).
+    pub fn note_news_from(&self, pair_id: &str, device: &str) -> Result<()> {
+        put_news(&self.conn, pair_id, device, true)
+    }
+
+    /// The pairs `device` said changed there and that haven't been read since, with their count.
+    pub fn news_from(&self, device: &str) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT pair_id, n FROM device_news WHERE theirs = 1 AND device_id = ?1 ORDER BY pair_id",
+        )?;
+        let rows = stmt.query_map([device], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// What `device` said of the pair up to `n` has been read; what it said since then stays.
+    pub fn news_read(&self, pair_id: &str, device: &str, n: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM device_news WHERE pair_id = ?1 AND device_id = ?2 AND theirs = 1 AND n <= ?3",
+            params![pair_id, device, n],
+        )?;
+        Ok(())
+    }
+
+    /// The number this device's index of the pair is at.
+    pub fn index_seq(&self, pair_id: &str) -> Result<Option<u64>> {
+        let seq: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT seq FROM device_index_meta WHERE pair_id = ?1",
+                [pair_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(seq.map(to_u64))
     }
 
     /// Where a new index of any pair starts counting: above every number an index of this device
@@ -226,12 +339,7 @@ impl Store {
     }
 
     pub fn set_peer_since(&self, pair_id: &str, peer: &str, since: u64) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO peer_progress (pair_id, peer, since) VALUES (?1, ?2, ?3)
-             ON CONFLICT (pair_id, peer) DO UPDATE SET since = excluded.since",
-            params![pair_id, peer, to_i64(since)],
-        )?;
-        Ok(())
+        put_since(&self.conn, pair_id, peer, since)
     }
 
     /// Forgets how far `peer`'s index of the pair was read: it is read from its start again.
@@ -386,6 +494,18 @@ impl Store {
     }
 }
 
+/// What is saved together with the index of a scan ([`Store::save_scan`]).
+#[derive(Debug, Clone, Copy)]
+pub struct ScanNotes<'a> {
+    /// The rules it went by: a setting, its key and value.
+    pub rules: (&'a str, &'a str),
+    /// Every peer's index is to be read from its start.
+    pub read_again: bool,
+    /// Every device the folder is shared with is to be told ([`Store::device_news`]), however this
+    /// run ends.
+    pub news: bool,
+}
+
 fn write_index(
     tx: &Connection,
     pair_id: &str,
@@ -438,6 +558,27 @@ fn write_index(
             del.execute(params![pair_id, key])?;
         }
     }
+    Ok(())
+}
+
+/// The device of the row in `device_news` that is for all of them.
+const EVERYONE: &str = "";
+
+fn put_news(c: &Connection, pair_id: &str, device: &str, theirs: bool) -> Result<()> {
+    c.execute(
+        "INSERT INTO device_news (pair_id, device_id, theirs, n) VALUES (?1, ?2, ?3, 1)
+         ON CONFLICT (pair_id, device_id, theirs) DO UPDATE SET n = n + 1",
+        params![pair_id, device, theirs],
+    )?;
+    Ok(())
+}
+
+fn put_since(c: &Connection, pair_id: &str, peer: &str, since: u64) -> Result<()> {
+    c.execute(
+        "INSERT INTO peer_progress (pair_id, peer, since) VALUES (?1, ?2, ?3)
+         ON CONFLICT (pair_id, peer) DO UPDATE SET since = excluded.since",
+        params![pair_id, peer, to_i64(since)],
+    )?;
     Ok(())
 }
 

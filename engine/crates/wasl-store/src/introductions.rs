@@ -469,6 +469,7 @@ impl Store {
             "DELETE FROM pair_share_devices WHERE device_id = ?1",
             "DELETE FROM received_offers WHERE from_device = ?1",
             "DELETE FROM peer_progress WHERE peer = ?1",
+            "DELETE FROM device_news WHERE device_id = ?1",
             "DELETE FROM settings WHERE key = 'peer_name:' || ?1",
             "DELETE FROM settings WHERE key = 'former_device:' || ?1",
             "DELETE FROM settings WHERE key = 'device_addresses:' || ?1",
@@ -504,6 +505,7 @@ impl Store {
             "DELETE FROM pair_share_devices",
             "DELETE FROM received_offers",
             "DELETE FROM peer_progress",
+            "DELETE FROM device_news",
             // The names members said they go by (`peer_name:<id>`).
             "DELETE FROM settings WHERE key >= 'peer_name:' AND key < 'peer_name;'",
             "DELETE FROM settings WHERE key GLOB 'device_addresses:*'",

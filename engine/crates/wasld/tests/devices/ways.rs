@@ -722,3 +722,20 @@ async fn the_choice_holds_over_ipv6_as_over_ipv4() {
         assert_eq!(!comes, note(&a).is_some(), "{by} at {ip}");
     }
 }
+
+/// A tells B over the home network, and B's folder takes only Tailscale, over which B is connected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_told_another_way_is_read_at_once_over_the_way_chosen_here() {
+    let (a, b) = two();
+    let (home, tailscale) = (Way::new(HOME, &b).await, Way::new(TAILSCALE, &a).await);
+    find_by(&b, "tailscale").await.unwrap();
+    devices(&a).connect(home.addr).await.unwrap();
+    devices(&b).connect(tailscale.addr).await.unwrap();
+    let mut told = b.daemon.take_notifications().unwrap();
+    std::fs::write(a.root.join("new"), b"new").unwrap();
+    a.daemon.run("p", Trigger::Instant).await;
+    let heard = tokio::time::timeout(Duration::from_secs(5), told.recv()).await;
+    assert_eq!(Ok(Some("p".to_owned())), heard);
+    b.daemon.run("p", Trigger::Instant).await;
+    assert!(b.root.join("new").exists());
+}

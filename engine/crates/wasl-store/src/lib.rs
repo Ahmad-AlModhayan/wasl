@@ -45,7 +45,7 @@ pub use agent_undo::{
 };
 pub use baseline::RACY_MS;
 pub use bin::{BinEntry, BinSide, NewBinEntry, OVERWRITTEN};
-pub use devices::{ChunkRow, IndexRow, OLD_INDEX_LIMIT};
+pub use devices::{ChunkRow, IndexRow, OLD_INDEX_LIMIT, ScanNotes};
 pub use history::{ConflictRecord, EventLevel, RunEvent, RunRecord, RunStats};
 pub use introductions::{NewOffer, OfferState, ReceivedOffer};
 pub use log::{Log, Value as LogValue, stamp as log_stamp};
@@ -78,6 +78,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0015_device_kind.sql"),
     include_str!("../migrations/0016_ordered_rules.sql"),
     include_str!("../migrations/0017_find_by.sql"),
+    include_str!("../migrations/0018_device_news.sql"),
 ];
 
 /// Schema versions whose migration rebuilds a table other tables point at. SQLite's way: foreign
