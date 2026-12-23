@@ -146,4 +146,7 @@ async fn home_addresses_are_not_dialed_over_mobile_data() {
     assert!(l.dialed(30).await.is_empty());
     l.devices.set_budget(false, false);
     assert_eq!(vec![0, 1, 3], l.dialed(5).await);
+    // The app says the same again: nothing starts.
+    l.devices.set_budget(false, true);
+    assert!(l.dialed(2).await.is_empty());
 }

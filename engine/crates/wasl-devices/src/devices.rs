@@ -1191,7 +1191,7 @@ impl Devices {
     }
 
     /// Dials the saved addresses of the members this device has no link to, of each when its wait
-    /// is over or it has just sent its addresses ([`AddressBook::round`]). Without any network
+    /// is over or its message says that it is back or somewhere else ([`AddressBook::round`]). Without any network
     /// nobody is dialed. Returns when to come back.
     async fn redial(&self) -> tokio::time::Instant {
         let heard = self.addresses.take_heard();
@@ -2017,6 +2017,10 @@ impl Gate {
 
 #[async_trait::async_trait]
 impl PeerService for Gate {
+    fn disconnected(&self, peer: DeviceId) {
+        self.addresses.linked(peer);
+    }
+
     async fn shared(&self, peer: DeviceId) -> Vec<ShareId> {
         if !self.member(peer) {
             return Vec::new();
@@ -2159,7 +2163,7 @@ async fn exchange_groups(devices: Weak<Devices>, mut changed: mpsc::UnboundedRec
 }
 
 /// Dials the saved addresses of members this device has no link to ([`Devices::redial`]): at start,
-/// then when the next one is due, and at once when one sends its addresses or a person asks. Ends
+/// then when the next one is due, and at once when one is back or has new addresses, or a person asks. Ends
 /// with the devices.
 async fn redial_saved(devices: Weak<Devices>, book: Arc<AddressBook>) {
     let mut next = tokio::time::Instant::now();

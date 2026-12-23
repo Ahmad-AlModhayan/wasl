@@ -214,6 +214,9 @@ pub trait PeerService: Send + Sync {
     fn for_remote(&self, _remote: SocketAddr) -> Option<Arc<dyn PeerService>> {
         None
     }
+
+    /// A connection `peer` made itself, and asked something over, has ended.
+    fn disconnected(&self, _peer: DeviceId) {}
 }
 
 /// How a device asks one connected peer. Implemented by the transport.

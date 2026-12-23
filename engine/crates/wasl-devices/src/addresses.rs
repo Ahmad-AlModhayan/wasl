@@ -4,7 +4,7 @@
 //! tells the members it is connected to its own addresses, and keeps theirs in its store: the ones
 //! the member sent, the one that last worked and the ones its person typed. They are dialed at
 //! start, then less and less often while the device stays away ([`Rounds`]), and at once when a
-//! member that is not connected from here sends its own.
+//! member that is not connected from here is back, or has new ones.
 //!
 //! What a member sends is kept for that member alone, under the ID its key proved, and only home
 //! and Tailscale addresses are kept. Dialing one trusts nobody new: the device that answers must
@@ -119,18 +119,16 @@ impl AddressBook {
 
     /// Changes what is kept about `id`. The caller holds the group locked and saw `id` in it, so a
     /// removal cannot slip in between and leave the addresses behind.
-    /// Returns whether it changed.
+    /// Returns whether something else is kept now.
     fn update(&self, id: DeviceId, change: impl FnOnce(&mut Saved)) -> bool {
         let id = id.to_string();
         let store = self.store.lock();
         let before = parse(store.device_addresses(&id).ok().flatten());
         let mut after = before.clone();
         change(&mut after);
-        let changed = after != before;
-        if changed && let Ok(row) = serde_json::to_string(&after) {
-            // A store that cannot keep them costs a later reconnect, never the link itself.
-            let _ = store.set_device_addresses(&id, &row);
-        }
+        // A store that cannot keep them costs a later reconnect, never the link itself.
+        let changed = after != before
+            && serde_json::to_string(&after).is_ok_and(|row| store.set_device_addresses(&id, &row).is_ok());
         // Not only at the next round of dials: a flood of forged packets may be coming in now.
         self.nets.expect_also(after.ips());
         changed
@@ -144,7 +142,8 @@ impl AddressBook {
                 list.push(a);
             }
         }
-        let moved = self.update(id, |s| {
+        let mut new = false;
+        let kept = self.update(id, |s| {
             // Tailscale is only off there now: its addresses stay the same, and are what is needed
             // when the two next meet away from home.
             // Its port may be a new one: a device has one for all its addresses.
@@ -156,9 +155,11 @@ impl AddressBook {
                 list.truncate(MAX_ADDRESSES - kept.len());
                 list.extend(kept);
             }
+            // The order changes with the way that device goes out by, not with where it is.
+            new = list.iter().any(|a| !s.shared.contains(a));
             s.shared = list;
         });
-        if moved {
+        if kept && new {
             self.rounds().moved(id);
             if let Some((_, new)) = self.heard.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&id) {
                 *new = true;
@@ -259,7 +260,7 @@ impl AddressBook {
         self.rounds().heard(id, Instant::now());
     }
 
-    /// A link to `id` was made or lost: from now on it is looked for within a minute.
+    /// A link to `id` was made or lost, or the one it made here was lost: from now on it is looked for within a minute.
     pub(crate) fn linked(&self, id: DeviceId) {
         self.rounds().linked(id);
     }
@@ -425,6 +426,36 @@ mod tests {
         // A link to it was made and lost.
         b.linked(id());
         assert_eq!(vec![0, 1, 3], dialed(&b, 6, |_| a("192.168.9.2:2222")).await);
+    }
+
+    /// Whether `id`'s message, coming now, has it dialed.
+    fn message_dials(b: &AddressBook, sent: &[SocketAddr]) -> bool {
+        // A request of another kind may come first.
+        b.heard_from(id());
+        assert!(b.hear(id()));
+        b.take_shared(id(), sent);
+        let heard = b.take_heard();
+        b.round(id(), heard.contains(&id()), false, false).is_some()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_has_its_sender_dialed_when_it_is_back_or_has_new_addresses() {
+        let b = book(false);
+        let (one, two) = (a("192.168.1.2:2222"), a("10.0.0.2:2222"));
+        let soon = || tokio::time::sleep(Duration::from_secs(10));
+        assert!(message_dials(&b, &[one, two]));
+        // Each a few seconds after a round, so never by the clock.
+        soon().await;
+        assert!(!message_dials(&b, &[one, two]), "nothing new");
+        soon().await;
+        assert!(!message_dials(&b, &[two, one]), "another order");
+        soon().await;
+        assert!(message_dials(&b, &[one, a("10.0.0.3:2222")]), "a new address");
+        soon().await;
+        b.linked(id());
+        assert!(message_dials(&b, &[one, a("10.0.0.3:2222")]), "it restarted");
+        soon().await;
+        assert!(!message_dials(&b, &[one, a("10.0.0.3:2222")]));
     }
 
     #[test]
