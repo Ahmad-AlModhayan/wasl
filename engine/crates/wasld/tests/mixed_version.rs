@@ -379,6 +379,11 @@ async fn runs_until_quiet(all: &[&Device]) -> usize {
     n
 }
 
+async fn listen_of(d: &Device) -> String {
+    let info = d.client().await.devices().await.unwrap();
+    info.listen.expect("it listens")
+}
+
 /// Three devices, one of them on the previous release. A change made while one is away reaches it
 /// once it is back, with nobody asking for a sync, whichever release it runs. Then all three stop.
 #[tokio::test(flavor = "multi_thread")]
@@ -399,9 +404,8 @@ async fn what_changed_while_one_of_three_was_away_comes_and_then_all_are_quiet()
         },
     )
     .await;
-    let at = |c: wasl_ipc::DevicesInfo| c.listen.expect("it listens");
-    co.connect_device(&at(ct.devices().await.unwrap())).await.unwrap();
-    ct.connect_device(&at(co.devices().await.unwrap())).await.unwrap();
+    co.connect_device(&listen_of(&third).await).await.unwrap();
+    ct.connect_device(&listen_of(&old).await).await.unwrap();
     let share = cn.share_pair(PAIR_ID, None).await.unwrap();
     cn.share_with(PAIR_ID, false, vec![id_old.clone(), id_third.clone()])
         .await
@@ -426,21 +430,36 @@ async fn what_changed_while_one_of_three_was_away_comes_and_then_all_are_quiet()
     drop((cn, co, ct));
     let mut before = runs_until_quiet(&[&new, &old, &third]).await;
 
-    for away_is_old in [true, false] {
+    for (away_is_old, away_dials_first) in [(true, true), (true, false), (false, true), (false, false)] {
         let (away, here) = if away_is_old {
             (&mut old, &new)
         } else {
             (&mut new, &old)
         };
-        let name = format!("while {} was away.txt", away.name);
+        let first = if away_dials_first { "it" } else { "the other" };
+        let name = format!("while {} was away, {first} dials first.txt", away.name);
         away.stop();
         std::fs::write(here.path(&name), "x").unwrap();
         expect_file_with(&third, &[here, &third], &name, Some("x"), false).await;
         tokio::time::sleep(Duration::from_secs(3)).await;
         away.restart().await;
         let back = std::time::Instant::now();
+        // Loopback has no discovery, and its addresses are not dialed again after a restart.
+        let listens = [listen_of(away).await, listen_of(here).await];
+        let (ca, ch) = (away.client().await, here.client().await);
+        if away_dials_first {
+            ca.connect_device(&listens[1]).await.unwrap();
+            ch.connect_device(&listens[0]).await.unwrap();
+        } else {
+            ch.connect_device(&listens[0]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            ca.connect_device(&listens[1]).await.unwrap();
+        }
         expect_file_with(away, &[&third], &name, Some("x"), false).await;
         println!("{name}: after {} ms", back.elapsed().as_millis());
+        let third_listens = listen_of(&third).await;
+        ca.connect_device(&third_listens).await.unwrap();
+        third.client().await.connect_device(&listens[0]).await.unwrap();
         let runs = runs_until_quiet(&[&new, &old, &third]).await;
         println!("{} runs until quiet", runs - before);
         assert!(runs - before <= 20, "{} runs for one file", runs - before);
