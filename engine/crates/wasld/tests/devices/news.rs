@@ -240,6 +240,25 @@ async fn news_of_a_folder_that_is_no_longer_shared_goes() {
     }
 }
 
+/// A sync that the other device broke off goes on when it is connected again, though it said nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_that_was_broken_off_goes_on_when_the_device_is_back() {
+    let b = node("Desktop");
+    let (c, _) = with_lists(&b, &[false, true]).await;
+    let run = b.daemon.run("p", Trigger::Schedule).await;
+    assert_eq!(RunStatus::Partial, run.status, "{:?}", run.message);
+    let d = b.daemon.devices.clone().unwrap();
+    d.end_usual_connection(&d.connected()[0]);
+    eventually("C is gone", || d.connected().is_empty()).await;
+    let mut asked = b.daemon.take_notifications().unwrap();
+    d.connect(c.local_addr().unwrap()).await.unwrap();
+    // Well before the 15 seconds of the first retry.
+    let next = tokio::time::timeout(Duration::from_secs(5), asked.recv()).await;
+    assert_eq!(Ok(Some("p".to_owned())), next);
+    b.daemon.run("p", Trigger::Instant).await;
+    assert_eq!(0, kept(&b), "read now");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn three_devices_that_meet_again_stop_talking() {
     let (a, b, c) = (node("Laptop"), node("Desktop"), node("Tablet"));

@@ -506,6 +506,36 @@ falling back to English.
 - English: Wasl couldn't sync everything in {folder}. It will try again at the next sync.
 - Arabic: تعذّر على وصل مزامنة كل شيء في {folder}. سيحاول مجددًا في المزامنة التالية.
 
+## `run.file_open`
+
+- Note: Shown after a sync between devices that left files a program on this device has open. {count} is how many; Details names them. The rest of the folder synced.
+- Values: folder, count
+- Fix: `retry`
+- English (one): {count} file in {folder} is open in another program on this device, so it can't sync yet. Wasl keeps trying. Close it to let it sync.
+- English (other): {count} files in {folder} are open in another program on this device, so they can't sync yet. Wasl keeps trying. Close them to let them sync.
+- Arabic (zero): لا ملفات في {folder} مفتوحة في برنامج آخر على هذا الجهاز.
+- Arabic (one): ملف واحد في {folder} مفتوح في برنامج آخر على هذا الجهاز، لذلك لا تمكن مزامنته بعد. يواصل وصل المحاولة. أغلقه لتتم مزامنته.
+- Arabic (two): ملفان في {folder} مفتوحان في برنامج آخر على هذا الجهاز، لذلك لا تمكن مزامنتهما بعد. يواصل وصل المحاولة. أغلقهما لتتم مزامنتهما.
+- Arabic (few): {count} ملفات في {folder} مفتوحة في برنامج آخر على هذا الجهاز، لذلك لا تمكن مزامنتها بعد. يواصل وصل المحاولة. أغلقها لتتم مزامنتها.
+- Arabic (many): {count} ملفًا في {folder} مفتوحة في برنامج آخر على هذا الجهاز، لذلك لا تمكن مزامنتها بعد. يواصل وصل المحاولة. أغلقها لتتم مزامنتها.
+- Arabic (other): {count} ملف في {folder} مفتوحة في برنامج آخر على هذا الجهاز، لذلك لا تمكن مزامنتها بعد. يواصل وصل المحاولة. أغلقها لتتم مزامنتها.
+
+## `folder.device_retry`
+
+- Note: A sync between devices was broken off by the connection or by the other device, and Wasl tries again by itself. Details names the device.
+- Values: folder
+- Fix: `retry`
+- English: Wasl couldn't finish syncing {folder} with another device. It will try again soon.
+- Arabic: لم يتمكن وصل من إكمال مزامنة {folder} مع جهاز آخر. سيحاول مجددًا قريبًا.
+
+## `folder.device_gave_up`
+
+- Note: Several syncs in a row between devices were broken off, so the folder needs the person. Details names the device.
+- Values: folder
+- Fix: `retry`
+- English: Wasl still can't finish syncing {folder} with another device. Check that Wasl is open and connected on both, then try again.
+- Arabic: ما زال وصل لا يستطيع إكمال مزامنة {folder} مع جهاز آخر. تأكد من أن وصل مفتوح ومتصل على الجهازين، ثم حاول مجددًا.
+
 ## `error.auth`
 
 - Note: Shown on a folder or in a notification when Google no longer accepts the saved sign-in.
