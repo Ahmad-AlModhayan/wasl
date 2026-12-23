@@ -14,7 +14,8 @@ const COLUMNS: &str =
     propagate_deletions, mass_delete_guard, docs_export, docs_format, preserve_mtime, vault_id,
     gitignore, presets_json, interval_minutes, instant_sync, created_at, updated_at,
     last_run_at, last_success_at, last_status, last_error, last_error_kind, consecutive_failures,
-    pending_approval, approve_once, hold_for_preview, find_by";
+    pending_approval, approve_once, hold_for_preview,
+    ordered_rules, find_by";
 
 fn lines(v: &[String]) -> String {
     v.join("\n")
@@ -67,7 +68,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Pair> {
         } else {
             Reach::Lan
         },
-        find_by: r.get::<_, String>(42)?.into(),
+        find_by: r.get::<_, String>(43)?.into(),
         method: parse_mode(&method).ok_or_else(|| corrupt("method", &method))?,
         conflict_policy: parse_policy(&policy).ok_or_else(|| corrupt("policy", &policy))?,
         enabled: r.get(12)?,
@@ -106,6 +107,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Pair> {
             approve_once: r.get(40)?,
             hold_for_preview: r.get(41)?,
         },
+        ordered_rules: r.get::<_, Option<String>>(42)?.map(unlines),
     })
 }
 
@@ -265,7 +267,7 @@ impl Store {
         }
         let (rows, bytes): (i64, i64) = self.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_dir = 0 THEN local_size END), 0)
-             FROM device_index WHERE pair_id = ?1 AND deleted = 0",
+             FROM device_index WHERE pair_id = ?1 AND deleted = 0 AND seq > 0",
             [pair_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -427,7 +429,12 @@ impl Store {
 
 /// Writes the options columns of `pairs` (everything but the status) from `p`.
 fn save_options(conn: &rusqlite::Connection, p: &Pair) -> Result<()> {
-    let v = values(p);
+    let mut v = values(p);
+    // After the options come the status, then the ordered rules (`None` keeps the stored ones) and
+    // the way the devices find each other.
+    let last = v.split_off(v.len() - 2);
+    v.truncate(33);
+    v.extend(last);
     conn.execute(
         "UPDATE pairs SET name = ?2, account_id = ?3, local_root = ?4, storage_mode = ?5, drive_folder_id = ?6,
             remote_path = ?7, drive_id = ?8, route = ?9, reach = ?10, method = ?11, conflict_policy = ?12,
@@ -435,9 +442,10 @@ fn save_options(conn: &rusqlite::Connection, p: &Pair) -> Result<()> {
             exclude_patterns = ?18, excluded_subfolders = ?19, sync_hidden = ?20, size_limit = ?21,
             propagate_deletions = ?22, mass_delete_guard = ?23, docs_export = ?24, docs_format = ?25,
             preserve_mtime = ?26, vault_id = ?27, gitignore = ?28, presets_json = ?29, interval_minutes = ?30,
-            instant_sync = ?31, updated_at = ?33, find_by = ?34
+            instant_sync = ?31, updated_at = ?33,
+            ordered_rules = COALESCE(?34, ordered_rules)
          WHERE id = ?1",
-        rusqlite::params_from_iter(v.into_iter().take(33).chain([p.find_by.as_str().to_owned().into()])),
+        rusqlite::params_from_iter(v),
     )?;
     Ok(())
 }
@@ -497,6 +505,7 @@ fn values(p: &Pair) -> Vec<rusqlite::types::Value> {
         flag(s.pending_approval),
         flag(s.approve_once),
         flag(s.hold_for_preview),
+        p.ordered_rules.as_deref().map_or(Null, |r| Text(lines(r))),
         text(p.find_by.as_str()),
     ];
     v

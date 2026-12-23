@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use wasl_proto::devices::DeviceName;
+use wasl_proto::syncthing::SyncthingFolder;
 use wasl_proto::{
     BinEntry, Changeset, ChangesetDetails, ConflictChoice, ConflictDetails, ConflictRecord, ConflictUndo,
     DeletionReview, FileVersions, FindBy, JournalReport, Lang, OplogFilter, OplogPage, Pair, Preview,
@@ -525,6 +526,14 @@ impl Client {
         self.call(Request::IgnoreExplain {
             pair_id: pair_id.into(),
             path: path.into(),
+        })
+        .await
+    }
+    /// Whether `folder` is one Syncthing kept in step, and what its rules become in a pair.
+    pub async fn syncthing_folder(&self, folder: &str, lang: Lang) -> Result<SyncthingFolder, ClientError> {
+        self.call(Request::SyncthingFolder {
+            folder: folder.into(),
+            lang: Some(lang),
         })
         .await
     }

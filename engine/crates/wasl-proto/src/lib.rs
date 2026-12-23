@@ -18,6 +18,7 @@ pub mod run;
 pub mod run_items;
 pub mod status;
 pub mod store;
+pub mod syncthing;
 pub mod words;
 
 pub use conditions::{Blocker, Conditions, DeviceState, blocker};

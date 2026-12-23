@@ -76,6 +76,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0013_device_seen.sql"),
     include_str!("../migrations/0014_run_error_kind.sql"),
     include_str!("../migrations/0015_device_kind.sql"),
+    include_str!("../migrations/0016_ordered_rules.sql"),
     include_str!("../migrations/0017_find_by.sql"),
 ];
 

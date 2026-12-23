@@ -79,6 +79,7 @@ fn full_pair() -> Pair {
         docs_format: DocsFormat::Pdf,
         preserve_mtime: false,
         vault_id: Some("v1".into()),
+        ordered_rules: Some(vec!["!/Keep".into(), "(?i)*.tmp".into()]),
         honor_gitignore: true,
         presets: vec!["node".into(), "rust".into()],
         interval_minutes: 30,
@@ -524,7 +525,7 @@ fn a_v1_database_upgrades_without_losing_its_baseline() {
         .unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(16, s.schema_version().unwrap());
+    assert_eq!(17, s.schema_version().unwrap());
     let p = s.get_pair("p").unwrap().unwrap();
     assert_eq!(
         ("P", true, StorageMode::Files),
@@ -577,6 +578,28 @@ fn a_forgotten_device_leaves_no_name_behind() {
     s.forget_all_devices().unwrap();
     assert_eq!(None, s.setting("peer_name:WASL-BBBB").unwrap());
     assert_eq!(Some("Mine".into()), s.setting("device_name").unwrap());
+}
+
+/// An app from before the ordered rules saves a pair without them: they stay. An empty list clears.
+#[test]
+fn a_save_that_does_not_know_the_ordered_rules_keeps_them() {
+    let s = Store::open_in_memory().unwrap();
+    let mut p = Pair::new("p", "Music", "/music");
+    p.route = wasl_core::Route::Devices;
+    p.ordered_rules = Some(vec!["!/Keep".into(), "*".into()]);
+    s.create_pair(&p).unwrap();
+    let mut older = serde_json::to_value(&p).unwrap();
+    older.as_object_mut().unwrap().remove("ordered_rules");
+    older["name"] = "Songs".into();
+    s.update_pair(&serde_json::from_value(older).unwrap()).unwrap();
+    let got = s.get_pair("p").unwrap().unwrap();
+    assert_eq!(
+        ("Songs", &p.ordered_rules),
+        (got.name.as_str(), &got.ordered_rules)
+    );
+    p.ordered_rules = Some(Vec::new());
+    s.update_pair(&p).unwrap();
+    assert_eq!(Some(Vec::new()), s.get_pair("p").unwrap().unwrap().ordered_rules);
 }
 
 /// Status reads the folder's size from what was stored at the end of the last run, not by adding

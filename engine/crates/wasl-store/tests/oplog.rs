@@ -257,7 +257,7 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
     };
     let (before, changesets_before) = before;
     let s = Store::open(&path).unwrap();
-    assert_eq!(16, s.schema_version().unwrap());
+    assert_eq!(17, s.schema_version().unwrap());
     assert_eq!(changesets_before, changeset_rows(s.connection()));
     let mut after = dump(s.connection());
     let changesets = after.remove("oplog_changesets").unwrap();
@@ -291,10 +291,11 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
     after.remove("device_notes");
     assert_eq!(1, s.device_notes().unwrap().len());
     assert!(s.device_kinds().unwrap().is_empty());
-    // Migration 0017 adds pairs.find_by: automatic for every pair from before it, the rest as it was.
+    // Schema v16 adds pairs.ordered_rules (NULL for every pair stored before it), and v17
+    // adds pairs.find_by: automatic for every pair from before it, the rest as it was.
     let (_, old_pairs) = before.remove("pairs").unwrap();
     let (_, new_pairs) = after.remove("pairs").unwrap();
-    let with_choice = |r: &String| format!("{}, Text(\"automatic\")]", r.strip_suffix(']').unwrap());
+    let with_choice = |r: &String| format!("{}, Null, Text(\"automatic\")]", r.strip_suffix(']').unwrap());
     assert!(!old_pairs.is_empty());
     assert_eq!(old_pairs.iter().map(with_choice).collect::<Vec<_>>(), new_pairs);
     assert_eq!(before, after);

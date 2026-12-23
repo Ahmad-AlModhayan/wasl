@@ -47,6 +47,9 @@ pub enum Problem {
     /// The folder is another pair's, or in or around it: two pairs on the same files undo each
     /// other's work. `pair` is the other pair's name.
     Overlaps { folder: String, pair: String },
+    /// An ordered ignore rule can't be read. Left out silently, a `!` rule would no longer keep what
+    /// a later one leaves out.
+    BadRule { rule: String },
     /// The change points the pair at other files while it syncs: the run would write the old
     /// files' state back after the reset. `pair` is the pair's name.
     Syncing { pair: String },
@@ -79,6 +82,7 @@ impl Problem {
             Problem::OwnData { .. } => "pair.own_data",
             Problem::AroundView { .. } => "pair.around_view",
             Problem::Overlaps { .. } => "pair.overlaps",
+            Problem::BadRule { .. } => "pair.bad_rule",
             Problem::Syncing { .. } => "pair.syncing",
             Problem::AgentChanges => "pair.agent_changes",
             Problem::OfferGone => "refused.offer_gone",
@@ -105,6 +109,7 @@ impl Problem {
             Problem::OwnData { folder, .. } => Values::default().folder(folder),
             Problem::AroundView { folder, view } => Values::default().folder(folder).other(view),
             Problem::Overlaps { folder, pair } => Values::default().folder(folder).other(pair),
+            Problem::BadRule { rule } => Values::default().other(rule),
             Problem::Syncing { pair } | Problem::OfferSynced { pair } | Problem::OfferSyncing { pair } => {
                 Values::default().folder(pair)
             }
@@ -285,6 +290,13 @@ fn check_without_store(pair: &Pair, own_dirs: &[PathBuf]) -> Result<(), Problem>
                 address: address.clone(),
             });
         }
+    }
+    let rules = pair.ordered_rules.iter().flatten();
+    if let Some(rule) = rules
+        .into_iter()
+        .find(|r| wasl_ignore::ordered::check_rule(r).is_err())
+    {
+        return Err(Problem::BadRule { rule: rule.clone() });
     }
     for own in own_dirs {
         for own_form in forms(own) {
