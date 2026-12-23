@@ -59,7 +59,8 @@ research only. Each section names the crate that implements it.
   same network. A device that answers but never shows the words gets 15 seconds before the
   joiner moves on. The inviter's screen does not show an `ip:port`, so where discovery is off
   the address must come from elsewhere (the other device's network settings). The Drive rendezvous-file route for a typed code is not built. Failures are
-  catalogue entries (`pair.bad_code`, `pair.wrong_code`, `pair.code_expired`, `pair.code_used`,
+  catalogue entries (`pair.bad_code`, `pair.wrong_code`, `pair.code_expired`, `pair.your_code_expired` on the
+  device that showed the code, `pair.code_used`, `pair.this_needs_update`, `pair.other_needs_update`,
   `pair.not_found`, `pair.device_removed`, `pair.cancelled`, `pair.timed_out`, `pair.own_code`,
   `pair.other`), carried in `PairingStatus.failure`.
 
@@ -313,6 +314,10 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   runs at once, and only where it leads nowhere a further one takes its place. Membership news,
   names and addresses keep going over the usual connection. A folder whose way leads to none of its devices says so in one sentence
   (`FolderStatus.route_note`: `folder.none_at_home`, `folder.none_on_tailscale`, `folder.none_at_address`).
+- **What a device is**: each member tells the others whether it is a desktop, a laptop or a phone
+  (`Request::About`), for the icon beside its name. A computer with a battery of its own is a laptop.
+  The answer is kept, so it also shows while the device is away. A device on an earlier version
+  doesn't say, and its kind stays unknown.
 - **Tailscale counts as the home network** (`wasl-net::nets`): a pair with reach `lan` also syncs over
   a link to an address in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, on both ends, but only while this
   device has Tailscale's own adapter up and reaches that address through it. Mobile carriers use the same IPv4 range for their customers,

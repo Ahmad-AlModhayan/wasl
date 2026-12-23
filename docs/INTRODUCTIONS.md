@@ -85,7 +85,7 @@ The two combine: a pair served to all known devices may also list devices, which
 
 **On the wire.**
 - A new request, `Request::Offers`, answered with `Response::Offers(Vec<Offer>)`.
-- An offer is `{share, name, files, bytes}`. The name is at most 128 bytes, the counts come from the pair's index, and there are at most 64 offers.
+- An offer is `{share, name, files, bytes}`. The name is at most 128 bytes, the counts come from the pair's index (before the first sync, from the folder itself, looked through at most every 10 minutes), and there are at most 64 offers.
 - Only members ask and only members answer, and an offer reveals nothing the sender isn't already willing to serve to that device.
 
 **Receiving.**
@@ -189,8 +189,8 @@ Share codes stay available under "More" for devices that can't ask for offers (0
 
 **Daemon and CLI.**
 - IPC: `Offers`, `DeclineOffer{share, from}`, `AcceptOffer{share, from, local_root, name}`, `ShareWith{id, all, devices}`, `Sharing{id}`, `KeepDevice{id}`; `DeviceInfo` gains `added_by` and `known` (`added_at` was there), both read with defaults from an older daemon. Offers name their sender because one share can be offered by several devices (§3.3).
-- CLI: `wasl device offers`, `wasl device accept`, `wasl device decline`, `wasl device keep`, `wasl pair share --with <device>`; `wasl device list` shows new devices and who added them.
-- Phone binding (`WaslDevices`): `offers`, `decline_offer`, `accept_offer_as` (and the older `accept_offer`), `keep_device`, `share_with`, `sharing`; `info` carries `added_by` and `known`.
+- CLI: `wasl device offers`, `wasl device accept`, `wasl device decline`, `wasl device keep`, `wasl pair share --with <device>`; `wasl device list` shows what each device is, new devices and who added them.
+- Phone binding (`WaslDevices`): `offers`, `decline_offer`, `accept_offer_as` (and the older `accept_offer`), `keep_device`, `share_with`, `sharing`; `info` carries `added_by`, `known` and `kind`.
 
 **Native UI clients** (separate repositories communicating across `wasl-ipc` / `wasl-ffi`).
 - **Devices:**

@@ -24,6 +24,6 @@ pub use devices::{
 pub use pairing::{NotInvited, Pairing};
 pub use reach::{DriveRendezvous, ReachPolicy, ReachTiming};
 pub use status::{
-    DeviceInfo, DevicePort, DevicesInfo, LinkPath, OfferInfo, OfferStatus, PairSharing, PairingStage,
-    PairingStatus,
+    DeviceInfo, DeviceKind, DevicePort, DevicesInfo, LinkPath, OfferInfo, OfferStatus, PairSharing,
+    PairingStage, PairingStatus,
 };

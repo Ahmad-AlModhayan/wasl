@@ -890,6 +890,32 @@ async fn google_docs_arrive_as_office_mirrors_and_duplicates_are_reported() {
         "{:?}",
         preview.notes
     );
+    // The same notes as catalogue entries, one for each, with the count and the names as values.
+    assert_eq!(preview.notes.len(), preview.note_words.len());
+    let twice = preview
+        .note_words
+        .iter()
+        .find(|w| w.key == "note.same_name_on_drive")
+        .expect("the duplicate's entry");
+    assert_eq!(Some(1), twice.values.count);
+    assert_eq!(Some("same.txt"), twice.values.file.as_deref());
+    // Every action that gives a reason gives its type too, and the preview words each type once.
+    let mut whys: Vec<&str> = Vec::new();
+    for a in &preview.plan.actions {
+        if let wasl_core::Action::Download { reason, why, .. }
+        | wasl_core::Action::Export { reason, why, .. } = a
+        {
+            let why = why.expect("a typed reason");
+            assert_eq!(why.text(), reason);
+            whys.push(why.code());
+        }
+    }
+    whys.sort();
+    whys.dedup();
+    assert_eq!(vec!["google_file_changed", "new_on_drive"], whys);
+    let mut worded: Vec<&str> = preview.reason_words.iter().map(|r| r.reason.code()).collect();
+    worded.sort();
+    assert_eq!(whys, worded);
     // Not a problem: reported, but apart from what needs the user.
     assert!(
         preview.infos.iter().any(|n| n.contains("shortcut")),
@@ -1012,11 +1038,47 @@ async fn a_full_drive_pauses_the_pair() {
     assert_eq!(Some(ErrorKind::Quota), w.sync().await.error_kind);
     let p = w.pair();
     assert!(p.paused);
+    // The reason the status reads to tell this pause from the person's own.
+    assert_eq!(
+        Some(wasl_proto::status::DRIVE_FULL_PAUSE),
+        p.pause_reason.as_deref()
+    );
     assert_eq!(
         RunStatus::Skipped,
         w.engine.sync(&w.pair_id, Trigger::Schedule).await.status,
         "paused pairs wait"
     );
+    // Room again: the sync the person asks for works, and the folder goes on by itself.
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    let p = w.pair();
+    assert_eq!((false, None), (p.paused, p.pause_reason));
+}
+
+/// One file that fails on its own doesn't keep the folder paused for a Drive that has room again.
+#[tokio::test]
+async fn a_partial_sync_ends_the_pause_of_a_full_drive_too() {
+    let w = World::new();
+    w.write("a.txt", "a");
+    w.drive
+        .fail_next(Op::Upload, DriveError::StorageQuota("full".into()));
+    w.sync().await;
+    assert!(w.pair().paused);
+    w.write("b.txt", "b");
+    w.drive.fail_next(Op::Upload, DriveError::Unknown("boom".into()));
+    assert_eq!(RunStatus::Partial, w.sync().await.status);
+    assert!(!w.pair().paused);
+}
+
+#[tokio::test]
+async fn a_pause_of_the_persons_own_outlives_a_sync_that_worked() {
+    let w = World::new();
+    w.engine
+        .store()
+        .lock()
+        .set_paused(&w.pair_id, true, None)
+        .unwrap();
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert!(w.pair().paused);
 }
 
 #[tokio::test]
@@ -3138,4 +3200,33 @@ async fn the_warning_for_an_edited_export_that_moves_says_where_it_goes() {
         let binned = w.engine.store().lock().bin_entries(None).unwrap().len();
         assert_eq!(usize::from(case != "format"), binned, "{case}");
     }
+}
+
+/// The window is each file's own: one recorded just after it was modified stays untrusted even
+/// when the run goes on long after it (an edit in the same tick of a coarse clock keeps both its
+/// size and its time).
+#[tokio::test]
+async fn a_file_recorded_just_after_it_was_modified_is_not_as_last_synced_however_late_the_run_ends() {
+    let w = World::new();
+    let real_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    // The run ends an hour after the file was modified.
+    w.clock.0.store(real_now + 3_600_000, Ordering::SeqCst);
+    // `World::write` gives files a time of its own; these need one near the real clock, which the
+    // store records by. A minute ahead, so a slow machine still records it inside the window.
+    for (name, ago) in [("early.txt", -60), ("older.txt", 3600)] {
+        w.write(name, name);
+        let modified = filetime::FileTime::from_unix_time(real_now / 1000 - ago, 0);
+        filetime::set_file_mtime(w.path(name), modified).unwrap();
+    }
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    let id = w.pair_id.clone();
+    assert!(!w.engine.as_last_synced(&id, "early.txt"));
+    assert!(w.engine.as_last_synced(&id, "older.txt"));
+    // And the mark costs no second upload: the next run finds nothing to do.
+    let again = w.sync().await;
+    assert_eq!(RunStatus::Success, again.status);
+    assert_eq!(0, again.summary.map_or(0, |s| s.uploads));
 }

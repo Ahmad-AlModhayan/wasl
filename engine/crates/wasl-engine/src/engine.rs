@@ -22,6 +22,9 @@ use wasl_fs::LocalFs;
 use wasl_ignore::legacy::PathFilter;
 use wasl_ignore::{IgnoreRules, Preset};
 use wasl_proto::devices::{UNNAMED_DEVICE, fit_name};
+use wasl_proto::status::DRIVE_FULL_PAUSE;
+use wasl_proto::words::{Lang, Values};
+use wasl_proto::{Note, PlanReason, ReasonWords};
 use wasl_store::{BinSide, EventLevel, Pair, PairStatus, RunEvent, RunStats, SharedStore, Store};
 
 /// What the platform provides.
@@ -74,9 +77,7 @@ impl Default for EngineConfig {
     }
 }
 pub use wasl_proto::engine::{ALREADY_RUNNING, HOLD_MESSAGE, INTERRUPTED, SAVING_MESSAGE, STALLED, STOPPED};
-/// How near a file's modification time may be to the pair's last run before `as_last_synced`
-/// stops trusting it: the coarsest file clock Wasl meets (FAT's 2 s).
-pub const RACY_MS: i64 = 2_000;
+pub use wasl_store::RACY_MS;
 
 struct Active {
     cancel: Arc<CancelToken>,
@@ -219,7 +220,7 @@ pub struct Engine {
 /// Everything a plan was built from.
 pub(crate) struct Prepared {
     pub(crate) plan: SyncPlan,
-    pub(crate) notes: Vec<String>,
+    pub(crate) notes: Vec<Note>,
     /// Device files moved or deleted since the scan, as (key, why): skipped by name.
     pub(crate) vanished: Vec<(String, String)>,
     /// What the run did on its own that is not a problem (renames followed, shortcuts left out).
@@ -239,7 +240,13 @@ pub(crate) struct Prepared {
 
 /// The planner's result: the plan, how many files it hashed, the files it couldn't read and the
 /// ones gone since the scan (each with why), and the trees it planned from.
-type Planned = (SyncPlan, usize, Vec<String>, Vec<(String, String)>, PlanInput);
+type Planned = (
+    SyncPlan,
+    usize,
+    Vec<(String, String)>,
+    Vec<(String, String)>,
+    PlanInput,
+);
 
 impl Engine {
     /// This device's name: the `device_name` setting, else the configured one.
@@ -332,10 +339,11 @@ impl Engine {
     /// Whether the local path `rel` (local names, `/`-separated) is as the last sync left it: a
     /// file with the size and mtime the baseline holds, a folder the baseline holds, or nothing
     /// where the baseline has nothing. A run's own writes pass once the run has recorded them; an
-    /// edit made after the run wrote the file does not (issue #88). A file modified within
-    /// `RACY_MS` of the pair's last run counts as changed: a coarse file clock (FAT 2 s, HFS+ 1 s)
-    /// can give an edit made just after the run the very time the run recorded (git's racy-clean
-    /// rule). An edit that keeps both the size and an older time (`cp -p`, `touch -r`) is not seen.
+    /// edit made after the run wrote the file does not (issue #88). A file recorded within
+    /// `RACY_MS` of its own modification, or modified within `RACY_MS` of the pair's last run,
+    /// counts as changed: a coarse file clock (FAT 2 s, HFS+ 1 s) can give an edit made just after
+    /// that the very time recorded (git's racy-clean rule). An edit that keeps both the size and an
+    /// older time (`cp -p`, `touch -r`) is not seen.
     /// The pair's folder itself, and anything that can't be read, count as changed.
     pub fn as_last_synced(&self, pair_id: &str, rel: &str) -> bool {
         if rel.is_empty() {
@@ -357,7 +365,12 @@ impl Engine {
                 let racy = pair
                     .status
                     .last_run_at
-                    .is_none_or(|run| d.mtime_ms > run - RACY_MS);
+                    .is_none_or(|run| d.mtime_ms > run - RACY_MS)
+                    || self
+                        .store
+                        .lock()
+                        .baseline_was_racy(pair_id, &b.key)
+                        .unwrap_or(true);
                 !b.is_dir && d.size == b.local_size && d.mtime_ms == b.local_mtime && !racy
             }
             _ => false,
@@ -545,11 +558,28 @@ impl Engine {
                 sizes.insert(k.to_owned(), s);
             }
         }
+        let gone = p.vanished.iter().map(|(key, m)| {
+            let name = wasl_core::paths::name_of(key);
+            Note::new("error.file_gone", Values::default().file(name), m.clone())
+        });
+        let (notes, note_words) = gone.chain(p.notes).map(|n| (n.text, n.words)).unzip();
+        let mut reason_words: Vec<ReasonWords> = Vec::new();
+        let mut seen: HashSet<PlanReason> = HashSet::new();
+        for reason in p.plan.actions.iter().filter_map(wasl_core::Action::why) {
+            if seen.insert(reason) {
+                reason_words.push(ReasonWords {
+                    reason,
+                    words: reason.words(Lang::En),
+                });
+            }
+        }
         Ok(Preview {
             plan: p.plan,
-            notes: p.vanished.iter().map(|(_, m)| m.clone()).chain(p.notes).collect(),
+            notes,
             infos: p.infos,
             sizes,
+            note_words,
+            reason_words,
         })
     }
 
@@ -766,7 +796,7 @@ impl Engine {
             self.log_item(run_id, EventLevel::Warn, crate::error::FILE_GONE, key, message);
         }
         for n in &prepared.notes {
-            self.log(run_id, EventLevel::Warn, "INFO", n);
+            self.log(run_id, EventLevel::Warn, "INFO", &n.text);
         }
         // Not problems: kept out of the Problems list.
         for n in &prepared.infos {
@@ -873,7 +903,7 @@ impl Engine {
             if kind == ErrorKind::Quota {
                 self.store
                     .lock()
-                    .set_paused(&pair.id, true, Some("Your Google Drive is full"))?;
+                    .set_paused(&pair.id, true, Some(DRIVE_FULL_PAUSE))?;
             }
             return Ok((
                 RunStatus::Failed,
@@ -916,6 +946,7 @@ impl Engine {
             message: message.to_owned(),
             detail: None,
             bytes: 0,
+            words: None,
         };
         let _ = self.store.lock().append_events(run_id, &[e]);
     }
@@ -930,6 +961,7 @@ impl Engine {
             message: message.to_owned(),
             detail: None,
             bytes: 0,
+            words: None,
         };
         let _ = self.store.lock().append_events(run_id, &[e]);
     }
@@ -951,6 +983,14 @@ impl Engine {
         let Ok(Some(current)) = s.get_pair(&pair.id) else {
             return;
         };
+        // There is room again (a full Drive ends a run as failed, never as partial): the pause was
+        // the engine's own, so the engine ends it.
+        if matches!(status, RunStatus::Success | RunStatus::Partial)
+            && current.paused
+            && current.pause_reason.as_deref() == Some(DRIVE_FULL_PAUSE)
+        {
+            let _ = s.set_paused(&pair.id, false, None);
+        }
         let mut st = current.status;
         let failed_before = st.last_status == Some(RunStatus::Failed);
         st.last_run_at = Some(now);
@@ -1136,7 +1176,7 @@ impl Engine {
             .map_err(|e| EngineError::Other(e.to_string()))??
         };
         if !scan.unreadable.is_empty() {
-            notes.push(format!(
+            let text = format!(
                 "Couldn't read {} folder(s) on the device, so nothing in them changed this time. Check that Wasl still has access to the pair's folder (Edit pair, then choose the folder again) and that nothing else is locking them: {}",
                 scan.unreadable.len(),
                 scan.unreadable
@@ -1145,7 +1185,8 @@ impl Engine {
                     .cloned()
                     .collect::<Vec<_>>()
                     .join(", ")
-            ));
+            );
+            notes.push(Note::about("note.folders_unreadable", &scan.unreadable, text));
         }
 
         let mut local_by_key: BTreeMap<String, LocalEntry> = BTreeMap::new();
@@ -1239,7 +1280,7 @@ impl Engine {
             !rules.is_ignored(k, false) && (pair.docs_export || b.export_mime.is_none())
         });
         if !unsure.is_empty() {
-            notes.push(format!(
+            let text = format!(
                 "{} folder(s) weren't synced: Drive has another item with the same name in the same place, and files this device synced aren't in the one Drive lists (one may be back from Drive's bin). Nothing in them changed on either side. {}, and the next sync picks them up: {}",
                 unsure.len(),
                 // An encrypted file can only be read in the folder it was written to.
@@ -1249,20 +1290,22 @@ impl Engine {
                     "On Drive, rename one of them, or move everything into one and remove the other"
                 },
                 unsure.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
-            ));
+            );
+            let twice = if pair.vault_id.is_some() {
+                "note.folder_twice_vault"
+            } else {
+                "note.folder_twice"
+            };
+            notes.push(Note::about(twice, &unsure, text));
             drive_clashes.extend(unsure.iter().chain(&moved_from).cloned());
         }
         if !exact_dups.is_empty() {
-            notes.push(format!(
+            let text = format!(
                 "{} Drive item(s) weren't synced: another item in the same Drive folder has the same name, which Drive allows but a device folder doesn't. Rename or remove one of each on Drive and the next sync picks it up: {}",
                 exact_dups.len(),
-                exact_dups
-                    .iter()
-                    .take(5)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
+                exact_dups.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            );
+            notes.push(Note::about("note.same_name_on_drive", &exact_dups, text));
         }
         let input = input
             .without_ignored(|k, d| rules.is_ignored(k, d))
@@ -1284,30 +1327,44 @@ impl Engine {
                 .any(|f| c == f || c.starts_with(&format!("{f}/")))
         });
         if !checked.moved_in.is_empty() {
-            notes.push(format!(
+            let text = format!(
                 "{} file(s) moved into a folder that isn't syncing now wait with it, so the other side keeps them where they were: {}",
                 checked.moved_in.len(),
-                checked.moved_in.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
-            ));
+                checked
+                    .moved_in
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            notes.push(Note::about("note.moved_into_waiting", &checked.moved_in, text));
         }
         let mut input = checked.input;
         same_titles.extend(wasl_core::identity::hold_same_titles(&mut input));
         if !same_titles.is_empty() {
             same_titles.sort();
-            notes.push(format!(
+            let text = format!(
                 "{} file(s) on this device weren't synced: a Google file on Drive has exactly the same name. They stay here as they are. {}: {}",
                 same_titles.len(),
                 after_rename(pair.method),
                 same_titles.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
-            ));
+            );
+            notes.push(Note::about(after_rename_key(pair.method), &same_titles, text));
         }
         if !behind_exports.is_empty() {
             behind_exports.sort();
-            notes.push(format!(
+            let text = format!(
                 "{} file(s) on this device wait for a later sync: the Google file with exactly the same name is gone from its place on Drive, but its export is still on this device: {}",
                 behind_exports.len(),
-                behind_exports.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
-            ));
+                behind_exports
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            notes.push(Note::about("note.waits_for_google_file", &behind_exports, text));
         }
         if follow_renames && !(set_aside.is_empty() && checked.rekeyed.is_empty()) {
             let mut s = self.store.lock();
@@ -1317,21 +1374,32 @@ impl Engine {
             }
         }
         if !checked.clashes.is_empty() {
-            notes.push(format!(
+            let text = format!(
                 "{} name(s) weren't synced: one folder holds the same name twice, differing only in upper and lower case, in how accents are written, or in characters this device's disk can't hold (Wasl swaps those for look-alikes), which Windows, macOS and phones treat as one name. Rename one of each (on Drive or on this device) and the next sync picks them up. An old folder that only files the pair ignores keep here counts too: move or delete those files. {}",
                 checked.clashes.len(),
-                checked.clashes.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
-            ));
+                checked
+                    .clashes
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            notes.push(Note::about("note.same_name_twice", &checked.clashes, text));
         }
         // An agent's changes wait for the user (docs/AGENT_CHANGES.md).
         let held = self.agent_held_keys(&pair.id, &input)?;
         let input = if held.is_empty() {
             input
         } else {
-            notes.push(format!(
-                "Holding {} item(s) an agent changed until you accept or revert them: {}",
-                held.len(),
-                held.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            notes.push(Note::about(
+                "note.agent_changes",
+                &held.iter().collect::<Vec<_>>(),
+                format!(
+                    "Holding {} item(s) an agent changed until you accept or revert them: {}",
+                    held.len(),
+                    held.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+                ),
             ));
             input.without_ignored(|k, _| held.contains(k))
         };
@@ -1408,7 +1476,7 @@ impl Engine {
                                 let key = key_by_rel.get(rel.as_str()).copied().unwrap_or(&rel);
                                 (key.to_owned(), e.to_string())
                             }));
-                            unreadable.extend(refused.into_iter().map(|(_, e)| e.to_string()));
+                            unreadable.extend(refused.into_iter().map(|(rel, e)| (rel, e.to_string())));
                             input = input.without_ignored(|k, _| skip.contains(k));
                         }
                     }
@@ -1418,14 +1486,16 @@ impl Engine {
             .map_err(|e| EngineError::Other(e.to_string()))??
         };
         let (plan, compared, unreadable, vanished, input) = plan;
+        let (unreadable_names, unreadable): (Vec<String>, Vec<String>) = unreadable.into_iter().unzip();
         // Each by name in the log, as a typed `FILE_GONE` skip: nothing failed (#154), and the
         // words for it come from the catalogue with the file's name (#33).
         if !unreadable.is_empty() {
-            notes.push(format!(
+            let text = format!(
                 "Skipped {} file(s) on the device that couldn't be read this time; they stay as they are on both sides until the next sync: {}",
                 unreadable.len(),
                 unreadable.iter().take(5).cloned().collect::<Vec<_>>().join("; ")
-            ));
+            );
+            notes.push(Note::about("note.files_unreadable", &unreadable_names, text));
         }
         // Where a slow comparison spent its time, in the run's log (seen on a phone, 2026-10-29:
         // a 12,000-file preview took minutes and nothing showed which step).
@@ -1438,7 +1508,14 @@ impl Engine {
             (scanned - listed).as_secs_f64(),
             (total - scanned).as_secs_f64(),
         ));
-        notes.extend(plan.summary.warnings.iter().cloned());
+        notes.extend(
+            plan.summary
+                .warnings
+                .iter()
+                .cloned()
+                .zip(plan.summary.warning_words.iter().cloned())
+                .map(|(text, words)| Note { text, words }),
+        );
 
         let mut remote_ids: HashMap<String, String> = HashMap::new();
         remote_ids.insert(String::new(), root_id);
@@ -1930,6 +2007,15 @@ fn after_rename(mode: wasl_core::SyncMode) -> &'static str {
         }
         m if m.uploads() => "Rename one of each, on Drive or here, and the file syncs",
         _ => "This pair only downloads, so they are never uploaded",
+    }
+}
+
+/// The entry for the same, `note.same_as_google_file*`.
+fn after_rename_key(mode: wasl_core::SyncMode) -> &'static str {
+    match mode {
+        wasl_core::SyncMode::DownloadMirror => "note.same_as_google_file_mirror",
+        m if m.uploads() => "note.same_as_google_file",
+        _ => "note.same_as_google_file_download",
     }
 }
 

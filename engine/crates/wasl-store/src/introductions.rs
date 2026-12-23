@@ -224,14 +224,17 @@ impl Store {
     }
 
     /// Files and bytes in this device's index of a pair (deleted entries and folders left out).
-    pub fn index_totals(&self, pair_id: &str) -> Result<(u64, u64)> {
-        let (files, bytes): (i64, i64) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM device_index
-             WHERE pair_id = ?1 AND deleted = 0 AND is_dir = 0",
+    ///
+    /// `None` when the pair has no index at all: it was never synced with a device, or always empty.
+    pub fn index_totals(&self, pair_id: &str) -> Result<Option<(u64, u64)>> {
+        let (rows, files, bytes): (i64, i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COUNT(live), COALESCE(SUM(live), 0) FROM
+             (SELECT CASE WHEN deleted = 0 AND is_dir = 0 THEN COALESCE(size, 0) END AS live
+              FROM device_index WHERE pair_id = ?1)",
             [pair_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        Ok((to_u64(files), to_u64(bytes)))
+        Ok((rows > 0).then(|| (to_u64(files), to_u64(bytes))))
     }
 
     /// Whether this device has any note on members yet (none before introductions first ran).
@@ -260,6 +263,24 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare_cached("SELECT device_id, known FROM device_notes ORDER BY device_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Keeps what `device` says it is in its note. True if that is new here; a device with no note
+    /// keeps none.
+    pub fn set_device_kind(&self, device: &str, kind: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE device_notes SET kind = ?2 WHERE device_id = ?1 AND kind IS NOT ?2",
+            params![device, kind],
+        )? > 0)
+    }
+
+    /// What each device that has said is: (device, kind).
+    pub fn device_kinds(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT device_id, kind FROM device_notes WHERE kind IS NOT NULL")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -328,6 +349,28 @@ impl Store {
         Ok(())
     }
 
+    /// Keeps the name of a device this one was grouped with before it was reset, to say so when
+    /// that device is dialled again. Not one of the rows [`Store::forget_all_devices`] clears: it
+    /// is in no list, and a second reset must not lose it.
+    pub fn keep_former_device(&self, device: &str, name: &str) -> Result<()> {
+        self.set_setting(&format!("former_device:{device}"), name)
+    }
+
+    /// Drops the name of `device`, which is in the group again, or with none that of all of them.
+    pub fn forget_former_devices(&self, device: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM settings WHERE key GLOB 'former_device:*'
+             AND (?1 IS NULL OR key = 'former_device:' || ?1)",
+            [device],
+        )?;
+        Ok(())
+    }
+
+    /// The name of `device` if this one was grouped with it before it was reset.
+    pub fn former_device(&self, device: &str) -> Result<Option<String>> {
+        self.setting(&format!("former_device:{device}"))
+    }
+
     /// Forgets everything keyed to `device`: its note, when it was last seen, the folders shared
     /// with it by name, the folders it offered, how far its indexes were read and its addresses. For a device
     /// the group removed (wasl#13): nothing about it may resurface in a list. One transaction.
@@ -340,6 +383,7 @@ impl Store {
             "DELETE FROM received_offers WHERE from_device = ?1",
             "DELETE FROM peer_progress WHERE peer = ?1",
             "DELETE FROM settings WHERE key = 'peer_name:' || ?1",
+            "DELETE FROM settings WHERE key = 'former_device:' || ?1",
             "DELETE FROM settings WHERE key = 'device_addresses:' || ?1",
         ] {
             tx.execute(sql, [device])?;

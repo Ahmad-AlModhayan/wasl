@@ -25,6 +25,7 @@
 
 use crate::conditions::Blocker;
 use crate::model::FindBy;
+use crate::plan_words::failure_values;
 use crate::retry::{self, RetryInfo};
 use crate::run::{ErrorKind, RunStatus};
 use crate::store::{Pair, RunRecord, RunStats};
@@ -121,6 +122,10 @@ pub struct FolderStatus {
     pub retry: Option<RetryInfo>,
     /// The headline: one catalogue entry for the state.
     pub words: Rendered,
+    /// The state in a word or two (`overall.*`), for a row or a badge. None from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub short: Option<Rendered>,
     /// Each thing that needs the person, most urgent first. A failed folder holds its one failure
     /// here too, so the count of items and the overall state agree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -151,6 +156,7 @@ impl FolderStatus {
     pub fn in_lang(&self, lang: Lang) -> FolderStatus {
         let mut s = self.clone();
         s.words = self.words.in_lang(lang);
+        s.short = self.short.as_ref().map(|r| r.in_lang(lang));
         s.needs_you = self.needs_you.iter().map(|r| r.in_lang(lang)).collect();
         s.route_note = self.route_note.as_ref().map(|r| r.in_lang(lang));
         for run in &mut s.last_runs {
@@ -158,6 +164,23 @@ impl FolderStatus {
         }
         s
     }
+}
+
+/// The pause reason the engine stores when it pauses a pair because the account's Drive is full.
+pub const DRIVE_FULL_PAUSE: &str = "Your Google Drive is full";
+
+/// One folder's state in the whole app's short words, plus "Off", which only a folder can be.
+fn short_words(status: &FolderStatus, lang: Lang) -> Rendered {
+    let key = match status.state {
+        FolderState::Off => "overall.off",
+        FolderState::Synced => "overall.synced",
+        FolderState::Syncing => "overall.syncing",
+        FolderState::Waiting if status.wait == Some(WaitReason::Paused) => "overall.paused",
+        FolderState::Waiting => "overall.waiting",
+        FolderState::PartlySynced => "overall.partly_synced",
+        FolderState::NeedsYou | FolderState::Failed => "overall.needs_you",
+    };
+    words::render(key, &Values::default(), lang, None, &[], &mut |_| {})
 }
 
 /// What the engine knows about one folder when it decides.
@@ -192,6 +215,12 @@ pub fn folder_status_for(
     lang: Lang,
     log: &mut dyn FnMut(String),
 ) -> FolderStatus {
+    let mut status = decide_folder(platform, facts, lang, log);
+    status.short = Some(short_words(&status, lang));
+    status
+}
+
+fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn FnMut(String)) -> FolderStatus {
     let pair = facts.pair;
     let st = &pair.status;
     let values = Values::default().folder(pair.name.clone());
@@ -209,6 +238,7 @@ pub fn folder_status_for(
         blocker: None,
         retry: None,
         words: say("folder.synced", &values, None),
+        short: None,
         needs_you: Vec::new(),
         counts: FolderCounts {
             conflicts: facts.open_conflicts,
@@ -271,7 +301,7 @@ pub fn folder_status_for(
                     };
                     Some(words::render_with(
                         key,
-                        &values,
+                        &failure_values(&values, cause),
                         lang,
                         cause,
                         &roots,
@@ -321,6 +351,14 @@ pub fn folder_status_for(
     if facts.free_bytes == Some(0) {
         needs.push(say("error.disk_full", &values, None));
     }
+    // The engine stopped it, not the person, and only the person can make room on Drive.
+    if pair.paused && pair.pause_reason.as_deref() == Some(DRIVE_FULL_PAUSE) {
+        needs.push(say(
+            "error.quota",
+            &values,
+            raw.filter(|_| kind == ErrorKind::Quota),
+        ));
+    }
     if !needs.is_empty() {
         status.state = FolderState::NeedsYou;
         status.words = say("folder.needs_you", &values, None);
@@ -364,7 +402,7 @@ pub fn folder_status_for(
             }
             // Wasl has stopped trying (a passing failure that kept failing) or never will (a lasting
             // one): the person has something to do, and the fix is in the entry.
-            let item = say(key, &values, raw);
+            let item = say(key, &failure_values(&values, raw), raw);
             status.state = if transient || FIXABLE.contains(&key) {
                 FolderState::NeedsYou
             } else {
@@ -421,6 +459,9 @@ const FIXABLE: &[&str] = &[
     "error.disk_full",
     "error.disk_quota",
     "error.name_refused",
+    "vault.plain_folder",
+    "vault.plain_folder_damaged",
+    "vault.plain_folder_inside",
 ];
 
 /// A partial run's words: the count when the message holds one, the first cause as Details.
@@ -684,6 +725,7 @@ pub fn with_peers(
             status.words = words::render(key, &values, lang, None, &[], &mut |_| {});
             status.state = FolderState::Waiting;
             status.wait = Some(WaitReason::Device);
+            status.short = Some(short_words(&status, lang));
         }
     }
     status
@@ -903,6 +945,108 @@ mod tests {
         let mut f = facts(&p);
         f.signed_out = true;
         assert_eq!(vec!["error.auth"], keys(&decide(&f)));
+    }
+
+    /// The engine pauses a folder when Drive is full: the person has to make room, so it is not a
+    /// quiet pause.
+    #[test]
+    fn a_folder_paused_because_drive_is_full_needs_you_and_is_counted() {
+        let mut p = pair();
+        p.paused = true;
+        p.pause_reason = Some("Your Google Drive is full".into());
+        p.status.last_status = Some(RunStatus::Failed);
+        p.status.last_error_kind = Some(ErrorKind::Quota);
+        p.status.last_error = Some("Your Google Drive is full.".into());
+        let s = decide(&facts(&p));
+        assert_eq!(FolderState::NeedsYou, s.state);
+        assert_eq!(vec!["error.quota"], keys(&s));
+        assert_eq!("folder.needs_you", s.words.key);
+        assert_eq!(Some(Fix::OpenDriveStorage), s.needs_you[0].fix);
+        let o = overall_status(&[s], 0, Lang::En);
+        assert_eq!((OverallState::NeedsYou, 1), (o.state, o.needs_you));
+
+        // A pause of the person's own stays quiet, whatever the last run said.
+        p.pause_reason = None;
+        assert_eq!(Some(WaitReason::Paused), decide(&facts(&p)).wait);
+    }
+
+    /// One folder's short word is the whole app's word for the same state, in either language.
+    #[test]
+    fn a_folder_has_its_short_word() {
+        let mut p = pair();
+        let short = |p: &Pair, lang| {
+            let s = folder_status_for(Platform::Linux, &facts(p), lang, &mut |_| {});
+            s.short.expect("a short word").text
+        };
+        assert_eq!("Synced", short(&p, Lang::En));
+        assert_eq!("تمت المزامنة", short(&p, Lang::Ar));
+        p.paused = true;
+        assert_eq!("Paused", short(&p, Lang::En));
+        p.pause_reason = Some(DRIVE_FULL_PAUSE.into());
+        let s = decide(&facts(&p));
+        assert_eq!(
+            overall_status(std::slice::from_ref(&s), 0, Lang::En).words,
+            s.short.clone().unwrap()
+        );
+        assert_eq!(
+            overall_status(std::slice::from_ref(&s), 0, Lang::Ar).words,
+            s.in_lang(Lang::Ar).short.unwrap()
+        );
+        p.enabled = false;
+        assert_eq!("Off", short(&p, Lang::En));
+        // Waiting for a device is decided later, and its short word with it.
+        let laptop = vec![peer("Laptop", DevicePresence::LastSeen)];
+        let s = with_peers(decide(&facts(&pair())), laptop, true, Lang::En);
+        assert_eq!("overall.waiting", s.short.unwrap().key);
+    }
+
+    #[test]
+    fn a_folder_wasl_may_not_use_asks_for_access_again() {
+        let mut p = pair();
+        p.status.last_status = Some(RunStatus::Failed);
+        p.status.last_error_kind = Some(ErrorKind::Permission);
+        p.status.last_error = Some("access denied (os error 5)".into());
+        let s = decide(&facts(&p));
+        assert_eq!(vec!["error.permission"], keys(&s));
+        assert_eq!(Some(Fix::GrantAccessAgain), s.needs_you[0].fix);
+    }
+
+    /// A plain folder on a vault, on a damaged `vault.json` and around a vault: each has its own words.
+    #[test]
+    fn a_plain_folder_on_a_vault_says_so() {
+        let mut p = pair();
+        p.status.last_status = Some(RunStatus::Failed);
+        p.status.last_error_kind = Some(ErrorKind::Integrity);
+        let not = "Transferred data did not verify: ";
+        for (raw, key) in [
+            (
+                "This pair's Drive folder is an encrypted vault, but the pair isn't linked to it, so Wasl synced \
+                 nothing: no file went up unencrypted. Remove the pair and add it again to sync through the vault.",
+                "vault.plain_folder",
+            ),
+            (
+                "This pair's Drive folder has a vault.json that is damaged or too large to read, so it may be an \
+                 encrypted vault: Wasl synced nothing, so no file went up unencrypted. Check the folder on Drive.",
+                "vault.plain_folder_damaged",
+            ),
+            (
+                "The folder Work/Keys inside this pair's Drive folder is an encrypted vault, so Wasl synced \
+                 nothing: no file went up unencrypted. Exclude that folder from this pair (Excluded \
+                 subfolders) and sync it as its own vault pair.",
+                "vault.plain_folder_inside",
+            ),
+            ("md5 differs", "error.integrity"),
+        ] {
+            p.status.last_error = Some(format!("{not}{raw}"));
+            let s = decide(&facts(&p));
+            assert_eq!(key, s.words.key, "{raw}");
+            if key == "vault.plain_folder_inside" {
+                assert_eq!(Some("Work/Keys"), s.words.values.other.as_deref());
+            }
+            if key != "error.integrity" {
+                assert_eq!(FolderState::NeedsYou, s.state, "{key}");
+            }
+        }
     }
 
     #[test]

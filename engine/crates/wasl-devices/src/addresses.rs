@@ -126,6 +126,12 @@ impl AddressBook {
         parse(row.ok().flatten())
     }
 
+    /// Whether `addr` is one `id` is known to be at.
+    pub(crate) fn knows(&self, id: DeviceId, addr: SocketAddr) -> bool {
+        let (saved, addr) = (self.load(id), plain(addr));
+        saved.worked == Some(addr) || saved.shared.contains(&addr) || saved.typed.contains(&addr)
+    }
+
     /// Changes what is kept about `id`. The caller holds the group locked and saw `id` in it, so a
     /// removal cannot slip in between and leave the addresses behind.
     /// Returns whether something else is kept now.

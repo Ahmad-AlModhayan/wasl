@@ -18,7 +18,10 @@
 //!
 //! A run that is skipped (its conditions, device sync off), fails, is blocked or is cancelled takes
 //! nothing, and the pair waits `Timing::skip_wait` before it tries again. A partial run takes what
-//! was seen before it and also waits, so its failed items are not retried on every tick.
+//! was seen before it and also waits, so its failed items are not retried on every tick. Each run in
+//! a row that fails, is blocked or is cancelled waits longer ([`backoff`]), also once the retries
+//! below have given up; a run that succeeds, a change to the pair, an approval or signing in again
+//! ends the wait ([`Standing`]).
 //!
 //! A run that fails for a passing reason (Drive can't be reached, is busy or has a problem) is
 //! retried by the engine's one policy (`wasl_proto::retry`): the pair runs again after a pause that
@@ -151,8 +154,8 @@ type Changes = Arc<Mutex<HashMap<String, Seen>>>;
 /// Runs the schedule until the daemon shuts down.
 pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
     let changed: Changes = Arc::new(Mutex::new(HashMap::new()));
-    // Pairs whose last run was skipped, and when they may try again.
-    let retry_at: Arc<Mutex<HashMap<String, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
+    // Pairs that wait before they are tried again.
+    let retry_at: Arc<Mutex<HashMap<String, Held>>> = Arc::new(Mutex::new(HashMap::new()));
     // Pairs this loop started a run for, until that run's bookkeeping is done.
     let started: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let mut watchers: HashMap<String, Watching> = HashMap::new();
@@ -202,12 +205,21 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
             use wasl_engine::Clock as _;
             wasl_engine::SystemClock.now_ms()
         };
+        let no_sign_in = signed_out(&daemon);
         for p in &pairs {
-            if daemon.engine.is_running(&p.id)
-                || lock(&started).contains(&p.id)
-                || lock(&retry_at).get(&p.id).is_some_and(|t| now < *t)
-            {
+            if daemon.engine.is_running(&p.id) || lock(&started).contains(&p.id) {
                 continue;
+            }
+            {
+                let mut waiting = lock(&retry_at);
+                if let Some(held) = waiting.get_mut(&p.id) {
+                    // What it waited for may be over: tried at once, counting afresh.
+                    if held.as_of.ended_by(&Standing::of(p, &no_sign_in)) {
+                        waiting.remove(&p.id);
+                    } else if now < held.until {
+                        continue;
+                    }
+                }
             }
             // A passing failure is retried on the policy's clock and nothing else starts the pair
             // before it: not its interval, not a change.
@@ -234,6 +246,7 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                 let id = p.id.clone();
                 let (ch, retry) = (changed.clone(), retry_at.clone());
                 let (skip_wait, policy) = (timing.skip_wait, timing.retry);
+                let as_of = Standing::of(p, &no_sign_in);
                 let _started = Started(started.clone(), id.clone());
                 tokio::spawn(async move {
                     let _started = _started;
@@ -248,11 +261,37 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                             .flatten()
                             .is_some_and(|p| policy.plan(&p.status).is_some());
                     let wait = after_run(lock(&ch).get_mut(&id), &outcome, now, retried);
+                    // A partial run can still have a success to note (its Drive half): its own
+                    // doesn't end the wait.
+                    let after = d.store.lock().get_pair(&id).ok().flatten();
+                    let as_of = after.map(|p| Standing {
+                        last_success_at: p.status.last_success_at,
+                        ..as_of
+                    });
                     let mut waiting = lock(&retry);
-                    if wait {
-                        waiting.insert(id, Instant::now() + skip_wait);
-                    } else {
-                        waiting.remove(&id);
+                    let before = waiting.get(&id).map_or(0, |h| h.failures);
+                    match as_of.filter(|_| wait) {
+                        Some(as_of) => {
+                            let (failures, pause) = match outcome.status {
+                                RunStatus::Failed | RunStatus::Blocked | RunStatus::Cancelled => {
+                                    (before + 1, backoff(skip_wait, before + 1))
+                                }
+                                RunStatus::Skipped => (before, skip_wait),
+                                _ => (0, skip_wait),
+                            };
+                            let until = Instant::now() + pause;
+                            waiting.insert(
+                                id,
+                                Held {
+                                    until,
+                                    failures,
+                                    as_of,
+                                },
+                            );
+                        }
+                        None => {
+                            waiting.remove(&id);
+                        }
                     }
                 });
             }
@@ -263,6 +302,74 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
             let _ = daemon.engine.purge_expired_bin().await;
         }
     }
+}
+
+/// A pair waiting before it is tried again.
+struct Held {
+    until: Instant,
+    /// Runs in a row that failed, were blocked or were cancelled.
+    failures: u32,
+    as_of: Standing,
+}
+
+/// What a person can do that ends a wait early, as it stood when the run began: something done while
+/// the run was on its way counts too.
+struct Standing {
+    /// The pair as the person set it, without its status.
+    settings: Pair,
+    hold_for_preview: bool,
+    approve_once: bool,
+    last_success_at: Option<i64>,
+    signed_out: bool,
+}
+
+impl Standing {
+    fn of(p: &Pair, signed_out: &HashSet<String>) -> Standing {
+        Standing {
+            settings: Pair {
+                status: Default::default(),
+                ..p.clone()
+            },
+            hold_for_preview: p.status.hold_for_preview,
+            approve_once: p.status.approve_once,
+            last_success_at: p.status.last_success_at,
+            signed_out: p.account_id.as_ref().is_some_and(|a| signed_out.contains(a)),
+        }
+    }
+
+    /// Whether the wait is over: the pair was changed, paused, resumed, approved or started, a run
+    /// succeeded, or its account was signed in again. The other way round (a run used up the
+    /// approval, the account now needs signing in) is no reason to try again, and is kept so that
+    /// the next approval or sign-in is seen.
+    fn ended_by(&mut self, now: &Standing) -> bool {
+        let over = self.settings != now.settings
+            || self.last_success_at != now.last_success_at
+            || (self.hold_for_preview && !now.hold_for_preview)
+            || (!self.approve_once && now.approve_once)
+            || (self.signed_out && !now.signed_out);
+        self.hold_for_preview = now.hold_for_preview;
+        self.approve_once = now.approve_once;
+        self.signed_out = now.signed_out;
+        over
+    }
+}
+
+/// The accounts waiting to be signed in again.
+fn signed_out(daemon: &Daemon) -> HashSet<String> {
+    daemon
+        .store
+        .lock()
+        .accounts_to_sign_in()
+        .map(|accounts| accounts.into_iter().map(|(id, _)| id).collect())
+        .unwrap_or_default()
+}
+
+/// How long a pair waits after its `failures`th run in a row that got nowhere: with a `skip_wait`
+/// of a minute, 1, 2, 5 and then 15 minutes.
+fn backoff(skip_wait: Duration, failures: u32) -> Duration {
+    const STEPS: [u32; 4] = [1, 2, 5, 15];
+    let step = usize::try_from(failures.saturating_sub(1)).unwrap_or(usize::MAX);
+    skip_wait * STEPS[step.min(STEPS.len() - 1)]
 }
 
 /// Books a run's outcome and says whether the pair waits before trying again. A run that finished
@@ -609,6 +716,48 @@ mod tests {
             1_000,
         );
         assert_eq!(None, policy.plan(&done.status), "it gave up");
+    }
+
+    #[test]
+    fn each_failure_in_a_row_waits_longer_up_to_a_limit() {
+        let minute = Duration::from_secs(60);
+        let waits: Vec<u64> = (1..=6).map(|n| backoff(minute, n).as_secs() / 60).collect();
+        assert_eq!(vec![1, 2, 5, 15, 15, 15], waits);
+        assert_eq!(15 * minute, backoff(minute, u32::MAX));
+    }
+
+    #[test]
+    fn a_wait_ends_with_what_a_person_does_and_not_with_a_failed_run() {
+        let (none, a_out) = (HashSet::new(), HashSet::from(["a".to_owned()]));
+        let mut p = pair(5, Some(1_000));
+        p.account_id = Some("a".into());
+
+        for change in [
+            (|p: &mut Pair| p.enabled = false) as fn(&mut Pair),
+            |p| p.paused = true,
+            |p| p.size_limit += 1,
+            |p| p.status.approve_once = true,
+            |p| p.status.last_success_at = Some(3_000),
+        ] {
+            let mut q = p.clone();
+            change(&mut q);
+            assert!(Standing::of(&p, &none).ended_by(&Standing::of(&q, &none)));
+        }
+
+        // A run that began with an approval, used it up, was blocked and found no sign-in.
+        p.status.approve_once = true;
+        let mut wait = Standing::of(&p, &none);
+        p.status.approve_once = false;
+        p.status.last_run_at = Some(2_000);
+        p.status.last_error = Some("failed again".into());
+        p.status.pending_approval = true;
+        assert!(
+            !wait.ended_by(&Standing::of(&p, &a_out)),
+            "a failed run ends nothing"
+        );
+        assert!(wait.ended_by(&Standing::of(&p, &none)), "signed in again");
+        p.status.approve_once = true;
+        assert!(wait.ended_by(&Standing::of(&p, &none)), "approved again");
     }
 
     #[test]

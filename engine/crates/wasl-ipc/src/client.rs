@@ -764,6 +764,10 @@ impl Client {
     pub async fn lock_vault(&self, id: &str) -> Result<(), ClientError> {
         self.call(Request::LockVault { id: id.into() }).await
     }
+    /// What "Copy diagnostics" copies ([`Request::Diagnostics`]).
+    pub async fn diagnostics(&self) -> Result<String, ClientError> {
+        self.call(Request::Diagnostics).await
+    }
     pub async fn setting(&self, key: &str) -> Result<Option<String>, ClientError> {
         self.call(Request::Setting { key: key.into() }).await
     }

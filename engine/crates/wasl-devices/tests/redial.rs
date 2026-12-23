@@ -42,6 +42,7 @@ fn lonely(on: Vec<Interface>) -> Lonely {
     let cfg = DeviceConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         discover: false,
+        kind: wasl_proto::DeviceKind::Desktop,
         nets: Nets::new(
             Arc::new(move || Ok(seen.lock().unwrap().clone())),
             Arc::new(|_| None),

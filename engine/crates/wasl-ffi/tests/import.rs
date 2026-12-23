@@ -99,6 +99,7 @@ fn run(id: &str, status: RunStatus, started: i64) -> ImportedRun {
             message: "Uploaded".into(),
             detail: None,
             bytes: 3,
+            words: None,
         }],
     }
 }

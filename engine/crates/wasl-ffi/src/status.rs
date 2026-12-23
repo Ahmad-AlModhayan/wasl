@@ -166,6 +166,15 @@ fn available(_path: &Path) -> Option<u64> {
     None
 }
 
+#[uniffi::export]
+impl WaslEngine {
+    /// What "Copy diagnostics" copies: versions, each folder's state and the log, with no names,
+    /// contents, addresses or tokens. Nothing is sent anywhere.
+    pub fn diagnostics(&self) -> Result<String, WaslError> {
+        Ok(self.engine.diagnostics()?)
+    }
+}
+
 impl WaslEngine {
     /// Every folder's status in `lang`, decided by the engine, with the devices each is shared with
     /// when this phone takes part in its device group.

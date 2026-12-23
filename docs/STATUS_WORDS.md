@@ -272,11 +272,35 @@ falling back to English.
 
 ## `pair.code_expired`
 
-- Note: A pairing code works for 10 minutes. Shown on either device.
+- Note: A pairing code works for 10 minutes. Shown on the device the code was scanned or typed on.
 - Values: none
 - Fix: none
 - English: That code has expired. Make a new code on the other device and try again.
 - Arabic: انتهت صلاحية هذا الرمز. أنشئ رمزًا جديدًا على الجهاز الآخر وحاول مجددًا.
+
+## `pair.your_code_expired`
+
+- Note: A pairing code works for 10 minutes. Shown on the device that showed the code.
+- Values: none
+- Fix: none
+- English: That code has expired. Make a new code here and try again.
+- Arabic: انتهت صلاحية هذا الرمز. أنشئ رمزًا جديدًا هنا وحاول مجددًا.
+
+## `pair.this_needs_update`
+
+- Note: Pairing was refused because this device's Wasl is too old for the other device. No name: the two have not told each other their names yet.
+- Values: none
+- Fix: `update_wasl`
+- English: This device needs an update before the two can pair. Update Wasl on this device.
+- Arabic: يحتاج هذا الجهاز إلى تحديث قبل الاقتران. حدّث وصل على هذا الجهاز.
+
+## `pair.other_needs_update`
+
+- Note: Pairing was refused because the other device's Wasl is too old for this one. No name: the two have not told each other their names yet. No fix here: the update happens on the other device.
+- Values: none
+- Fix: none
+- English: The other device needs an update before the two can pair. Update Wasl on the other device.
+- Arabic: يحتاج الجهاز الآخر إلى تحديث قبل الاقتران. حدّث وصل على الجهاز الآخر.
 
 ## `pair.code_used`
 
@@ -358,6 +382,22 @@ falling back to English.
 - English: {device} needs an update to sync with this device. Update Wasl on {device}.
 - Arabic: يحتاج {device} إلى تحديث للمزامنة مع هذا الجهاز. حدّث وصل على {device}.
 
+## `device.this_was_reset`
+
+- Note: A connection to a device this one was paired with was refused because this device has a new key since (its key was cleared, or Wasl was installed again on its old data). The other device still lists the old one.
+- Values: none
+- Fix: none
+- English: This device was reset. Pair it again.
+- Arabic: أعيد ضبط هذا الجهاز. اقرنه من جديد.
+
+## `device.peer_was_reset`
+
+- Note: A connection to one of the person's devices was refused because a device with another key answered at an address saved for {device}. {device} is the old entry's name; the app offers to remove that entry and asks first.
+- Values: device
+- Fix: none
+- English: {device} was reset. Pair it again.
+- Arabic: أعيد ضبط {device}. اقرنه من جديد.
+
 ## `folder.needs_you`
 
 - Note: Heading of a folder that has needs-you items; each item has its own entry.
@@ -430,7 +470,7 @@ falling back to English.
 
 - Note: The folder or the account refused Wasl access; the run stops (a fatal error). {folder} is the synced folder.
 - Values: folder
-- Fix: `open_folder`
+- Fix: `grant_access_again`
 - English: Wasl isn't allowed to use {folder} any more, so it stopped syncing there.
 - Arabic: لم يعد وصل مسموحًا له باستخدام {folder}، لذلك توقفت المزامنة هناك.
 
@@ -1566,6 +1606,674 @@ falling back to English.
 - English: Choose a port from 1024 to 65535.
 - Arabic: اختر منفذًا من 1024 إلى 65535.
 
+## `overall.off`
+
+- Note: Short status of one folder the person turned off. Never the whole app's.
+- Values: none
+- Fix: none
+- English: Off
+- Arabic: غير مفعّل
+
+## `note.folders_unreadable`
+
+- Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: `grant_access_again`
+- English (one): {count} folder on this device couldn't be read, so what is in there wasn't synced this time. Check that Wasl still has access: {file}
+- English (other): {count} folders on this device couldn't be read, so what is in there wasn't synced this time. Check that Wasl still has access: {file}
+- Arabic (zero): لم تتعذّر قراءة أي مجلد على هذا الجهاز، فلم تجرِ مزامنة ما هناك هذه المرة. تأكد من أن وصل ما زال مسموحًا له بالوصول: {file}
+- Arabic (one): تعذّرت قراءة مجلد واحد على هذا الجهاز، فلم تجرِ مزامنة ما هناك هذه المرة. تأكد من أن وصل ما زال مسموحًا له بالوصول: {file}
+- Arabic (two): تعذّرت قراءة مجلدين على هذا الجهاز، فلم تجرِ مزامنة ما هناك هذه المرة. تأكد من أن وصل ما زال مسموحًا له بالوصول: {file}
+- Arabic (few): تعذّرت قراءة {count} مجلدات على هذا الجهاز، فلم تجرِ مزامنة ما هناك هذه المرة. تأكد من أن وصل ما زال مسموحًا له بالوصول: {file}
+- Arabic (many): تعذّرت قراءة {count} مجلدًا على هذا الجهاز، فلم تجرِ مزامنة ما هناك هذه المرة. تأكد من أن وصل ما زال مسموحًا له بالوصول: {file}
+- Arabic (other): تعذّرت قراءة {count} مجلد على هذا الجهاز، فلم تجرِ مزامنة ما هناك هذه المرة. تأكد من أن وصل ما زال مسموحًا له بالوصول: {file}
+
+## `note.files_unreadable`
+
+- Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): {count} file on this device couldn't be read this time. It stays as it is on both sides until the next sync: {file}
+- English (other): {count} files on this device couldn't be read this time. They stay as they are on both sides until the next sync: {file}
+- Arabic (zero): لم تتعذّر قراءة أي ملف على هذا الجهاز هذه المرة. يبقى كل شيء كما هو على الطرفين حتى المزامنة التالية: {file}
+- Arabic (one): تعذّرت قراءة ملف واحد على هذا الجهاز هذه المرة. يبقى كل شيء كما هو على الطرفين حتى المزامنة التالية: {file}
+- Arabic (two): تعذّرت قراءة ملفين على هذا الجهاز هذه المرة. يبقى كل شيء كما هو على الطرفين حتى المزامنة التالية: {file}
+- Arabic (few): تعذّرت قراءة {count} ملفات على هذا الجهاز هذه المرة. يبقى كل شيء كما هو على الطرفين حتى المزامنة التالية: {file}
+- Arabic (many): تعذّرت قراءة {count} ملفًا على هذا الجهاز هذه المرة. يبقى كل شيء كما هو على الطرفين حتى المزامنة التالية: {file}
+- Arabic (other): تعذّرت قراءة {count} ملف على هذا الجهاز هذه المرة. يبقى كل شيء كما هو على الطرفين حتى المزامنة التالية: {file}
+
+## `note.folder_twice`
+
+- Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): {count} folder wasn't synced, because Drive has another item with the same name in the same place. Wasl left what is in there alone on both sides. On Drive, rename one of them, or move everything into one and remove the other: {file}
+- English (other): {count} folders weren't synced, because Drive has another item with the same name in the same place. Wasl left what is in there alone on both sides. On Drive, rename one of them, or move everything into one and remove the other: {file}
+- Arabic (zero): لم يبقَ أي مجلد دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، غيّر اسم أحدهما، أو انقل كل شيء إلى أحدهما ثم احذف الآخر: {file}
+- Arabic (one): بقي مجلد واحد دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، غيّر اسم أحدهما، أو انقل كل شيء إلى أحدهما ثم احذف الآخر: {file}
+- Arabic (two): بقي مجلدان دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، غيّر اسم أحدهما، أو انقل كل شيء إلى أحدهما ثم احذف الآخر: {file}
+- Arabic (few): بقيت {count} مجلدات دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، غيّر اسم أحدهما، أو انقل كل شيء إلى أحدهما ثم احذف الآخر: {file}
+- Arabic (many): بقي {count} مجلدًا دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، غيّر اسم أحدهما، أو انقل كل شيء إلى أحدهما ثم احذف الآخر: {file}
+- Arabic (other): بقي {count} مجلد دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، غيّر اسم أحدهما، أو انقل كل شيء إلى أحدهما ثم احذف الآخر: {file}
+
+## `note.folder_twice_vault`
+
+- Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are. The folder syncs through a vault.
+- Values: count, file
+- Fix: none
+- English (one): {count} folder wasn't synced, because Drive has another item with the same name in the same place. Wasl left what is in there alone on both sides. On Drive, put the one that came back in the bin again, and don't move files between them, because an encrypted file can't be read in another folder: {file}
+- English (other): {count} folders weren't synced, because Drive has another item with the same name in the same place. Wasl left what is in there alone on both sides. On Drive, put the one that came back in the bin again, and don't move files between them, because an encrypted file can't be read in another folder: {file}
+- Arabic (zero): لم يبقَ أي مجلد دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، أعد المجلد الذي رجع إلى سلة المحذوفات، ولا تنقل الملفات بينهما، لأن الملف المشفّر لا يُقرأ في مجلد آخر: {file}
+- Arabic (one): بقي مجلد واحد دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، أعد المجلد الذي رجع إلى سلة المحذوفات، ولا تنقل الملفات بينهما، لأن الملف المشفّر لا يُقرأ في مجلد آخر: {file}
+- Arabic (two): بقي مجلدان دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، أعد المجلد الذي رجع إلى سلة المحذوفات، ولا تنقل الملفات بينهما، لأن الملف المشفّر لا يُقرأ في مجلد آخر: {file}
+- Arabic (few): بقيت {count} مجلدات دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، أعد المجلد الذي رجع إلى سلة المحذوفات، ولا تنقل الملفات بينهما، لأن الملف المشفّر لا يُقرأ في مجلد آخر: {file}
+- Arabic (many): بقي {count} مجلدًا دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، أعد المجلد الذي رجع إلى سلة المحذوفات، ولا تنقل الملفات بينهما، لأن الملف المشفّر لا يُقرأ في مجلد آخر: {file}
+- Arabic (other): بقي {count} مجلد دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، أعد المجلد الذي رجع إلى سلة المحذوفات، ولا تنقل الملفات بينهما، لأن الملف المشفّر لا يُقرأ في مجلد آخر: {file}
+
+## `note.same_name_on_drive`
+
+- Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): {count} item on Drive wasn't synced, because another item in the same Drive folder has the same name. Rename or remove one of them on Drive, and the next sync picks it up: {file}
+- English (other): {count} items on Drive weren't synced, because another item in the same Drive folder has the same name. Rename or remove one of each on Drive, and the next sync picks them up: {file}
+- Arabic (zero): لم يبقَ أي عنصر على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. غيّر اسم أحدهما على Drive أو احذفه، وستشمله المزامنة التالية: {file}
+- Arabic (one): بقي عنصر واحد على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. غيّر اسم أحدهما على Drive أو احذفه، وستشمله المزامنة التالية: {file}
+- Arabic (two): بقي عنصران على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. غيّر اسم أحدهما على Drive أو احذفه، وستشمله المزامنة التالية: {file}
+- Arabic (few): بقيت {count} عناصر على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. غيّر اسم أحدهما على Drive أو احذفه، وستشمله المزامنة التالية: {file}
+- Arabic (many): بقي {count} عنصرًا على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. غيّر اسم أحدهما على Drive أو احذفه، وستشمله المزامنة التالية: {file}
+- Arabic (other): بقي {count} عنصر على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. غيّر اسم أحدهما على Drive أو احذفه، وستشمله المزامنة التالية: {file}
+
+## `note.moved_into_waiting`
+
+- Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): {count} file moved into a folder that isn't syncing now, so the other side keeps it where it was: {file}
+- English (other): {count} files moved into a folder that isn't syncing now, so the other side keeps them where they were: {file}
+- Arabic (zero): لم يُنقل أي ملف إلى مجلد لا تجري مزامنته الآن، فيبقى كل شيء في مكانه على الطرف الآخر: {file}
+- Arabic (one): نُقل ملف واحد إلى مجلد لا تجري مزامنته الآن، فيبقى كل شيء في مكانه على الطرف الآخر: {file}
+- Arabic (two): نُقل ملفان إلى مجلد لا تجري مزامنته الآن، فيبقى كل شيء في مكانه على الطرف الآخر: {file}
+- Arabic (few): نُقلت {count} ملفات إلى مجلد لا تجري مزامنته الآن، فيبقى كل شيء في مكانه على الطرف الآخر: {file}
+- Arabic (many): نُقل {count} ملفًا إلى مجلد لا تجري مزامنته الآن، فيبقى كل شيء في مكانه على الطرف الآخر: {file}
+- Arabic (other): نُقل {count} ملف إلى مجلد لا تجري مزامنته الآن، فيبقى كل شيء في مكانه على الطرف الآخر: {file}
+
+## `note.same_as_google_file`
+
+- Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): {count} file on this device wasn't synced, because a Google file on Drive has exactly the same name. Rename one of them, on Drive or here, and the next sync picks it up: {file}
+- English (other): {count} files on this device weren't synced, because a Google file on Drive has exactly the same name. Rename one of each, on Drive or here, and the next sync picks them up: {file}
+- Arabic (zero): لم يبقَ أي ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}
+- Arabic (one): بقي ملف واحد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}
+- Arabic (two): بقي ملفان على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}
+- Arabic (few): بقيت {count} ملفات على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}
+- Arabic (many): بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}
+- Arabic (other): بقي {count} ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}
+
+## `note.same_as_google_file_mirror`
+
+- Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are. The folder mirrors Drive.
+- Values: count, file
+- Fix: none
+- English (one): {count} file on this device wasn't synced, because a Google file on Drive has exactly the same name. This device follows Drive, so if the Google file goes or gets another name, the next sync moves the file here to the recycle bin: {file}
+- English (other): {count} files on this device weren't synced, because a Google file on Drive has exactly the same name. This device follows Drive, so if the Google file goes or gets another name, the next sync moves the file here to the recycle bin: {file}
+- Arabic (zero): لم يبقَ أي ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}
+- Arabic (one): بقي ملف واحد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}
+- Arabic (two): بقي ملفان على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}
+- Arabic (few): بقيت {count} ملفات على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}
+- Arabic (many): بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}
+- Arabic (other): بقي {count} ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}
+
+## `note.same_as_google_file_download`
+
+- Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are. The folder only downloads.
+- Values: count, file
+- Fix: none
+- English (one): {count} file on this device wasn't synced, because a Google file on Drive has exactly the same name. This folder only downloads, so nothing here is uploaded: {file}
+- English (other): {count} files on this device weren't synced, because a Google file on Drive has exactly the same name. This folder only downloads, so nothing here is uploaded: {file}
+- Arabic (zero): لم يبقَ أي ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
+- Arabic (one): بقي ملف واحد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
+- Arabic (two): بقي ملفان على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
+- Arabic (few): بقيت {count} ملفات على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
+- Arabic (many): بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
+- Arabic (other): بقي {count} ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
+
+## `note.waits_for_google_file`
+
+- Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): {count} file on this device waits for a later sync, because the Google file with the same name is no longer in its place on Drive but its copy is still here: {file}
+- English (other): {count} files on this device wait for a later sync, because the Google file with the same name is no longer in its place on Drive but its copy is still here: {file}
+- Arabic (zero): لا ينتظر أي ملف مزامنة لاحقة، لأن ملف Google الذي يحمل الاسم نفسه لم يعد في مكانه على Drive ونسخته ما زالت هنا: {file}
+- Arabic (one): ينتظر ملف واحد مزامنة لاحقة، لأن ملف Google الذي يحمل الاسم نفسه لم يعد في مكانه على Drive ونسخته ما زالت هنا: {file}
+- Arabic (two): ينتظر ملفان مزامنة لاحقة، لأن ملف Google الذي يحمل الاسم نفسه لم يعد في مكانه على Drive ونسخته ما زالت هنا: {file}
+- Arabic (few): تنتظر {count} ملفات مزامنة لاحقة، لأن ملف Google الذي يحمل الاسم نفسه لم يعد في مكانه على Drive ونسخته ما زالت هنا: {file}
+- Arabic (many): ينتظر {count} ملفًا مزامنة لاحقة، لأن ملف Google الذي يحمل الاسم نفسه لم يعد في مكانه على Drive ونسخته ما زالت هنا: {file}
+- Arabic (other): ينتظر {count} ملف مزامنة لاحقة، لأن ملف Google الذي يحمل الاسم نفسه لم يعد في مكانه على Drive ونسخته ما زالت هنا: {file}
+
+## `note.same_name_twice`
+
+- Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): {count} name wasn't synced, because one folder has the same name twice, with only capital letters, accents or special characters different. Rename one of each, and the next sync picks them up: {file}
+- English (other): {count} names weren't synced, because one folder has the same name twice, with only capital letters, accents or special characters different. Rename one of each, and the next sync picks them up: {file}
+- Arabic (zero): لم يبقَ أي اسم دون مزامنة، لأن في المجلد الواحد الاسم نفسه مرتين، ولا يختلفان إلا في حالة الأحرف أو التشكيل أو الرموز الخاصة. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}
+- Arabic (one): بقي اسم واحد دون مزامنة، لأن في المجلد الواحد الاسم نفسه مرتين، ولا يختلفان إلا في حالة الأحرف أو التشكيل أو الرموز الخاصة. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}
+- Arabic (two): بقي اسمان دون مزامنة، لأن في المجلد الواحد الاسم نفسه مرتين، ولا يختلفان إلا في حالة الأحرف أو التشكيل أو الرموز الخاصة. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}
+- Arabic (few): بقيت {count} أسماء دون مزامنة، لأن في المجلد الواحد الاسم نفسه مرتين، ولا يختلفان إلا في حالة الأحرف أو التشكيل أو الرموز الخاصة. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}
+- Arabic (many): بقي {count} اسمًا دون مزامنة، لأن في المجلد الواحد الاسم نفسه مرتين، ولا يختلفان إلا في حالة الأحرف أو التشكيل أو الرموز الخاصة. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}
+- Arabic (other): بقي {count} اسم دون مزامنة، لأن في المجلد الواحد الاسم نفسه مرتين، ولا يختلفان إلا في حالة الأحرف أو التشكيل أو الرموز الخاصة. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}
+
+## `note.agent_changes`
+
+- Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: `review`
+- English (one): An agent's changes to {count} item wait until you accept or revert them: {file}
+- English (other): An agent's changes to {count} items wait until you accept or revert them: {file}
+- Arabic (zero): لا تغييرات من وكيل تنتظر قرارك: {file}
+- Arabic (one): تغييرات أجراها وكيل على عنصر واحد تنتظر أن تقبلها أو تتراجع عنها: {file}
+- Arabic (two): تغييرات أجراها وكيل على عنصرين تنتظر أن تقبلها أو تتراجع عنها: {file}
+- Arabic (few): تغييرات أجراها وكيل على {count} عناصر تنتظر أن تقبلها أو تتراجع عنها: {file}
+- Arabic (many): تغييرات أجراها وكيل على {count} عنصرًا تنتظر أن تقبلها أو تتراجع عنها: {file}
+- Arabic (other): تغييرات أجراها وكيل على {count} عنصر تنتظر أن تقبلها أو تتراجع عنها: {file}
+
+## `note.may_hold_google_copy`
+
+- Note: A line under a preview or in a run's report. {file} is the name of the file on this device. {other} is the Google file.
+- Values: file, other
+- Fix: none
+- English: {file} may hold a copy of the Google file {other} that an earlier version of Wasl saved over it. If it isn't the real file, restore it from Drive's version history, which goes back 30 days.
+- Arabic: قد يحتوي {file} على نسخة من ملف Google {other} حفظها إصدار سابق من وصل فوقه. إذا لم يكن الملف الأصلي، فاستعده من سجل الإصدارات في Drive الذي يحتفظ بآخر 30 يومًا.
+
+## `note.google_copy_edited_binned`
+
+- Note: A line under a preview or in a run's report. {file} is the name of the file on this device.
+- Values: file
+- Fix: none
+- English: {file} is a copy of a Google file, and it was edited on this device. Such edits can't go back to Drive, so the edited copy goes to the recycle bin and the Drive version is saved again.
+- Arabic: عُدّل {file} على هذا الجهاز، وهو نسخة من ملف Google. لا يمكن رفع هذا التعديل إلى Drive، لذلك تنتقل النسخة المعدّلة إلى سلة المحذوفات وتُحفظ نسخة Drive من جديد.
+
+## `note.google_copy_edited_name_taken`
+
+- Note: A line under a preview or in a run's report. {file} is the name of the file on this device. {other} is the new copy.
+- Values: file, other
+- Fix: none
+- English: {file} is a copy of a Google file, and it was edited on this device. Such edits can't go back to Drive, so the Drive version is saved as {other}. The edited copy stays, unless another file takes its name here: then it goes to the recycle bin.
+- Arabic: عُدّل {file} على هذا الجهاز، وهو نسخة من ملف Google. لا يمكن رفع هذا التعديل إلى Drive، لذلك تُحفظ نسخة Drive باسم {other}. تبقى النسخة المعدّلة، إلا إذا أخذ ملف آخر اسمها هنا، فتنتقل عندها إلى سلة المحذوفات.
+
+## `note.google_copy_edited_mirror`
+
+- Note: A line under a preview or in a run's report. {file} is the name of the file on this device. {other} is the new copy.
+- Values: file, other
+- Fix: none
+- English: {file} is a copy of a Google file, and it was edited on this device. Such edits can't go back to Drive, so the Drive version is saved as {other}. This device follows Drive, so the next sync moves the edited copy to the recycle bin.
+- Arabic: عُدّل {file} على هذا الجهاز، وهو نسخة من ملف Google. لا يمكن رفع هذا التعديل إلى Drive، لذلك تُحفظ نسخة Drive باسم {other}. هذا الجهاز يتبع Drive، فتنقل المزامنة التالية النسخة المعدّلة إلى سلة المحذوفات.
+
+## `note.google_copy_edited_kept`
+
+- Note: A line under a preview or in a run's report. {file} is the name of the file on this device. {other} is the new copy.
+- Values: file, other
+- Fix: none
+- English: {file} is a copy of a Google file, and it was edited on this device. Such edits can't go back to Drive, so the edited copy stays as a file of its own and the Drive version is saved as {other}.
+- Arabic: عُدّل {file} على هذا الجهاز، وهو نسخة من ملف Google. لا يمكن رفع هذا التعديل إلى Drive، لذلك تبقى النسخة المعدّلة ملفًا مستقلًا وتُحفظ نسخة Drive باسم {other}.
+
+## `note.changed_since_planned`
+
+- Note: A line under a run between devices. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): {count} file changed on this device while Wasl was getting ready, so Wasl left it alone until the next sync: {file}
+- English (other): {count} files changed on this device while Wasl was getting ready, so Wasl left them alone until the next sync: {file}
+- Arabic (zero): لم يتغير أي ملف على هذا الجهاز أثناء تحضير المزامنة، فتأجل ذلك إلى المزامنة التالية: {file}
+- Arabic (one): تغيّر ملف واحد على هذا الجهاز أثناء تحضير المزامنة، فتأجل ذلك إلى المزامنة التالية: {file}
+- Arabic (two): تغيّر ملفان على هذا الجهاز أثناء تحضير المزامنة، فتأجل ذلك إلى المزامنة التالية: {file}
+- Arabic (few): تغيّرت {count} ملفات على هذا الجهاز أثناء تحضير المزامنة، فتأجل ذلك إلى المزامنة التالية: {file}
+- Arabic (many): تغيّر {count} ملفًا على هذا الجهاز أثناء تحضير المزامنة، فتأجل ذلك إلى المزامنة التالية: {file}
+- Arabic (other): تغيّر {count} ملف على هذا الجهاز أثناء تحضير المزامنة، فتأجل ذلك إلى المزامنة التالية: {file}
+
+## `note.names_read_the_same`
+
+- Note: A line under a run between devices. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): {count} name wasn't synced, because your devices can't tell it apart from another name in the same folder. Rename one of them, and the next sync picks them up: {file}
+- English (other): {count} names weren't synced, because your devices can't tell them apart from other names in the same folder. Rename one of each, and the next sync picks them up: {file}
+- Arabic (zero): لم يبقَ أي اسم دون مزامنة، لأن أجهزتك لا تميّز بين الاسم واسم آخر في المجلد نفسه. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}
+- Arabic (one): بقي اسم واحد دون مزامنة، لأن أجهزتك لا تميّز بين الاسم واسم آخر في المجلد نفسه. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}
+- Arabic (two): بقي اسمان دون مزامنة، لأن أجهزتك لا تميّز بين الاسم واسم آخر في المجلد نفسه. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}
+- Arabic (few): بقيت {count} أسماء دون مزامنة، لأن أجهزتك لا تميّز بين الاسم واسم آخر في المجلد نفسه. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}
+- Arabic (many): بقي {count} اسمًا دون مزامنة، لأن أجهزتك لا تميّز بين الاسم واسم آخر في المجلد نفسه. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}
+- Arabic (other): بقي {count} اسم دون مزامنة، لأن أجهزتك لا تميّز بين الاسم واسم آخر في المجلد نفسه. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}
+
+## `vault.locked_files_set_aside`
+
+- Note: A view of a vault was locked while it held changed files. {other} is the folder they are in.
+- Values: other
+- Fix: `unlock_vault`
+- English: This vault is locked. Files you had changed in it were set aside on this computer without encryption, in {other}. Delete them when you no longer need them.
+- Arabic: هذه الخزنة مقفلة. نُقلت الملفات التي عدّلتها فيها إلى {other} على هذا الحاسوب دون تشفير. احذفها عندما لا تعود بحاجة إليها.
+
+## `vault.plain_folder`
+
+- Note: A plain folder's Drive side turned out to be a vault. The run stopped before anything moved. {folder} is the synced folder.
+- Values: folder
+- Fix: none
+- English: The Drive folder of {folder} is an encrypted vault, but {folder} isn't linked to it. Wasl synced nothing, so no file went up unencrypted. Remove {folder} from Wasl and add it again to sync through the vault.
+- Arabic: مجلد Drive الخاص بـ {folder} خزنة مشفّرة، لكن {folder} غير مرتبط بها. لم يزامن وصل شيئًا، فلم يُرفع أي ملف دون تشفير. أزل {folder} من وصل ثم أضفه من جديد لتجري مزامنته عبر الخزنة.
+
+## `vault.plain_folder_damaged`
+
+- Note: A plain folder's Drive side turned out to be a folder with a vault.json that can't be read. The run stopped before anything moved. {folder} is the synced folder.
+- Values: folder
+- Fix: none
+- English: The Drive folder of {folder} has a vault.json that is damaged or too large to read, so it may be an encrypted vault. Wasl synced nothing, so no file went up unencrypted. Check the folder on Drive.
+- Arabic: في مجلد Drive الخاص بـ {folder} ملف vault.json تالف أو أكبر من أن يُقرأ، فقد يكون خزنة مشفّرة. لم يزامن وصل شيئًا، فلم يُرفع أي ملف دون تشفير. افحص المجلد على Drive.
+
+## `vault.plain_folder_inside`
+
+- Note: A plain folder's Drive side turned out to be around a vault. The run stopped before anything moved. {folder} is the synced folder. {other} is the folder inside.
+- Values: folder, other
+- Fix: none
+- English: The folder {other}, inside the Drive folder of {folder}, is an encrypted vault. Wasl synced nothing, so no file went up unencrypted. Leave {other} out of {folder} and sync it as a vault of its own.
+- Arabic: المجلد {other}، داخل مجلد Drive الخاص بـ {folder}، خزنة مشفّرة. لم يزامن وصل شيئًا، فلم يُرفع أي ملف دون تشفير. استثنِ {other} من {folder} وزامِنه كخزنة مستقلة.
+
+## `reason.folder_removed_on_drive`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: This folder was removed on Drive
+- Arabic: حُذف هذا المجلد من Drive
+
+## `reason.mirror_folder_not_on_drive`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: This device follows Drive, and this folder isn't there
+- Arabic: هذا الجهاز يتبع Drive، وهذا المجلد غير موجود هناك
+
+## `reason.folder_kept_on_drive`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Kept on Drive because it has new or changed files
+- Arabic: بقي على Drive لأن فيه ملفات جديدة أو معدّلة
+
+## `reason.folder_removed_here`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: This folder was removed on this device
+- Arabic: حُذف هذا المجلد من هذا الجهاز
+
+## `reason.mirror_folder_not_here`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Drive follows this device, and this folder isn't here
+- Arabic: يتبع Drive هذا الجهاز، وهذا المجلد غير موجود هنا
+
+## `reason.google_file_replaced`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: A regular file took the place of this Google file on Drive
+- Arabic: حلّ ملف عادي محل ملف Google هذا على Drive
+
+## `reason.google_file_left_out`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Google files in this folder aren't copied to this device
+- Arabic: ملفات Google في هذا المجلد لا تُنسخ إلى هذا الجهاز
+
+## `reason.google_file_removed`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: The Google file this copy was made from was removed on Drive
+- Arabic: حُذف من Drive ملف Google الذي أُخذت منه هذه النسخة
+
+## `reason.google_file_no_format`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: This kind of Google file can't be saved as a file on this device
+- Arabic: لا يمكن حفظ هذا النوع من ملفات Google على هذا الجهاز
+
+## `reason.google_copy_edited`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: The copy here was edited, so the Google file is saved here again
+- Arabic: عُدّلت النسخة الموجودة هنا، لذلك يُحفظ ملف Google هنا من جديد
+
+## `reason.google_file_changed`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: This Google file is new or changed on Drive
+- Arabic: ملف Google هذا جديد أو معدّل على Drive
+
+## `reason.size_limit`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Larger than the size limit set for this folder
+- Arabic: أكبر من حد الحجم المحدد لهذا المجلد
+
+## `reason.new_on_drive`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: New on Drive
+- Arabic: جديد على Drive
+
+## `reason.new_here`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: New on this device
+- Arabic: جديد على هذا الجهاز
+
+## `reason.changed_on_drive`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Changed on Drive
+- Arabic: عُدّل على Drive
+
+## `reason.deleted_on_drive`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Deleted on Drive
+- Arabic: حُذف من Drive
+
+## `reason.deleted_on_drive_sent_again`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Deleted on Drive, but this folder doesn't pass deletions on, so it is uploaded again
+- Arabic: حُذف من Drive، لكن هذا المجلد لا ينقل الحذف، لذلك يُرفع من جديد
+
+## `reason.missing_on_drive`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Not on Drive
+- Arabic: غير موجود على Drive
+
+## `reason.changed_here`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Changed on this device
+- Arabic: عُدّل على هذا الجهاز
+
+## `reason.deleted_here`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Deleted on this device
+- Arabic: حُذف من هذا الجهاز
+
+## `reason.deleted_here_brought_back`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Deleted on this device, but this folder doesn't pass deletions on, so it is downloaded again
+- Arabic: حُذف من هذا الجهاز، لكن هذا المجلد لا ينقل الحذف، لذلك يُنزَّل من جديد
+
+## `reason.changed_on_drive_after_delete`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Changed on Drive after it was deleted here
+- Arabic: عُدّل على Drive بعد حذفه من هنا
+
+## `reason.new_or_changed_here`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: New or changed on this device
+- Arabic: جديد أو معدّل على هذا الجهاز
+
+## `reason.already_uploaded`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Uploaded before and then deleted on Drive, so it isn't uploaded again
+- Arabic: رُفع من قبل ثم حُذف من Drive، لذلك لا يُرفع مرة أخرى
+
+## `reason.mirror_here`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Drive follows this device, so this version is uploaded
+- Arabic: يتبع Drive هذا الجهاز، لذلك تُرفع هذه النسخة
+
+## `reason.mirror_here_over_drive`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Drive follows this device, so this version replaces the change made on Drive
+- Arabic: يتبع Drive هذا الجهاز، لذلك تحل هذه النسخة محل ما عُدّل على Drive
+
+## `reason.mirror_missing_on_drive`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Drive follows this device, and this file is missing there, so it is uploaded
+- Arabic: يتبع Drive هذا الجهاز، وهذا الملف غير موجود هناك، لذلك يُرفع
+
+## `reason.mirror_not_here`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Drive follows this device, and this file isn't here
+- Arabic: يتبع Drive هذا الجهاز، وهذا الملف غير موجود هنا
+
+## `reason.new_or_changed_on_drive`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: New or changed on Drive
+- Arabic: جديد أو معدّل على Drive
+
+## `reason.already_downloaded`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Downloaded before and then removed here, so it isn't downloaded again
+- Arabic: نُزّل من قبل ثم حُذف من هنا، لذلك لا يُنزَّل مرة أخرى
+
+## `reason.mirror_drive`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: This device follows Drive, so the Drive version is downloaded
+- Arabic: هذا الجهاز يتبع Drive، لذلك تُنزَّل نسخة Drive
+
+## `reason.mirror_drive_over_here`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: This device follows Drive, so the Drive version replaces the change made here
+- Arabic: هذا الجهاز يتبع Drive، لذلك تحل نسخة Drive محل ما عُدّل هنا
+
+## `reason.mirror_missing_here`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: This device follows Drive, and this file is missing here, so it is downloaded
+- Arabic: هذا الجهاز يتبع Drive، وهذا الملف غير موجود هنا، لذلك يُنزَّل
+
+## `reason.mirror_not_on_drive`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: This device follows Drive, and this file isn't there
+- Arabic: هذا الجهاز يتبع Drive، وهذا الملف غير موجود هناك
+
+## `reason.conflict_here_wins`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Changed on both sides, and this folder keeps this device's version
+- Arabic: عُدّل على الطرفين، وهذا المجلد يُبقي نسخة هذا الجهاز
+
+## `reason.conflict_drive_wins`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Changed on both sides, and this folder keeps the Drive version
+- Arabic: عُدّل على الطرفين، وهذا المجلد يُبقي نسخة Drive
+
+## `reason.conflict_here_newer`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Changed on both sides, and the copy on this device is newer
+- Arabic: عُدّل على الطرفين، والنسخة على هذا الجهاز أحدث
+
+## `reason.conflict_drive_newer`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Changed on both sides, and the copy on Drive is newer
+- Arabic: عُدّل على الطرفين، والنسخة على Drive أحدث
+
+## `reason.changed_on_both_sides`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Changed on both sides, so Wasl left both copies as they are
+- Arabic: عُدّل على الطرفين، لذلك ترك وصل النسختين كما هما
+
+## `reason.restored_after_stop`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Brought back instead of being deleted
+- Arabic: أُعيد بدلًا من حذفه
+
+## `reason.flagged_by_drive`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Google Drive flagged this file as malware or spam, and only its owner can download it
+- Arabic: صنّف Google Drive هذا الملف كبرنامج ضار أو محتوى مزعج، ولا يستطيع تنزيله إلا مالكه
+
+## `reason.changed_on_drive_during_sync`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Changed on Drive during this sync, so it wasn't uploaded. The next sync keeps both versions
+- Arabic: عُدّل على Drive أثناء هذه المزامنة، لذلك لم يُرفع. ستُبقي المزامنة التالية النسختين
+
+## `reason.deleted_while_uploading`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Deleted on this device while it was uploading. The next sync treats it as deleted
+- Arabic: حُذف من هذا الجهاز أثناء رفعه. ستعدّه المزامنة التالية محذوفًا
+
+## `reason.changed_while_uploading`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Changed while it was uploading. The next sync uploads the latest version
+- Arabic: عُدّل أثناء رفعه. سترفع المزامنة التالية أحدث نسخة
+
+## `reason.kept_changed_while_uploading`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Kept on this device because it changed while it was uploading
+- Arabic: بقي على هذا الجهاز لأنه عُدّل أثناء رفعه
+
+## `reason.changed_while_downloading`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Changed on Drive while it was downloading. The next sync downloads the latest version
+- Arabic: عُدّل على Drive أثناء تنزيله. ستُنزّل المزامنة التالية أحدث نسخة
+
+## `reason.folder_not_empty`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: This folder isn't empty on this device, so it was left in place
+- Arabic: هذا المجلد ليس فارغًا على هذا الجهاز، لذلك بقي في مكانه
+
+## `reason.changed_since_planned`
+
+- Note: Why a preview or a run moves, deletes or skips one item; a short line beside its name.
+- Values: none
+- Fix: none
+- English: Changed on this device while Wasl was getting ready. The next sync picks it up
+- Arabic: عُدّل على هذا الجهاز أثناء تحضير المزامنة. ستشمله المزامنة التالية
+
+## `reason.other`
+
+- Note: A plan from a newer Wasl gave a reason this one has no words for.
+- Values: none
+- Fix: none
+- English: A reason this version of Wasl doesn't know
+- Arabic: سبب لا تعرفه هذه النسخة من وصل
+
 # Suggested fixes
 
 The words of each `fix` a run item or a status carries (`fix_words` on a run item). The fix
@@ -1593,8 +2301,8 @@ is typed; an app maps it to a button, and the CLI and agents use these sentences
 
 ## `open_drive_storage`
 
-- English: Free some space in your Google Drive.
-- Arabic: حرّر بعض المساحة في Google Drive.
+- English: Free some space in your Google Drive, then sync again.
+- Arabic: حرّر بعض المساحة في Google Drive، ثم زامِن مجددًا.
 
 ## `open_to_rename`
 

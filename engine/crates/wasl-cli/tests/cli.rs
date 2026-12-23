@@ -112,6 +112,7 @@ fn canned_status(id: &str, name: &str, lang: wasl_proto::Lang) -> wasl_proto::Fo
         } else {
             "folder.synced"
         }),
+        short: None,
         needs_you: if first {
             vec![say("folder.first_preview")]
         } else {
@@ -368,6 +369,7 @@ impl Handler for Fake {
                         kind: ErrorKind::NotFound,
                         message: format!("run {run_id}"),
                         needs_update: None,
+                        was_reset: None,
                         pair_rule: None,
                         entry: None,
                     });
@@ -389,6 +391,7 @@ impl Handler for Fake {
                     .clone()
                     .unwrap_or_else(|| "boom".into()),
                 needs_update: None,
+                was_reset: None,
                 pair_rule: None,
                 entry: None,
             }),
@@ -397,12 +400,14 @@ impl Handler for Fake {
                     kind: ErrorKind::Other,
                     message: "the device list can't be read".into(),
                     needs_update: None,
+                    was_reset: None,
                     pair_rule: None,
                     entry: None,
                 })
             }
             Request::Devices => ok(wasl_ipc::DevicesInfo {
                 enabled: true,
+                // every address: what a daemon reports; nothing listens there.
                 listen: Some("0.0.0.0:51820".into()),
                 devices: vec![
                     wasl_ipc::DeviceInfo {
@@ -414,6 +419,7 @@ impl Handler for Fake {
                         added_at: 1,
                         added_by: None,
                         known: true,
+                        kind: Some(wasl_ipc::DeviceKind::Laptop),
                     },
                     wasl_ipc::DeviceInfo {
                         id: "WASL-BBBB".into(),
@@ -424,6 +430,7 @@ impl Handler for Fake {
                         added_at: 2,
                         added_by: Some("WASL-AAAA".into()),
                         known: true,
+                        kind: Some(wasl_ipc::DeviceKind::Phone),
                     },
                     wasl_ipc::DeviceInfo {
                         id: "WASL-CCCC".into(),
@@ -434,6 +441,7 @@ impl Handler for Fake {
                         added_at: 3,
                         added_by: Some("WASL-BBBB".into()),
                         known: false,
+                        kind: None,
                     },
                 ],
             }),
@@ -506,6 +514,7 @@ impl Handler for Fake {
                         kind: ErrorKind::Invalid,
                         message: "Wrong passphrase for this vault.".into(),
                         needs_update: None,
+                        was_reset: None,
                         pair_rule: None,
                         entry: None,
                     })
@@ -555,6 +564,7 @@ impl Handler for Fake {
                     kind: ErrorKind::Invalid,
                     message: words.text.clone(),
                     needs_update: None,
+                    was_reset: None,
                     pair_rule: Some(Box::new(words)),
                     entry: None,
                 })
@@ -598,6 +608,7 @@ impl Handler for Fake {
                         kind: Some(wasl_ipc::LocalChangeKind::OnlyHere),
                     }],
                     last_error_kind: None,
+                    last_error_words: None,
                 }],
             }),
             Request::AddView { view: new } => {
@@ -621,6 +632,7 @@ impl Handler for Fake {
                     kind: ErrorKind::NotFound,
                     message: format!("{path} isn't in a view. See: wasl view list"),
                     needs_update: None,
+                    was_reset: None,
                     pair_rule: None,
                     entry: None,
                 })
@@ -671,15 +683,26 @@ impl Handler for Fake {
                         kind: ErrorKind::NotFound,
                         message: format!("changeset {id}"),
                         needs_update: None,
+                        was_reset: None,
                         pair_rule: None,
                         entry: None,
                     });
                 }
                 ok(oplog_page(true))
             }
+            Request::ConnectDevice { address } if address.starts_with("reset") => Err(RemoteError {
+                was_reset: Some(Box::new(wasl_proto::DeviceWasReset::new(
+                    wasl_proto::ResetSide::Peer,
+                    "WASL-OLD",
+                    "هاتفي",
+                    wasl_proto::Lang::En,
+                ))),
+                ..RemoteError::new(ErrorKind::Network, "Couldn't reach a device of your group: boom")
+            }),
             // wasl#36: a device that needs an update, typed beside the generic network failure
             // an older client reads.
             Request::ConnectDevice { address } => Err(RemoteError {
+                was_reset: None,
                 kind: ErrorKind::Network,
                 message: format!("Couldn't reach a device of your group at {address}: boom"),
                 needs_update: Some(Box::new(wasl_proto::DeviceNeedsUpdate::new(
@@ -699,6 +722,7 @@ impl Handler for Fake {
                 kind: ErrorKind::Unsupported,
                 message: "not in this test".into(),
                 needs_update: None,
+                was_reset: None,
                 pair_rule: None,
                 entry: None,
             }),
@@ -1575,6 +1599,7 @@ fn a_log_with_files_left_out() -> Vec<wasl_proto::RunEvent> {
         message: message.into(),
         detail: None,
         bytes: 0,
+        words: None,
     };
     vec![
         event("UPLOAD", Some("kept.txt"), "uploaded"),
@@ -1965,9 +1990,19 @@ async fn devices_are_listed_in_both_languages() {
         r.stdout
     );
     assert!(r.stdout.contains("port 51820"), "{}", r.stdout);
+    for (name, kind) in [
+        ("Laptop", " laptop "),
+        ("هاتفي", " phone "),
+        ("Work laptop", " - "),
+    ] {
+        let row = r.stdout.lines().find(|l| l.contains(name) && l.contains("WASL-"));
+        assert!(row.is_some_and(|l| l.contains(kind)), "{name}: {}", r.stdout);
+    }
+    let r = wasl(d.dir.path(), "en", &["device", "list", "--json"]).await;
+    assert!(r.stdout.contains(r#""kind": "phone""#), "{}", r.stdout);
     let r = wasl(d.dir.path(), "ar", &["device", "list"]).await;
     assert!(
-        r.stdout.contains("هذا الحاسوب") && r.stdout.contains("متصل"),
+        r.stdout.contains("هذا الحاسوب") && r.stdout.contains("متصل") && r.stdout.contains("هاتف "),
         "{}",
         r.stdout
     );
@@ -2647,7 +2682,7 @@ async fn a_wasl_that_is_newer_than_the_daemon_says_the_daemon_needs_updating() {
 /// wasl#36: a device that needs an update is worded by the CLI itself, in its language, naming the
 /// device and the side that must update, with no cause shown unless asked for.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_device_that_needs_an_update_is_worded_in_both_languages() {
+async fn a_device_that_needs_an_update_or_was_reset_is_worded_in_both_languages() {
     let d = start();
     for (lang, address, want) in [
         (
@@ -2670,6 +2705,8 @@ async fn a_device_that_needs_an_update_is_worded_in_both_languages() {
             "ahead:1",
             "يحتاج هاتفي إلى تحديث للمزامنة مع هذا الجهاز. حدّث وصل على هاتفي.",
         ),
+        ("en", "reset:1", "Error: هاتفي was reset. Pair it again."),
+        ("ar", "reset:1", "أعيد ضبط هاتفي. اقرنه من جديد."),
     ] {
         let r = wasl(d.dir.path(), lang, &["device", "connect", address]).await;
         assert_ne!(0, r.code);

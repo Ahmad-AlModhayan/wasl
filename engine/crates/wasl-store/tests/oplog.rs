@@ -257,7 +257,7 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
     };
     let (before, changesets_before) = before;
     let s = Store::open(&path).unwrap();
-    assert_eq!(15, s.schema_version().unwrap());
+    assert_eq!(16, s.schema_version().unwrap());
     assert_eq!(changesets_before, changeset_rows(s.connection()));
     let mut after = dump(s.connection());
     let changesets = after.remove("oplog_changesets").unwrap();
@@ -286,6 +286,11 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
     // Schema v14 adds runs.error_kind (NULL for runs stored before it), so the table's SQL differs.
     before.remove("runs");
     after.remove("runs");
+    // Schema v15 adds device_notes.kind: the note is kept, and its device hasn't said.
+    before.remove("device_notes");
+    after.remove("device_notes");
+    assert_eq!(1, s.device_notes().unwrap().len());
+    assert!(s.device_kinds().unwrap().is_empty());
     // Migration 0017 adds pairs.find_by: automatic for every pair from before it, the rest as it was.
     let (_, old_pairs) = before.remove("pairs").unwrap();
     let (_, new_pairs) = after.remove("pairs").unwrap();
@@ -356,9 +361,9 @@ fn anything_else_is_refused_as_an_actor() {
         long.as_str(),
         "claude-code",
         "Agent:claude-code",
-        "user:ahmad",
+        "user:sara",
         "person:",
-        "person:ahmad",
+        "person:sara",
         "person:wasl-0123-4567-89ab-cdef-ghjk-mnpq-rstv",
         "person:WASL-0123-4567-89AB-CDEF-GHJK-MNPQ-RSTI",
         "person:WASL-0123-4567-89AB-CDEF-GHJK-MNPQ",

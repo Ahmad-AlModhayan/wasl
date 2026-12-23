@@ -613,6 +613,10 @@ impl PeerLink for OneChunkAtATime {
     ) -> wasl_net::PeerResult<Vec<std::net::SocketAddr>> {
         self.link.addresses(ours).await
     }
+
+    async fn about(&self) -> wasl_net::PeerResult<wasl_net::peer::About> {
+        self.link.about().await
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1035,6 +1039,51 @@ async fn a_pair_shared_with_chosen_devices_is_served_only_to_them() {
     assert_eq!(vec![SHARE], a.service.shared(new).await);
 }
 
+/// A folder just shared has no index until its first sync: the offer still says how much is coming,
+/// and asking again doesn't look through the folder again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_offered_before_its_first_sync_says_how_much_is_coming() {
+    let mut a = Device::new(1);
+    a.write("one.txt", b"12345");
+    a.write("sub/two.txt", b"678");
+    a.write("left-out.bak", b"not sent");
+    let b = stranger(2);
+    let mut pair = a.store.lock().get_pair("p").unwrap().unwrap();
+    pair.exclude_patterns = vec!["*.bak".into()];
+    {
+        let mut s = a.store.lock();
+        s.update_pair(&pair).unwrap();
+        s.set_share_scope("p", true, &[b.to_string()]).unwrap();
+        assert_eq!(None, s.index_totals("p").unwrap());
+    }
+    let offered = async |a: &Device| {
+        let o = a.service.offers(b).await.remove(0);
+        (o.files, o.bytes)
+    };
+    assert_eq!((2, 8), offered(&a).await);
+
+    a.write("three.txt", b"9");
+    assert_eq!((2, 8), offered(&a).await, "the count stands for a while");
+    pair.exclude_patterns.push("sub/".into());
+    a.store.lock().update_pair(&pair).unwrap();
+    assert_eq!((2, 6), offered(&a).await, "an edited pair is counted again");
+
+    a.write("four.txt", b"10");
+    a.pair = pair;
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    assert_eq!((3, 8), offered(&a).await, "then the index says it");
+    for f in ["one.txt", "three.txt", "four.txt"] {
+        std::fs::remove_file(a.root.join(f)).unwrap();
+    }
+    a.sync.scan().await.unwrap();
+    assert_eq!(
+        (0, 0),
+        offered(&a).await,
+        "an emptied folder is not counted as a new one"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn offers_are_the_pairs_that_list_the_asker() {
     let a = Device::new(1);
@@ -1062,8 +1111,13 @@ async fn offers_are_the_pairs_that_list_the_asker() {
         )
     );
     assert!(a.service.offers(c).await.is_empty());
-    // A pair that would not be served is not offered either.
+    // Kept to Tailscale, it is still offered to a device that asks from the home network.
     let mut pair = a.store.lock().get_pair("p").unwrap().unwrap();
+    pair.find_by = wasl_proto::FindBy::Tailscale;
+    a.store.lock().update_pair(&pair).unwrap();
+    let near = a.service.from_remote("192.168.1.9:4000".parse().unwrap());
+    assert_eq!(1, near.offers(b).await.len());
+    // A pair that would not be served is not offered either.
     pair.enabled = false;
     a.store.lock().update_pair(&pair).unwrap();
     assert!(a.service.offers(b).await.is_empty());
@@ -1310,6 +1364,10 @@ impl PeerLink for HookLink {
         ours: Vec<std::net::SocketAddr>,
     ) -> wasl_net::PeerResult<Vec<std::net::SocketAddr>> {
         self.inner.addresses(ours).await
+    }
+
+    async fn about(&self) -> wasl_net::PeerResult<wasl_net::peer::About> {
+        self.inner.about().await
     }
 }
 
@@ -1754,6 +1812,10 @@ impl PeerLink for TamperLink {
         ours: Vec<std::net::SocketAddr>,
     ) -> wasl_net::PeerResult<Vec<std::net::SocketAddr>> {
         self.inner.addresses(ours).await
+    }
+
+    async fn about(&self) -> wasl_net::PeerResult<wasl_net::peer::About> {
+        self.inner.about().await
     }
 }
 
