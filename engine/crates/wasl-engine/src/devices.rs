@@ -1287,48 +1287,50 @@ pub struct DeviceService {
     counts: Arc<FolderCounts>,
 }
 
-/// What is in the folders offered before their first sync, when there is no index to ask.
+/// What is in the folders offered before their first sync, when there is no index to ask, by pair
+/// ID.
+type FolderCounts = std::sync::Mutex<HashMap<String, Arc<FolderCount>>>;
+
 #[derive(Default)]
-struct FolderCounts {
-    /// By pair ID.
-    done: std::sync::Mutex<HashMap<String, FolderCount>>,
-    /// Held while a folder is counted: one at a time.
-    counting: tokio::sync::Mutex<()>,
+struct FolderCount {
+    last: std::sync::Mutex<Option<Counted>>,
+    /// Held while the folder is counted: once at a time, however many devices ask.
+    counting: Arc<tokio::sync::Mutex<()>>,
 }
 
-#[derive(Clone, Copy)]
-struct FolderCount {
-    /// The pair's `updated_at` it was counted for: another ignore rule is another count.
-    of: i64,
+#[derive(Clone)]
+struct Counted {
+    /// The pair as it was then: other ignore rules or another folder are another count.
+    settings: Pair,
     at: std::time::Instant,
-    files: u64,
-    bytes: u64,
+    /// Files and their bytes; `None` when the folder could not be read in full.
+    found: Option<(u64, u64)>,
 }
 
 /// How long a count stands before the folder is looked through again: a device asks every minute.
 const COUNT_STANDS: std::time::Duration = std::time::Duration::from_secs(600);
 /// How long an answer to "what do you offer me" waits for folders to be counted. The count goes on
-/// after that, and the next answer has it.
-const COUNT_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// after that, and a later answer has it. The asker gives its first exchange 10 seconds in all.
+const COUNT_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
 
-impl FolderCounts {
-    fn last(&self, pair: &str) -> Option<FolderCount> {
-        self.done
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(pair)
-            .copied()
+impl FolderCount {
+    fn last(&self) -> Option<Counted> {
+        self.last.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    fn standing(&self, pair: &Pair) -> Option<FolderCount> {
-        self.last(&pair.id)
-            .filter(|c| c.of == pair.updated_at && c.at.elapsed() < COUNT_STANDS)
+    fn stands_for(&self, settings: &Pair) -> bool {
+        self.last()
+            .is_some_and(|c| c.settings == *settings && c.at.elapsed() < COUNT_STANDS)
     }
 }
 
-/// The files a sync of `pair` would send from this device's folder, and their bytes.
+/// The files a sync of `pair` would send from this device's folder, and their bytes. A folder that
+/// can't be read in full is an error, as it is for the sync.
 fn count_folder(fs: &dyn LocalFs, pair: &Pair) -> std::io::Result<(u64, u64)> {
     let scan = wasl_fs::scan(fs, crate::engine::rules_builder(pair), &str::to_owned, || false)?;
+    if !scan.unreadable.is_empty() {
+        return Err(std::io::Error::other("a folder in it can't be read"));
+    }
     let files = scan
         .entries
         .iter()
@@ -1375,32 +1377,38 @@ impl DeviceService {
     /// Files and bytes `pair` holds here: from the index, or, before the first sync has made one,
     /// counted in the folder. A count not done by `until` answers with the last one, else nothing.
     async fn totals(&self, pair: &Pair, until: tokio::time::Instant) -> (u64, u64) {
-        let indexed = self.store.lock().index_totals(&pair.id).unwrap_or((0, 0));
-        if indexed.0 > 0 {
+        if let Ok(Some(indexed)) = self.store.lock().index_totals(&pair.id) {
             return indexed;
         }
-        if self.counts.standing(pair).is_none() {
-            let (counts, open, wanted) = (self.counts.clone(), self.local_fs.clone(), pair.clone());
-            // Its own task, so it goes on when the wait below is over.
-            let count = tokio::spawn(async move {
-                let _one = counts.counting.lock().await;
-                if counts.standing(&wanted).is_some() {
-                    return;
-                }
-                let counted = tokio::task::spawn_blocking(move || {
-                    let fs = open(&wanted).ok()?;
-                    let (files, bytes) = count_folder(fs.as_ref(), &wanted).ok()?;
-                    Some((wanted.id, wanted.updated_at, files, bytes))
+        let settings = Pair {
+            status: Default::default(),
+            ..pair.clone()
+        };
+        let count = {
+            let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+            counts.entry(pair.id.clone()).or_default().clone()
+        };
+        if !count.stands_for(&settings)
+            && let Ok(one) = tokio::time::timeout_at(until, count.counting.clone().lock_owned()).await
+            && !count.stands_for(&settings)
+            && tokio::time::Instant::now() < until
+        {
+            let (count, open) = (count.clone(), self.local_fs.clone());
+            // Its own thread, so it goes on when the wait below is over.
+            let counted = tokio::task::spawn_blocking(move || {
+                let _one = one;
+                let found = open(&settings)
+                    .ok()
+                    .and_then(|fs| count_folder(fs.as_ref(), &settings).ok());
+                *count.last.lock().unwrap_or_else(|p| p.into_inner()) = Some(Counted {
+                    settings,
+                    at: std::time::Instant::now(),
+                    found,
                 });
-                if let Ok(Some((id, of, files, bytes))) = counted.await {
-                    let at = std::time::Instant::now();
-                    let mut done = counts.done.lock().unwrap_or_else(|p| p.into_inner());
-                    done.insert(id, FolderCount { of, at, files, bytes });
-                }
             });
-            let _ = tokio::time::timeout_at(until, count).await;
+            let _ = tokio::time::timeout_at(until, counted).await;
         }
-        self.counts.last(&pair.id).map_or((0, 0), |c| (c.files, c.bytes))
+        count.last().and_then(|c| c.found).unwrap_or((0, 0))
     }
 
     /// The pair shared as `share`, if `peer` may sync it. The transport only lets members
@@ -1475,6 +1483,10 @@ impl PeerService for DeviceService {
                 continue;
             };
             let (files, bytes) = self.totals(&pair, until).await;
+            // The person may have stopped sharing it while it was counted.
+            if self.pair(share, peer).is_err() {
+                continue;
+            }
             out.push(Offer {
                 share,
                 name: wasl_net::peer::offer_name(&pair.name),

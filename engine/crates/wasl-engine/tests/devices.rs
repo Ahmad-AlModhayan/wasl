@@ -1043,35 +1043,45 @@ async fn a_pair_shared_with_chosen_devices_is_served_only_to_them() {
 /// and asking again doesn't look through the folder again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folder_offered_before_its_first_sync_says_how_much_is_coming() {
-    let a = Device::new(1);
+    let mut a = Device::new(1);
     a.write("one.txt", b"12345");
     a.write("sub/two.txt", b"678");
     a.write("left-out.bak", b"not sent");
     let b = stranger(2);
     let mut pair = a.store.lock().get_pair("p").unwrap().unwrap();
-    pair.user_ignores = vec!["*.bak".into()];
-    pair.updated_at += 1;
+    pair.exclude_patterns = vec!["*.bak".into()];
     {
         let mut s = a.store.lock();
         s.update_pair(&pair).unwrap();
         s.set_share_scope("p", true, &[b.to_string()]).unwrap();
-        assert_eq!((0, 0), s.index_totals("p").unwrap());
+        assert_eq!(None, s.index_totals("p").unwrap());
     }
-    let offered = async || {
+    let offered = async |a: &Device| {
         let o = a.service.offers(b).await.remove(0);
         (o.files, o.bytes)
     };
-    assert_eq!((2, 8), offered().await);
+    assert_eq!((2, 8), offered(&a).await);
 
     a.write("three.txt", b"9");
-    assert_eq!((2, 8), offered().await, "the count stands for a while");
-    pair.updated_at += 1;
+    assert_eq!((2, 8), offered(&a).await, "the count stands for a while");
+    pair.exclude_patterns.push("sub/".into());
     a.store.lock().update_pair(&pair).unwrap();
-    assert_eq!((3, 9), offered().await, "an edited pair is counted again");
+    assert_eq!((2, 6), offered(&a).await, "an edited pair is counted again");
 
     a.write("four.txt", b"10");
+    a.pair = pair;
+    a.restart(None);
     a.sync.scan().await.unwrap();
-    assert_eq!((4, 11), offered().await, "then the index says it");
+    assert_eq!((3, 8), offered(&a).await, "then the index says it");
+    for f in ["one.txt", "three.txt", "four.txt"] {
+        std::fs::remove_file(a.root.join(f)).unwrap();
+    }
+    a.sync.scan().await.unwrap();
+    assert_eq!(
+        (0, 0),
+        offered(&a).await,
+        "an emptied folder is not counted as a new one"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
