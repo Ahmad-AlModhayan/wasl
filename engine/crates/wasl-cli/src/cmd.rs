@@ -154,6 +154,7 @@ pub(crate) async fn connect() -> R<Client> {
 pub async fn run(cmd: Cmd) -> R<u8> {
     match cmd {
         Cmd::Status { json } => status(json).await,
+        Cmd::Diagnostics => diagnostics().await,
         Cmd::Agent(a) => crate::agent::run(a).await,
         Cmd::Oplog(o) => crate::oplog::run(o).await,
         Cmd::Sync { pair, wait } => sync(pair, wait).await,
@@ -504,6 +505,12 @@ fn summary_changes(s: &PlanSummary) -> String {
 }
 
 // ------------------------------------------------------------------- status
+
+async fn diagnostics() -> R<u8> {
+    let c = connect().await?;
+    print!("{}", c.diagnostics().await?);
+    Ok(0)
+}
 
 async fn status(json: bool) -> R<u8> {
     let c = connect().await?;

@@ -524,6 +524,9 @@ pub enum Request {
         origin_device: Option<String>,
         id: String,
     },
+    /// Versions, each folder's state and the log, as text for the person to send themselves
+    /// (`Response` value: a string). No names, contents, addresses or tokens; nothing is sent.
+    Diagnostics,
     Setting {
         key: String,
     },

@@ -63,6 +63,7 @@ fn main() {
         }
         (paths.clone(), release_config(&paths))
     };
+    wasl_store::Log::in_dir(paths.data.join(wasld::LOG_DIR)).record_panics();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
