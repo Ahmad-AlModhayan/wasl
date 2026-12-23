@@ -853,11 +853,13 @@ async fn serve_connection(
             return;
         }
     }
+    let mut asked = false;
     while let Ok((send, recv)) = conn.accept_bi().await {
         if !trust(&pk) {
             close_untrusted(&conn);
             return;
         }
+        asked = true;
         let level_cap = cap.load(Ordering::Relaxed);
         let squeeze = Squeeze {
             level_cap,
@@ -868,6 +870,9 @@ async fn serve_connection(
             .for_remote(plain(conn.remote_address()))
             .unwrap_or_else(|| service.clone());
         tokio::spawn(serve_stream(peer, answering, send, recv, squeeze));
+    }
+    if asked {
+        service.disconnected(peer);
     }
 }
 

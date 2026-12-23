@@ -1262,7 +1262,7 @@ impl Devices {
     /// Dials the saved addresses of the members this device has no link to, and the home and
     /// Tailscale ones of those it has only a link beyond the home network to: that one gives way
     /// ([`Devices::keep_link`]), and folders kept to the home network sync again. Of each when its
-    /// wait is over or it has just sent its addresses ([`AddressBook::round`]). Without any network
+    /// wait is over or its message says that it is back or somewhere else ([`AddressBook::round`]). Without any network
     /// nobody is dialed. Returns when to come back.
     async fn redial(&self) -> tokio::time::Instant {
         let heard = self.addresses.take_heard();
@@ -1475,7 +1475,10 @@ impl Devices {
     /// it asks peers to compress harder; on battery it compresses what it sends only lightly.
     /// Applies to open links at once.
     pub fn set_budget(&self, metered: bool, on_battery: bool) {
-        self.metered.store(metered, Ordering::Relaxed);
+        if self.metered.swap(metered, Ordering::Relaxed) != metered {
+            // Other addresses are dialed now.
+            self.addresses.start_over();
+        }
         self.endpoint.set_compression_cap(if on_battery {
             compress::LEVEL_LAN
         } else {
@@ -1716,7 +1719,7 @@ impl Devices {
             if !unchanged {
                 continue;
             }
-            self.addresses.heard_from(id);
+            self.addresses.linked(id);
             if let Some(old) = old.filter(|_| stays) {
                 link.close();
                 self.note_seen(id);
@@ -1759,7 +1762,7 @@ impl Devices {
             link.closed().await;
             let Some(d) = me.upgrade() else { return };
             d.note_seen(link.peer());
-            d.addresses.heard_from(link.peer());
+            d.addresses.linked(link.peer());
             d.links().retain(|_, l| l.is_open());
             d.changed();
         });
@@ -2272,6 +2275,10 @@ impl Gate {
 
 #[async_trait::async_trait]
 impl PeerService for Gate {
+    fn disconnected(&self, peer: DeviceId) {
+        self.addresses.linked(peer);
+    }
+
     async fn shared(&self, peer: DeviceId) -> Vec<ShareId> {
         if !self.member(peer) {
             return Vec::new();
@@ -2421,7 +2428,7 @@ async fn exchange_groups(devices: Weak<Devices>, mut changed: mpsc::UnboundedRec
 }
 
 /// Dials the saved addresses of members this device has no link to ([`Devices::redial`]): at start,
-/// then when the next one is due, and at once when one sends its addresses or a person asks. Ends
+/// then when the next one is due, and at once when one is back or has new addresses, or a person asks. Ends
 /// with the devices.
 async fn redial_saved(devices: Weak<Devices>, book: Arc<AddressBook>) {
     let mut next = tokio::time::Instant::now();
@@ -2503,6 +2510,56 @@ fn save_group(path: &Path, g: &GroupOps) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A member that restarts sends the same addresses again a moment later. That its connection
+    /// ended is what tells it from one that merely goes on sending.
+    #[tokio::test(start_paused = true)]
+    async fn a_member_whose_connection_ended_is_looked_for_when_it_is_back() {
+        let store = SharedStore::new(wasl_store::Store::open_in_memory().unwrap());
+        let key = DeviceKey::generate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let group = fresh_group(&key, "Phone", &dir.path().join("group.json")).unwrap();
+        let book = Arc::new(AddressBook::new(store.clone(), Nets::system(), None));
+        let no_folder = |_: &Pair| unreachable!("no folder is opened");
+        let gate = Gate {
+            inner: Arc::new(DeviceService::new(store.clone(), no_folder, |_, _, _| {})),
+            addresses: book.clone(),
+            kind: DeviceKind::Phone,
+            group: Arc::new(Mutex::new(group)),
+            pairing: Arc::default(),
+            group_changed: mpsc::unbounded_channel().0,
+            store,
+            default_name: "Phone".into(),
+            on_change: Arc::default(),
+        };
+        let member = DeviceId::from_public_key(&[7; 32]);
+        assert!(book.hear(member));
+        assert_eq!(vec![member], book.take_heard());
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            book.hear(member) && book.take_heard().is_empty(),
+            "it goes on sending"
+        );
+        gate.disconnected(member);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(book.hear(member));
+        assert_eq!(vec![member], book.take_heard());
+    }
+
+    #[test]
+    fn of_several_failures_the_update_is_told_else_the_last_address() {
+        let failed = |at, m: &str| (at, ConnectError::Failed(m.into()));
+        let update = |at| {
+            let n = DeviceNeedsUpdate::new(wasl_proto::UpdateSide::Peer, "x", None, Lang::En);
+            (at, ConnectError::NeedsUpdate(Box::new(n)))
+        };
+        // The second address refused at once, the first was silent and failed later.
+        let (refused, silent) = (failed(1, "refused"), failed(0, "timed out"));
+        assert_eq!(refused, telling(refused.clone(), silent.clone()));
+        assert_eq!(refused, telling(silent, refused.clone()));
+        assert_eq!(update(0), telling(update(0), refused.clone()));
+        assert_eq!(update(0), telling(refused, update(0)));
+    }
 
     #[test]
     fn names_lose_control_and_bidi_characters() {

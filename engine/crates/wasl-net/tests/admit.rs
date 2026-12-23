@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -16,10 +16,15 @@ use wasl_net::{
 
 const PAIR: ShareId = ShareId([7; 16]);
 
-struct Echo;
+/// Counts the connections that ended.
+#[derive(Default)]
+struct Echo(AtomicUsize);
 
 #[async_trait]
 impl PeerService for Echo {
+    fn disconnected(&self, _: DeviceId) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
     async fn shared(&self, _: DeviceId) -> Vec<ShareId> {
         vec![PAIR]
     }
@@ -47,7 +52,7 @@ fn device(n: u8, admit: Option<Admit>) -> Endpoint {
 fn device_at(at: SocketAddr, n: u8, admit: Option<Admit>) -> Endpoint {
     let key = DeviceKey::from_seed(&[n; 32]);
     let e = Endpoint::bind_admitting(at, &key, Arc::new(|_| true), admit).unwrap();
-    e.serve(Arc::new(Echo));
+    e.serve(Arc::<Echo>::default());
     e
 }
 
@@ -275,4 +280,28 @@ async fn the_rule_holds_for_both_kinds_on_every_address() {
     // every address: this is what it tests. Not run on Windows unless asked for.
     keeps_the_rule("[::]:0", "127.0.0.1:0").await;
     keeps_the_rule("[::]:0", "[::1]:0").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_of_a_connection_that_was_used_is_told() {
+    let key = DeviceKey::from_seed(&[1; 32]);
+    let server = Endpoint::bind(loopback(), &key, Arc::new(|_| true)).unwrap();
+    let service = Arc::<Echo>::default();
+    server.serve(service.clone());
+    let to = server.local_addr().unwrap();
+    let other = device(2, None);
+    // Two devices that dial each other close one of the two connections unused.
+    other.connect(to, None).await.unwrap().close();
+    let link = other.connect(to, None).await.unwrap();
+    link.shared().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(0, service.0.load(Ordering::SeqCst));
+    link.close();
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if service.0.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+    }
+    assert_eq!(1, service.0.load(Ordering::SeqCst));
 }
