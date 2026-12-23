@@ -2796,3 +2796,52 @@ async fn a_moved_file_does_not_come_back_when_only_the_folder_inside_could_be_re
         assert_eq!(["docs/open.txt", "moved.txt"], names_of(d)[..]);
     }
 }
+
+/// B renamed the file itself while its deletion waited, so B wants it: the deletion is forgotten,
+/// and no pull waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_renamed_here_while_its_deletion_waits_is_kept_and_settles() {
+    let (a, b, _) = stopped_after_the_rename().await;
+    // A had the file under this name for a while, so it tells of its deletion too.
+    std::fs::rename(a.root.join("moved.txt"), a.root.join("docs/a.txt")).unwrap();
+    a.sync.scan().await.unwrap();
+    std::fs::rename(a.root.join("docs/a.txt"), a.root.join("moved.txt")).unwrap();
+    a.write("moved.txt", b"edited since");
+    std::fs::rename(b.root.join("docs/a.txt"), b.root.join("docs/A.TXT")).unwrap();
+    let mut last = (PullReport::default(), PullReport::default());
+    for _ in 0..4 {
+        last = (b.pull_from(&a).await, a.pull_from(&b).await);
+    }
+    assert_eq!((0, 0), (last.0.deferred, last.1.deferred));
+    assert_eq!(["docs/A.TXT", "docs/b.txt", "moved.txt"], names_of(&b)[..]);
+    assert_eq!(a.files(), b.files());
+}
+
+/// A renamed a file and moved it away, then got an edit of it back under the old name from C. B
+/// had followed the rename with that edit. B is done with the old name, so it is A that follows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_the_other_device_is_done_with_is_followed_and_not_waited_for() {
+    let (a, b, c) = (Device::new(1), Device::new(2), Device::new(3));
+    a.write("x.txt", b"first");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    b.write("x.txt", b"edited on B");
+    b.sync.scan().await.unwrap();
+    c.pull_from(&b).await;
+    std::fs::rename(a.root.join("x.txt"), a.root.join("X.TXT")).unwrap();
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    std::fs::rename(a.root.join("X.TXT"), a.root.join("moved.txt")).unwrap();
+    a.pull_from(&c).await;
+    let mut deferred = 0;
+    for _ in 0..4 {
+        deferred = 0;
+        for (to, from) in [(&a, &b), (&b, &a), (&c, &a), (&a, &c), (&b, &c), (&c, &b)] {
+            deferred += to.pull_from(from).await.deferred;
+        }
+    }
+    assert_eq!(0, deferred);
+    assert_eq!(a.files(), b.files());
+    assert_eq!(a.files(), c.files());
+    assert!(a.holds(b"edited on B") && a.holds(b"first"));
+}

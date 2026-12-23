@@ -812,7 +812,10 @@ impl DeviceSync {
                     Ok(())
                 }
                 Step::Take { key, version } => {
-                    let hash = put_off.get(&key).filter(|h| version.deleted && !h.is_empty());
+                    let hash = put_off
+                        .get(&key)
+                        .filter(|h| index.get(&key).is_some_and(|v| still_put_off(v, h)))
+                        .filter(|h| version.deleted && !h.is_empty());
                     let mut others = hash.map(|h| {
                         copies
                             .get_or_insert_with(|| live_copies(&index, &put_off))
@@ -978,8 +981,10 @@ impl DeviceSync {
                 let to_file =
                     index.get(old).is_some_and(|v| v.is_dir) && theirs.get(new).is_some_and(|v| !v.is_dir);
                 // Each side renamed to the name the other left: one of the two follows, the same
-                // one on both.
-                if peer_renamed && one_folder && !to_file && (!we_renamed || new > old) {
+                // one on both. A peer that knew this very version when it left the name has nothing
+                // to follow.
+                let peer_done = how == Some(Causality::DominatedBy);
+                if peer_renamed && one_folder && !to_file && (!we_renamed || peer_done || new > old) {
                     match self
                         .follow_rename(link, index, (old, new), &peer, changed, report)
                         .await
@@ -1078,13 +1083,16 @@ impl DeviceSync {
                     && still_put_off(&e.version, hash)
                     && theirs.get(k.as_str()).is_none_or(|t| t.deleted || passed_on(t))
             }
-            // Its folder still waits for the rename: the item is here under the old spelling.
+            // The peer's folder is not followed here yet: the item is under the old spelling of it.
             _ => {
+                let live = |v: Option<&Version>| v.is_some_and(|v| !v.deleted);
                 let name = self.local_key(k);
-                index
-                    .entries
-                    .iter()
-                    .any(|(old, e)| still_put_off(&e.version, hash) && self.local_key(old) == name)
+                above(k).any(|dir| live(theirs.get(dir).copied()) && !live(index.get(dir)))
+                    && index.entries.iter().any(|(old, e)| {
+                        still_put_off(&e.version, hash)
+                            && name_of(old) == name_of(k)
+                            && self.local_key(old) == name
+                    })
             }
         });
         all
