@@ -409,7 +409,10 @@ Syncthing's mark (`.stfolder`) or rules (`.stignore`), and what the rules become
 
 The first preview of a pair that syncs only with devices compares the folder with what each connected
 device reports: files with the same content count as unchanged whatever their times, and none is sent.
-A device whose own folder still waits for its preview reports nothing, so it is started there first.
+A device whose own folder still waits for its preview gives no file list, and says that it waits
+(`waits_for_preview` on the index page, left out otherwise; a device from before it says nothing). Its
+files are then not counted as to be sent: the preview says how many here aren't compared yet
+(`not_compared`, `wait.not_compared_yet`), and the folder can be started on either device first.
 Names that differ only in case or accents are one name (ADR-0004): they are listed and held.
 A folder that will stay, because something in it is edited or left out, isn't listed as deleted.
 

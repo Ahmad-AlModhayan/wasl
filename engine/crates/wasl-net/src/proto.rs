@@ -603,7 +603,8 @@ mod tests {
                 .prop_map(|(entries, next_since, more)| Response::Page(IndexPage {
                     entries,
                     next_since,
-                    more
+                    more,
+                    waits_for_preview: false,
                 })),
             chunk_list().prop_map(Response::ChunkList),
             proptest::collection::vec(any::<u8>(), 0..2000).prop_map(Response::Chunk),
@@ -623,7 +624,31 @@ mod tests {
     }
 
     proptest! {
-        #[test]
+        /// That a folder waits for its preview is an optional field: a device from before it neither says
+    /// it nor trips on it.
+    #[test]
+    fn waiting_for_a_preview_is_optional_on_a_page() {
+        #[derive(Serialize, Deserialize)]
+        struct Before {
+            entries: Vec<(String, Version)>,
+            next_since: u64,
+            more: bool,
+        }
+        let before = encode(&Before {
+            entries: Vec::new(),
+            next_since: 7,
+            more: false,
+        });
+        let mut page: IndexPage = decode(&before).unwrap();
+        assert!(!page.waits_for_preview, "not said");
+        assert_eq!(before, encode(&page), "a page that doesn't wait reads as it did");
+        page.waits_for_preview = true;
+        let read: Before = decode(&encode(&page)).unwrap();
+        assert_eq!(7, read.next_since);
+        assert!(decode::<IndexPage>(&encode(&page)).unwrap().waits_for_preview);
+    }
+
+    #[test]
         fn requests_round_trip(req in request()) {
             prop_assert_eq!(decode_request(body(&encode(&req))).unwrap(), req);
         }
@@ -786,6 +811,7 @@ mod tests {
             entries: vec![("a".into(), v); MAX_PAGE_ENTRIES + 1],
             next_since: 0,
             more: false,
+            waits_for_preview: false,
         });
         assert!(matches!(
             decode_response(body(&encode(&big_page))),

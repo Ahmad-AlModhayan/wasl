@@ -1434,6 +1434,18 @@ async fn preview_of(n: &Node) -> Result<wasl_engine::Preview, wasl_ipc::RemoteEr
     Ok(serde_json::from_value(v).unwrap())
 }
 
+/// An empty folder that isn't waiting for a preview is counted as before: every file here is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_folder_that_is_not_waiting_is_still_sent_everything() {
+    let (a, _b) = pair_up().await;
+    put(&a, "one.txt", b"one", 1_600_000_000);
+    let preview = preview_of(&a).await.unwrap();
+    let s = &preview.plan.summary;
+    assert_eq!((1, 0), (s.uploads, s.not_compared), "{s:?}");
+    let keys: Vec<&str> = preview.note_words.iter().map(|w| w.key.as_str()).collect();
+    assert_eq!(vec!["wait.start_there_first"], keys);
+}
+
 /// A folder two devices kept in step with Syncthing: the first preview says it is already the same,
 /// and only the one file that differs is ever sent.
 #[tokio::test(flavor = "multi_thread")]
@@ -1500,26 +1512,31 @@ async fn a_folder_taken_over_from_syncthing_sends_only_what_differs() {
     }
     let (was_a, was_b) = (tree(&a.root), tree(&b.root));
 
-    // The other side still waits for its own preview: it reports nothing, and that is said.
-    let early = preview_of(&b).await.unwrap();
-    assert!(
-        early.notes.iter().any(|n| n.contains("start it there first")),
-        "{:?}",
-        early.notes
-    );
-    let wait = early
-        .note_words
-        .iter()
-        .find(|w| w.key == "wait.start_there_first")
-        .unwrap_or_else(|| panic!("{:?}", early.note_words));
-    assert_eq!(Some("Laptop"), wait.values.device.as_deref());
-    assert_ne!(wait.text, wait.in_lang(Lang::Ar).text);
-    assert_eq!(0, early.plan.summary.unchanged);
+    // The other side still waits for its own preview: its list isn't given, so nothing is counted as
+    // to be sent to it, and how many files here aren't compared yet is said.
+    for n in [&a, &b] {
+        let early = preview_of(n).await.unwrap();
+        let s = &early.plan.summary;
+        assert_eq!((0, 0, 0), (s.uploads, s.downloads, s.unchanged), "{s:?}");
+        assert!(early.plan.actions.is_empty(), "{:?}", early.plan.actions);
+        assert!(s.not_compared > FILES as u32, "{s:?}");
+        assert_eq!(s.local_files, s.not_compared, "{s:?}");
+        let wait = match early.note_words.as_slice() {
+            [w] if w.key == "wait.not_compared_yet" => w,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(Some(u64::from(s.not_compared)), wait.values.count);
+        assert!(wait.text.contains("aren't copied again"), "{}", wait.text);
+        assert!(wait.text.contains("on either device"), "{}", wait.text);
+        assert_ne!(wait.text, wait.in_lang(Lang::Ar).text);
+        assert_eq!(early.plan.summary.warnings, vec![wait.text.clone()]);
+    }
 
     a.daemon.run("p", Trigger::Preview).await;
     let p = preview_of(&b).await.unwrap();
     let s = &p.plan.summary;
     assert_eq!(FILES as u32, s.unchanged, "already the same: {s:?}");
+    assert_eq!(0, s.not_compared, "{s:?}");
     assert_eq!(
         (0, 0, 1, 0),
         (s.uploads, s.downloads, s.conflicts, s.delete_local),
