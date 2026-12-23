@@ -110,6 +110,9 @@ const MOBILE_NAMES: [&str; 13] = [
 ///   carriers and VPNs often give), or Tailscale;
 /// - not on an interface with an IPv4 address that is not a home network's;
 /// - over IPv4 alone on one with a public IPv6 address, which home routers give every device.
+///
+/// An interface the system marks as point to point is not judged here: `mdns_sd` leaves those out
+/// itself. Check that it still does when it is updated.
 fn home_network(on: &Interface, all: &[Interface]) -> bool {
     if on.is_loopback() {
         return true;
@@ -165,6 +168,7 @@ impl Lan {
     fn listing(
         lister: impl Fn() -> std::io::Result<Vec<Interface>> + Send + Sync + 'static,
     ) -> Result<Self, DiscoverError> {
+        // every address: mDNS is multicast. Tests keep discovery off.
         let daemon = ServiceDaemon::new().map_err(mdns_error)?;
         // Before anything is announced. The daemon asks again about every interface each 5 s
         // (`mdns_sd::IP_CHECK_INTERVAL_IN_SECS_DEFAULT`), so this follows the networks.
@@ -491,6 +495,7 @@ mod tests {
                 }),
                 IpAddr::V6(ip) => IfAddr::V6(if_addrs::Ifv6Addr {
                     ip,
+                    // every address: a made-up netmask; nothing is opened.
                     netmask: std::net::Ipv6Addr::UNSPECIFIED,
                     prefixlen,
                     broadcast: None,
@@ -593,6 +598,7 @@ mod tests {
 
     /// Whether the mDNS daemon announces on any interface while the system lists these.
     fn announces(lister: impl Fn() -> std::io::Result<Vec<Interface>> + Send + Sync + 'static) -> bool {
+        // every address: mDNS is multicast. Not run on Windows unless asked for.
         let lan = Lan::listing(lister).unwrap();
         let events = lan.daemon.monitor().unwrap();
         lan.announce(Token::random(), 4000).unwrap();
@@ -606,6 +612,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "opens a port on every address, so the firewall asks")]
     fn nothing_is_announced_where_no_network_is_a_home_network() {
         assert!(announces(if_addrs::get_if_addrs));
         assert!(!announces(|| Err(std::io::ErrorKind::Other.into())));

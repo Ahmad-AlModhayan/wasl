@@ -153,6 +153,7 @@ impl From<QuicError> for PeerError {
 /// Every address of this device, IPv4 and IPv6, at `port`: where a device listens unless told
 /// otherwise. Without IPv6 on the system it is every IPv4 address.
 pub fn every_address(port: u16) -> SocketAddr {
+    // every address: what this is for. Tests listen on loopback.
     SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port)
 }
 
@@ -186,6 +187,7 @@ fn open_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     }
     let both = open_both(addr);
     if addr.ip().is_unspecified() {
+        // every address: only where the caller asked for `[::]`.
         or_ipv4(both, SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), addr.port()))
     } else {
         both
@@ -245,6 +247,7 @@ fn covered(every: SocketAddr, mine: impl Iterator<Item = (IpAddr, u32)>) -> Vec<
     if every.is_ipv6() {
         // `[::]` opens beside another program's `0.0.0.0`, which then gets all the IPv4, and none
         // of the addresses above is refused for it.
+        // every address: only where the caller asked for `[::]`.
         each.push(at(Ipv4Addr::UNSPECIFIED.into()));
     }
     each
