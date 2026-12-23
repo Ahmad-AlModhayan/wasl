@@ -74,8 +74,8 @@ async fn a_client_that_only_speaks_older_versions_is_told_it_is_behind() {
     );
 }
 
-/// A service from before these requests drops the connection on one it can't read, taking every
-/// call in flight with it. So they are never sent to it, and the connection stays usable.
+/// A service from before these requests stops reading the connection at one it can't read. So they
+/// are never sent to it, and the connection stays usable.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_older_service_is_not_sent_the_preview_requests_it_cannot_read() {
     let dir = tempfile::tempdir().unwrap();

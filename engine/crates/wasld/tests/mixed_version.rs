@@ -168,8 +168,9 @@ async fn this_release_gets_the_files_of_a_share_the_previous_one_accepts_again()
     accept_the_same_share_again(&new, &old).await;
 }
 
-/// The previous release's daemon can't read the requests that watch and stop a preview, so this
-/// tree's client doesn't send them, and the preview asked on the same connection is answered.
+/// A previous release's daemon that can't read the requests that watch and stop a preview isn't
+/// sent them, and the preview asked on the same connection is answered. From the release that has
+/// them on, it answers them.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_previous_releases_daemon_is_not_asked_to_watch_a_preview() {
     let wasld = previous(PREVIOUS_WASLD);
@@ -181,14 +182,17 @@ async fn the_previous_releases_daemon_is_not_asked_to_watch_a_preview() {
     let client = old.client().await;
     client.create_pair(p).await.unwrap();
 
-    let behind = |e: ClientError| {
-        assert!(
-            matches!(e, ClientError::NeedsUpdate { behind: Behind::Peer }),
-            "{e:?}"
-        )
-    };
-    behind(client.preview_progress("watched").await.unwrap_err());
-    behind(client.cancel_preview("watched").await.unwrap_err());
+    let asked = [
+        client.preview_progress("watched").await.map(|_| ()),
+        client.cancel_preview("watched").await,
+    ];
+    for answer in asked {
+        match answer {
+            Ok(()) => assert!(client.protocol >= 2, "protocol {}", client.protocol),
+            Err(ClientError::NeedsUpdate { behind: Behind::Peer }) => assert!(client.protocol < 2),
+            Err(e) => panic!("{e:?}\n{}", old.logs()),
+        }
+    }
     // Whatever it answers, it is the daemon's answer, not a lost connection.
     let preview = client.preview("watched").await;
     assert!(
