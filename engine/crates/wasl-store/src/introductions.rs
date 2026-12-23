@@ -223,13 +223,14 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Files and bytes in this device's index of a pair (deleted entries and folders left out).
+    /// Files and bytes in this device's index of a pair (deleted entries, folders and what a rule
+    /// leaves out, at sequence 0, not counted).
     ///
     /// `None` when the pair has no index at all: it was never synced with a device, or always empty.
     pub fn index_totals(&self, pair_id: &str) -> Result<Option<(u64, u64)>> {
         let (rows, files, bytes): (i64, i64, i64) = self.conn.query_row(
             "SELECT COUNT(*), COUNT(live), COALESCE(SUM(live), 0) FROM
-             (SELECT CASE WHEN deleted = 0 AND is_dir = 0 THEN COALESCE(size, 0) END AS live
+             (SELECT CASE WHEN deleted = 0 AND is_dir = 0 AND seq > 0 THEN COALESCE(size, 0) END AS live
               FROM device_index WHERE pair_id = ?1)",
             [pair_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),

@@ -38,6 +38,7 @@ use wasl_engine::{
 };
 use wasl_fs::{LocalFs, StdFs};
 use wasl_proto::devices::{DeviceName, typed_name};
+use wasl_proto::syncthing::SyncthingFolder;
 use wasl_store::{
     BinEntry, BinSide, ConflictRecord, NewBinEntry, Pair, PairEvent, PairTotals, RunEvent, RunRecord,
     SharedStore, StorageMode, Store,
@@ -777,9 +778,26 @@ impl WaslEngine {
 
     // ---------------------------------------------------------------- running
 
-    /// The dry run (FR-F1). Dropping the call (leaving the preview screen) stops its work.
+    /// Whether a folder is one Syncthing kept in step, and what its rules become in a pair, with
+    /// the reasons for what isn't carried over in `lang`. `root` is a path (`Files`) or a tree URI
+    /// (`Saf`). Changes nothing.
+    pub fn syncthing_folder(
+        &self,
+        root: String,
+        storage_mode: StorageMode,
+        lang: wasl_proto::Lang,
+    ) -> Result<SyncthingFolder, WaslError> {
+        let mut folder = Pair::new("syncthing", "", &root);
+        folder.storage_mode = storage_mode;
+        let fs = self.env.local_fs(&folder)?;
+        Ok(wasl_engine::syncthing_folder(fs.as_ref(), lang)?)
+    }
+
+    /// The dry run (FR-F1): against Drive, or against the connected devices for a pair that syncs
+    /// only with them. Dropping the call (leaving the preview screen) stops its work.
     pub async fn preview(&self, id: String) -> Result<Preview, WaslError> {
-        let preview = self.engine.preview(&id).await;
+        let devices = self.devices();
+        let preview = self.pairs.preview(&self.engine, devices.as_deref(), &id).await;
         self.touched();
         Ok(preview?)
     }

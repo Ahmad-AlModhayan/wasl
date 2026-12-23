@@ -34,3 +34,31 @@ that other apps cannot reach.
 - **App shortcuts** (long-press the icon): Sync now, Pause all, Resume all.
 - **Share sheet**: share any file to "Add to Drive Sync" to drop it into a pair's folder and sync.
 - **Instant sync**: Settings → Instant sync keeps a lightweight watcher running so local changes and Drive changes are picked up within seconds/minutes instead of the periodic interval.
+
+## The `wasl` command line
+`wasl` talks to the background service on this computer, so scripts and scheduled tasks can drive
+it. It ends with one of these codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | done |
+| 1 | something went wrong |
+| 2 | the command was not understood, or asks for something Wasl can't do |
+| 3 | Wasl is not running |
+| 4 | what you named was not found |
+| 5 | a sign-in is needed |
+| 6 | something needs you |
+
+`wasl agent run` is the exception: it ends with the code of the program it ran.
+
+`wasl problems` (and `wasl problems --json`) ends with 6 when it lists anything: a sign-in that
+ended, a folder that stopped or failed, a conflict, or an agent's changes waiting for you. It ends
+with 0 when it lists nothing, so a script can ask with the code alone:
+
+```bash
+wasl problems > /dev/null
+[ $? -eq 6 ] && echo "Wasl needs a look"
+```
+
+Piping into a command that stops reading early (`wasl bin list | head -5`) is fine: the command
+still finishes, with the same code. `wasl bin list --limit 20` shows only the newest files.

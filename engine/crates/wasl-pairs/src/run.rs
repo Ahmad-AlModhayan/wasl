@@ -3,7 +3,7 @@
 use crate::Pairs;
 use wasl_core::{Route, RunStatus};
 use wasl_devices::Devices;
-use wasl_engine::{Engine, HOLD_MESSAGE, RunOutcome, Trigger};
+use wasl_engine::{Engine, EngineError, HOLD_MESSAGE, Preview, RunOutcome, Trigger};
 use wasl_store::Pair;
 
 /// Why a Devices-only pair didn't run: this device takes no part in device sync now.
@@ -78,6 +78,24 @@ impl Pairs {
             devices_message: with_devices.message.clone(),
             waits_for_devices: false,
             outcome: merge(drive, with_devices),
+        }
+    }
+
+    /// The dry run of a pair by its route. One that syncs only with devices is compared with the
+    /// connected ones ([`Devices::preview`]); any other as [`Engine::preview`] does, with Drive.
+    pub async fn preview(
+        &self,
+        engine: &Engine,
+        devices: Option<&Devices>,
+        pair_id: &str,
+    ) -> wasl_engine::Result<Preview> {
+        let pair = self.store.lock().get_pair(pair_id)?;
+        match pair.filter(|p| p.route == Route::Devices) {
+            Some(pair) => match devices {
+                Some(d) => d.preview(&pair).await,
+                None => Err(EngineError::Other(DEVICES_OFF.to_owned())),
+            },
+            None => engine.preview(pair_id).await,
         }
     }
 

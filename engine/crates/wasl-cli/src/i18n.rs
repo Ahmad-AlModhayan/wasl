@@ -422,6 +422,7 @@ messages! {
     ColEntity => "ENTITY", "الكيان";
 
     BinEmptyAlready => "The recycle bin is empty.", "سلة المحذوفات فارغة.";
+    BinMore => "Showing the newest {0} of {1}; use --limit for more.", "تُعرض أحدث {0} من {1}؛ استخدم --limit للمزيد.";
     ThisDevice => "This computer", "هذا الحاسوب";
     Restored => "Restored {0}.", "استُعيد {0}.";
     RestoreFailed => "Could not restore {0}: {1}", "تعذّرت استعادة {0}: {1}";
@@ -446,8 +447,8 @@ messages! {
         "لا يعمل wasld عند تسجيل دخولك. فعّل ذلك بالأمر: wasl service install";
 
     DevicesOff => "Device sync is off on this computer.", "المزامنة بين الأجهزة متوقفة على هذا الحاسوب.";
-    Connected => "connected", "متصل";
-    NotConnected => "not connected", "غير متصل";
+    Connected => "Connected", "متصل";
+    NotConnected => "Not connected", "غير متصل";
     PathLan => "same network", "الشبكة نفسها";
     PathPrivate => "over Tailscale", "عبر Tailscale";
     PathDirect => "over the internet", "عبر الإنترنت";
@@ -484,7 +485,7 @@ messages! {
     PairJoinedShare => "{0} syncs with the same folder on your other devices.",
         "يُزامَن {0} مع المجلد نفسه على أجهزتك الأخرى.";
     PairUnshared => "{0} no longer syncs with your devices.", "لم يعد {0} يُزامَن مع أجهزتك.";
-    DeviceNew => "new: not kept here yet", "جديد: لم يُعتمد هنا بعد";
+    DeviceNew => "New: not kept here yet", "جديد: لم يُعتمد هنا بعد";
     DeviceArrived => "{0} added {1} to your devices. Until you keep it, it gets no folder from this computer. Keep it: wasl device keep <device>. If it isn't yours, remove it: wasl device remove <device>",
         "أضاف {0} الجهاز {1} إلى أجهزتك. لن يصله أي مجلد من هذا الحاسوب حتى تعتمده. اعتمده: wasl device keep <الجهاز>. وإن لم يكن لك فأزله: wasl device remove <الجهاز>";
     DeviceKept => "{0} now gets the folders you share with all your devices.",

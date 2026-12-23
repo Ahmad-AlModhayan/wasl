@@ -1013,6 +1013,203 @@ async fn a_removed_device_is_cut_off() {
     assert!(db.connect(da.local_addr().unwrap()).await.is_err());
 }
 
+/// `len` bytes that don't compress, different for each `seed`.
+fn music(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+fn put(n: &Node, rel: &str, bytes: &[u8], mtime_s: u64) {
+    let p = n.root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, bytes).unwrap();
+    let at = std::time::UNIX_EPOCH + Duration::from_secs(mtime_s);
+    std::fs::File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+}
+
+/// Every file in the folder: its bytes and time.
+fn tree(root: &std::path::Path) -> std::collections::BTreeMap<String, (Vec<u8>, std::time::SystemTime)> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            if e.path().is_dir() {
+                dirs.push(e.path());
+                continue;
+            }
+            let rel = e
+                .path()
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace('\\', "/");
+            let at = e.metadata().unwrap().modified().unwrap();
+            out.insert(rel, (std::fs::read(e.path()).unwrap(), at));
+        }
+    }
+    out
+}
+
+async fn preview_of(n: &Node) -> Result<wasl_engine::Preview, wasl_ipc::RemoteError> {
+    let v = n
+        .daemon
+        .handle(wasl_ipc::Request::Preview { id: "p".into() })
+        .await?;
+    Ok(serde_json::from_value(v).unwrap())
+}
+
+/// A folder two devices kept in step with Syncthing: the first preview says it is already the same,
+/// and only the one file that differs is ever sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_taken_over_from_syncthing_sends_only_what_differs() {
+    const FILES: usize = 300;
+    const CHANGED: usize = 200_000;
+    let (a, b) = pair_up().await;
+    for i in 0..FILES {
+        let (rel, bytes) = (
+            format!("Album {}/{i:03}.flac", i % 12),
+            music(2_000, i as u64 + 1),
+        );
+        put(&a, &rel, &bytes, 1_600_000_000 + i as u64);
+        put(&b, &rel, &bytes, 1_650_000_000 + 7 * i as u64);
+    }
+    // The same songs, their names spelled in another case or with the accent apart.
+    let spelled = [
+        ("Live/Song.flac", "Live/song.flac"),
+        ("Live/Caf\u{e9}.flac", "Live/Cafe\u{301}.flac"),
+    ];
+    for (n, (on_a, on_b)) in spelled.iter().enumerate() {
+        let bytes = music(2_000, 1_000 + n as u64);
+        put(&a, on_a, &bytes, 1_600_000_000);
+        put(&b, on_b, &bytes, 1_650_000_000);
+    }
+    put(&a, "Album 0/changed.flac", &music(CHANGED, 5_001), 1_600_000_000);
+    put(&b, "Album 0/changed.flac", &music(CHANGED, 5_002), 1_650_000_000);
+    // What Syncthing keeps for itself, and a folder its rules leave out, on one device each.
+    for own in [
+        ".stfolder/m.txt",
+        ".stversions/old.flac",
+        "Album 0/~syncthing~x.flac.tmp",
+        "Album 0/.syncthing.y.flac.tmp",
+        "Podcasts/news.mp3",
+        "Podcasts/skip/x.mp3",
+    ] {
+        put(&a, own, b"stays here", 1_600_000_000);
+    }
+    let stignore = "!/Podcasts/keep.mp3\n(?d)/Podcasts\n";
+    put(&a, ".stignore", stignore.as_bytes(), 1_600_000_000);
+    let asked = a
+        .daemon
+        .handle(wasl_ipc::Request::SyncthingFolder {
+            folder: a.root.to_str().unwrap().into(),
+            lang: Some(wasl_proto::Lang::Ar),
+        })
+        .await
+        .unwrap();
+    let asked: wasl_proto::syncthing::SyncthingFolder = serde_json::from_value(asked).unwrap();
+    assert!(asked.is_syncthing);
+    assert_eq!(2, asked.rules.len());
+    assert_eq!(1, asked.problems.len(), "the (?d) alone isn't carried: {asked:?}");
+    assert_eq!("syncthing.keeps_ignored", asked.problems[0].words.key);
+    assert!(asked.problems[0].words.text.contains("وصل"));
+
+    for (n, rules) in [(&a, Some(asked.rules.clone())), (&b, None)] {
+        let mut p = n.daemon.store.lock().get_pair("p").unwrap().unwrap();
+        p.sync_hidden = true;
+        p.ordered_rules = rules;
+        n.daemon.store.lock().update_pair(&p).unwrap();
+        let mut st = p.status;
+        st.hold_for_preview = true;
+        n.daemon.store.lock().set_pair_status("p", &st).unwrap();
+    }
+    let (was_a, was_b) = (tree(&a.root), tree(&b.root));
+
+    // The other side still waits for its own preview: it reports nothing, and that is said.
+    let early = preview_of(&b).await.unwrap();
+    assert!(
+        early.notes.iter().any(|n| n.contains("start it there first")),
+        "{:?}",
+        early.notes
+    );
+    assert_eq!(0, early.plan.summary.unchanged);
+
+    a.daemon.run("p", Trigger::Preview).await;
+    let p = preview_of(&b).await.unwrap();
+    let s = &p.plan.summary;
+    assert_eq!(FILES as u32, s.unchanged, "already the same: {s:?}");
+    assert_eq!(
+        (0, 0, 1, 0),
+        (s.uploads, s.downloads, s.conflicts, s.delete_local),
+        "{s:?}"
+    );
+    assert_eq!(4, s.skips, "both spellings of both names are held: {s:?}");
+    for (on_a, on_b) in &spelled {
+        assert!(
+            p.notes.iter().any(|n| n.contains(on_a) && n.contains(on_b)),
+            "{:?}",
+            p.notes
+        );
+    }
+    assert_eq!(was_b, tree(&b.root), "a preview changes nothing");
+    let held = b
+        .daemon
+        .store
+        .lock()
+        .get_pair("p")
+        .unwrap()
+        .unwrap()
+        .status
+        .hold_for_preview;
+    assert!(held, "and starts nothing");
+
+    let (mut bytes, mut files) = (0, 0);
+    for (n, trigger) in [
+        (&b, Trigger::Preview),
+        (&a, Trigger::Manual),
+        (&b, Trigger::Manual),
+        (&a, Trigger::Manual),
+    ] {
+        let s = n.daemon.run("p", trigger).await.summary.unwrap();
+        bytes += s.download_bytes;
+        files += s.downloads;
+    }
+    // Both versions of it: the one that won, and the other as the copy kept beside it.
+    assert_eq!((2, 2 * CHANGED as u64), (files, bytes));
+    let (now_a, now_b) = (tree(&a.root), tree(&b.root));
+    for (was, now) in [(&was_a, &now_a), (&was_b, &now_b)] {
+        for (rel, f) in was.iter().filter(|(r, _)| !r.contains("changed")) {
+            assert_eq!(Some(f), now.get(rel), "{rel} is as it was");
+        }
+        assert_eq!(was.len() + 1, now.len(), "only the kept copy is new");
+    }
+    assert!(
+        !now_b
+            .keys()
+            .any(|k| k.contains(".st") || k.contains("syncthing") || k.contains("Podcasts"))
+    );
+}
+
+/// The preview of a pair that syncs only with devices says why there is nothing to compare with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_devices_only_preview_names_why_it_cannot_compare() {
+    let a = node("Solo");
+    let e = preview_of(&a).await.unwrap_err();
+    assert_eq!(wasl_devices::NO_PEER, e.message);
+}
+
 /// The removed device's own connection, on which it asks nothing, ends with the removal: also while
 /// a pairing code is open, when any other device may be connected.
 #[tokio::test(flavor = "multi_thread")]
