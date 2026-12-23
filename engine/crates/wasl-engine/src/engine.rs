@@ -915,7 +915,8 @@ impl Engine {
         for (key, r) in prepared.input.remote.iter().filter(|(_, r)| r.is_dir) {
             if let Some(b) = prepared.input.baseline.get(key)
                 && b.is_dir
-                && b.remote_id.as_ref().is_some_and(|id| *id != r.id)
+                // Still listed elsewhere, the old one tells where the files of this folder went.
+                && b.remote_id.as_ref().is_some_and(|id| *id != r.id && !prepared.listed.contains(id))
             {
                 let b = wasl_core::BaselineEntry {
                     remote_id: Some(r.id.clone()),
