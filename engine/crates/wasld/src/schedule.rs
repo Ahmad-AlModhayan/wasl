@@ -18,7 +18,8 @@
 //!
 //! A run that is skipped (its conditions, device sync off), fails, is blocked or is cancelled takes
 //! nothing, and the pair waits `Timing::skip_wait` before it tries again. A partial run takes what
-//! was seen before it and also waits, so its failed items are not retried on every tick. Each run in
+//! was seen before it and also waits, so its failed items are not retried on every tick (one between
+//! devices that names its cause doesn't: it has a pause of its own, and the rest goes on). Each run in
 //! a row that fails, is blocked or is cancelled waits longer ([`backoff`]), also once the retries
 //! below have given up; a run that succeeds, a change to the pair, an approval or signing in again
 //! ends the wait ([`Standing`]).
@@ -261,15 +262,13 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                 }
             }
             // A passing failure is retried on the policy's clock and nothing else starts the pair
-            // before it: not its interval, not a change.
-            let trigger = if runs_on_its_own(p)
-                && let Some(retry) = timing.retry.plan(&p.status)
-            {
-                if retry.next_at.is_none_or(|at| now_ms >= at) {
-                    Some(Trigger::Schedule)
-                } else {
-                    None
-                }
+            // before it: not its interval, not a change. One that synced in part, with some of its
+            // devices, still runs for a change: that is for the others.
+            let retry = timing.retry.plan(&p.status).filter(|_| runs_on_its_own(p));
+            let trigger = if retry.is_some_and(|r| r.next_at.is_none_or(|at| now_ms >= at)) {
+                Some(Trigger::Schedule)
+            } else if retry.is_some() && p.status.last_status == Some(RunStatus::Failed) {
+                None
             } else if back || due(p, global, now_ms) {
                 Some(Trigger::Schedule)
             } else if wanted.contains_key(p.id.as_str())
@@ -291,14 +290,19 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                     let _started = _started;
                     let outcome = d.run(&id, trigger).await;
                     // The run's own record says whether the policy retries it.
-                    let retried = outcome.status == RunStatus::Failed
-                        && outcome.error_kind.is_some_and(ErrorKind::transient)
-                        && d.store
-                            .lock()
-                            .get_pair(&id)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|p| policy.plan(&p.status).is_some());
+                    // One in part that names its cause is a device's: that has a pause of its own.
+                    let named = |k: ErrorKind| k != ErrorKind::Other;
+                    let in_part =
+                        outcome.status == RunStatus::Partial && outcome.error_kind.is_some_and(named);
+                    let retried = in_part
+                        || outcome.status == RunStatus::Failed
+                            && outcome.error_kind.is_some_and(ErrorKind::transient)
+                            && d.store
+                                .lock()
+                                .get_pair(&id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|p| policy.plan(&p.status).is_some());
                     let wait = after_run(lock(&ch).get_mut(&id), &outcome, now, retried);
                     // A partial run can still have a success to note (its Drive half): its own
                     // doesn't end the wait.
@@ -514,8 +518,8 @@ fn backoff(skip_wait: Duration, failures: u32) -> Duration {
 /// Books a run's outcome and says whether the pair waits before trying again. A run that finished
 /// (in full or in part) took what was seen before it began at `start`; a partial one waits. A run
 /// that failed, was blocked or cancelled, or was skipped took nothing and waits, unless the skip
-/// was for a run already in flight, which is followed like any run. A failure the retry policy
-/// retries (`retried`) waits by the policy's pause instead, so it takes no `skip_wait` of its own.
+/// was for a run already in flight, which is followed like any run. One that is retried after a pause
+/// of its own (`retried`: by the policy, or by the devices) takes no `skip_wait`.
 fn after_run(
     seen: Option<&mut Seen>,
     outcome: &wasl_engine::RunOutcome,
@@ -527,7 +531,7 @@ fn after_run(
             if let Some(seen) = seen {
                 seen.taken_by_run(start);
             }
-            outcome.status == RunStatus::Partial
+            outcome.status == RunStatus::Partial && !retried
         }
         RunStatus::Skipped => outcome.message.as_deref() != Some(wasl_engine::ALREADY_RUNNING),
         RunStatus::Failed if retried => false,
@@ -852,6 +856,10 @@ mod tests {
             "no retry on every tick"
         );
         assert!(s.is_empty());
+        assert!(
+            !after_run(Some(&mut s), &partial, start, true),
+            "it has its own pause"
+        );
     }
 
     #[test]

@@ -38,6 +38,9 @@ pub enum EngineError {
     /// recognise it by its words (#60); `pair` is the pair's name.
     #[error("{}", wasl_proto::words::english("pair.syncing", &wasl_proto::words::Values::default().folder(pair)))]
     PairSyncing { pair: String },
+    /// Another of the person's devices didn't answer, or the connection to it broke: a passing cause.
+    #[error("{0}")]
+    DeviceUnreached(String),
     #[error("cancelled")]
     Cancelled,
     /// A refusal the catalogue words. A `wait.*` key is something to wait for, a `refused.*` key
@@ -123,6 +126,7 @@ impl EngineError {
             EngineError::NotFound(_) => ErrorKind::NotFound,
             EngineError::Integrity(_) => ErrorKind::Integrity,
             EngineError::Locked(_) => ErrorKind::Locked,
+            EngineError::DeviceUnreached(_) => ErrorKind::Network,
             EngineError::Cancelled
             | EngineError::PairSyncing { .. }
             | EngineError::Said { .. }

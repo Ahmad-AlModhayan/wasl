@@ -24,7 +24,7 @@
 //! it ([`Devices::keep_device`]). Each exchange with a member also asks it for the folders it
 //! offers this device, kept in the store under that member's authenticated ID.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,7 +35,7 @@ use futures_util::StreamExt;
 use futures_util::stream::{self, FuturesUnordered};
 use tokio::sync::mpsc;
 use wasl_chunk::{ChunkList, Hash};
-use wasl_core::{FindBy, PlanSummary, RunStatus};
+use wasl_core::{ErrorKind, FindBy, PlanSummary, RunStatus};
 use wasl_engine::{
     DeviceService, DeviceSync, EngineError, Phase, Preview, PreviewWatch, RunOutcome, SystemClock, Trigger,
 };
@@ -393,9 +393,18 @@ struct Retry {
     at: tokio::time::Instant,
 }
 
-/// What a run still has to do when a round of it ends.
+/// What the rounds of a run did, and what is still to do when one ends.
 #[derive(Default)]
 struct Rest {
+    /// What changed here, what was taken, and the counts of both for the history: of every round.
+    changed: usize,
+    taken: usize,
+    summary: PlanSummary,
+    /// The devices it synced with, and those it couldn't, with why: until a later round can.
+    synced_with: HashSet<DeviceId>,
+    failed: BTreeMap<DeviceId, (ErrorKind, String)>,
+    /// The files a program here has open that each device has another version of.
+    open_here: BTreeMap<DeviceId, Vec<String>>,
     /// Something changed here that not every device could be told.
     untold: bool,
     /// Something was brought here, in any round.
@@ -2327,11 +2336,17 @@ impl Devices {
         self.exchange_groups().await;
         let started = std::time::Instant::now();
         self.note("devices.start", &pair.id, &[]);
-        let (mut result, mut ignored, mut left);
+        let mut result = outcome(RunStatus::Skipped, None);
+        let (mut ignored, mut left);
         let mut rest = Rest::default();
         let mut now = self.as_saved(pair);
         loop {
-            (result, ignored, left) = self.sync_once(&now, &mut rest).await;
+            let round = self.sync_once(&now, &mut rest).await;
+            (ignored, left) = (round.1, round.2);
+            // A round with nobody to sync with takes nothing back from those before it.
+            if round.0.status != RunStatus::Skipped || result.status == RunStatus::Skipped {
+                result = round.0;
+            }
             let more = self
                 .again
                 .lock()
@@ -2349,6 +2364,18 @@ impl Devices {
                 break;
             }
         }
+        if result.summary.is_none() && result.status == RunStatus::Failed {
+            result.summary = Some(rest.summary.clone());
+        }
+        // While the Drive side waits this is the pair's whole run.
+        let whole = pair.route == wasl_core::Route::Devices || pair.status.only_drive_waits();
+        if whole {
+            // One thing brings the folder back: the retry policy for a passing cause, else this.
+            let planned =
+                result.status == RunStatus::Partial && result.error_kind.is_some_and(ErrorKind::transient);
+            let cut = rest.failed.values().any(|(kind, _)| kind.transient());
+            rest.waits = !planned && (rest.waits || cut);
+        }
         self.run_again_for(&pair.id, &rest);
         // Also when no device answered: the scan alone may have changed what the folder holds.
         let _ = self.store.lock().store_folder_bytes(&pair.id);
@@ -2361,8 +2388,6 @@ impl Devices {
                 ("ms", LogValue::Num(ms)),
             ],
         );
-        // While the Drive side waits this is the pair's whole run.
-        let whole = pair.route == wasl_core::Route::Devices || pair.status.only_drive_waits();
         if whole {
             self.record(pair, &result, ignored, trigger);
         }
@@ -2519,6 +2544,15 @@ impl Devices {
             );
         }
         let mut st = current.status;
+        let passing = |kind: Option<ErrorKind>| kind.is_some_and(ErrorKind::transient);
+        // Started for something else before the retry's pause was over: not one of the tries.
+        let early = passing(outcome.error_kind)
+            && trigger != Trigger::Manual
+            && wasl_proto::retry::plan(&st)
+                .and_then(|r| r.next_at)
+                .is_some_and(|at| now < at);
+        // As for Drive: the tries of a passing cause are its own.
+        let same_sort = passing(st.last_error_kind) == passing(outcome.error_kind);
         st.last_run_at = Some(now);
         st.last_status = Some(outcome.status);
         if outcome.status == RunStatus::Success {
@@ -2528,7 +2562,12 @@ impl Devices {
             st.consecutive_failures = 0;
         } else {
             st.last_error = outcome.message.clone();
-            st.consecutive_failures += 1;
+            st.last_error_kind = outcome.error_kind;
+            st.consecutive_failures = match (early, same_sort) {
+                (true, _) => st.consecutive_failures,
+                (false, true) => st.consecutive_failures.saturating_add(1),
+                (false, false) => 1,
+            };
         }
         let _ = s.set_pair_status(&pair.id, &st);
     }
@@ -2781,7 +2820,7 @@ impl Devices {
         };
         let fs = match (self.open_folder)(pair) {
             Ok(fs) => fs,
-            Err(e) => return (outcome(RunStatus::Failed, Some(e.to_string())), 0),
+            Err(e) => return (failed(e), 0),
         };
         let sync = DeviceSync::new(
             self.store.clone(),
@@ -2796,30 +2835,35 @@ impl Devices {
             Err(e) => return (failed(e), 0),
         };
         rest.untold |= scan.changed > 0;
+        rest.changed += scan.changed;
         let unread = scan.unread_notes();
         rest.waits |= !unread.is_empty();
+        let mut open_here: BTreeSet<String> = scan.unread_files.iter().cloned().collect();
+        open_here.retain(|rel| sync.held_open(rel));
         let links = self.links_for(pair);
         let links: Vec<RunLink<'_>> = links
             .into_iter()
             .map(|l| RunLink::new(self, l, pair, left))
             .collect();
-        let (mut taken, mut deferred, mut failures) = (0, 0, Vec::new());
-        let (mut synced_with, mut summary) = (0usize, PlanSummary::default());
+        let mut deferred = 0;
         let mut clashes: Vec<String> = Vec::new();
         let mut changed_since_planned: Vec<String> = Vec::new();
         for link in &links {
+            let peer = link.peer();
             match link.shared().await {
                 Ok(shared) if shared.contains(&share) => {
-                    self.refused_by().remove(&(pair.id.clone(), link.peer()));
-                    synced_with += 1;
+                    self.refused_by().remove(&(pair.id.clone(), peer));
                 }
                 // The person chose another way: the next round goes that way.
                 _ if link.left() => continue,
                 Ok(_) => {
                     self.ask_other_way(link, share, pair).await;
-                    if let Err(e) = sync.not_shared_by(link.peer()) {
-                        failures.push(format!("{}: {e}", link.peer()));
-                    }
+                    // It has the folder no more, or not this way: nothing of it is left to do.
+                    rest.open_here.remove(&peer);
+                    match sync.not_shared_by(peer) {
+                        Ok(_) => rest.failed.remove(&peer),
+                        Err(e) => rest.failed.insert(peer, (e.kind(), e.to_string())),
+                    };
                     continue;
                 }
                 Err(_) => {
@@ -2851,8 +2895,12 @@ impl Devices {
             let cut =
                 short && (link.left() || self.refused_by().contains_key(&(pair.id.clone(), link.peer())));
             match pulled {
-                Err(_) if cut => synced_with -= 1,
+                Err(_) if cut => {
+                    rest.failed.remove(&peer);
+                }
                 Ok(mut r) => {
+                    rest.synced_with.insert(peer);
+                    rest.failed.remove(&peer);
                     // Also what only this device's index says anew. What is just announced again, for
                     // the others to read once more, waits while something else does: the next pull
                     // reads the same again, and says the same, so two devices could go on for ever.
@@ -2861,20 +2909,25 @@ impl Devices {
                     rest.untold |= moved || anew;
                     if cut {
                         (r.deferred, r.held) = (0, 0);
+                        r.open_here.clear();
                     }
+                    rest.open_here.insert(peer, r.open_here);
                     rest.moved |= moved;
                     rest.waits |= r.deferred > r.held;
                     rest.more |= r.truncated && r.deferred == 0;
-                    taken += r.taken + r.conflicts;
+                    rest.taken += r.taken + r.conflicts;
                     deferred += r.deferred + usize::from(r.truncated);
-                    summary.downloads += r.received as u32;
-                    summary.download_bytes += r.bytes_fetched;
-                    summary.delete_local += r.deleted as u32;
-                    summary.conflicts += r.conflicts as u32;
+                    rest.summary.downloads += r.received as u32;
+                    rest.summary.download_bytes += r.bytes_fetched;
+                    rest.summary.delete_local += r.deleted as u32;
+                    rest.summary.conflicts += r.conflicts as u32;
                     clashes.extend(r.clashes);
                     changed_since_planned.extend(r.changed_since_planned);
                 }
-                Err(e) => failures.push(format!("{}: {e}", link.peer())),
+                Err(e) => {
+                    rest.synced_with.insert(peer);
+                    rest.failed.insert(peer, (e.kind(), e.to_string()));
+                }
             }
         }
         if rest.untold {
@@ -2894,22 +2947,28 @@ impl Devices {
             // One left on the way here is told in the next round.
             rest.untold = left.load(Ordering::Relaxed);
         }
-        if synced_with == 0 && failures.is_empty() {
+        if rest.synced_with.is_empty() && rest.failed.is_empty() {
             // Nothing was synced: no device that has this folder is connected (#148).
             return (outcome(RunStatus::Skipped, Some(NO_PEER.into())), scan.ignored);
         }
         // Nothing is uploaded: what changed here reaches the others when they pull from it.
         let mut message = format!(
             "{} change(s) here, {} received from {} device(s){}",
-            scan.changed,
-            taken,
-            synced_with,
+            rest.changed,
+            rest.taken,
+            rest.synced_with.len(),
             if deferred > 0 {
                 format!(", {deferred} waiting for the next run")
             } else {
                 String::new()
             }
         );
+        let mut summary = rest.summary.clone();
+        open_here.extend(rest.open_here.values().flatten().cloned());
+        if !open_here.is_empty() {
+            let names: Vec<String> = open_here.iter().cloned().collect();
+            message = format!("{message}. {}", wasl_proto::words::files_open_message(&names));
+        }
         if !changed_since_planned.is_empty() {
             changed_since_planned.sort();
             changed_since_planned.dedup();
@@ -2937,16 +2996,35 @@ impl Devices {
             message = format!("{message}. {note}");
             summary.warn(Note::about("note.names_read_the_same", &clashes, note));
         }
-        let mut done = if failures.is_empty() && clashes.is_empty() && unread.is_empty() {
-            outcome(RunStatus::Success, Some(message))
-        } else if failures.is_empty() {
-            outcome(RunStatus::Partial, Some(message))
+        // The cause the person can do something about comes first.
+        let kind = if !clashes.is_empty() {
+            Some(ErrorKind::Other)
+        } else if !open_here.is_empty() {
+            Some(ErrorKind::Io)
+        } else if !rest.failed.is_empty() {
+            let kinds = || rest.failed.values().map(|(kind, _)| *kind);
+            kinds().find(|k| !k.transient()).or_else(|| kinds().next())
         } else {
-            outcome(
-                RunStatus::Partial,
-                Some(format!("{message}; couldn't sync with {}", failures.join("; "))),
-            )
+            (!unread.is_empty()).then_some(ErrorKind::Io)
         };
+        if !rest.failed.is_empty() {
+            let members = self.members();
+            let name = |id: &DeviceId| {
+                let known = members.iter().find(|m| m.id == *id);
+                known.map_or_else(|| id.to_string(), |m| m.name.clone())
+            };
+            let why = rest
+                .failed
+                .iter()
+                .map(|(id, (_, e))| format!("{}: {e}", name(id)));
+            message = format!(
+                "{message}; couldn't sync with {}",
+                why.collect::<Vec<_>>().join("; ")
+            );
+        }
+        let status = kind.map_or(RunStatus::Success, |_| RunStatus::Partial);
+        let mut done = outcome(status, Some(message));
+        done.error_kind = kind;
         done.summary = Some(summary);
         (done, scan.ignored)
     }
@@ -3355,7 +3433,10 @@ fn outcome(status: RunStatus, message: Option<String>) -> RunOutcome {
 }
 
 fn failed(e: EngineError) -> RunOutcome {
-    outcome(RunStatus::Failed, Some(e.to_string()))
+    RunOutcome {
+        error_kind: Some(e.kind()),
+        ..outcome(RunStatus::Failed, Some(e.to_string()))
+    }
 }
 
 /// `group.json`: `{"genesis": <op id hex>, "ops": [...]}`.

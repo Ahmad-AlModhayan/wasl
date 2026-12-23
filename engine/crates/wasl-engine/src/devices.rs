@@ -113,7 +113,9 @@ pub struct PullReport {
     pub conflicts: usize,
     /// Changes left for later: the local file changed since the last scan, or a step failed.
     pub deferred: usize,
-    /// Of those, the ones that wait for a person to rename one of [`PullReport::clashes`].
+    /// Of those, the ones a program on this device has open, by their names here.
+    pub open_here: Vec<String>,
+    /// Of `deferred`, the ones that wait for a person to rename one of [`PullReport::clashes`].
     pub held: usize,
     /// The peer had more changes than one pull collects ([`MAX_PULL_ENTRIES`]); the next pull
     /// continues from where this one stopped.
@@ -1194,7 +1196,13 @@ impl DeviceSync {
             match (outcome, again) {
                 (Err(Deferred::Waits), Some(step)) => waited.push(step),
                 (Ok(()), _) => changed.push(key),
-                (Err(Deferred::Later | Deferred::Waits), _) => report.deferred += 1,
+                (Err(why @ (Deferred::Later | Deferred::Waits)), _) => {
+                    report.deferred += 1;
+                    let rel = self.lp(&key);
+                    if why == Deferred::Later && self.held_open(&rel) {
+                        report.open_here.push(rel);
+                    }
+                }
                 // Something the peer got wrong: skipped for good, it does not hold back the rest.
                 (Err(Deferred::Never), _) => report.rejected += 1,
                 // A name this disk refuses: skipped and named, and not read again.
@@ -1774,6 +1782,28 @@ impl DeviceSync {
         result
     }
 
+    /// Whether a program on this device has the file or folder `rel` open in a way that lets nobody
+    /// replace, move or delete it. Only Windows has that.
+    #[cfg(windows)]
+    pub fn held_open(&self, rel: &str) -> bool {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE: u32 = 0x0001_0000;
+        const SHARE_ALL: u32 = 7;
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000; // Opens folders too.
+        const SHARING_VIOLATION: i32 = 32;
+        std::fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(SHARE_ALL)
+            .custom_flags(BACKUP_SEMANTICS)
+            .open(Path::new(&self.pair.local_root).join(rel))
+            .is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION))
+    }
+
+    #[cfg(not(windows))]
+    pub fn held_open(&self, _rel: &str) -> bool {
+        false
+    }
+
     /// Before taking the winner of a conflict: keeps the local (losing) content as a conflict
     /// copy, or bins it. Whether there was such content.
     async fn resolve(
@@ -2233,6 +2263,7 @@ fn parse_hash(hex: &str) -> Option<Hash> {
 fn peer_error(e: PeerError) -> EngineError {
     match e {
         PeerError::NotShared => EngineError::NotFound("this folder is not shared with that device".into()),
+        PeerError::Connection(_) | PeerError::Remote(_) => EngineError::DeviceUnreached(e.to_string()),
         e => EngineError::Io(e.to_string()),
     }
 }

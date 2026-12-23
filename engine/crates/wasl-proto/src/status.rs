@@ -26,7 +26,7 @@
 use crate::conditions::Blocker;
 use crate::model::FindBy;
 use crate::plan_words::failure_values;
-use crate::retry::{self, RetryInfo};
+use crate::retry::{self, RetryInfo, RetryPolicy};
 use crate::run::{ErrorKind, RunStatus};
 use crate::store::{Pair, RunRecord, RunStats};
 use crate::words::{self, Lang, Platform, Rendered, SignInCause, Values};
@@ -261,7 +261,7 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
     let failed_key =
         (ran == Some(RunStatus::Failed)).then(|| words::classify_for(platform, kind, raw.unwrap_or("")));
     let partial_count = if ran == Some(RunStatus::Partial) {
-        raw.and_then(words::partial_count)
+        raw.and_then(|r| words::partial_count(r).or_else(|| words::files_open_count(r)))
     } else {
         None
     };
@@ -349,7 +349,7 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
         if ran == Some(RunStatus::Failed) && !kind.transient() {
             let key = failed_key.unwrap_or(words::FALLBACK);
             needs.push(say(key, &failure_values(&values, raw), raw));
-        } else if ran == Some(RunStatus::Partial) {
+        } else if ran == Some(RunStatus::Partial) && retry::plan(st).is_none() {
             needs.push(partial_words(&mut say, &values, partial_count, raw));
         }
     }
@@ -435,7 +435,36 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
             status.needs_you = vec![item];
             return status;
         }
+        // Another device broke it off: only a sync between devices ends in part for a passing cause.
+        Some(RunStatus::Partial) if kind.transient() => {
+            status.retry = retry::plan(st);
+            if status.retry.is_some() {
+                status.state = FolderState::Waiting;
+                status.wait = Some(WaitReason::Retrying);
+                status.words = say("folder.device_retry", &values, raw);
+            } else {
+                status.state = FolderState::NeedsYou;
+                status.words = say("folder.device_gave_up", &values, raw);
+                status.needs_you = vec![status.words.clone()];
+            }
+            return status;
+        }
         Some(RunStatus::Partial) => {
+            // A Drive run in part has no kind of its own, so only a sync between devices gets here.
+            let key = words::classify_for(platform, kind, raw.unwrap_or(""));
+            if kind != ErrorKind::Other && FIXABLE.contains(&key) {
+                status.state = FolderState::NeedsYou;
+                status.words = say(key, &failure_values(&values, raw), raw);
+                status.needs_you = vec![status.words.clone()];
+                return status;
+            }
+            let open = raw.and_then(words::files_open_count).is_some();
+            if open && RetryPolicy::DEFAULT.left_too_long(st) {
+                status.state = FolderState::NeedsYou;
+                status.words = partial_words(&mut say, &values, partial_count, raw);
+                status.needs_you = vec![status.words.clone()];
+                return status;
+            }
             status.state = FolderState::PartlySynced;
             status.words = partial_words(&mut say, &values, partial_count, raw);
             return status;
@@ -494,6 +523,9 @@ fn partial_words(
     count: Option<u64>,
     raw: Option<&str>,
 ) -> Rendered {
+    if let Some(n) = raw.and_then(words::files_open_count) {
+        return say("run.file_open", &values.clone().count(n), raw);
+    }
     let cause = raw.map(|r| r.split_once(" First: ").map_or(r, |(_, c)| c));
     match count {
         Some(n) => say("run.partial", &values.clone().count(n), cause),

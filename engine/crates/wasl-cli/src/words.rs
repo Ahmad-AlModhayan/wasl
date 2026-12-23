@@ -102,6 +102,9 @@ pub fn run_cause(
 ) -> Rendered {
     let values = Values::default().folder(folder);
     if status_partial {
+        if let Some(n) = words::files_open_count(raw) {
+            return say("run.file_open", &values.count(n), Some(raw));
+        }
         return match words::partial_count(raw) {
             Some(n) => say("run.partial", &values.count(n), Some(raw)),
             None => say("run.partial_some", &values, Some(raw)),
