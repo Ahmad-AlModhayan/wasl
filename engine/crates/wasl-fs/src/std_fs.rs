@@ -705,11 +705,13 @@ mod tests {
                 at("before the swap", write_into(&f.root.join(theirs), "by hand"));
                 let done = f.fs.install_new(&staged, arriving, None);
                 assert_eq!("by hand", f.read(theirs));
-                assert!(done.is_err() || !cfg!(any(windows, target_os = "macos")));
-                if f.root.join(arriving).exists() && done.is_err() {
-                    assert_eq!(io::ErrorKind::AlreadyExists, done.unwrap_err().kind());
-                } else {
-                    assert_eq!("arrived", f.read(&done.unwrap().name));
+                match done {
+                    // Both names are there, so they are two places.
+                    Ok(new) => {
+                        assert!(!cfg!(any(windows, target_os = "macos")));
+                        assert_eq!("arrived", f.read(&new.name));
+                    }
+                    Err(e) => assert_eq!(io::ErrorKind::AlreadyExists, e.kind(), "{e}"),
                 }
             }
         }
