@@ -266,8 +266,10 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   are ones let in before when they are due again. Saved addresses of members go first and do not count.
   A device whose address is not saved yet, such as one being paired over Tailscale, can be kept
   waiting by a flood of forged packets for as long as it lasts. An answer is asked for again after 2 seconds and
-  kept for 10 at most. One already open from outside ends within 30 seconds of silence; one this device made
-  itself stays until either end closes it, and carries no files of a home-only pair. Answers from a device
+  kept for 10 at most. Connections that are open already, made from either side, are closed within
+  five seconds when their other end is at a public address and no pair may use the internet any more, except to an
+  address the person here typed; such a link carries no files of a home-only pair. When a pair may use the internet
+  again, this device dials those that are not connected within five seconds; others dial it when their own wait is over. Answers from a device
   this one dials and from the STUN servers it asks are let in.
 - **Saved addresses** (`wasl-devices::addresses`): on every link, and every minute, each device sends
   the other its own home-network and Tailscale addresses with the port it really listens on, and

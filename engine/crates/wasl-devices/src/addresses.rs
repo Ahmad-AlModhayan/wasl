@@ -123,6 +123,11 @@ impl AddressBook {
         saved.worked == Some(addr) || saved.shared.contains(&addr) || saved.typed.contains(&addr)
     }
 
+    /// Whether the person here typed `addr` for `id`.
+    pub(crate) fn typed(&self, id: DeviceId, addr: SocketAddr) -> bool {
+        self.load(id).typed.contains(&plain(addr))
+    }
+
     /// Changes what is kept about `id`. The caller holds the group locked and saw `id` in it, so a
     /// removal cannot slip in between and leave the addresses behind.
     /// Returns whether something else is kept now.

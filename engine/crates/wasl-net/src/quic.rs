@@ -403,6 +403,17 @@ impl Endpoint {
         }
     }
 
+    /// Closes the connections devices have open to this one from an address `beyond` is true for.
+    pub fn close_accepted_from(&self, beyond: impl Fn(DeviceId, SocketAddr) -> bool) {
+        // Asked without the lock: it may take a while, and every new connection needs the lock.
+        let open: Vec<_> = self.accepted.open().values().cloned().collect();
+        for (peer, conn) in open {
+            if beyond(peer, plain(conn.remote_address())) {
+                conn.close(VarInt::from_u32(0), b"closing");
+            }
+        }
+    }
+
     /// Connects to the device at `addr`. With `expected`, any other device is refused during the
     /// handshake, before this device shows its own certificate.
     pub async fn connect(&self, addr: SocketAddr, expected: Option<DeviceId>) -> Result<QuicLink, QuicError> {
