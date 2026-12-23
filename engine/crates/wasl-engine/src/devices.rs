@@ -359,14 +359,14 @@ impl DeviceSync {
                     hash,
                 });
             }
-            // Not left out any more, and still here: it starts over below as a new file. Its content
-            // is known, unless it was hashed again just now.
-            let mut fresh: Vec<String> = Vec::new();
-            for s in &mut scanned {
-                if let Some(e) = index.entries.get(&s.key).filter(|_| index.is_aside(&s.key)) {
-                    s.hash = s.hash.take().or_else(|| e.version.hash.clone());
-                    fresh.push(s.key.clone());
-                }
+            // Not left out any more, and still here. With the content its entry names (no hash: size
+            // and time are as they were) its history goes on; with another it starts over below as a
+            // new file.
+            let (mut same, mut fresh): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+            for s in scanned.iter().filter(|s| index.is_aside(&s.key)) {
+                let v = &index.entries[&s.key].version;
+                let as_named = v.is_dir == s.is_dir && (s.hash.is_none() || s.hash == v.hash);
+                if as_named { &mut same } else { &mut fresh }.push(s.key.clone());
             }
             scanned.append(&mut held_seen);
             // What a rule leaves out isn't in the scan, and must not read as deleted: the others
@@ -396,9 +396,13 @@ impl DeviceSync {
                 store.lock().forget_chunks(&pair_id, k)?;
             }
             fresh.extend(forgotten.iter().cloned());
+            let back = !(same.is_empty() && fresh.is_empty());
             if !fresh.is_empty() {
                 let (me, _) = new_participant(&store.lock(), device, now)?;
                 index.start_over(&fresh, me);
+            }
+            for k in &same {
+                index.count_on(k);
             }
             for s in &aside {
                 if index.set_aside(&s.key) {
@@ -407,7 +411,7 @@ impl DeviceSync {
             }
             scanned.extend(aside);
             let changes = index.apply_scan(&scanned, now);
-            report.changed = changes.changed.len();
+            report.changed = changes.changed.len() + same.len();
             report.moves = changes.moves.len();
             for k in &changes.changed {
                 if index.get(k).is_some_and(|v| v.deleted) {
@@ -424,19 +428,16 @@ impl DeviceSync {
             index.prune_tombstones(before);
             pruned.extend(forgotten);
             touched.extend(changes.changed);
-            store
-                .lock()
-                .save_index(&pair_id, &index, Some(&touched), &pruned)?;
-            // What the others changed under a rule was read and turned down. With other rules they are
-            // read from the start again. The mark is written last, so a stop before it repeats this.
+            touched.extend(same);
+            // What the others changed under a rule was read and turned down. With other rules, or once
+            // a file isn't left out any more, they are read from the start again.
             let rules_key = format!("rules:{pair_id}");
-            let rules_before = store.lock().setting(&rules_key)?;
-            if rules_before.as_ref() != Some(&rules_now) {
-                let s = store.lock();
-                if rules_before.is_some() {
-                    s.forget_peer_progress(&pair_id)?;
-                }
-                s.set_setting(&rules_key, &rules_now)?;
+            {
+                let mut s = store.lock();
+                let before = s.setting(&rules_key)?;
+                let read_again = back || before.is_some_and(|b| b != rules_now);
+                let note = (rules_key.as_str(), rules_now.as_str());
+                s.save_scan(&pair_id, &index, &touched, &pruned, note, read_again)?;
             }
             if recut {
                 store.lock().set_setting(&tier_key, CHUNK_TIER)?;
@@ -579,6 +580,17 @@ impl DeviceSync {
         for link in links {
             let (remote, _, truncated) = self.collect(*link, 0).await?;
             let mut report = PullReport::default();
+            // Deleted here after the last change there: its next pull deletes it too, also when a rule
+            // leaves it out here by now.
+            let gone: Vec<(String, bool)> = index
+                .entries
+                .iter()
+                .filter(|(_, e)| e.version.deleted && e.seq > 0)
+                .filter_map(|(k, e)| {
+                    let v = remote.get(k).filter(|v| !v.deleted)?;
+                    (e.version.vv.compare(&v.vv) == Causality::Dominates).then(|| (k.clone(), v.is_dir))
+                })
+                .collect();
             let remote = self.allowed(remote, &mut report)?;
             if !report.refused.is_empty() {
                 notes.push(format!(
@@ -607,24 +619,20 @@ impl DeviceSync {
                     same.insert(k.clone());
                 }
             }
+            for (key, is_dir) in gone {
+                if !self.held(&clashing, &key) {
+                    out.entry(key.clone()).or_insert_with(|| Action::DeleteRemote {
+                        key,
+                        remote_id: String::new(),
+                        is_dir,
+                        reason: "deleted here".into(),
+                        why: None,
+                    });
+                }
+            }
             let mut not_read = 0;
             for (k, e) in &index.entries {
-                if e.seq == 0 || self.held(&clashing, k) {
-                    continue;
-                }
-                if e.version.deleted {
-                    // Deleted here after the last change there: its next pull deletes it too.
-                    if let Some(v) = live.get(k.as_str()).filter(|v| !v.deleted)
-                        && e.version.vv.compare(&v.vv) == Causality::Dominates
-                    {
-                        out.entry(k.clone()).or_insert_with(|| Action::DeleteRemote {
-                            key: k.clone(),
-                            remote_id: String::new(),
-                            is_dir: v.is_dir,
-                            reason: "deleted here".into(),
-                            why: None,
-                        });
-                    }
+                if e.seq == 0 || e.version.deleted || self.held(&clashing, k) {
                     continue;
                 }
                 let here = local_entry(&self.lp(k), &e.version, e.local_size, e.local_mtime);
@@ -700,6 +708,8 @@ impl DeviceSync {
                         overwrites,
                         reason: if overwrites {
                             "changed on the other device"
+                        } else if index.entries.contains_key(&key) {
+                            "deleted here, still on the other device"
                         } else {
                             "new on the other device"
                         }

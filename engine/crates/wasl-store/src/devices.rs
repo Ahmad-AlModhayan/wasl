@@ -2,7 +2,7 @@
 //! index of versions, how far each peer has been read, and the chunk table of local files.
 
 use crate::{Result, Store, StoreError, to_i64, to_u64};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 use wasl_core::nway::{Index, IndexEntry, Version};
 use wasl_core::vv::VersionVector;
@@ -137,51 +137,30 @@ impl Store {
         removed: &[String],
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO device_index_meta (pair_id, me, seq) VALUES (?1, ?2, ?3)
-             ON CONFLICT (pair_id) DO UPDATE SET me = excluded.me, seq = excluded.seq",
-            params![pair_id, index.me as i64, to_i64(index.seq)],
-        )?;
-        {
-            let mut put = tx.prepare_cached(
-                "INSERT INTO device_index
-                   (pair_id, key, is_dir, deleted, hash, size, mtime, vv, author, seq, local_size, local_mtime)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT (pair_id, key) DO UPDATE SET
-                   is_dir = excluded.is_dir, deleted = excluded.deleted, hash = excluded.hash,
-                   size = excluded.size, mtime = excluded.mtime, vv = excluded.vv,
-                   author = excluded.author, seq = excluded.seq,
-                   local_size = excluded.local_size, local_mtime = excluded.local_mtime",
-            )?;
-            let picked: Vec<(&String, &IndexEntry)> = match only {
-                None => index.entries.iter().collect(),
-                Some(keys) => keys
-                    .iter()
-                    .filter_map(|k| index.entries.get_key_value(k))
-                    .collect(),
-            };
-            for (key, e) in picked {
-                let v = &e.version;
-                put.execute(params![
-                    pair_id,
-                    key,
-                    v.is_dir,
-                    v.deleted,
-                    v.hash,
-                    to_i64(v.size),
-                    v.mtime,
-                    serde_json::to_string(&v.vv).expect("a vector is JSON"),
-                    v.author as i64,
-                    to_i64(e.seq),
-                    to_i64(e.local_size),
-                    e.local_mtime,
-                ])?;
-            }
-            let mut del = tx.prepare_cached("DELETE FROM device_index WHERE pair_id = ?1 AND key = ?2")?;
-            for key in removed {
-                del.execute(params![pair_id, key])?;
-            }
+        write_index(&tx, pair_id, index, only, removed)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// [`Store::save_index`] for a scan, with what must not be saved without it: the note of the
+    /// rules it went by (a setting: its key and value), and with `read_again` that every peer's
+    /// index is read from its start. All of it is saved or none: a stop can't leave files set aside
+    /// for a rule while the note says otherwise.
+    pub fn save_scan(
+        &mut self,
+        pair_id: &str,
+        index: &Index,
+        only: &[String],
+        removed: &[String],
+        rules: (&str, &str),
+        read_again: bool,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        write_index(&tx, pair_id, index, Some(only), removed)?;
+        if read_again {
+            forget_progress(&tx, pair_id)?;
         }
+        crate::settings::put(&tx, rules.0, rules.1)?;
         tx.commit()?;
         Ok(())
     }
@@ -230,9 +209,7 @@ impl Store {
 
     /// Forgets how far every peer's index of the pair was read: each is read from its start again.
     pub fn forget_peer_progress(&self, pair_id: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM peer_progress WHERE pair_id = ?1", [pair_id])?;
-        Ok(())
+        forget_progress(&self.conn, pair_id)
     }
 
     /// Records the chunk list (wire form) of the local file at `key` and where its chunks sit.
@@ -371,4 +348,64 @@ impl Store {
             )
             .optional()?)
     }
+}
+
+fn write_index(
+    tx: &Connection,
+    pair_id: &str,
+    index: &Index,
+    only: Option<&[String]>,
+    removed: &[String],
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO device_index_meta (pair_id, me, seq) VALUES (?1, ?2, ?3)
+         ON CONFLICT (pair_id) DO UPDATE SET me = excluded.me, seq = excluded.seq",
+        params![pair_id, index.me as i64, to_i64(index.seq)],
+    )?;
+    {
+        let mut put = tx.prepare_cached(
+            "INSERT INTO device_index
+               (pair_id, key, is_dir, deleted, hash, size, mtime, vv, author, seq, local_size, local_mtime)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT (pair_id, key) DO UPDATE SET
+               is_dir = excluded.is_dir, deleted = excluded.deleted, hash = excluded.hash,
+               size = excluded.size, mtime = excluded.mtime, vv = excluded.vv,
+               author = excluded.author, seq = excluded.seq,
+               local_size = excluded.local_size, local_mtime = excluded.local_mtime",
+        )?;
+        let picked: Vec<(&String, &IndexEntry)> = match only {
+            None => index.entries.iter().collect(),
+            Some(keys) => keys
+                .iter()
+                .filter_map(|k| index.entries.get_key_value(k))
+                .collect(),
+        };
+        for (key, e) in picked {
+            let v = &e.version;
+            put.execute(params![
+                pair_id,
+                key,
+                v.is_dir,
+                v.deleted,
+                v.hash,
+                to_i64(v.size),
+                v.mtime,
+                serde_json::to_string(&v.vv).expect("a vector is JSON"),
+                v.author as i64,
+                to_i64(e.seq),
+                to_i64(e.local_size),
+                e.local_mtime,
+            ])?;
+        }
+        let mut del = tx.prepare_cached("DELETE FROM device_index WHERE pair_id = ?1 AND key = ?2")?;
+        for key in removed {
+            del.execute(params![pair_id, key])?;
+        }
+    }
+    Ok(())
+}
+
+fn forget_progress(c: &Connection, pair_id: &str) -> Result<()> {
+    c.execute("DELETE FROM peer_progress WHERE pair_id = ?1", [pair_id])?;
+    Ok(())
 }
