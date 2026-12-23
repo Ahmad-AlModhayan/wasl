@@ -375,3 +375,38 @@ async fn a_further_connection_no_folder_wants_is_closed_as_soon_as_it_is_made() 
     assert!(!further.is_open());
     assert_eq!(0, devices(&a).further_connections());
 }
+
+/// Once a nearer choice leaves no folder that may use the internet, no connection over it stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nearer_choice_ends_the_connection_over_the_internet() {
+    let (a, b) = two();
+    let internet = Way::new(INTERNET, &b).await;
+    let key = devices(&b).public_key();
+    let trust: wasl_net::Trust = Arc::new(move |pk: &[u8; 32]| *pk == key);
+    let dial = devices(&a).endpoint().connect_trusting(internet.addr, trust);
+    let link = dial.await.unwrap();
+    let direct = wasl_devices::LinkPath::Direct;
+    devices(&a).adopt_link(link.clone(), direct).await;
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert!(link.is_open(), "the folder may use the internet");
+    find_by(&a, "tailscale").await.unwrap();
+    eventually("the connection to end", || !link.is_open()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_choice_holds_over_ipv6_as_over_ipv4() {
+    let (home, tailscale) = ("fd12:3456::9", "fd7a:115c:a1e0::9");
+    for (ip, by, comes) in [
+        (home, "home_network", true),
+        (home, "tailscale", false),
+        (tailscale, "tailscale", true),
+        (tailscale, "home_network", false),
+    ] {
+        let (a, b) = (on_ipv6("Phone", ip, true), on_ipv6("Desktop", ip, true));
+        find_by(&a, by).await.unwrap();
+        find_by(&b, by).await.unwrap();
+        meet(&a, &b).await;
+        assert_eq!(comes, crosses(&b, &a, "song.txt").await, "{by} at {ip}");
+        assert_eq!(!comes, note(&a).is_some(), "{by} at {ip}");
+    }
+}
