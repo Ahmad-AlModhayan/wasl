@@ -23,6 +23,11 @@
 //! below have given up; a run that succeeds, a change to the pair, an approval or signing in again
 //! ends the wait ([`Standing`]).
 //!
+//! A pair whose own folder wasn't there (a drive unplugged, a folder moved or closed to Wasl) is looked
+//! for on every tick, on a thread of its own ([`Looks`]), and its wait ends when the folder opens again.
+//! Until then it isn't watched; the watcher that starts when it is back runs the pair once it is quiet,
+//! so a folder that is still being copied back isn't taken for one with files deleted.
+//!
 //! A run that fails for a passing reason (Drive can't be reached, is busy or has a problem) is
 //! retried by the engine's one policy (`wasl_proto::retry`): the pair runs again after a pause that
 //! grows with each failure, and nothing else starts it meanwhile, so the pause isn't cut short and
@@ -158,6 +163,7 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
     let retry_at: Arc<Mutex<HashMap<String, Held>>> = Arc::new(Mutex::new(HashMap::new()));
     // Pairs this loop started a run for, until that run's bookkeeping is done.
     let started: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let looks = Looks::default();
     let mut watchers: HashMap<String, Watching> = HashMap::new();
     let mut last_purge = Instant::now();
 
@@ -172,10 +178,15 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
             .flatten()
             .and_then(|v| v.parse().ok());
 
-        // Watch exactly the active pairs that sync on change.
+        // Watch exactly the active pairs that sync on change and whose folder is there.
+        let gone: HashSet<String> = lock(&retry_at)
+            .iter()
+            .filter(|(_, held)| held.folder == Folder::Gone)
+            .map(|(id, _)| id.clone())
+            .collect();
         let wanted: HashMap<&str, &Pair> = pairs
             .iter()
-            .filter(|p| runs_on_its_own(p) && p.instant_sync)
+            .filter(|p| runs_on_its_own(p) && p.instant_sync && !gone.contains(&p.id))
             .map(|p| (p.id.as_str(), p))
             .collect();
         watchers.retain(|id, w| {
@@ -213,8 +224,12 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
             {
                 let mut waiting = lock(&retry_at);
                 if let Some(held) = waiting.get_mut(&p.id) {
+                    let back = held.folder != Folder::There && runs_on_its_own(p) && {
+                        let (d, pair) = (daemon.clone(), p.clone());
+                        held.looked(looks.there(&p.id, held.since, move || d.engine.folder_opens(&pair)))
+                    };
                     // What it waited for may be over: tried at once, counting afresh.
-                    if held.as_of.ended_by(&Standing::of(p, &no_sign_in)) {
+                    if held.as_of.ended_by(&Standing::of(p, &no_sign_in)) || back {
                         waiting.remove(&p.id);
                     } else if now < held.until {
                         continue;
@@ -269,7 +284,9 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                         ..as_of
                     });
                     let mut waiting = lock(&retry);
-                    let before = waiting.get(&id).map_or(0, |h| h.failures);
+                    let (before, folder) = waiting
+                        .get(&id)
+                        .map_or((0, Folder::There), |h| (h.failures, h.folder));
                     match as_of.filter(|_| wait) {
                         Some(as_of) => {
                             let (failures, pause) = match outcome.status {
@@ -279,13 +296,19 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                                 RunStatus::Skipped => (before, skip_wait),
                                 _ => (0, skip_wait),
                             };
-                            let until = Instant::now() + pause;
+                            let since = Instant::now();
                             waiting.insert(
                                 id,
                                 Held {
-                                    until,
+                                    since,
+                                    until: since + pause,
                                     failures,
                                     as_of,
+                                    // A skipped run says nothing about the folder.
+                                    folder: match outcome.status {
+                                        RunStatus::Skipped => folder,
+                                        _ => Folder::after(outcome.error_kind),
+                                    },
                                 },
                             );
                         }
@@ -306,10 +329,88 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
 
 /// A pair waiting before it is tried again.
 struct Held {
+    since: Instant,
     until: Instant,
     /// Runs in a row that failed, were blocked or were cancelled.
     failures: u32,
     as_of: Standing,
+    folder: Folder,
+}
+
+impl Held {
+    /// Takes the answer of a look for the folder, and says whether the folder came back.
+    fn looked(&mut self, there: Option<bool>) -> bool {
+        let was = self.folder;
+        match there {
+            Some(true) => self.folder = Folder::There,
+            Some(false) => self.folder = Folder::Gone,
+            None => {}
+        }
+        was == Folder::Gone && there == Some(true)
+    }
+}
+
+/// The pair's own folder, as far as its last run and the looks since then tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Folder {
+    There,
+    /// The run failed on this device's files; the first look says whether the folder itself is why.
+    Unsure,
+    /// It can't be opened.
+    Gone,
+}
+
+impl Folder {
+    fn after(failure: Option<ErrorKind>) -> Folder {
+        match failure {
+            Some(ErrorKind::FolderMissing) => Folder::Gone,
+            Some(ErrorKind::Permission | ErrorKind::Io) => Folder::Unsure,
+            _ => Folder::There,
+        }
+    }
+}
+
+/// Looks for folders that weren't there. A place that is slow or hangs (a network drive) holds up a
+/// thread of its own and never the schedule: each folder has at most one look on its way.
+#[derive(Default)]
+struct Looks(Arc<Mutex<HashMap<String, Look>>>);
+
+#[derive(Default)]
+struct Look {
+    looking: bool,
+    /// When the last look that ended began, and whether the folder opened.
+    last: Option<(Instant, bool)>,
+    next: Option<Instant>,
+}
+
+impl Looks {
+    /// Whether the folder opened when it was looked for after `since`; `None` while that isn't known.
+    /// Looks again with `opens` unless a look is on its way. A place that takes long to answer is left
+    /// alone for ten times as long.
+    fn there(&self, id: &str, since: Instant, opens: impl FnOnce() -> bool + Send + 'static) -> Option<bool> {
+        let mut all = lock(&self.0);
+        let look = all.entry(id.to_owned()).or_default();
+        let known = look
+            .last
+            .filter(|(began, _)| *began >= since)
+            .map(|(_, there)| there);
+        let began = Instant::now();
+        if known != Some(true) && !look.looking && look.next.is_none_or(|t| began >= t) {
+            let (looks, id) = (self.0.clone(), id.to_owned());
+            let thread = std::thread::Builder::new().spawn(move || {
+                let there = opens();
+                let ended = Instant::now();
+                let look = Look {
+                    looking: false,
+                    last: Some((began, there)),
+                    next: Some(ended + 10 * (ended - began)),
+                };
+                lock(&looks).insert(id, look);
+            });
+            look.looking = thread.is_ok();
+        }
+        known
+    }
 }
 
 /// What a person can do that ends a wait early, as it stood when the run began: something done while
@@ -724,6 +825,78 @@ mod tests {
         let waits: Vec<u64> = (1..=6).map(|n| backoff(minute, n).as_secs() / 60).collect();
         assert_eq!(vec![1, 2, 5, 15, 15, 15], waits);
         assert_eq!(15 * minute, backoff(minute, u32::MAX));
+    }
+
+    fn held(kind: ErrorKind) -> Held {
+        let since = Instant::now();
+        Held {
+            since,
+            until: since + Duration::from_secs(900),
+            failures: 4,
+            as_of: Standing::of(&pair(5, None), &HashSet::new()),
+            folder: Folder::after(Some(kind)),
+        }
+    }
+
+    #[test]
+    fn only_a_folder_that_was_not_there_can_come_back() {
+        let mut unplugged = held(ErrorKind::FolderMissing);
+        assert!(!unplugged.looked(None), "not known yet");
+        assert!(!unplugged.looked(Some(false)));
+        assert!(unplugged.looked(Some(true)));
+
+        let mut closed = held(ErrorKind::Permission);
+        assert!(!closed.looked(Some(false)));
+        assert!(closed.looked(Some(true)), "made readable");
+
+        // The folder opens, so something else failed the run: nothing to look for.
+        let mut one_file = held(ErrorKind::Io);
+        assert!(!one_file.looked(Some(true)));
+        assert_eq!(Folder::There, one_file.folder);
+        assert_eq!(Folder::There, held(ErrorKind::Quota).folder);
+    }
+
+    /// Asks until the look on its way has ended.
+    fn known(looks: &Looks, since: Instant) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(there) = looks.there("p", since, || panic!("looked again")) {
+                return there;
+            }
+            assert!(Instant::now() < deadline, "not within a minute");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_place_that_hangs_is_looked_at_once_and_not_waited_for() {
+        let (looks, since) = (Looks::default(), Instant::now());
+        let (answer, wait) = std::sync::mpsc::channel::<bool>();
+        assert_eq!(None, looks.there("p", since, move || wait.recv().unwrap()));
+        for _ in 0..50 {
+            assert_eq!(None, looks.there("p", since, || panic!("a second look")));
+        }
+        answer.send(true).unwrap();
+        assert!(known(&looks, since));
+    }
+
+    #[test]
+    fn a_look_from_before_the_run_failed_says_nothing_and_a_slow_place_is_left_alone() {
+        let (looks, since) = (Looks::default(), Instant::now());
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(500));
+            false
+        };
+        assert_eq!(None, looks.there("p", since, slow));
+        assert!(!known(&looks, since));
+        // Half a second to answer: left alone for five, also by the wait of a later run.
+        assert_eq!(None, looks.there("p", Instant::now(), || panic!("too soon")));
+        assert_eq!(Some(false), looks.there("p", since, || panic!("too soon")));
+        assert!(
+            lock(&looks.0)["p"]
+                .next
+                .is_some_and(|t| t > since + Duration::from_secs(5))
+        );
     }
 
     #[test]

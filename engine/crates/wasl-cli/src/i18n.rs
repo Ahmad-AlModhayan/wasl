@@ -462,13 +462,13 @@ messages! {
     PairNotAdded => "Nothing was added. Make a new code to try again.",
         "لم يُضف شيء. أنشئ رمزًا جديدًا للمحاولة مرة أخرى.";
     PairWaitingOther => "Waiting for the other device to confirm…", "بانتظار تأكيد الجهاز الآخر…";
-    PairDone => "Paired with {0}. Share a folder with it: wasl pair share <pair>",
-        "تم الإقران مع {0}. شارك مجلدًا معه: wasl pair share <الربط>";
+    PairDone => "Added {0} to your devices. Share a folder with it: wasl pair share <pair>",
+        "أُضيف {0} إلى أجهزتك. شارك مجلدًا معه: wasl pair share <الربط>";
     AmbiguousDevice => "More than one device is named {0}; use its id:\n{1}", "أكثر من جهاز باسم {0}؛ استخدم المعرّف:\n{1}";
     NoSuchDevice => "No device {0} in your group. See: wasl device list",
         "لا يوجد جهاز {0} في مجموعتك. راجع: wasl device list";
-    RemoveDeviceWhat => "Remove {0} ({1}) from your devices? It will never sync with them again; pairing it again gives it a new identity.",
-        "إزالة {0} ({1}) من أجهزتك؟ لن يزامن معها مرة أخرى؛ وإقرانه من جديد يمنحه هوية جديدة.";
+    RemoveDeviceWhat => "Remove {0} ({1}) from your devices? It will never sync with them again; adding it again gives it a new identity.",
+        "إزالة {0} ({1}) من أجهزتك؟ لن يزامن معها مرة أخرى؛ وإضافته من جديد تمنحه هوية جديدة.";
     DeviceRemoved => "Removed {0} from your devices.", "أُزيل {0} من أجهزتك.";
     DeviceConnected => "Connected to {0} at {1}.", "تم الاتصال بـ {0} على {1}.";
     PairShared => "{0} now syncs with your devices too.", "يُزامَن {0} مع أجهزتك أيضًا.";

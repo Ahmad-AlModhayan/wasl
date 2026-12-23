@@ -2468,3 +2468,59 @@ async fn a_failure_that_lasts_is_tried_less_and_less_often() {
     assert!((1..=5).contains(&failed), "{failed} runs");
     c.shutdown().await.unwrap();
 }
+
+/// A drive unplugged and plugged in again, as a folder moved away and back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_that_comes_back_is_synced_at_once_and_watched_again() {
+    let g = google().await;
+    let timing = Timing {
+        skip_wait: Duration::from_secs(300),
+        ..test_timing()
+    };
+    let d = start_timed(&g, true, None, None, None, timing).await;
+    let c = Client::connect(&d.paths).await.unwrap();
+    let mut p = pair(&d.root);
+    p.instant_sync = true;
+    c.create_pair(p).await.unwrap();
+    assert_eq!(
+        RunStatus::Success,
+        c.sync("p1", Trigger::Preview).await.unwrap().status
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let away = d.root.with_file_name("unplugged");
+    std::fs::rename(&d.root, &away).unwrap();
+    let missing = async {
+        loop {
+            let st = c.pair("p1").await.unwrap().unwrap().status;
+            if st.last_error_kind == Some(wasl_proto::ErrorKind::FolderMissing) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), missing)
+        .await
+        .unwrap();
+    let runs = c.runs(Some("p1"), 100).await.unwrap().len();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        runs,
+        c.runs(Some("p1"), 100).await.unwrap().len(),
+        "no run while it is away"
+    );
+
+    std::fs::write(away.join("while-away.txt"), "edited elsewhere").unwrap();
+    std::fs::rename(&away, &d.root).unwrap();
+    assert!(
+        uploaded(&g, "while-away.txt", Duration::from_secs(20)).await,
+        "the five minutes it had to wait are over"
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    std::fs::write(d.root.join("later.txt"), "after it was back").unwrap();
+    assert!(
+        uploaded(&g, "later.txt", Duration::from_secs(20)).await,
+        "its changes are seen again"
+    );
+    c.shutdown().await.unwrap();
+}
