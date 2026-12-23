@@ -3427,7 +3427,10 @@ async fn a_name_no_device_accepts_holds_up_nothing_else() {
         (vec!["a\\b.txt".to_owned()], 1),
         (r.unread_files, r.unread_folders.len())
     );
-    settle(&[&a, &b]).await;
+    for _ in 0..2 {
+        assert_eq!(0, b.pull_from(&a).await.deferred);
+        assert_eq!(PullReport::default(), a.pull_from(&b).await);
+    }
     assert_eq!(vec!["fine.txt"], b.files().into_keys().collect::<Vec<_>>());
 }
 

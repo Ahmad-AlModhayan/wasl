@@ -415,6 +415,7 @@ impl DeviceSync {
                 // The others would refuse everything because of such a name.
                 if !may_be_sent(&key) {
                     match e.is_dir {
+                        true if report.unread_folders.contains(&e.rel) => {}
                         true => report.unread_folders.push(e.rel),
                         false => report.unread_files.push(e.rel),
                     }
