@@ -459,7 +459,7 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
                 return status;
             }
             let open = raw.and_then(words::files_open_count).is_some();
-            if open && RetryPolicy::DEFAULT.left_too_long(st) {
+            if open && st.consecutive_failures >= RetryPolicy::DEFAULT.tries {
                 status.state = FolderState::NeedsYou;
                 status.words = partial_words(&mut say, &values, partial_count, raw);
                 status.needs_you = vec![status.words.clone()];

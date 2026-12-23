@@ -92,18 +92,17 @@ impl RetryPolicy {
         passing(status) && status.consecutive_failures >= self.tries
     }
 
-    /// Whether what a run in part left has been left for as long as the policy keeps trying, and as
-    /// often. For what isn't retried by the policy: a file a program has open.
-    pub fn left_too_long(&self, status: &PairStatus) -> bool {
-        let patience = i64::try_from(self.delays_ms.iter().sum::<u64>()).unwrap_or(i64::MAX);
-        let synced_since = |at: i64| {
-            status
-                .last_run_at
-                .is_some_and(|run| run.saturating_sub(at) < patience)
-        };
-        status.last_status == Some(RunStatus::Partial)
-            && status.consecutive_failures >= self.tries
-            && !status.last_success_at.is_some_and(synced_since)
+    /// Until when a run in part that names its cause waits, by the same pauses. Only a sync between
+    /// devices does. Its interval doesn't start the folder before that. A run something else starts
+    /// is no try, and doesn't move the pause: so the tries take as long as the policy says.
+    pub fn in_part_until(&self, status: &PairStatus) -> Option<i64> {
+        let named = status.last_status == Some(RunStatus::Partial)
+            && status.last_error_kind.is_some_and(|k| k != ErrorKind::Other);
+        let delay = self
+            .delay_after_ms(status.consecutive_failures)
+            .filter(|_| named)?;
+        let delay = i64::try_from(delay).unwrap_or(i64::MAX);
+        status.last_run_at.map(|at| at.saturating_add(delay))
     }
 }
 
@@ -236,16 +235,17 @@ mod tests {
     }
 
     #[test]
-    fn what_is_left_for_long_and_often_is_left_too_long() {
+    fn a_run_in_part_that_names_its_cause_has_the_policys_pauses() {
         let p = RetryPolicy::DEFAULT;
-        let left = |failures, minutes: i64| PairStatus {
+        let part = |kind, n| PairStatus {
             last_status: Some(RunStatus::Partial),
-            last_run_at: Some(minutes * 60_000),
-            last_success_at: Some(0),
-            ..failed(ErrorKind::Io, failures)
+            ..failed(kind, n)
         };
-        assert!(!p.left_too_long(&left(MAX_TRIES, 40)));
-        assert!(!p.left_too_long(&left(MAX_TRIES - 1, 600)), "once in a while");
-        assert!(p.left_too_long(&left(MAX_TRIES, 43)));
+        for kind in [ErrorKind::Network, ErrorKind::Io] {
+            assert_eq!(Some(1_000_000 + 1_800_000), p.in_part_until(&part(kind, 4)));
+            assert_eq!(None, p.in_part_until(&part(kind, MAX_TRIES)));
+        }
+        assert_eq!(None, p.in_part_until(&part(ErrorKind::Other, 1)), "a Drive run");
+        assert_eq!(None, p.in_part_until(&failed(ErrorKind::Io, 1)));
     }
 }

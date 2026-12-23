@@ -4755,6 +4755,14 @@ fn folder_now(n: &Node) -> wasl_proto::FolderStatus {
     n.daemon.folder_statuses(Lang::En).unwrap().remove(0)
 }
 
+/// Lets `secs` seconds go by since the folder's last try on `n`.
+fn pass(n: &Node, secs: u64) {
+    let s = n.daemon.store.lock();
+    let mut st = s.get_pair("p").unwrap().unwrap().status;
+    st.last_run_at = st.last_run_at.map(|at| at - secs as i64 * 1000);
+    s.set_pair_status("p", &st).unwrap();
+}
+
 /// Three devices, and a program on one of them has a file open that another one edits.
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]
@@ -4809,21 +4817,16 @@ async fn a_file_held_open_is_named_until_it_is_let_go() {
         "{now:?}"
     );
 
-    // For a long time: the folder still runs on its own, and in the end it asks for a hand.
-    for _ in 1..wasl_proto::retry::MAX_TRIES {
-        b.daemon.run("p", Trigger::Schedule).await;
+    // Tried often, but not for long.
+    for _ in 0..wasl_proto::retry::MAX_TRIES {
+        b.daemon.run("p", Trigger::Manual).await;
     }
-    let now = folder_now(&b);
-    assert_eq!(
-        FolderState::PartlySynced,
-        now.state,
-        "tried often, but not for long"
-    );
-    {
-        let s = b.daemon.store.lock();
-        let mut st = s.get_pair("p").unwrap().unwrap().status;
-        st.last_success_at = Some(st.last_run_at.unwrap() - 3_600_000);
-        s.set_pair_status("p", &st).unwrap();
+    assert_eq!(FolderState::PartlySynced, folder_now(&b).state);
+    // For a long time: in the end it asks for a hand.
+    for pause in wasl_proto::retry::BACKOFF_SECS {
+        assert_eq!(FolderState::PartlySynced, folder_now(&b).state);
+        pass(&b, pause);
+        b.daemon.run("p", Trigger::Schedule).await;
     }
     let now = folder_now(&b);
     assert_eq!(
@@ -4833,7 +4836,7 @@ async fn a_file_held_open_is_named_until_it_is_let_go() {
 
     drop(open);
     while asked.try_recv().is_ok() {}
-    // Up to four minutes after the fifth try, so the run itself is asked for here.
+    // Its interval or its own retry starts the next run: that is asked for here.
     b.daemon.run("p", Trigger::Schedule).await;
     assert_eq!(
         b"edited".to_vec(),
@@ -4924,14 +4927,48 @@ async fn a_sync_another_device_breaks_off_is_tried_again_and_then_needs_the_pers
     assert!(!now.words.text.contains("Google"), "{}", now.words.text);
     assert_eq!(1, now.retry.unwrap().attempt);
     // A run something else starts before the pause is over is not one of the tries.
+    // It doesn't put the next one off either.
+    let next = folder_now(&b).retry;
     b.daemon.run("p", Trigger::Instant).await;
-    assert_eq!(1, folder_now(&b).retry.unwrap().attempt);
-    for _ in 1..wasl_proto::retry::MAX_TRIES {
-        b.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(next, folder_now(&b).retry);
+    for pause in wasl_proto::retry::BACKOFF_SECS {
+        assert_eq!(FolderState::Waiting, folder_now(&b).state);
+        pass(&b, pause);
+        b.daemon.run("p", Trigger::Schedule).await;
     }
     let now = folder_now(&b);
     assert_eq!((FolderState::NeedsYou, None), (now.state, now.retry), "{now:?}");
     assert!(!now.words.text.contains("Google"), "{}", now.words.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_broke_off_and_left_is_waited_for() {
+    use wasl_proto::{FolderState, WaitReason};
+    let b = node("Desktop");
+    {
+        // Synced before.
+        let s = b.daemon.store.lock();
+        let mut st = s.get_pair("p").unwrap().unwrap().status;
+        st.last_success_at = Some(1);
+        s.set_pair_status("p", &st).unwrap();
+    }
+    let (c, _) = with_lists(&b, &[false]).await;
+    b.daemon.run("p", Trigger::Schedule).await;
+    assert!(folder_now(&b).retry.is_some());
+    c.close();
+    let d = b.daemon.devices.clone().unwrap();
+    eventually("C is gone", || d.connected().is_empty()).await;
+    pass(&b, 30);
+    assert_eq!(
+        RunStatus::Skipped,
+        b.daemon.run("p", Trigger::Schedule).await.status
+    );
+    let now = folder_now(&b);
+    assert_eq!(
+        (FolderState::Waiting, Some(WaitReason::Device), None),
+        (now.state, now.wait, now.retry),
+        "{now:?}"
+    );
 }
 
 /// Runs B, which gets a 3,000 byte file from A, and asks for another round while the third device

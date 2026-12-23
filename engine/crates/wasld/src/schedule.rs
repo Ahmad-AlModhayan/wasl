@@ -103,6 +103,12 @@ pub fn due(pair: &Pair, global: Option<u32>, now_ms: i64) -> bool {
     }
 }
 
+/// Whether a sync between devices that finished in part still has its pause: the interval doesn't
+/// start it before that, or its runs would never count as the tries they are.
+fn paused(policy: &RetryPolicy, pair: &Pair, now_ms: i64) -> bool {
+    policy.in_part_until(&pair.status).is_some_and(|at| now_ms < at)
+}
+
 struct Watching {
     root: PathBuf,
     _watcher: RecommendedWatcher,
@@ -269,7 +275,7 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                 Some(Trigger::Schedule)
             } else if retry.is_some() && p.status.last_status == Some(RunStatus::Failed) {
                 None
-            } else if back || due(p, global, now_ms) {
+            } else if back || (due(p, global, now_ms) && !paused(&timing.retry, p, now_ms)) {
                 Some(Trigger::Schedule)
             } else if wanted.contains_key(p.id.as_str())
                 && settled(&daemon, &changed, &p.id, now, timing.settle)
@@ -896,6 +902,18 @@ mod tests {
             1_000,
         );
         assert_eq!(None, policy.plan(&done.status), "it gave up");
+    }
+
+    #[test]
+    fn the_interval_does_not_cut_the_pause_of_a_run_in_part_short() {
+        const MIN: i64 = 60_000;
+        let policy = RetryPolicy::DEFAULT;
+        let mut p = failing(wasl_proto::ErrorKind::Network, 4, 0);
+        p.status.last_status = Some(RunStatus::Partial);
+        assert!(due(&p, None, 20 * MIN) && paused(&policy, &p, 20 * MIN));
+        assert!(!paused(&policy, &p, 30 * MIN), "the fifth try comes");
+        p.status.last_error_kind = Some(wasl_proto::ErrorKind::Other);
+        assert!(!paused(&policy, &p, 20 * MIN), "a Drive run keeps its interval");
     }
 
     #[test]

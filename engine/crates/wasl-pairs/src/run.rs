@@ -338,7 +338,8 @@ fn merge(drive: RunOutcome, devices: RunOutcome) -> RunOutcome {
     let mut out = drive;
     if matches!(devices.status, RunStatus::Failed | RunStatus::Partial) && out.status == RunStatus::Success {
         out.status = RunStatus::Partial;
-        out.error_kind = devices.error_kind;
+        // A passing cause is retried only for a pair whose runs are the devices' own.
+        out.error_kind = devices.error_kind.filter(|k| !k.transient());
     }
     if let Some(m) = devices.message
         && out.message.as_deref() != Some(m.as_str())

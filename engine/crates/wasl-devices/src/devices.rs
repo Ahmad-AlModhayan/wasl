@@ -47,13 +47,13 @@ use wasl_net::{
     Admit, DeviceId, DeviceKey, Endpoint, GroupOp, GroupOps, IndexPage, KeyStore, NetKind, Nets, OpId,
     PairReply, PairRound, PeerError, PeerLink, PeerResult, PeerService, QuicError, QuicLink, ShareId, Trust,
 };
-use wasl_proto::Note;
 use wasl_proto::words::Values;
 use wasl_proto::{
     DeviceFacts, DeviceKind, DeviceNeedsUpdate, DeviceStatus, DeviceWasReset, FolderPeer, FolderStatus, Lang,
     OtherWay, ResetSide, UpdateSide, device_status,
     devices::{UNNAMED_DEVICE, fit_name},
 };
+use wasl_proto::{Note, RetryPolicy};
 use wasl_store::{LogValue, NewOffer, OfferState, Pair, RunStats, SharedStore};
 
 use crate::addresses::AddressBook;
@@ -2508,6 +2508,9 @@ impl Devices {
     /// pair's status comes from its Drive run).
     fn record(&self, pair: &Pair, outcome: &RunOutcome, ignored: u32, trigger: Trigger) {
         if outcome.status == RunStatus::Skipped {
+            if outcome.message.as_deref() == Some(NO_PEER) {
+                self.nobody_to_retry_with(pair);
+            }
             return;
         }
         let now = std::time::SystemTime::now()
@@ -2545,15 +2548,17 @@ impl Devices {
         }
         let mut st = current.status;
         let passing = |kind: Option<ErrorKind>| kind.is_some_and(ErrorKind::transient);
-        // Started for something else before the retry's pause was over: not one of the tries.
-        let early = passing(outcome.error_kind)
-            && trigger != Trigger::Manual
-            && wasl_proto::retry::plan(&st)
-                .and_then(|r| r.next_at)
-                .is_some_and(|at| now < at);
-        // As for Drive: the tries of a passing cause are its own.
-        let same_sort = passing(st.last_error_kind) == passing(outcome.error_kind);
-        st.last_run_at = Some(now);
+        let both_pass = passing(st.last_error_kind) && passing(outcome.error_kind);
+        let same_sort = both_pass || st.last_error_kind == outcome.error_kind;
+        // Started before the pause was over: not one of the tries, and the pause goes on. "Sync now"
+        // is one for a device that broke off, but nobody's file closes by asking often.
+        let early = outcome.status == RunStatus::Partial
+            && same_sort
+            && !(both_pass && trigger == Trigger::Manual)
+            && RetryPolicy::DEFAULT.in_part_until(&st).is_some_and(|at| now < at);
+        if !early {
+            st.last_run_at = Some(now);
+        }
         st.last_status = Some(outcome.status);
         if outcome.status == RunStatus::Success {
             st.last_success_at = Some(now);
@@ -2570,6 +2575,25 @@ impl Devices {
             };
         }
         let _ = s.set_pair_status(&pair.id, &st);
+    }
+
+    /// The device that broke the last run off is gone, and so is every other: there is nothing to try
+    /// again. The folder waits for the device, as its status says, and runs when one is back.
+    fn nobody_to_retry_with(&self, pair: &Pair) {
+        let s = self.store.lock();
+        let Ok(Some(current)) = s.get_pair(&pair.id) else {
+            return;
+        };
+        let mut st = current.status;
+        let broken_off = st.last_status == Some(RunStatus::Partial)
+            && st.last_error_kind.is_some_and(ErrorKind::transient);
+        if broken_off {
+            st.last_status = Some(RunStatus::Skipped);
+            st.last_error = None;
+            st.last_error_kind = None;
+            st.consecutive_failures = 0;
+            let _ = s.set_pair_status(&pair.id, &st);
+        }
     }
 
     /// The member at the other end of `link` leaves the folder out of what it shares: asks whether
@@ -2964,7 +2988,10 @@ impl Devices {
             }
         );
         let mut summary = rest.summary.clone();
-        open_here.extend(rest.open_here.values().flatten().cloned());
+        // Asked again: another device may have brought it since, in a later round.
+        let still = rest.open_here.values().flatten();
+        open_here.extend(still.filter(|rel| sync.held_open(rel)).cloned());
+        rest.waits |= !open_here.is_empty();
         if !open_here.is_empty() {
             let names: Vec<String> = open_here.iter().cloned().collect();
             message = format!("{message}. {}", wasl_proto::words::files_open_message(&names));

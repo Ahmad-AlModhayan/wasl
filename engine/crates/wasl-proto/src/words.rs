@@ -3349,8 +3349,12 @@ pub fn files_open_message(names: &[String]) -> String {
 
 const FILES_OPEN: &str = " file(s) here are open in another program: ";
 
-/// How many files a run's message says are open in another program ([`files_open_message`]).
+/// How many files a run's message says are open in another program ([`files_open_message`]); None
+/// when it counts what failed with Drive too ([`partial_count`]): that comes first.
 pub fn files_open_count(message: &str) -> Option<u64> {
+    if partial_count(message).is_some() {
+        return None;
+    }
     let (before, _) = message.split_once(FILES_OPEN)?;
     before.rsplit(' ').next()?.parse().ok()
 }
