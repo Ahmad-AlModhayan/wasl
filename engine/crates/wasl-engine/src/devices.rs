@@ -20,10 +20,12 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use wasl_chunk::{ChunkList, ChunkLocation, ChunkParams, ChunkSource, Hash, plan_fetch};
 use wasl_core::names::{NameRules, to_local_name_with};
-use wasl_core::nway::{ConflictMode, Index, Scanned, Step, Version, conflict_key, plan_with};
+use wasl_core::nway::{
+    ConflictMode, Index, IndexEntry, Scanned, Step, Version, conflict_key, is_racy, plan_with,
+};
 use wasl_core::vv::{Causality, ShortId, VersionVector};
 use wasl_core::{Action, LocalEntry, PlanSummary, RemoteEntry, SyncPlan};
-use wasl_fs::LocalFs;
+use wasl_fs::{FsEntry, LocalFs};
 use wasl_ignore::{FileKind, IgnoreRules};
 use wasl_net::{DeviceId, IndexPage, Offer, PeerError, PeerLink, PeerResult, PeerService, ShareId};
 use wasl_proto::words::{Lang, Values};
@@ -33,7 +35,7 @@ use wasl_store::{OLD_INDEX_LIMIT, OVERWRITTEN, Pair, SharedStore, Store};
 use crate::apply::Apply;
 use crate::engine::{Preview, PreviewWatch};
 use crate::error::{EngineError, Result};
-use crate::support::{CancelToken, Clock, Phase, new_id};
+use crate::support::{CancelToken, Clock, Phase, SystemClock, new_id};
 use futures_util::StreamExt;
 
 /// The chunking scheme a pair's stored chunk lists follow (`wasl_chunk::ChunkParams::for_size`);
@@ -588,6 +590,7 @@ impl DeviceSync {
             !matches!(known, Some(Causality::Equal | Causality::Dominates))
         });
         let mut files = Vec::new();
+        let since = SystemClock.now_ms();
         for (key, v) in arriving.iter().filter(|(_, v)| !v.is_dir) {
             let rel = self.lp(key);
             let found = self.fs.stat(&rel).ok().flatten();
@@ -624,7 +627,7 @@ impl DeviceSync {
         }
         for (key, v, found) in files {
             bring_back_folders(index, key);
-            record(index, key, v.clone(), found.size, found.mtime_ms);
+            record_file(index, key, v.clone(), &found, since);
         }
         // One that holds something stays, and the scan counts it.
         let mut made: BTreeSet<String> = arriving
@@ -1147,12 +1150,12 @@ impl DeviceSync {
                     author,
                 } => {
                     if let Some(e) = index.entries.get(&key).cloned() {
-                        let mut v = e.version;
+                        let mut v = e.version.clone();
                         report.said_again += usize::from(v.vv == vv);
                         v.vv = vv;
                         v.mtime = mtime;
                         v.author = author;
-                        record(&mut index, &key, v, e.local_size, e.local_mtime);
+                        record_as(&mut index, &key, v, &e);
                     }
                     report.adopted += 1;
                     Ok(())
@@ -1167,7 +1170,7 @@ impl DeviceSync {
                     copy_key,
                 } => {
                     let r = self
-                        .resolve(&mut index, &key, copy_key.as_deref(), &mut changed)
+                        .resolve(&mut index, &key, &winner, copy_key.as_deref(), &mut changed)
                         .await;
                     match r {
                         Ok(put_aside) => {
@@ -1225,7 +1228,8 @@ impl DeviceSync {
             if !made_again.is_empty() {
                 let now = self.clock.now_ms();
                 unused.extend(load_unused(&s, &self.pair.id, now)?);
-                unused.retain(|k| index.get(k).is_none_or(|l| l.deleted));
+                // What the index says of a folder that still waits is not saved.
+                unused.retain(|k| waiting.keys.contains(k) || index.get(k).is_none_or(|l| l.deleted));
                 save_unused(&s, &self.pair.id, &unused, now)?;
                 s.remove_setting(&arriving_key)?;
             }
@@ -1344,7 +1348,7 @@ impl DeviceSync {
         {
             return false;
         }
-        record(index, new, entry.version, entry.local_size, entry.local_mtime);
+        record_as(index, new, entry.version.clone(), &entry);
         record(index, old, gone.clone(), 0, 0);
         self.move_chunks(old, new);
         true
@@ -1399,7 +1403,7 @@ impl DeviceSync {
         for from in moving {
             let to = format!("{new}{}", &from[old.len()..]);
             if let Some(e) = index.entries.get(&from).cloned() {
-                record(index, &to, e.version, e.local_size, e.local_mtime);
+                record_as(index, &to, e.version.clone(), &e);
                 record(index, &from, gone[from.as_str()].clone(), 0, 0);
                 self.move_chunks(&from, &to);
             }
@@ -1438,6 +1442,18 @@ impl DeviceSync {
         })
     }
 
+    /// Whether the folder `v` arrives where only a stopped pull left one ([`unused_key`]): that one is
+    /// nobody's, so it is not in the way. Left to wait, `v` would not be recorded while what is in
+    /// it is, and the next scan would take the folder for one made here.
+    fn unused_here(&self, key: &str, v: &Version) -> io::Result<bool> {
+        if v.deleted || !v.is_dir {
+            return Ok(false);
+        }
+        let now = self.clock.now_ms();
+        let noted = load_unused(&self.store.lock(), &self.pair.id, now).is_ok_and(|u| u.contains(key));
+        Ok(noted && self.fs.stat(&self.lp(key))?.is_some_and(|d| d.is_dir))
+    }
+
     async fn take(
         &self,
         link: &dyn PeerLink,
@@ -1455,7 +1471,7 @@ impl DeviceSync {
             record(index, key, v.clone(), 0, 0);
             return Ok(());
         }
-        if !self.clean(index, key).map_err(later)? {
+        if !self.clean(index, key).map_err(later)? && !self.unused_here(key, v).map_err(later)? {
             return Err(Deferred::Later);
         }
         // Everything below changes the disk only through the apply layer, which looks at the item
@@ -1543,6 +1559,7 @@ impl DeviceSync {
                 .keep_folder_and_file(index, key, v, &list, staged, waiting, report)
                 .await;
         }
+        let since = SystemClock.now_ms();
         // The old copy, if any, goes to the bin from beside the swap, under the one bin policy.
         let Some(installed) = apply
             .install(staged, key, &rel, Some(v.mtime), OVERWRITTEN)
@@ -1555,7 +1572,7 @@ impl DeviceSync {
         apply.before_record().map_err(later)?;
         remember_chunks(&self.store, &self.pair.id, key, &list).map_err(later)?;
         bring_back_folders(index, key);
-        record(index, key, v.clone(), installed.size, installed.mtime_ms);
+        record_file(index, key, v.clone(), &installed, since);
         report.taken += 1;
         report.received += 1;
         Ok(())
@@ -1634,6 +1651,7 @@ impl DeviceSync {
             // Another device may have made the same copy already.
             if index.get(&copy).is_none_or(|c| c.deleted || c.hash != v.hash) {
                 let copy = self.free_copy_name(index, &copy)?;
+                let since = SystemClock.now_ms();
                 let installed = self
                     .apply_for(index, &[&copy])
                     .install(staged.clone(), &copy, &self.lp(&copy), Some(v.mtime), OVERWRITTEN)
@@ -1647,7 +1665,7 @@ impl DeviceSync {
                     author: index.me,
                     ..v.clone()
                 };
-                record(index, &copy, version, installed.size, installed.mtime_ms);
+                record_file(index, &copy, version, &installed, since);
             }
             self.keep_folder(index, key, v, waiting, report)
         }
@@ -1780,9 +1798,13 @@ impl DeviceSync {
         &self,
         index: &mut Index,
         key: &str,
+        winner: &Version,
         copy_key: Option<&str>,
         changed: &mut Vec<String>,
     ) -> Result<bool, Deferred> {
+        if self.unused_here(key, winner).map_err(later)? {
+            return Ok(false); // Nothing of anyone's to keep.
+        }
         if !self.clean(index, key).map_err(later)? {
             return Err(Deferred::Later);
         }
@@ -1814,7 +1836,7 @@ impl DeviceSync {
                     .unwrap_or_default()
                     .ticked(index.me);
                 v.author = index.me;
-                record(index, copy, v, local.local_size, local.local_mtime);
+                record_as(index, copy, v, &local);
                 let old_list = {
                     let s = self.store.lock();
                     s.chunked_blake3(&self.pair.id, key)
@@ -2058,11 +2080,35 @@ fn entry_bytes(key: &str, v: &Version) -> usize {
     key.len() + 128 + v.vv.entries().count() * 16
 }
 
+/// Records `v`, and the size and time this disk shows for it.
 fn record(index: &mut Index, key: &str, v: Version, local_size: u64, local_mtime: i64) {
+    let marked = index
+        .entries
+        .get(key)
+        .is_some_and(|e| e.read_again && (e.local_size, e.local_mtime) == (local_size, local_mtime));
     index.record(key, v);
     if let Some(e) = index.entries.get_mut(key) {
         e.local_size = local_size;
         e.local_mtime = local_mtime;
+        e.read_again = marked;
+    }
+}
+
+/// [`record`] for a file read or put in place since `since`. Saved again with the same size and, on
+/// a coarse clock, the same time it would look untouched, so one this new is read again by the next
+/// scan.
+fn record_file(index: &mut Index, key: &str, v: Version, file: &FsEntry, since: i64) {
+    record(index, key, v, file.size, file.mtime_ms);
+    if let Some(e) = index.entries.get_mut(key) {
+        e.read_again |= is_racy(file.mtime_ms, since);
+    }
+}
+
+/// [`record`] for the file `was` describes, which is not read now.
+fn record_as(index: &mut Index, key: &str, v: Version, was: &IndexEntry) {
+    record(index, key, v, was.local_size, was.local_mtime);
+    if let Some(e) = index.entries.get_mut(key) {
+        e.read_again |= was.read_again;
     }
 }
 
@@ -2107,7 +2153,7 @@ fn arriving_key(pair_id: &str) -> String {
 /// The setting that holds the empty folders a pull made for something that never arrived and that
 /// can't be removed yet: `[since, [key, ...]]`. Scans leave them out and try to remove them again. One
 /// is given up, and then counts like any other folder, once it holds something, once the index has a
-/// folder there again, or [`UNUSED_FOR_MS`] after it was first noted.
+/// folder there again and no step for it waits, or [`UNUSED_FOR_MS`] after it was first noted.
 fn unused_key(pair_id: &str) -> String {
     format!("unused:{pair_id}")
 }
