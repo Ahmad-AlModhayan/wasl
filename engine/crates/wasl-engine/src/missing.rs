@@ -75,24 +75,16 @@ impl Executor {
         }
         let root = self.remote_id("").unwrap_or_default();
         // My Drive can be named by its alias, while its items name it by its id.
-        let real_root = if root == "root" {
-            match self.remote.current(&root).await {
-                Ok(info) => info.map(|i| i.id),
-                Err(e) => {
-                    let mut failed = Some(EngineError::from(e));
-                    answers.extend(ids.into_iter().map(|id| (id, Answer::Failed(failed.take()))));
-                    return answers;
-                }
+        let real_root = match self.remote.real_id(&root).await {
+            Ok(id) => id,
+            Err(e) => {
+                let mut failed = Some(EngineError::from(e));
+                answers.extend(ids.into_iter().map(|id| (id, Answer::Failed(failed.take()))));
+                return answers;
             }
-        } else {
-            None
         };
         let folders: Arc<Mutex<HashMap<String, bool>>> = Arc::new(Mutex::new(
-            [Some(root), real_root]
-                .into_iter()
-                .flatten()
-                .map(|id| (id, true))
-                .collect(),
+            [root, real_root].into_iter().map(|id| (id, true)).collect(),
         ));
         let mut ids = ids.into_iter();
         let mut open = tokio::task::JoinSet::new();

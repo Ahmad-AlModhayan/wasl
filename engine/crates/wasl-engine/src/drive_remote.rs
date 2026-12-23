@@ -142,6 +142,13 @@ impl Remote for DriveRemote {
         Ok(Some(info(&f)))
     }
 
+    async fn real_id(&self, folder_id: &str) -> Result<String> {
+        if folder_id == wasl_drive::MY_DRIVE {
+            return self.client.root_id(&self.account).await;
+        }
+        Ok(folder_id.to_owned())
+    }
+
     async fn whereabouts(&self, id: &str) -> Result<Whereabouts> {
         let fields = "id,name,mimeType,parents,trashed";
         match self.client.get_file_fields(&self.account, id, fields).await {

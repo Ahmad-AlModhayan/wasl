@@ -551,10 +551,22 @@ async fn my_drive_named_by_its_alias_lists_the_same() {
     let by_id = t.cache.list_subtree(ACCOUNT, "ROOT", None).await.unwrap();
     assert_eq!(3, by_id.entries.len());
     let by_alias = t.cache.list_subtree(ACCOUNT, "root", None).await.unwrap();
-    assert_eq!(by_id, by_alias);
-    let by_id = t.cache.list_top_level(ACCOUNT, "ROOT", None).await.unwrap();
-    let by_alias = t.cache.list_top_level(ACCOUNT, "root", None).await.unwrap();
-    assert_eq!(by_id, by_alias);
+    assert_eq!(by_id.entries.len(), by_alias.entries.len());
+    let top = t.cache.list_top_level(ACCOUNT, "root", None).await.unwrap();
+
+    // What is directly in the folder names it the way the caller does; the rest is the same.
+    for listing in [&by_alias, &top] {
+        let parent = |id: &str| {
+            let e = listing.entries.iter().find(|e| e.id == id).unwrap();
+            e.parent_id.clone().unwrap()
+        };
+        assert_eq!(("root".into(), "root".into()), (parent("A"), parent("C")));
+    }
+    for (a, b) in by_id.entries.iter().zip(&by_alias.entries) {
+        assert_eq!((&a.id, &a.key), (&b.id, &b.key));
+    }
+    let deep = by_alias.entries.iter().find(|e| e.id == "B").unwrap();
+    assert_eq!(Some("A"), deep.parent_id.as_deref());
 }
 
 // ================================================================ snapshot

@@ -730,7 +730,7 @@ impl Daemon {
             .unwrap_or(trimmed)
             .trim_matches('/');
         let mut current = DriveFolder {
-            id: "root".into(),
+            id: wasl_drive::MY_DRIVE.into(),
             name: "My Drive".into(),
             drive_id: None,
         };
