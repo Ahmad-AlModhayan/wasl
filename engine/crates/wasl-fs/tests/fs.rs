@@ -616,3 +616,17 @@ fn every_name_the_mapper_makes_for_windows_passes_the_windows_check() {
         assert!(wasl_fs::check_rel_on(&local, true).is_ok(), "{n:?} -> {local:?}");
     }
 }
+
+/// Windows answers "not found" for a path below a file, Linux and macOS "not a directory".
+#[test]
+fn nothing_is_below_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = StdFs::new(dir.path().join("root"), dir.path().join("bin"));
+    std::fs::create_dir_all(dir.path().join("root")).unwrap();
+    std::fs::write(dir.path().join("root/d"), b"a file").unwrap();
+    assert!(fs.stat("d/x.txt").unwrap().is_none());
+    assert!(fs.stat("d/e/x.txt").unwrap().is_none());
+    assert!(fs.staging_path("d/x.txt").is_ok());
+    assert!(!fs.remove_dir_if_empty("d/e").unwrap());
+    assert!(fs.bin_copy("d/x.txt").unwrap().is_none());
+}

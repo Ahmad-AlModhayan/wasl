@@ -3270,3 +3270,192 @@ async fn a_dropped_preview_scan_holds_the_pair_until_it_stops_reading() {
     .await
     .expect("still held after the scan ended");
 }
+
+/// A replaced the folder with a file while a folder in it was deleted elsewhere. As the service does it,
+/// only a run with news makes the others run: the file has to reach them that way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_in_place_of_a_folder_reaches_every_device() {
+    let d = [Device::new(1), Device::new(2), Device::new(3)];
+    d[0].write("d/e/h/i.txt", b"one");
+    settle(&[&d[0], &d[1], &d[2]]).await;
+    std::fs::remove_dir_all(d[0].root.join("d")).unwrap();
+    d[0].write("d", b"a file now");
+    std::fs::remove_dir_all(d[2].root.join("d/e/h")).unwrap();
+    d[2].sync.scan().await.unwrap();
+    std::fs::remove_dir_all(d[1].root.join("d/e")).unwrap();
+    settle(&[&d[1], &d[2]]).await;
+    let mut due = std::collections::VecDeque::from([0]);
+    while let Some(i) = due.pop_front() {
+        let mut news = d[i].sync.scan().await.unwrap().changed > 0;
+        let others = [(i + 1) % 3, (i + 2) % 3];
+        for j in others {
+            let r = d[i].pull_from(&d[j]).await;
+            news |= r.taken + r.conflicts > 0 || (r.adopted > 0 && r.deferred == 0);
+        }
+        due.extend(others.into_iter().filter(|_| news));
+    }
+    for x in &d {
+        assert!(x.root.join("d").is_file());
+    }
+}
+
+/// A pull that made `d` again for an edited file was stopped, and another program has `d` open at the next
+/// scan. B deletes `d` too: it stays deleted.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_open_elsewhere_after_a_stop_stays_deleted() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("d/x.txt", b"one");
+    settle(&[&a, &b]).await;
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    b.write("d/x.txt", b"edited on B");
+    b.sync.scan().await.unwrap();
+    a.restart(Some(FaultPlan::stop_at(0)));
+    a.sync.scan().await.unwrap();
+    assert!(a.sync.pull(&a.link_to(&b)).await.is_err());
+    a.restart(None);
+    // Opened without sharing its deletion.
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .custom_flags(0x0200_0000)
+        .open(a.root.join("d"));
+    std::fs::remove_dir_all(b.root.join("d")).unwrap();
+    a.sync.scan().await.unwrap();
+    drop(open);
+    settle(&[&a, &b]).await;
+    assert_eq!(
+        (false, false),
+        (a.root.join("d").exists(), b.root.join("d").exists())
+    );
+}
+
+/// The same stop, then the person puts a file where the folder was. Linux and macOS answer "not a directory"
+/// for `d/x.txt` then, not "not found".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_where_the_folder_was_after_a_stop_does_not_end_every_scan() {
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("d/x.txt", b"one");
+    settle(&[&a, &b]).await;
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    b.write("d/x.txt", b"edited on B");
+    b.sync.scan().await.unwrap();
+    a.restart(Some(FaultPlan::stop_at(0)));
+    a.sync.scan().await.unwrap();
+    assert!(a.sync.pull(&a.link_to(&b)).await.is_err());
+    a.restart(None);
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    a.write("d", b"a file of mine");
+    a.sync.scan().await.unwrap();
+}
+
+/// Keeps other programs from reading `path` until the guard goes.
+struct Closed {
+    #[cfg(windows)]
+    _open: std::fs::File,
+    #[cfg(unix)]
+    path: std::path::PathBuf,
+}
+
+fn close_off(path: &std::path::Path) -> Closed {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut how = std::fs::OpenOptions::new();
+        // Shared with nobody; the flag lets a folder be opened too.
+        how.read(true).share_mode(0).custom_flags(0x0200_0000);
+        Closed {
+            _open: how.open(path).unwrap(),
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0)).unwrap();
+        Closed {
+            path: path.to_owned(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Closed {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// A file and a folder that can't be read now hold up nothing else, and nothing in them reads as
+/// deleted or changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_cant_be_read_holds_up_nothing_else() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("open.txt", b"one");
+    a.write("shut/in/x.txt", b"in there");
+    settle(&[&a, &b]).await;
+    a.write("open.txt", b"edited, and open in a program");
+    a.write("new.txt", b"new, and open in a program");
+    a.write("fine.txt", b"fine");
+    let closed = ["open.txt", "new.txt", "shut"].map(|p| close_off(&a.root.join(p)));
+    let r = a.sync.scan().await.unwrap();
+    assert_eq!(vec!["new.txt", "open.txt"], r.unread_files);
+    assert_eq!(vec!["shut"], r.unread_folders);
+    assert_eq!(2, r.unread_notes().len());
+    b.pull_from(&a).await;
+    assert_eq!(b"fine".to_vec(), b.files()["fine.txt"]);
+    assert_eq!(b"one".to_vec(), b.files()["open.txt"]);
+    assert_eq!(b"in there".to_vec(), b.files()["shut/in/x.txt"]);
+    drop(closed);
+    settle(&[&a, &b]).await;
+    assert_eq!(a.files(), b.files());
+    assert_eq!(4, b.files().len());
+}
+
+/// A name with a backslash in it is refused by every other device: it stays here, and the rest syncs.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_no_device_accepts_holds_up_nothing_else() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("fine.txt", b"fine");
+    a.write("a\\b.txt", b"odd");
+    a.write("c\\d/x.txt", b"in an odd folder");
+    let r = a.sync.scan().await.unwrap();
+    assert_eq!(
+        (vec!["a\\b.txt".to_owned()], 1),
+        (r.unread_files, r.unread_folders.len())
+    );
+    settle(&[&a, &b]).await;
+    assert_eq!(vec!["fine.txt"], b.files().into_keys().collect::<Vec<_>>());
+}
+
+/// The folder a stopped pull made stays open in a program: scans leave it out for a day, and then it
+/// counts like any other folder.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_stays_open_after_a_stop_is_given_up_after_a_day() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("d/e/x.txt", b"one");
+    settle(&[&a, &b]).await;
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    b.write("d/e/x.txt", b"edited on B");
+    b.sync.scan().await.unwrap();
+    a.restart(Some(FaultPlan::stop_at(0)));
+    a.sync.scan().await.unwrap();
+    assert!(a.sync.pull(&a.link_to(&b)).await.is_err());
+    a.restart(None);
+    let mut how = std::fs::OpenOptions::new();
+    how.read(true).share_mode(3).custom_flags(0x0200_0000);
+    let _open = how.open(a.root.join("d/e")).unwrap();
+    let minute = 60 * 1000;
+    for _ in 0..2 {
+        assert_eq!(0, a.sync.scan().await.unwrap().changed);
+        a.clock.0.fetch_add((12 * 60 - 1) * minute, Ordering::Relaxed);
+    }
+    assert_eq!(0, a.sync.scan().await.unwrap().changed);
+    a.clock.0.fetch_add(3 * minute, Ordering::Relaxed);
+    assert_eq!(2, a.sync.scan().await.unwrap().changed, "d and d/e");
+    assert_eq!(0, a.sync.scan().await.unwrap().changed);
+}

@@ -163,6 +163,15 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
   down what (a setting, `arriving:<pair>`), and drops the note once the index is saved. A scan that
   finds the note records the files that had arrived as the versions they are, and removes the folders
   made for what had not. Otherwise both would look new here, and undo a deletion made elsewhere since.
+  A folder like that which a program has open can't be removed yet. It stays noted (`unused:<pair>`),
+  and every scan leaves it out and tries again. It is given up, and counts like any other folder, once
+  something is in it, once a folder is there again for the other devices, or after a day.
+- **What a pull leaves.** A step that waits for something the same pull deals with later is tried once
+  more at its end. What is left then (a file open in a program, say) makes the folder run again by
+  itself after 15 seconds, then after twice as long each time while nothing arrives, six times at most.
+  After that its interval is left. Two spellings of one name don't count: a person has to rename one.
+- **What can't be read.** A file or folder that can't be read counts as it was at the last scan, and is
+  named in the run's report. The rest of the folder syncs.
 - **Limits.** A device on a release before this rule doesn't announce again, so with one in the
   group two versions made at the same time can still stay different until one is edited. A deletion
   of more items than one pull reads (200,000) can bring a deleted folder back, empty.

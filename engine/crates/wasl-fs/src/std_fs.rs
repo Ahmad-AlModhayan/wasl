@@ -53,7 +53,7 @@ impl StdFs {
                     ));
                 }
                 Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => exists = false,
+                Err(e) if nothing_there(&e) => exists = false,
                 Err(e) => return Err(e),
             }
         }
@@ -71,6 +71,12 @@ impl StdFs {
         }
         Ok(self.bin_dir.join(location))
     }
+}
+
+/// Whether `e` says that nothing is at a path. For `d/x.txt` where `d` is a file, Windows answers
+/// "not found", Linux and macOS "not a directory".
+fn nothing_there(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
 }
 
 fn mtime_ms(meta: &fs::Metadata) -> i64 {
@@ -146,7 +152,11 @@ impl LocalFs for StdFs {
             if ft.is_symlink() {
                 continue;
             }
-            let meta = item.metadata()?;
+            let meta = match item.metadata() {
+                Ok(m) => m,
+                Err(e) if nothing_there(&e) => continue, // gone since it was listed
+                Err(e) => return Err(e),
+            };
             if meta.is_dir() || meta.is_file() {
                 out.push(entry(name, &meta));
             }
@@ -165,7 +175,7 @@ impl LocalFs for StdFs {
         match fs::symlink_metadata(&p) {
             Ok(m) if m.file_type().is_symlink() => Ok(None),
             Ok(m) => Ok(Some(entry(rel.rsplit('/').next().unwrap_or(rel).to_owned(), &m))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) if nothing_there(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -233,7 +243,7 @@ impl LocalFs for StdFs {
         }
         let entries: Vec<_> = match fs::read_dir(&p) {
             Ok(it) => it.collect::<io::Result<_>>()?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if nothing_there(&e) => return Ok(false),
             Err(e) => return Err(e),
         };
         let leftovers: Vec<_> = entries
@@ -320,7 +330,7 @@ impl LocalFs for StdFs {
         match fs::symlink_metadata(&src) {
             Ok(m) if m.is_file() => {}
             Ok(_) => return Err(io::Error::new(io::ErrorKind::Unsupported, "not a plain file")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if nothing_there(&e) => return Ok(None),
             Err(e) => return Err(e),
         }
         fs::create_dir_all(&self.bin_dir)?;
