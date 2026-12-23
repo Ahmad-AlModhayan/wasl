@@ -215,5 +215,9 @@ fn local_ns(mtime: i64) -> Result<i64> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-    Ok(if ns > 0 && mtime > now - RACY_MS { ns.saturating_add(1) } else { ns })
+    Ok(if ns > 0 && mtime > now - RACY_MS {
+        ns.saturating_add(1)
+    } else {
+        ns
+    })
 }

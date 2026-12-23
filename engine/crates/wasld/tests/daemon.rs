@@ -624,9 +624,8 @@ async fn several_changes_during_a_run_give_one_follow_up_run() {
 }
 
 /// Issue #88: a sync the person started is followed like the watcher's runs, and its own file
-/// doesn't run the pair again. The sync starts as the pair is set to sync on change, before the
-/// new watcher's catch-up run (wasl#38) is due, so no run of the watcher's own starts ahead of the
-/// manual sync and leaves it skipped.
+/// doesn't run the pair again. The pair is set to sync on change only once that sync is on its way, so
+/// no run of the watcher's own starts ahead of it and leaves it skipped.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_during_a_manual_sync_gets_one_follow_up_run() {
     let g = google().await;

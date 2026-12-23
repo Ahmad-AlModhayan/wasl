@@ -366,7 +366,11 @@ impl Engine {
                     .status
                     .last_run_at
                     .is_none_or(|run| d.mtime_ms > run - RACY_MS)
-                    || self.store.lock().baseline_was_racy(pair_id, &b.key).unwrap_or(true);
+                    || self
+                        .store
+                        .lock()
+                        .baseline_was_racy(pair_id, &b.key)
+                        .unwrap_or(true);
                 !b.is_dir && d.size == b.local_size && d.mtime_ms == b.local_mtime && !racy
             }
             _ => false,
