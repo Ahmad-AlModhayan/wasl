@@ -4101,3 +4101,17 @@ async fn a_join_that_cannot_be_saved_leaves_the_other_device_not_known() {
         assert_eq!(before, note());
     }
 }
+
+/// Joining another group leaves the devices of the old one behind, and what was noted about them:
+/// a no said to one of them would otherwise hide a folder for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_of_the_group_left_for_another_are_forgotten() {
+    let (a, b, c) = (node("Laptop"), node("Desktop"), node("Phone"));
+    let [da, db, dc] = [&a, &b, &c].map(|n| n.daemon.devices.clone().unwrap());
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    dc.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&dc.group_ops(), &dc.public_key()).unwrap();
+    let known = |n: &Node| b.daemon.store.lock().device_known(&id(n)).unwrap();
+    assert_eq!((None, Some(true), Some(true)), (known(&a), known(&b), known(&c)));
+}

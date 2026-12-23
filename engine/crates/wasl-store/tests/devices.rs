@@ -850,3 +850,48 @@ fn an_offer_without_a_name_to_show_changes_nothing_here() {
     );
     assert_eq!(OfferState::Declined, state(&s, "s1", "WASL-A"));
 }
+
+#[test]
+fn a_no_is_to_the_name_the_person_saw() {
+    let mut s = store();
+    for d in ["WASL-A", "WASL-B", "WASL-C"] {
+        s.set_device_known(d, true).unwrap();
+    }
+    let called = |name| [offer("s1", name)];
+    s.put_received_offers("WASL-A", &called("Old stuff"), 1).unwrap();
+    s.set_offer_state("s1", "WASL-A", OfferState::Declined).unwrap();
+    s.put_received_offers("WASL-B", &called("Old stuff"), 2).unwrap();
+    // A calls it something else now. The no to A stands, for the name it was said to.
+    s.put_received_offers("WASL-A", &called("Family"), 3).unwrap();
+    assert_eq!(OfferState::Declined, state(&s, "s1", "WASL-A"));
+    s.put_received_offers("WASL-C", &called("Family"), 4).unwrap();
+    assert_eq!(OfferState::New, state(&s, "s1", "WASL-C"), "never heard of it");
+    // B was told nothing itself: under a new name it asks.
+    assert_eq!(OfferState::Declined, state(&s, "s1", "WASL-B"));
+    s.put_received_offers("WASL-B", &called("Photos"), 5).unwrap();
+    assert_eq!(OfferState::New, state(&s, "s1", "WASL-B"));
+    s.put_received_offers("WASL-B", &called("Old stuff"), 6).unwrap();
+    assert_eq!(OfferState::New, state(&s, "s1", "WASL-B"), "on screen: it stays");
+    // Said again to A, under its new name.
+    s.set_offer_state("s1", "WASL-A", OfferState::Declined).unwrap();
+    s.put_received_offers("WASL-C", &[], 7).unwrap();
+    s.put_received_offers("WASL-C", &called("Family"), 8).unwrap();
+    assert_eq!(OfferState::Declined, state(&s, "s1", "WASL-C"));
+}
+
+#[test]
+fn an_accepted_offer_outlasts_the_device_that_was_told_no() {
+    let mut s = store();
+    for d in ["WASL-A", "WASL-B"] {
+        s.set_device_known(d, true).unwrap();
+    }
+    let family = [offer("s1", "Family")];
+    s.put_received_offers("WASL-A", &family, 1).unwrap();
+    s.set_offer_state("s1", "WASL-A", OfferState::Declined).unwrap();
+    s.put_received_offers("WASL-B", &family, 2).unwrap();
+    assert_eq!(OfferState::Declined, state(&s, "s1", "WASL-B"));
+    // Taken from B after all, from the declined ones.
+    s.accept_received_share("p", "s1", "WASL-B", None).unwrap();
+    s.forget_device("WASL-A").unwrap();
+    assert_eq!(OfferState::Accepted, state(&s, "s1", "WASL-B"));
+}

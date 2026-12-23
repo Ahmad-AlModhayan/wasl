@@ -208,6 +208,9 @@ impl Store {
             "UPDATE received_offers SET state = ?3 WHERE share = ?1 AND from_device = ?2",
             params![share_id, from, OfferState::Accepted.as_str()],
         )?;
+        for key in [answered_key(from, share_id), refused_key(from, share_id)] {
+            tx.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -418,11 +421,7 @@ impl Store {
             rows.collect::<rusqlite::Result<_>>()?
         };
         for (share, from) in answered {
-            tx.execute(
-                "UPDATE received_offers SET state = 'new' WHERE share = ?1 AND from_device = ?2",
-                [&share, &from],
-            )?;
-            answer_by_others_no(&tx, &share, &from)?;
+            ask_again(&tx, &share, &from)?;
         }
         drop_notes_of_gone_offers(&tx)?;
         tx.commit()?;
@@ -512,10 +511,15 @@ impl Store {
                  WHERE (received_offers.name, received_offers.files, received_offers.bytes)
                        IS NOT (excluded.name, excluded.files, excluded.bytes)",
             )?;
-            let mut held =
-                tx.prepare_cached("SELECT 1 FROM received_offers WHERE share = ?1 AND from_device = ?2")?;
+            let mut held = tx.prepare_cached(
+                "SELECT o.name, o.state, n.value IS NOT NULL FROM received_offers o
+                 LEFT JOIN settings n ON n.key = 'offer_answered:' || o.from_device || ':' || o.share
+                 WHERE o.share = ?1 AND o.from_device = ?2",
+            )?;
             for o in offers.iter().filter(|o| !o.name.is_empty()) {
-                let first = !held.exists(params![o.share, from])?;
+                let before: Option<(String, String, bool)> = held
+                    .query_row(params![o.share, from], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .optional()?;
                 changed += put.execute(params![
                     o.share,
                     from,
@@ -524,8 +528,20 @@ impl Store {
                     to_i64(o.bytes),
                     now
                 ])?;
-                if first {
-                    answer_by_others_no(&tx, &o.share, from)?;
+                match before {
+                    None => answer_by_others_no(&tx, &o.share, from)?,
+                    // Another device's no was to the name it had: ask, unless one is to this name.
+                    Some((name, _, true)) if name != o.name => ask_again(&tx, &o.share, from)?,
+                    // The person's own no was to the name it had then.
+                    Some((name, state, false))
+                        if name != o.name && state == OfferState::Declined.as_str() =>
+                    {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
+                            [&refused_key(from, &o.share), &name],
+                        )?;
+                    }
+                    Some(_) => {}
                 }
             }
             let keep: HashSet<&str> = offers.iter().map(|o| o.share.as_str()).collect();
@@ -616,7 +632,8 @@ impl Store {
             [share],
         )?;
         self.conn.execute(
-            "DELETE FROM settings WHERE key GLOB 'offer_answered:*:' || ?1",
+            "DELETE FROM settings
+             WHERE key GLOB 'offer_answered:*:' || ?1 OR key GLOB 'offer_refused:*:' || ?1",
             [share],
         )?;
         Ok(())
@@ -625,6 +642,7 @@ impl Store {
     /// Sets the state of `from`'s offer of `share`. False if there is no such offer.
     pub fn set_offer_state(&self, share: &str, from: &str, state: OfferState) -> Result<bool> {
         self.remove_setting(&answered_key(from, share))?;
+        self.remove_setting(&refused_key(from, share))?;
         Ok(self.conn.execute(
             "UPDATE received_offers SET state = ?3 WHERE share = ?1 AND from_device = ?2",
             params![share, from, state.as_str()],
@@ -638,6 +656,22 @@ fn answered_key(from: &str, share: &str) -> String {
     format!("offer_answered:{from}:{share}")
 }
 
+/// The setting that keeps the name `from`'s offer of `share` had when the person said no to it, once
+/// the sender calls it something else.
+fn refused_key(from: &str, share: &str) -> String {
+    format!("offer_refused:{from}:{share}")
+}
+
+/// Makes `from`'s offer of `share`, declined by a no to another device, new again, unless another
+/// no speaks for it.
+fn ask_again(tx: &rusqlite::Transaction<'_>, share: &str, from: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE received_offers SET state = 'new' WHERE share = ?1 AND from_device = ?2",
+        [share, from],
+    )?;
+    answer_by_others_no(tx, share, from)
+}
+
 /// Declines `from`'s offer of `share`, which is new, when the person said no to that folder by that
 /// name from another device kept here, and notes which one: the no is over when that device is
 /// removed. A no to a device that is still new here says nothing about the folder, as it can put
@@ -647,8 +681,9 @@ fn answer_by_others_no(tx: &rusqlite::Transaction<'_>, share: &str, from: &str) 
         .query_row(
             "SELECT COALESCE(n.value, o.from_device) AS told FROM received_offers o
              LEFT JOIN settings n ON n.key = 'offer_answered:' || o.from_device || ':' || o.share
+             LEFT JOIN settings r ON r.key = 'offer_refused:' || o.from_device || ':' || o.share
              WHERE o.share = ?1 AND o.from_device <> ?2 AND o.state = 'declined'
-               AND o.name = (SELECT name FROM received_offers WHERE share = ?1 AND from_device = ?2)
+               AND COALESCE(r.value, o.name) = (SELECT name FROM received_offers WHERE share = ?1 AND from_device = ?2)
                AND EXISTS (SELECT 1 FROM device_notes WHERE device_id = o.from_device AND known = 1)
                AND EXISTS (SELECT 1 FROM device_notes
                            WHERE device_id = COALESCE(n.value, o.from_device) AND known = 1)
@@ -677,8 +712,10 @@ fn answer_by_others_no(tx: &rusqlite::Transaction<'_>, share: &str, from: &str) 
 /// Drops what the settings keep about offers that are gone.
 fn drop_notes_of_gone_offers(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     tx.execute(
-        "DELETE FROM settings WHERE key GLOB 'offer_answered:*' AND NOT EXISTS (
-             SELECT 1 FROM received_offers WHERE key = 'offer_answered:' || from_device || ':' || share)",
+        "DELETE FROM settings WHERE (key GLOB 'offer_answered:*' OR key GLOB 'offer_refused:*')
+         AND NOT EXISTS (SELECT 1 FROM received_offers
+                         WHERE key IN ('offer_answered:' || from_device || ':' || share,
+                                       'offer_refused:' || from_device || ':' || share))",
         [],
     )?;
     Ok(())

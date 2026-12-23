@@ -1415,6 +1415,7 @@ impl Devices {
             let _ = self.store.lock().restore_device_known(&peer, before);
             return Err(e);
         }
+        let left = self.members();
         {
             let mut g = self.group();
             *g = joined;
@@ -1423,6 +1424,10 @@ impl Devices {
             self.endpoint.close_accepted(|id| g.state().device(id).is_some());
         }
         self.forget_strangers_addresses();
+        let members = self.members();
+        for gone in left.iter().filter(|m| !members.iter().any(|n| n.id == m.id)) {
+            self.forget_device(gone.id);
+        }
         // A new group makes an earlier "you were removed" note moot.
         let _ = self.store.lock().set_setting(REMOVED_SETTING, "");
         if self.note_members() {
