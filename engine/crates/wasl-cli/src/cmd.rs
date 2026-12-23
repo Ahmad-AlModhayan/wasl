@@ -927,10 +927,10 @@ async fn pair_add(
     }
     // Before anything is made, so that a wrong name leaves nothing behind.
     let shared = to.all_devices || !to.with.is_empty();
-    let devices = if to.all_devices {
+    let (devices, waiting) = if to.all_devices {
         other_devices(&c).await?
     } else {
-        named_devices(&c, &to.with).await?
+        (named_devices(&c, &to.with).await?, Vec::new())
     };
     let name = name.unwrap_or_else(|| {
         folder
@@ -973,6 +973,9 @@ async fn pair_add(
     );
     if to.all_devices {
         println!("{}", t!(PairForAll, pair.name, names_of(&devices)));
+        if !waiting.is_empty() {
+            println!("{}", t!(PairNotForNew, names_of(&waiting)));
+        }
     } else if shared {
         println!("{}", t!(PairOffered, pair.name, names_of(&devices)));
     }
@@ -1334,20 +1337,7 @@ async fn device_list(json: bool) -> R<u8> {
         return Ok(OK);
     }
     let mut rows = vec![vec![t!(ColName), t!(ColKind), t!(ColId), t!(ColState)]];
-    let name_of = |id: &str| {
-        info.devices
-            .iter()
-            .find(|d| d.id == id)
-            .map_or_else(|| id.to_string(), |d| i18n::clean(&d.name))
-    };
-    let mut arrivals = Vec::new();
     for d in &info.devices {
-        if !d.known && !d.this_device {
-            arrivals.push((
-                i18n::clean(&d.name),
-                d.added_by.as_deref().map(name_of).unwrap_or_else(|| "?".into()),
-            ));
-        }
         let state = if !d.known && !d.this_device {
             out::styled(&t!(DeviceNew), Tone::Bad)
         } else if d.this_device {
@@ -1399,10 +1389,29 @@ async fn device_list(json: bool) -> R<u8> {
     if info.devices.len() == 1 {
         println!("{}", t!(OnlyThisDevice));
     }
-    for (name, by) in arrivals {
-        println!("{}", t!(DeviceArrived, by, name));
+    for d in not_kept(&info) {
+        println!("{}", arrival(&info, d));
     }
     Ok(OK)
+}
+
+/// The devices another one added that this computer hasn't kept yet.
+fn not_kept(info: &wasl_ipc::DevicesInfo) -> impl Iterator<Item = &wasl_ipc::DeviceInfo> {
+    info.devices.iter().filter(|d| !d.known && !d.this_device)
+}
+
+/// Who added `d`, and what to do about it.
+fn arrival(info: &wasl_ipc::DevicesInfo, d: &wasl_ipc::DeviceInfo) -> String {
+    let by = d.added_by.as_deref().map_or_else(
+        || "?".into(),
+        |id| {
+            info.devices
+                .iter()
+                .find(|by| by.id == id)
+                .map_or_else(|| id.to_string(), |by| i18n::clean(&by.name))
+        },
+    );
+    t!(DeviceArrived, by, i18n::clean(&d.name))
 }
 
 async fn device_name(typed: Option<&str>, json: bool) -> R<u8> {
@@ -1488,20 +1497,30 @@ async fn named_devices(c: &Client, with: &[String]) -> R<Vec<(String, String)>> 
         .collect()
 }
 
+/// Devices by ID and name.
+type Named = Vec<(String, String)>;
+
 /// The devices `--all-devices` offers the folder to: every other one kept here. A folder is
-/// offered only to devices listed by name, so they are listed.
-async fn other_devices(c: &Client) -> R<Vec<(String, String)>> {
+/// offered only to devices listed by name, so they are listed. Second, the ones not kept yet.
+async fn other_devices(c: &Client) -> R<(Named, Named)> {
     let info = c.devices().await?;
-    let others: Vec<(String, String)> = info
+    let named = |d: &wasl_ipc::DeviceInfo| (d.id.clone(), i18n::clean(&d.name));
+    let others: Named = info
         .devices
         .iter()
         .filter(|d| !d.this_device && d.known)
-        .map(|d| (d.id.clone(), i18n::clean(&d.name)))
+        .map(named)
         .collect();
+    let waiting: Named = not_kept(&info).map(named).collect();
     if others.is_empty() {
-        return Err(Fail::new(NOT_FOUND, t!(OnlyThisDevice)));
+        let why = if waiting.is_empty() {
+            t!(OnlyThisDevice)
+        } else {
+            t!(NoDeviceKept, names_of(&waiting))
+        };
+        return Err(Fail::new(NOT_FOUND, why));
     }
-    Ok(others)
+    Ok((others, waiting))
 }
 
 fn ids_of(devices: &[(String, String)]) -> Vec<String> {
@@ -2502,6 +2521,8 @@ struct Problems {
     conflicts: Vec<wasl_proto::ConflictRecord>,
     /// Agent changesets waiting for a decision (docs/AGENT_CHANGES.md).
     agent_changes: Vec<wasl_proto::Changeset>,
+    /// Devices another one added, waiting to be kept here.
+    new_devices: Vec<wasl_ipc::DeviceInfo>,
 }
 
 /// The engine is still retrying this folder's passing failure: it isn't a problem for the person
@@ -2560,6 +2581,7 @@ async fn problems(json: bool) -> R<u8> {
         .into_iter()
         .filter(|cs| cs.status == wasl_proto::ChangesetStatus::Held)
         .collect();
+    let devices = c.devices().await?;
     let account_words: Vec<(String, Option<wasl_proto::Rendered>)> = accounts
         .iter()
         .map(|a| (a.email.clone(), words::account_problem(a)))
@@ -2569,11 +2591,13 @@ async fn problems(json: bool) -> R<u8> {
         pairs,
         conflicts,
         agent_changes,
+        new_devices: not_kept(&devices).cloned().collect(),
     };
     let code = if found.accounts.is_empty()
         && found.pairs.is_empty()
         && found.conflicts.is_empty()
         && found.agent_changes.is_empty()
+        && found.new_devices.is_empty()
     {
         OK
     } else {
@@ -2612,6 +2636,9 @@ async fn problems(json: bool) -> R<u8> {
     }
     if !found.agent_changes.is_empty() {
         println!("{}", t!(ProblemAgentChanges, found.agent_changes.len()));
+    }
+    for d in &found.new_devices {
+        println!("{}", arrival(&devices, d));
     }
     if !found.conflicts.is_empty() {
         let names: HashMap<&str, &str> = st
