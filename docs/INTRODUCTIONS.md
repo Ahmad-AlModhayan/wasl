@@ -85,7 +85,7 @@ The two combine: a pair served to all known devices may also list devices, which
 
 **On the wire.**
 - A new request, `Request::Offers`, answered with `Response::Offers(Vec<Offer>)`.
-- An offer is `{share, name, files, bytes}`. The name is at most 128 bytes, the counts come from the pair's index, and there are at most 64 offers.
+- An offer is `{share, name, files, bytes}`. The name is at most 128 bytes, the counts come from the pair's index (before the first sync, from the folder itself, looked through at most every 10 minutes), and there are at most 64 offers.
 - Only members ask and only members answer, and an offer reveals nothing the sender isn't already willing to serve to that device.
 
 **Receiving.**

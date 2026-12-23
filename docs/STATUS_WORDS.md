@@ -248,11 +248,35 @@ falling back to English.
 
 ## `pair.code_expired`
 
-- Note: A pairing code works for 10 minutes. Shown on either device.
+- Note: A pairing code works for 10 minutes. Shown on the device the code was scanned or typed on.
 - Values: none
 - Fix: none
 - English: That code has expired. Make a new code on the other device and try again.
 - Arabic: انتهت صلاحية هذا الرمز. أنشئ رمزًا جديدًا على الجهاز الآخر وحاول مجددًا.
+
+## `pair.your_code_expired`
+
+- Note: A pairing code works for 10 minutes. Shown on the device that showed the code.
+- Values: none
+- Fix: none
+- English: That code has expired. Make a new code here and try again.
+- Arabic: انتهت صلاحية هذا الرمز. أنشئ رمزًا جديدًا هنا وحاول مجددًا.
+
+## `pair.this_needs_update`
+
+- Note: Pairing was refused because this device's Wasl is too old for the other device. No name: the two have not told each other their names yet.
+- Values: none
+- Fix: `update_wasl`
+- English: This device needs an update before the two can pair. Update Wasl on this device.
+- Arabic: يحتاج هذا الجهاز إلى تحديث قبل الاقتران. حدّث وصل على هذا الجهاز.
+
+## `pair.other_needs_update`
+
+- Note: Pairing was refused because the other device's Wasl is too old for this one. No name: the two have not told each other their names yet. No fix here: the update happens on the other device.
+- Values: none
+- Fix: none
+- English: The other device needs an update before the two can pair. Update Wasl on the other device.
+- Arabic: يحتاج الجهاز الآخر إلى تحديث قبل الاقتران. حدّث وصل على الجهاز الآخر.
 
 ## `pair.code_used`
 
