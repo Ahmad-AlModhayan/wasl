@@ -2650,10 +2650,11 @@ impl Devices {
     }
 
     /// Keeps what the other device said when it closed `link`: which folders it serves another way.
-    /// Nothing need be running here, and nobody can be asked any more.
+    /// Nothing need be running here, and nobody can be asked any more. A folder that has another
+    /// connection to that device goes on over it.
     fn note_refused_by_closing(&self, link: &QuicLink) {
         let ip = link.remote_addr().ip();
-        let refused: Vec<_> = {
+        let refused: Vec<Pair> = {
             let s = self.store.lock();
             let named = |id: &str| {
                 let share = ShareId::from_hex(&s.share_id(id).ok()??)?;
@@ -2664,12 +2665,13 @@ impl Devices {
                 let far = p.reach != wasl_core::Reach::Lan || self.nets.kind(ip) != NetKind::Public;
                 syncs(p) && far && self.nets.takes(&p.find_by, ip)
             };
-            pairs
-                .filter(|p| went(p) && named(&p.id).is_some())
-                .map(|p| ((p.id, link.peer()), p.find_by))
-                .collect()
+            pairs.filter(|p| went(p) && named(&p.id).is_some()).collect()
         };
-        self.refused_by().extend(refused);
+        for p in refused {
+            if self.link_for(link.peer(), &p).is_none() {
+                self.refused_by().insert((p.id, link.peer()), p.find_by);
+            }
+        }
     }
 
     /// The connected devices this pair syncs with.

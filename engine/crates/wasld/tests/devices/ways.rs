@@ -483,6 +483,37 @@ async fn a_connection_closed_in_a_quiet_moment_says_why() {
     refused_as(&a, "folder.refused_way", Some("Desktop")).await;
 }
 
+/// The connection that ends was there for another folder: this one still syncs at home.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_still_syncs_another_way_is_not_said_to_be_refused() {
+    let (a, b) = two();
+    share_another([&a, &b]);
+    let (home, internet) = (Way::new(HOME, &b).await, Way::new(INTERNET, &b).await);
+    let address = "203.0.113.9:9".to_owned();
+    for (n, by) in [
+        (&a, wasl_core::FindBy::Address { address }),
+        (&b, wasl_core::FindBy::HomeNetwork),
+    ] {
+        let s = n.daemon.store.lock();
+        let mut other = s.get_pair("other").unwrap().unwrap();
+        if by == wasl_core::FindBy::HomeNetwork {
+            other.reach = wasl_core::Reach::Lan;
+        }
+        other.find_by = by;
+        s.update_pair(&other).unwrap();
+    }
+    devices(&a).connect(home.addr).await.unwrap();
+    devices(&a).connect(internet.addr).await.unwrap();
+    assert_eq!(1, devices(&a).further_connections());
+    save(&b, json!({ "find_by": "home_network", "reach": "lan" }))
+        .await
+        .unwrap();
+    eventually("it is closed", || devices(&a).further_connections() == 0).await;
+    // Time to take in what came with its end.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(None, note(&a));
+}
+
 /// A refusal is forgotten once the other device lists the folder again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refusal_taken_back_is_not_the_reason_later() {
