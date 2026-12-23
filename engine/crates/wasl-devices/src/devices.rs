@@ -84,10 +84,10 @@ fn telling(a: (usize, ConnectError), b: (usize, ConnectError)) -> (usize, Connec
 
 /// `dial` for each of `addrs`, each begun a moment after the one before without waiting for it: an
 /// address that leads nowhere stays silent for half a minute.
-pub(crate) fn one_after_another<T, F: Future<Output = T>>(
+pub(crate) fn one_after_another<T, F: Future<Output = T>, D: Fn(SocketAddr) -> F>(
     addrs: &[SocketAddr],
-    dial: impl Fn(SocketAddr) -> F,
-) -> FuturesUnordered<impl Future<Output = T>> {
+    dial: D,
+) -> FuturesUnordered<impl Future<Output = T> + use<T, F, D>> {
     let dial = |(addr, i): (&SocketAddr, u32)| {
         let begun = dial(*addr);
         async move {
@@ -162,6 +162,8 @@ const FIRST_EXCHANGE: Duration = Duration::from_secs(10);
 const INTERNET_FRESH: Duration = Duration::from_secs(1);
 /// How long a yes to it still counts while the store is busy.
 const INTERNET_STALE: Duration = Duration::from_secs(10);
+/// How often this device looks whether a pair may use the internet, to close what is open to it.
+const INTERNET_EVERY: Duration = Duration::from_secs(5);
 /// The least time between two rounds of dialing saved addresses.
 const REDIAL_GAP: Duration = Duration::from_secs(1);
 /// How long a connection to a device that has just been reached again gets to show that it still
@@ -377,7 +379,8 @@ pub struct Devices {
     group_path: PathBuf,
     /// How fast each signer's operations are taken in (S2-2).
     throttle: Mutex<SignerThrottle>,
-    endpoint: Endpoint,
+    /// Shared with dials that go on by themselves ([`Devices::go_on_nearer`]).
+    endpoint: Arc<Endpoint>,
     nets: Nets,
     /// Where the other devices are.
     addresses: Arc<AddressBook>,
@@ -548,7 +551,7 @@ impl Devices {
             group,
             group_path,
             throttle: Mutex::new(SignerThrottle::default()),
-            endpoint,
+            endpoint: Arc::new(endpoint),
             nets: cfg.nets.clone(),
             addresses,
             kind: cfg.kind,
@@ -571,7 +574,8 @@ impl Devices {
         devices.forget_strangers_addresses();
         let exchange = tokio::spawn(exchange_groups(Arc::downgrade(&devices), group_rx));
         let redial = tokio::spawn(redial_saved(Arc::downgrade(&devices), devices.addresses.clone()));
-        devices.tasks().extend([exchange, redial]);
+        let internet = tokio::spawn(follow_internet(Arc::downgrade(&devices)));
+        devices.tasks().extend([exchange, redial, internet]);
         if cfg.discover {
             devices.clone().start_discovery();
         }
@@ -1430,34 +1434,53 @@ impl Devices {
     /// made. True once the device is connected. Only `id` is accepted, and only as a member:
     /// whoever else has the address now never sees this device's certificate.
     async fn dial_first(&self, id: DeviceId, addrs: &[SocketAddr], internet: bool) -> bool {
-        let mut dials = one_after_another(addrs, |addr| async move {
-            // Asked again now: Tailscale may have gone down since the list was made.
-            if !internet && self.nets.kind(addr.ip()) == NetKind::Public {
-                return None;
-            }
-            let member = self.members_only();
-            let only: Trust =
-                Arc::new(move |pk: &[u8; 32]| DeviceId::from_public_key(pk) == id && member(pk));
-            let dial = self.endpoint.connect_trusting(addr, only);
-            let link = tokio::time::timeout(DISCOVERY_DIAL_TIMEOUT, dial).await;
-            Some((addr, link.ok()?.ok()?))
-        });
+        let mut dials = self.dials(id, addrs, internet);
         while let Some(dialed) = dials.next().await {
             let Some((addr, link)) = dialed else { continue };
-            let Some(link) = self.keep_link(&link, self.path_to(addr)).await else {
-                return false;
-            };
-            // On its own, and not for long: a member that answers slowly must not keep the others
-            // from being dialed. The next exchange is a minute away.
-            let me = self.me.clone();
-            tokio::spawn(async move {
-                if let Some(d) = me.upgrade() {
-                    let _ = tokio::time::timeout(FIRST_EXCHANGE, d.exchange_group(&link)).await;
-                }
-            });
-            return true;
+            return self.keep_dialed(&link, addr).await;
         }
         false
+    }
+
+    /// The dials of [`Devices::dial_first`]. They hold the endpoint and not the devices, whose end
+    /// closes it, and them with it.
+    fn dials(
+        &self,
+        id: DeviceId,
+        addrs: &[SocketAddr],
+        internet: bool,
+    ) -> FuturesUnordered<impl Future<Output = Option<(SocketAddr, QuicLink)>> + Send + 'static> {
+        let member = self.members_only();
+        let only: Trust = Arc::new(move |pk: &[u8; 32]| DeviceId::from_public_key(pk) == id && member(pk));
+        let (endpoint, nets) = (self.endpoint.clone(), self.nets.clone());
+        one_after_another(addrs, move |addr| {
+            let (endpoint, nets, only) = (endpoint.clone(), nets.clone(), only.clone());
+            async move {
+                // Asked again now: Tailscale may have gone down since the list was made.
+                if !internet && nets.kind(addr.ip()) == NetKind::Public {
+                    return None;
+                }
+                let dial = endpoint.connect_trusting(addr, only);
+                let link = tokio::time::timeout(DISCOVERY_DIAL_TIMEOUT, dial).await;
+                Some((addr, link.ok()?.ok()?))
+            }
+        })
+    }
+
+    /// Keeps `link`, just made to a saved address, if its device is still a member.
+    async fn keep_dialed(&self, link: &QuicLink, addr: SocketAddr) -> bool {
+        let Some(link) = self.keep_link(link, self.path_to(addr)).await else {
+            return false;
+        };
+        // On its own, and not for long: a member that answers slowly must not keep the others
+        // from being dialed. The next exchange is a minute away.
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            if let Some(d) = me.upgrade() {
+                let _ = tokio::time::timeout(FIRST_EXCHANGE, d.exchange_group(&link)).await;
+            }
+        });
+        true
     }
 
     /// [`Devices::exchange_group`] with every connected member.
@@ -1770,12 +1793,16 @@ impl Devices {
     /// for that device: it is dialed again whenever the device is not connected. Returns who it is.
     pub async fn connect(&self, addr: SocketAddr) -> Result<DeviceId, ConnectError> {
         self.look_for_devices();
-        let id = self.dial(addr).await?;
+        self.dial(addr, true).await
+    }
+
+    /// Keeps `addr`, which the person here typed and `id` answered at, if that is a member.
+    fn keep_typed(&self, id: DeviceId, addr: SocketAddr) {
+        // Locked until it is saved, so that no removal comes in between.
         let g = self.group();
         if g.state().device(&id).is_some() {
             self.addresses.note_typed(id, addr);
         }
-        Ok(id)
     }
 
     /// `addrs`, the addresses of one name, as they are dialed: at home first, then over Tailscale,
@@ -1807,14 +1834,8 @@ impl Devices {
         let mut failed: Option<(usize, ConnectError)> = None;
         while let Some((addr, dialed)) = dials.next().await {
             let e = match dialed {
-                Ok(link) => match self.settle(link, addr).await {
+                Ok(link) => match self.settle(link, addr, true).await {
                     Some(id) => {
-                        // Locked until it is saved, so that no removal comes in between.
-                        let g = self.group();
-                        if g.state().device(&id).is_some() {
-                            self.addresses.note_typed(id, addr);
-                        }
-                        drop(g);
                         if self.path_to(addr) == LinkPath::Direct {
                             self.go_on_nearer(id, addrs);
                         }
@@ -1837,35 +1858,44 @@ impl Devices {
 
     /// `id` answered at a public address of its name first. Goes on dialing the home and Tailscale
     /// ones among `addrs`: one may only be slow, and a device from before addresses were told does
-    /// not tell it.
+    /// not tell it. Holds the devices only once one answered: whoever lets go of them wants the port
+    /// back.
     fn go_on_nearer(&self, id: DeviceId, addrs: &[SocketAddr]) {
         let mut near = addrs.to_vec();
         near.retain(|a| self.nets.kind(a.ip()) != NetKind::Public);
-        let me = self.me.clone();
+        let (me, mut dials) = (self.me.clone(), self.dials(id, &near, false));
         tokio::spawn(async move {
-            if let Some(d) = me.upgrade() {
-                d.dial_first(id, &near, false).await;
+            while let Some(dialed) = dials.next().await {
+                let Some((addr, link)) = dialed else { continue };
+                if let Some(d) = me.upgrade() {
+                    d.keep_dialed(&link, addr).await;
+                }
+                return;
             }
         });
     }
 
     /// Connects to the device at `addr` (it must be in the group), then compares groups with it.
-    /// Returns who it is.
-    pub(crate) async fn dial(&self, addr: SocketAddr) -> Result<DeviceId, ConnectError> {
+    /// The address is kept when the person here `typed` it. Returns who it is.
+    pub(crate) async fn dial(&self, addr: SocketAddr, typed: bool) -> Result<DeviceId, ConnectError> {
         // Members only, whatever pairing is open: a stranger at `addr` is refused before it sees
         // this device's certificate.
         let link = match self.endpoint.connect_trusting(addr, self.members_only()).await {
             Ok(link) => link,
             Err(e) => return Err(self.connect_error(addr, e).await),
         };
-        self.settle(link, addr)
+        self.settle(link, addr, typed)
             .await
             .ok_or_else(|| NOT_IN_GROUP.to_owned().into())
     }
 
     /// Keeps `link`, made to `addr`, and compares groups over the connection that stays. Returns
-    /// who it is; `None` if the device is not a member.
-    async fn settle(&self, link: QuicLink, addr: SocketAddr) -> Option<DeviceId> {
+    /// who it is; `None` if the device is not a member. An address the person here `typed` is kept
+    /// first: a link to any other public one may be closed at once ([`Devices::close_beyond_home`]).
+    async fn settle(&self, link: QuicLink, addr: SocketAddr, typed: bool) -> Option<DeviceId> {
+        if typed {
+            self.keep_typed(link.peer(), addr);
+        }
         let link = self.keep_link(&link, self.path_to(addr)).await?;
         let _ = tokio::time::timeout(FIRST_EXCHANGE, self.exchange_group(&link)).await;
         if !self.on_lan(&link) {
@@ -2020,12 +2050,18 @@ impl Devices {
     }
 
     /// Tries the addresses of a device found on the LAN, each with a short handshake timeout,
-    /// until one is a member. Only LAN addresses are dialed. Returns who it is.
+    /// until one is a member. Only LAN addresses are dialed: not one of Tailscale's while it is off
+    /// here, which leads out to the internet. Anyone on the network can announce one, again and
+    /// again, and a link beyond home starts a round of dials ([`AddressBook::look_nearer`]).
+    /// Returns who it is.
     pub async fn connect_found(&self, addrs: &[SocketAddr]) -> Option<DeviceId> {
         for addr in wasl_net::discover::lan_addrs(addrs.iter().copied()) {
+            if self.nets.kind(addr.ip()) == NetKind::Public {
+                continue;
+            }
             let dial = self.endpoint.connect_trusting(addr, self.members_only());
             if let Ok(Ok(link)) = tokio::time::timeout(DISCOVERY_DIAL_TIMEOUT, dial).await
-                && let Some(id) = self.settle(link, addr).await
+                && let Some(id) = self.settle(link, addr, false).await
             {
                 return Some(id);
             }
@@ -2039,6 +2075,19 @@ impl Devices {
     fn on_lan(&self, link: &QuicLink) -> bool {
         self.nets.kind(link.remote_addr().ip()) != NetKind::Public
             && !matches!(self.path_of(&link.peer()), None | Some(LinkPath::Punched))
+    }
+
+    /// Closes the connections, made from either side, whose other end is at a public address,
+    /// except at one the person here typed. For when no pair may use the internet any more.
+    fn close_beyond_home(&self) {
+        let beyond = |id: DeviceId, addr: SocketAddr| {
+            self.nets.kind(addr.ip()) == NetKind::Public && !self.addresses.typed(id, addr)
+        };
+        let links: Vec<QuicLink> = self.links().values().cloned().collect();
+        for link in links.iter().filter(|l| beyond(l.peer(), l.remote_addr())) {
+            link.close();
+        }
+        self.endpoint.close_accepted_from(beyond);
     }
 
     /// Devices connected now.
@@ -2892,6 +2941,32 @@ async fn redial_saved(devices: Weak<Devices>, book: Arc<AddressBook>) {
         };
         drop(d);
         tokio::time::sleep(REDIAL_GAP).await;
+    }
+}
+
+/// Follows whether a pair may use the internet. While none may, not even a paused one, no
+/// connection to a public address stays open ([`Devices::close_beyond_home`]). Once one may, the
+/// devices that are not connected are looked for at once. Ends with the devices.
+async fn follow_internet(devices: Weak<Devices>) {
+    let mut before = None;
+    loop {
+        tokio::time::sleep(INTERNET_EVERY).await;
+        let Some(d) = devices.upgrade() else { return };
+        let (dials, open) = {
+            let s = d.store.lock();
+            let ask = |paused| crate::reach::ask_internet(&s, paused);
+            (ask(false), ask(true))
+        };
+        // Each time, not only when it changes: a hole punch begun before may end after.
+        if open == Some(false) {
+            d.close_beyond_home();
+        }
+        if dials.is_some() {
+            if (before, dials) == (Some(false), Some(true)) {
+                d.addresses.start_over();
+            }
+            before = dials;
+        }
     }
 }
 
