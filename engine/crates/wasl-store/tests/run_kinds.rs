@@ -68,7 +68,8 @@ fn runs_stored_before_the_migration_read_with_no_kind_and_the_store_opens() {
         conn.execute_batch(
             "ALTER TABLE runs DROP COLUMN error_kind; ALTER TABLE device_notes DROP COLUMN kind;
              ALTER TABLE pairs DROP COLUMN ordered_rules;
-             ALTER TABLE pairs DROP COLUMN find_by;",
+             ALTER TABLE pairs DROP COLUMN find_by;
+             DROP TABLE device_news;",
         )
         .unwrap();
         conn.pragma_update(None, "user_version", 13).unwrap();
