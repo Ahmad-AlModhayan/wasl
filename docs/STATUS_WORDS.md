@@ -1960,6 +1960,34 @@ falling back to English.
 - English: {device} reports no files in this folder yet. If the folder waits for its preview there, start it there first, then look here again.
 - Arabic: لا يذكر {device} أي ملفات في هذا المجلد بعد. إن كان المجلد ينتظر معاينته هناك، فابدأه هناك أولًا، ثم انظر هنا من جديد.
 
+## `wait.not_compared_yet`
+
+- Note: A line under a preview between devices: the other device still waits for its own preview, so the files here aren't counted as to be sent to it. {device} is its name; {count} is how many files are here.
+- Values: count, device
+- Fix: `retry`
+- English (one): {device} still waits for its preview of this folder, so the one file here isn't compared with it yet. Files that are the same on both aren't copied again. Start the folder on either device first.
+- English (other): {device} still waits for its preview of this folder, so the {count} files here aren't compared with it yet. Files that are the same on both aren't copied again. Start the folder on either device first.
+- Arabic (zero): لا يزال {device} ينتظر معاينته لهذا المجلد، ولا ملفات هنا للمقارنة. ابدأ المجلد على أيٍّ من الجهازين أولًا.
+- Arabic (one): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد الملف الموجود هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.
+- Arabic (two): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد الملفان الموجودان هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.
+- Arabic (few): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم تُقارَن معه بعد {count} ملفات موجودة هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.
+- Arabic (many): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد {count} ملفًا موجودًا هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.
+- Arabic (other): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد {count} ملف موجود هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.
+
+## `wait.start_on_that_device`
+
+- Note: A line under a preview between devices: this folder is started here and the other device still waits for its own preview, so the files here aren't counted as to be sent to it. {device} is its name; {count} is how many files are here.
+- Values: count, device
+- Fix: `retry`
+- English (one): {device} still waits for its preview of this folder, so the one file here isn't compared with it yet. Files that are the same on both aren't copied again. Start the folder on {device}.
+- English (other): {device} still waits for its preview of this folder, so the {count} files here aren't compared with it yet. Files that are the same on both aren't copied again. Start the folder on {device}.
+- Arabic (zero): لا يزال {device} ينتظر معاينته لهذا المجلد، ولا ملفات هنا للمقارنة. ابدأ المجلد على {device}.
+- Arabic (one): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد الملف الموجود هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.
+- Arabic (two): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد الملفان الموجودان هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.
+- Arabic (few): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم تُقارَن معه بعد {count} ملفات موجودة هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.
+- Arabic (many): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد {count} ملفًا موجودًا هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.
+- Arabic (other): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد {count} ملف موجود هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.
+
 ## `wait.device_not_connected`
 
 - Note: No preview yet, wait: the devices that sync the folder are not connected. {device} is their names, separated by commas.

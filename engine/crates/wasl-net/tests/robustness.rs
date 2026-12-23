@@ -124,6 +124,7 @@ fn responses() -> Vec<Vec<u8>> {
             entries: vec![("a/b.txt".into(), version()), ("c".into(), version())],
             next_since: 99,
             more: true,
+            waits_for_preview: false,
         }),
         Response::ChunkList(chunk_list()),
         Response::Chunk((0..300u16).map(|i| i as u8).collect()),

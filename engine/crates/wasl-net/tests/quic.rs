@@ -113,6 +113,7 @@ impl PeerService for Fake {
             entries: page.iter().map(|(_, k, v)| (k.clone(), v.clone())).collect(),
             next_since: page.last().map_or(since, |(seq, ..)| *seq),
             more: after.len() > page.len(),
+            waits_for_preview: false,
         })
     }
 

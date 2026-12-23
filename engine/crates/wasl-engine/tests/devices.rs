@@ -872,6 +872,7 @@ impl PeerService for Endless {
                 .collect(),
             next_since: since + limit as u64,
             more: true,
+            waits_for_preview: false,
         })
     }
     async fn chunk_list(
@@ -2111,7 +2112,7 @@ async fn a_rule_that_goes_brings_back_what_the_other_device_has() {
     a.sync.scan().await.unwrap();
     let r = b.pull_from(&a).await;
     assert_eq!((0, 0), (r.deleted, b.bin_count()), "{r:?}");
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     let s = p.plan.summary;
     assert_eq!((3, 0, 0), (s.downloads, s.conflicts, s.delete_local), "{s:?}");
     a.pull_from(&b).await;
@@ -2236,7 +2237,7 @@ async fn files_a_rule_kept_here_come_back_to_the_others_once_it_goes() {
     assert_eq!(0, a.pull_from(&b).await.deleted);
     set_rules(&mut a, &[]);
     a.sync.scan().await.unwrap();
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     let s = &p.plan.summary;
     assert_eq!((20, 0, 0), (s.uploads, s.delete_local, s.delete_remote), "{s:?}");
     assert_eq!(0, a.pull_from(&b).await.deleted);
@@ -2258,7 +2259,7 @@ async fn a_file_deleted_here_under_a_rule_comes_back_even_if_only_an_older_one_i
     std::fs::remove_file(a.root.join("song.tmp")).unwrap();
     set_rules(&mut a, &[]);
     a.sync.scan().await.unwrap();
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     assert_eq!(1, p.plan.summary.downloads, "{:?}", p.plan.actions);
     settle(&[&a, &b]).await;
     assert_eq!(b"first".to_vec(), a.files()["song.tmp"]);
@@ -2309,14 +2310,14 @@ async fn the_preview_shows_what_will_be_deleted_on_the_other_device() {
         std::fs::remove_file(d.root.join("gone there too.txt")).unwrap();
         d.sync.scan().await.unwrap();
     }
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     let s = &p.plan.summary;
     assert_eq!((5, 0, 5), (s.delete_remote, s.delete_local, p.plan.actions.len()));
     assert_eq!(5, b.pull_from(&a).await.deleted);
     // Changed there meanwhile: it comes back instead.
     b.write("0.txt", b"made again");
     b.sync.scan().await.unwrap();
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     let s = &p.plan.summary;
     assert_eq!((0, 1), (s.delete_remote, s.downloads), "{:?}", p.plan.actions);
 }
@@ -2332,7 +2333,7 @@ async fn the_preview_counts_files_that_are_the_same_as_unchanged_whoever_synced_
     a.sync.scan().await.unwrap();
     b.sync.scan().await.unwrap();
     b.pull_from(&a).await; // B took the folder over: nothing is copied.
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     let s = &p.plan.summary;
     assert_eq!((0, 0, 30), (s.downloads, s.download_bytes, s.unchanged), "{s:?}");
     assert!(p.plan.actions.is_empty(), "{:?}", p.plan.actions);
@@ -2359,7 +2360,7 @@ async fn a_preview_that_reads_only_part_says_nothing_about_the_rest() {
     );
     let sync = new.with_pull_limit(20, usize::MAX);
     sync.scan().await.unwrap();
-    let (p, _) = sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = sync.preview(&[&a.link_to(&b)]).await.unwrap();
     let s = &p.plan.summary;
     assert_eq!((0, 0), (s.uploads, p.plan.actions.len()), "{s:?}");
     assert_eq!((1024, 1100), (s.unchanged, s.local_files), "{s:?}");
@@ -2406,7 +2407,7 @@ async fn what_is_deleted_after_its_rule_went_stays_deleted() {
         std::fs::remove_file(a.root.join("x.tmp")).unwrap();
         std::fs::remove_dir_all(a.root.join("d")).unwrap();
         a.sync.scan().await.unwrap();
-        let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+        let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
         let s = &p.plan.summary;
         assert_eq!((3, 0), (s.delete_remote, s.downloads), "{:?}", p.plan.actions);
         settle(&[&a, &b]).await;
@@ -2434,7 +2435,7 @@ async fn a_file_deleted_after_its_rule_went_comes_back_only_as_a_text_this_devic
         a.sync.scan().await.unwrap();
         std::fs::remove_file(a.root.join("x.tmp")).unwrap();
         a.sync.scan().await.unwrap();
-        let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+        let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
         assert!(
             matches!(&p.plan.actions[..], [wasl_core::Action::Download { key, reason, .. }]
                 if key == "x.tmp" && reason == "deleted here, still on the other device"),
@@ -2472,14 +2473,14 @@ async fn the_preview_shows_a_deletion_there_of_what_a_rule_leaves_out_by_now() {
     a.sync.scan().await.unwrap(); // The others are told.
     set_rules(&mut a, &["*.tmp", "/d"]);
     a.sync.scan().await.unwrap();
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     assert_eq!(3, p.plan.actions.len(), "{:?}", p.plan.actions);
     assert_eq!(3, p.plan.summary.delete_remote);
     assert_eq!(3, b.pull_from(&a).await.deleted);
     // Made again there: the rule leaves it out here, and nothing is deleted.
     b.write("x.tmp", b"new");
     b.sync.scan().await.unwrap();
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     assert!(p.plan.actions.is_empty(), "{:?}", p.plan.actions);
 }
 
@@ -2658,7 +2659,7 @@ async fn a_new_file_there_is_not_called_deleted_here() {
     settle(&[&a, &b]).await;
     b.write("x.tmp", b"a new file");
     b.sync.scan().await.unwrap();
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     assert_eq!(vec![(PlanReason::NewThere, "x.tmp")], reasons(&p.plan.actions));
 }
 
@@ -2681,7 +2682,7 @@ async fn a_preview_between_devices_is_said_in_both_languages() {
     b.write("twice.txt", b"B");
     a.sync.scan().await.unwrap();
     b.sync.scan().await.unwrap();
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     let said: BTreeMap<&str, PlanReason> = reasons(&p.plan.actions)
         .into_iter()
         .map(|(r, k)| (k, r))
@@ -2717,7 +2718,7 @@ async fn a_preview_between_devices_is_said_in_both_languages() {
     std::fs::remove_file(b.root.join("x.tmp")).unwrap();
     b.write("z.txt", b"changed on B");
     b.sync.scan().await.unwrap();
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     let said: BTreeMap<&str, PlanReason> = reasons(&p.plan.actions)
         .into_iter()
         .map(|(r, k)| (k, r))
@@ -2764,18 +2765,18 @@ async fn a_folder_that_will_stay_is_not_listed_as_deleted() {
     let (a, b) = in_step().await;
     std::fs::remove_dir_all(b.root.join("d")).unwrap();
     b.sync.scan().await.unwrap();
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     assert!(folder_deleted(&p), "{:?}", p.plan.actions);
-    let (p, _) = b.sync.preview(&[&b.link_to(&a)]).await.unwrap();
+    let (p, _, _) = b.sync.preview(&[&b.link_to(&a)]).await.unwrap();
     assert!(folder_deleted(&p), "{:?}", p.plan.actions);
 
     // Edited in it here.
     a.write("d/y.tmp", b"edited on A");
     a.sync.scan().await.unwrap();
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     assert!(!folder_deleted(&p), "{:?}", p.plan.actions);
     // And seen from the side that deleted it: the other one keeps it.
-    let (p, _) = b.sync.preview(&[&b.link_to(&a)]).await.unwrap();
+    let (p, _, _) = b.sync.preview(&[&b.link_to(&a)]).await.unwrap();
     assert!(!folder_deleted(&p), "{:?}", p.plan.actions);
 
     // Left out by a rule here.
@@ -2785,7 +2786,7 @@ async fn a_folder_that_will_stay_is_not_listed_as_deleted() {
     a.sync.scan().await.unwrap();
     std::fs::remove_dir_all(b.root.join("d")).unwrap();
     b.sync.scan().await.unwrap();
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     assert!(!folder_deleted(&p), "{:?}", p.plan.actions);
     assert!(
         p.plan.actions.iter().any(|x| x.key() == "d/y.tmp"),
@@ -2834,7 +2835,7 @@ async fn a_file_edited_here_and_deleted_there_is_not_called_new() {
     b.sync.scan().await.unwrap();
     a.write("x.tmp", b"edited on A");
     a.sync.scan().await.unwrap();
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     assert_eq!(vec![(PlanReason::ChangedHere, "x.tmp")], reasons(&p.plan.actions));
 }
 
