@@ -1112,6 +1112,43 @@ async fn a_run_whose_connection_is_replaced_leaves_the_new_one() {
     assert_eq!(vec![b.id()], da.connected());
 }
 
+/// A computer on a network that blocks discovery finds nobody, and the other device finds it. The
+/// link that device opens counts on both sides, and the computer keeps the address it came from:
+/// it dials the device back by itself, also after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_the_other_device_opened_counts_on_both_and_is_dialed_back() {
+    let (pc, pp) = (free_port(), free_port());
+    // At an address of the home network: a loopback one is never passed on to other devices.
+    let on = |port: u16| {
+        move |c: &mut DeviceConfig| {
+            c.listen.set_port(port);
+            c.nets = at("192.168.1.9", false);
+        }
+    };
+    let (computer, phone) = (node_with("Computer", on(pc)), node_with("Phone", on(pp)));
+    let (dc, dp) = (
+        computer.daemon.devices.clone().unwrap(),
+        phone.daemon.devices.clone().unwrap(),
+    );
+    dc.add_member(dp.public_key(), "Phone", 1).unwrap();
+    dp.join(&dc.group_ops(), &dc.public_key()).unwrap();
+
+    // Discovery is off on both here. Only the phone is told where the computer is, as if it had
+    // found it; the computer is never told anything.
+    assert_eq!(Some(dc.id()), dp.connect_found(&[dc.local_addr().unwrap()]).await);
+    linked(&computer.daemon, &phone.daemon).await;
+    linked(&phone.daemon, &computer.daemon).await;
+
+    // Started again on another port, the computer can't be found at its old one: the link that
+    // comes back is the one the computer opens.
+    // Not within two seconds of its last message: what a device repeats that soon isn't looked at.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    dc.close();
+    let again = restarted(&computer, "Computer", |c| c.nets = at("192.168.1.9", false));
+    linked(&again, &phone.daemon).await;
+    linked(&phone.daemon, &again).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_typed_address_is_dialed_again_after_a_restart() {
     // Beyond both networks, where only what was typed is known, with a pair that may go there.
