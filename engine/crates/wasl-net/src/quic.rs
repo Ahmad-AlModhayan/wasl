@@ -42,7 +42,7 @@ use crate::compress::{self, Packed};
 use crate::group::{GroupOp, MAX_OPS, OpId};
 use crate::identity::{DeviceId, DeviceKey, parse_public_key};
 use crate::peer::{
-    IndexPage, MAX_GROUP_HEADS, MAX_OFFERS, MAX_PAGE_ENTRIES, Offer, PairReply, PairRound, PeerError,
+    About, IndexPage, MAX_GROUP_HEADS, MAX_OFFERS, MAX_PAGE_ENTRIES, Offer, PairReply, PairRound, PeerError,
     PeerLink, PeerResult, PeerService, ShareId,
 };
 use crate::proto::{
@@ -558,6 +558,7 @@ fn unexpected(resp: &Response) -> PeerError {
         Response::Offers(_) => "Offers",
         Response::Name(_) => "Name",
         Response::Addresses(_) => "Addresses",
+        Response::About(_) => "About",
         Response::Error(_) => "Error",
     };
     PeerError::Protocol(format!("unexpected {name} response"))
@@ -678,6 +679,13 @@ impl PeerLink for QuicLink {
     async fn addresses(&self, ours: Vec<SocketAddr>) -> PeerResult<Vec<SocketAddr>> {
         match self.request(&Request::Addresses(ours)).await? {
             Response::Addresses(theirs) => Ok(theirs),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn about(&self) -> PeerResult<About> {
+        match self.request(&Request::About).await? {
+            Response::About(about) => Ok(about),
             other => Err(unexpected(&other)),
         }
     }
@@ -881,6 +889,7 @@ async fn answer(service: &dyn PeerService, peer: DeviceId, req: Request, squeeze
             ours.truncate(MAX_ADDRESSES);
             Ok(Response::Addresses(ours))
         }
+        Request::About => Ok(Response::About(service.about(peer).await)),
     };
     let response = result.unwrap_or_else(Response::Error);
     match response.check() {
@@ -1255,6 +1264,7 @@ mod tests {
         // The same for a device from before addresses were exchanged.
         let ours = vec!["192.168.1.4:29275".parse().unwrap()];
         assert!(matches!(link.addresses(ours).await, Err(PeerError::Protocol(_))));
+        assert!(matches!(link.about().await, Err(PeerError::Protocol(_))));
         assert_eq!(
             Ok(vec![ShareId([9; 16])]),
             link.shared().await,

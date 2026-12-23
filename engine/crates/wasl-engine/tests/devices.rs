@@ -613,6 +613,10 @@ impl PeerLink for OneChunkAtATime {
     ) -> wasl_net::PeerResult<Vec<std::net::SocketAddr>> {
         self.link.addresses(ours).await
     }
+
+    async fn about(&self) -> wasl_net::PeerResult<wasl_net::peer::About> {
+        self.link.about().await
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1311,6 +1315,10 @@ impl PeerLink for HookLink {
     ) -> wasl_net::PeerResult<Vec<std::net::SocketAddr>> {
         self.inner.addresses(ours).await
     }
+
+    async fn about(&self) -> wasl_net::PeerResult<wasl_net::peer::About> {
+        self.inner.about().await
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1754,6 +1762,10 @@ impl PeerLink for TamperLink {
         ours: Vec<std::net::SocketAddr>,
     ) -> wasl_net::PeerResult<Vec<std::net::SocketAddr>> {
         self.inner.addresses(ours).await
+    }
+
+    async fn about(&self) -> wasl_net::PeerResult<wasl_net::peer::About> {
+        self.inner.about().await
     }
 }
 
