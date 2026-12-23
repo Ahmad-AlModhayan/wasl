@@ -322,6 +322,45 @@ fn pair(root: &std::path::Path) -> Pair {
     p
 }
 
+/// Why an item is left out, over the pipe: typed, and worded in the language the request asked for,
+/// in the preview and in the run's log. The English an older client reads stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skip_says_why_in_the_callers_language() {
+    use wasl_proto::PlanReason;
+    let g = google().await;
+    let d = start(&g, true).await;
+    std::fs::write(d.root.join("big.bin"), [0u8; 64]).unwrap();
+    let c = Client::connect(&d.paths).await.unwrap().with_lang(Lang::Ar);
+    let mut p = pair(&d.root);
+    p.size_limit = 16;
+    c.create_pair(p).await.unwrap();
+    let preview = c.preview("p1").await.unwrap();
+    assert!(preview.plan.actions.iter().any(|a| matches!(
+        a,
+        wasl_proto::Action::Skip { key, reason, why: Some(PlanReason::SizeLimit), .. }
+            if key == "big.bin" && reason == "larger than the pair's size limit"
+    )));
+    let ar = PlanReason::SizeLimit.words(Lang::Ar);
+    let said = preview
+        .reason_words
+        .iter()
+        .find(|r| r.reason == PlanReason::SizeLimit);
+    assert_eq!(Some(&ar), said.map(|r| &r.words));
+
+    let run = c.sync("p1", Trigger::Preview).await.unwrap();
+    let events = c.run_events(&run.run_id).await.unwrap();
+    let skip = events.iter().find(|e| e.action == "SKIP").expect("the skip");
+    assert_eq!("larger than the pair's size limit", skip.message);
+    assert_eq!(Some(&ar), skip.words.as_ref());
+    // Only a skip has a reason to word.
+    assert!(events.iter().all(|e| e.action == "SKIP" || e.words.is_none()));
+
+    // The folder's short word comes with its status.
+    let status = c.status_in(Lang::Ar).await.unwrap();
+    let folder = status.pairs[0].status.as_ref().expect("a folder status");
+    assert_eq!("تمت المزامنة", folder.short.as_ref().unwrap().text);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pair_runs_end_to_end_through_the_daemon() {
     let g = google().await;

@@ -112,6 +112,7 @@ fn canned_status(id: &str, name: &str, lang: wasl_proto::Lang) -> wasl_proto::Fo
         } else {
             "folder.synced"
         }),
+        short: None,
         needs_you: if first {
             vec![say("folder.first_preview")]
         } else {
@@ -605,6 +606,7 @@ impl Handler for Fake {
                         kind: Some(wasl_ipc::LocalChangeKind::OnlyHere),
                     }],
                     last_error_kind: None,
+                    last_error_words: None,
                 }],
             }),
             Request::AddView { view: new } => {
@@ -1595,6 +1597,7 @@ fn a_log_with_files_left_out() -> Vec<wasl_proto::RunEvent> {
         message: message.into(),
         detail: None,
         bytes: 0,
+        words: None,
     };
     vec![
         event("UPLOAD", Some("kept.txt"), "uploaded"),

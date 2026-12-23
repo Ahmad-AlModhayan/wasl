@@ -11,6 +11,7 @@ pub mod devices;
 pub mod engine;
 pub mod model;
 pub mod oplog;
+pub mod plan_words;
 pub mod presets;
 pub mod retry;
 pub mod run;
@@ -41,6 +42,7 @@ pub use oplog::{
     file_uri, file_uri_parts, folder_uri, format_rfc3339_utc, inverse_op, move_allowed, outcome_allowed,
     revert_result,
 };
+pub use plan_words::{Note, PlanReason, ReasonWords};
 pub use presets::{PRESET_IDS, is_valid_preset_id};
 pub use retry::{RetryInfo, RetryPolicy};
 pub use run::{ErrorKind, RunStatus};

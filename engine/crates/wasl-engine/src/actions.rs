@@ -13,6 +13,7 @@ use wasl_core::paths::{name_of, parent_of};
 use wasl_core::planner::mapped_local_rel_with;
 use wasl_core::{Action, PlanInput, PlanSummary, RunStatus, SyncPlan};
 use wasl_fs::LocalFs;
+use wasl_proto::PlanReason;
 use wasl_store::{BinEntry, BinSide, NewBinEntry, OVERWRITTEN, Pair, RunStats};
 
 pub use wasl_proto::engine::{
@@ -261,7 +262,8 @@ impl Engine {
                                 .cloned()
                                 .unwrap_or_else(|| key.clone()),
                             overwrites: false,
-                            reason: "restored after a stopped deletion".into(),
+                            reason: PlanReason::RestoredAfterStop.text().into(),
+                            why: Some(PlanReason::RestoredAfterStop),
                         });
                     }
                 }
@@ -281,7 +283,8 @@ impl Engine {
                             existing_remote_id: None,
                             parent_key: parent_of(key).to_owned(),
                             name: name_of(key).to_owned(),
-                            reason: "restored after a stopped deletion".into(),
+                            reason: PlanReason::RestoredAfterStop.text().into(),
+                            why: Some(PlanReason::RestoredAfterStop),
                         });
                     }
                 }

@@ -39,6 +39,7 @@ impl Handler for Fake {
                         kind: Some(wasl_ipc::LocalChangeKind::OnlyHere),
                     }],
                     last_error_kind: Some(wasl_ipc::ErrorKind::Network),
+                    last_error_words: None,
                 }],
             }),
             Request::PinPath { path } | Request::UnpinPath { path } if path.starts_with("/views/") => ok(()),

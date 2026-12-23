@@ -985,6 +985,10 @@ pub struct ViewState {
     /// client say it in its own words and language.
     #[serde(default)]
     pub last_error_kind: Option<ErrorKind>,
+    /// Why the view last failed, as the catalogue's entry, in the language the request asked for.
+    /// Set whenever [`View::last_error`] is; None from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_words: Option<wasl_proto::Rendered>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

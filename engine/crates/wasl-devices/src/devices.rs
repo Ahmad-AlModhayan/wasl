@@ -45,6 +45,7 @@ use wasl_net::{
     Admit, DeviceId, DeviceKey, Endpoint, GroupOp, GroupOps, IndexPage, KeyStore, NetKind, Nets, OpId,
     PairReply, PairRound, PeerError, PeerLink, PeerResult, PeerService, QuicError, QuicLink, ShareId, Trust,
 };
+use wasl_proto::Note;
 use wasl_proto::{
     DeviceFacts, DeviceKind, DeviceNeedsUpdate, DeviceStatus, DeviceWasReset, FolderPeer, FolderStatus, Lang,
     ResetSide, UpdateSide, device_status,
@@ -1990,11 +1991,15 @@ impl Devices {
             changed_since_planned.sort();
             changed_since_planned.dedup();
             // The same typed outcome as the Drive side's run event.
-            summary.warnings.push(format!(
-                "{}: {}. {}",
-                wasl_engine::CHANGED_SINCE_PLANNED,
-                changed_since_planned.join(", "),
-                wasl_engine::CHANGED_SINCE_PLANNED_MESSAGE
+            let names = changed_since_planned.join(", ");
+            summary.warn(Note::about(
+                "note.changed_since_planned",
+                &changed_since_planned,
+                format!(
+                    "{}: {names}. {}",
+                    wasl_engine::CHANGED_SINCE_PLANNED,
+                    wasl_engine::CHANGED_SINCE_PLANNED_MESSAGE
+                ),
             ));
         }
         clashes.sort();
@@ -2006,7 +2011,7 @@ impl Devices {
                 clashes.join(", ")
             );
             message = format!("{message}. {note}");
-            summary.warnings.push(note);
+            summary.warn(Note::about("note.names_read_the_same", &clashes, note));
         }
         let mut done = if failures.is_empty() && clashes.is_empty() {
             outcome(RunStatus::Success, Some(message))

@@ -97,6 +97,11 @@ fn the_shared_status_scenarios_read_as_expected_through_the_binding() {
             "{}: other words",
             sc.name
         );
+        // One folder's short word, and any entry worded again from what the binding gave.
+        let (short, short_ar) = (statuses[0].short.clone().unwrap(), ar[0].short.clone().unwrap());
+        assert!(short.key.starts_with("overall."), "{}: {}", sc.name, short.key);
+        assert_ne!(short.text, short_ar.text, "{}", sc.name);
+        assert_eq!(short_ar, wasl_mobile::words_in(short, Lang::Ar), "{}", sc.name);
     }
 }
 
