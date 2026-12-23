@@ -173,6 +173,10 @@ impl Remote for PlainGuard {
         self.inner.current(id).await
     }
 
+    async fn whereabouts(&self, id: &str) -> DriveResult<crate::Whereabouts> {
+        self.inner.whereabouts(id).await
+    }
+
     async fn create_folder(&self, parent_id: &str, name: &str) -> DriveResult<crate::RemoteInfo> {
         self.inner.create_folder(parent_id, name).await
     }

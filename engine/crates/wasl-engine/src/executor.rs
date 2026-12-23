@@ -4,6 +4,7 @@
 
 use crate::apply::{Apply, BIN_RETENTION_MS, CHANGED_SINCE_PLANNED, CHANGED_SINCE_PLANNED_MESSAGE};
 use crate::error::{EngineError, FILE_GONE, NAME_REFUSED, Result};
+use crate::missing::{Answer, Missing};
 use crate::remote::{Remote, RemoteInfo, UploadSpec};
 use crate::support::{CancelToken, Clock, HashCache, Phase, Tracker, new_id};
 use std::collections::{HashMap, HashSet};
@@ -96,6 +97,8 @@ pub(crate) struct Executor {
     /// Local names (under `name_key`) this plan's downloads write. An export moving off one of them
     /// leaves the old file to that download, which bins it as it installs (#139).
     pub incoming: Mutex<HashSet<String>>,
+    /// What to ask Drive about before it is deleted here.
+    pub missing: Missing,
     /// Every change to a local file goes through here.
     pub apply: Apply,
 }
@@ -169,11 +172,21 @@ impl Executor {
         }
         // 4. deletions, deepest first, in order
         self.tracker.update(|p| p.phase = Phase::Deleting);
+        let mut answers = self.ask_about_missing().await;
         for a in plan.actions.iter().filter(|a| a.is_delete()) {
             if self.stopped() {
                 break;
             }
-            self.clone().run(a.clone()).await;
+            let Some(asked) = self.missing.asked_for(a.key()) else {
+                self.clone().run(a.clone()).await;
+                continue;
+            };
+            match answers.get_mut(asked) {
+                Some(Answer::Gone) => self.clone().run(a.clone()).await,
+                Some(Answer::Failed(e)) => self.done(a, e.take().map_or(Ok(()), Err)),
+                // Nothing happened to it: the next sync looks again.
+                Some(Answer::Still) | None => self.done(a, Ok(())),
+            }
         }
         self.flush();
     }
@@ -200,7 +213,7 @@ impl Executor {
         self.cancel.is_cancelled() || self.apply.killed() || self.lock(&self.fatal).is_some()
     }
 
-    fn lock<'a, T>(&self, m: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
+    pub(crate) fn lock<'a, T>(&self, m: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
         m.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -216,6 +229,11 @@ impl Executor {
             },
             r => r,
         };
+        self.done(&a, result);
+    }
+
+    /// Counts and logs how one action ended.
+    fn done(&self, a: &Action, result: Result<()>) {
         if let Err(EngineError::Vanished(message)) = &result {
             // Moved or deleted on the device since the scan: the next sync sees what is there.
             self.lock(&self.stats).skipped += 1;
@@ -238,7 +256,7 @@ impl Executor {
             && !matches!(e, EngineError::Cancelled)
         {
             self.lock(&self.stats).errors += 1;
-            let message = format!("{} {}", failed_to(&a), e.user_message());
+            let message = format!("{} {}", failed_to(a), e.user_message());
             self.lock(&self.first_error)
                 .get_or_insert_with(|| format!("{}: {message}", name_of(a.key())));
             let code = if matches!(e, EngineError::NameRefused(_)) {
@@ -390,7 +408,7 @@ impl Executor {
             .map_err(EngineError::from_name_io)
     }
 
-    fn remote_id(&self, key: &str) -> Option<String> {
+    pub(crate) fn remote_id(&self, key: &str) -> Option<String> {
         self.lock(&self.remote_ids).get(key).cloned()
     }
 

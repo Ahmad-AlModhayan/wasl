@@ -773,6 +773,183 @@ async fn an_upload_never_overwrites_a_drive_version_the_listing_has_not_shown_ye
     assert_eq!(expected, w.drive_files());
 }
 
+// ---------------------------------------------------------------- missing from the listing
+
+/// What the last run counted.
+fn stats(w: &World, run: &wasl_engine::RunOutcome) -> wasl_store::RunStats {
+    w.engine.store().lock().run(&run.run_id).unwrap().unwrap().stats
+}
+
+/// Drive lists an upload late. The file is there, so its copy here stays, and nothing is counted.
+#[tokio::test]
+async fn a_file_drive_has_but_does_not_list_yet_is_not_deleted_here() {
+    let w = World::new();
+    w.write("old.txt", "old");
+    w.sync().await;
+    w.drive.lag_listing(true);
+    w.write("new.txt", "new");
+    w.sync().await;
+
+    let run = w.sync().await;
+    let both = map(&[("new.txt", "new"), ("old.txt", "old")]);
+    assert_eq!(both, w.local_files(), "{:?}", run.message);
+    assert_eq!(RunStatus::Success, run.status, "{:?}", run.message);
+    assert_eq!(
+        (0, 0, 0),
+        (
+            stats(&w, &run).deleted_local,
+            stats(&w, &run).skipped,
+            stats(&w, &run).errors
+        )
+    );
+
+    w.drive.lag_listing(false);
+    let run = w.sync().await;
+    assert_eq!(0, stats(&w, &run).downloaded);
+    assert_eq!(both, w.local_files());
+    assert_eq!(both, w.drive_files());
+}
+
+/// A whole folder missing from the listing is asked about once, whatever is in it.
+#[tokio::test]
+async fn a_folder_drive_has_but_does_not_list_yet_stays_with_one_question() {
+    let w = World::new();
+    w.write("old.txt", "old");
+    w.sync().await;
+    w.drive.lag_listing(true);
+    for i in 0..12 {
+        w.write(&format!("new/in/f{i}.txt"), "new");
+    }
+    w.sync().await;
+    let before = w.local_files();
+
+    let run = w.sync_from_preview().await;
+    assert_eq!(before, w.local_files(), "{:?}", run.message);
+    assert_eq!((0, 0), (stats(&w, &run).deleted_local, stats(&w, &run).errors));
+    assert_eq!(1, w.drive.calls("Whereabouts"));
+}
+
+/// Really deleted on Drive: a folder in the bin takes what was in it along, with one question.
+#[tokio::test]
+async fn a_folder_deleted_on_drive_is_deleted_here_with_one_question() {
+    let w = World::new();
+    w.write("keep.txt", "keep");
+    for i in 0..12 {
+        w.write(&format!("gone/in/f{i}.txt"), "x");
+    }
+    w.sync().await;
+    assert!(w.drive.trash_path("Sync/gone"));
+
+    let run = w.sync_from_preview().await;
+    assert_eq!(map(&[("keep.txt", "keep")]), w.local_files(), "{:?}", run.message);
+    assert_eq!(14, stats(&w, &run).deleted_local);
+    assert!(!w.path("gone").exists());
+    assert_eq!(1, w.drive.calls("Whereabouts"));
+}
+
+/// Moved out of the synced folder, or into a part of it the rules leave out: deleted here as before.
+#[tokio::test]
+async fn a_file_moved_out_of_the_synced_folder_on_drive_is_deleted_here() {
+    let w = World::with(|p| p.excluded_subfolders = vec!["private".into()], None);
+    for name in ["keep.txt", "out.txt", "left-out.txt"] {
+        w.write(name, name);
+    }
+    w.sync().await;
+    assert!(w.drive.move_path("Sync/out.txt", "Elsewhere/deep/out.txt"));
+    assert!(
+        w.drive
+            .move_path("Sync/left-out.txt", "Sync/private/left-out.txt")
+    );
+
+    let run = w.sync_from_preview().await;
+    assert_eq!(
+        map(&[("keep.txt", "keep.txt")]),
+        w.local_files(),
+        "{:?}",
+        run.message
+    );
+    assert_eq!(2, stats(&w, &run).deleted_local);
+}
+
+/// Moved on Drive to a folder the listing doesn't show yet either: still in the synced folder.
+#[tokio::test]
+async fn a_file_moved_to_a_folder_not_listed_yet_is_not_deleted_here() {
+    let w = World::new();
+    w.write("a.txt", "a");
+    w.write("b.txt", "b");
+    w.sync().await;
+    // The listing already lacks the file, and not yet shows where it went.
+    assert!(w.drive.move_path("Sync/a.txt", "a.txt"));
+    w.drive.lag_listing(true);
+    assert!(w.drive.move_path("a.txt", "Sync/new/deeper/a.txt"));
+
+    w.sync().await;
+    assert_eq!(map(&[("a.txt", "a"), ("b.txt", "b")]), w.local_files());
+    w.drive.lag_listing(false);
+    w.sync().await;
+    assert_eq!(map(&[("b.txt", "b"), ("new/deeper/a.txt", "a")]), w.local_files());
+}
+
+/// Drive can't be asked: nothing is deleted this time, and the run says so.
+#[tokio::test]
+async fn nothing_is_deleted_here_while_drive_cannot_be_asked() {
+    let w = World::new();
+    w.write("keep.txt", "keep");
+    for name in ["gone/a.txt", "gone/b.txt"] {
+        w.write(name, "x");
+    }
+    w.sync().await;
+    assert!(w.drive.trash_path("Sync/gone"));
+    w.drive
+        .fail_next(Op::Whereabouts, DriveError::Network("no answer".into()));
+
+    let run = w.sync_from_preview().await;
+    assert_eq!(3, w.local_files().len(), "{:?}", run.message);
+    assert_eq!(
+        (0, 1),
+        (stats(&w, &run).deleted_local, stats(&w, &run).errors),
+        "one question, one error"
+    );
+
+    let run = w.sync_from_preview().await;
+    assert_eq!(1, w.local_files().len(), "{:?}", run.message);
+}
+
+/// Many files deleted one by one on Drive are asked about side by side.
+#[tokio::test]
+async fn a_big_deletion_on_drive_is_not_asked_about_one_file_after_another() {
+    let delay = Duration::from_millis(40);
+    let w = World::with(
+        |p| p.mass_delete_guard = false,
+        Some(Box::new(move |m| {
+            Arc::new(Slow {
+                inner: m,
+                delay,
+                hang_downloads: false,
+                hang_listing: false,
+            })
+        })),
+    );
+    for i in 0..160 {
+        w.drive.put_file(&format!("Sync/f{i}.txt"), b"x");
+    }
+    w.sync().await;
+    assert_eq!(160, w.local_files().len());
+    for i in 0..160 {
+        assert!(w.drive.trash_path(&format!("Sync/f{i}.txt")));
+    }
+
+    let at = std::time::Instant::now();
+    let run = w.sync_from_preview().await;
+    let took = at.elapsed();
+    assert_eq!(160, stats(&w, &run).deleted_local, "{:?}", run.message);
+    assert_eq!(160, w.drive.calls("Whereabouts"));
+    assert!(
+        took < delay * 160 / 2,
+        "one after another would take 6.4 s: {took:?}"
+    );
+}
+
 // ---------------------------------------------------------------- safety guards
 
 #[tokio::test]
