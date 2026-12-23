@@ -1530,7 +1530,8 @@ impl Devices {
             let dial = self.endpoint.connect_trusting(addr, self.members_only());
             (addr, dial.await)
         });
-        // By the address's place in the list: the last one's reason is told, whichever ended last.
+        // By the address's place in the list: the last home or Tailscale one's reason is told, or
+        // else the last public one's, whichever ended last.
         let mut failed: Option<(usize, ConnectError)> = None;
         while let Some((addr, dialed)) = dials.next().await {
             let e = match dialed {
@@ -1551,7 +1552,9 @@ impl Devices {
                 },
                 Err(e) => self.connect_error(addr, e).await,
             };
-            let at = addrs.iter().position(|a| *a == addr).unwrap_or(0);
+            // Any address nearer than a public one says more than that one, which comes last.
+            let nearer = usize::from(self.nets.kind(addr.ip()) != NetKind::Public);
+            let at = addrs.iter().position(|a| *a == addr).unwrap_or(0) + nearer * MAX_OF_A_NAME;
             failed = Some(match failed {
                 Some(before) => telling(before, (at, e)),
                 None => (at, e),
