@@ -344,13 +344,21 @@ Syncthing's mark (`.stfolder`) or rules (`.stignore`), and what the rules become
 - Adding, changing or removing a rule never deletes a file on any device, and never replaces one
   without a conflict copy.
   - What a rule covers stays in the index at sequence 0, which no device is told of.
-  - When a file stops being left out, this device starts over with it: it gets a first version, with
-    no history, under a participant id this device didn't use before. So nothing that happened to it
-    on either side meanwhile counts as seen by the other. A file still here comes back to a device
-    that deleted it. The same content everywhere merges without a copy. A file that differs is a
-    conflict, and both texts are kept, also when only one side changed it.
-  - What is no longer here comes back from the others, whose indexes are read from the start again
-    whenever the rules change.
+  - A file that stops being left out and still has the content it had keeps its history, and gets one
+    more version of this device. So it comes back to a device that deleted it meanwhile, and a text
+    changed meanwhile elsewhere is a conflict. Deleting it here from then on deletes it on the others
+    too, also on one that was away the whole time. (Known limit, with or without rules: one that
+    had deleted it itself and just took it back can return it, wasl#126.)
+  - With another content this device starts over with it: a first version, with no history, under a
+    participant id this device didn't use before. The same content everywhere merges without a copy.
+    A file that differs is a conflict, and both texts are kept, also when only one side changed it.
+    Deleting it here before the two have met leaves the other text, which then comes back. The
+    preview says "deleted here, still on the other device".
+  - What was deleted here while the rule was there, or before the first scan without it, comes back
+    from the others. What was deleted before the rule came is still deleted there, and the preview
+    shows it.
+  - The index, the note of the rules and the order to read the others from the start again (whenever
+    the rules change) are saved together, so a stop in between leaves nothing half done.
 - The rules belong to the pair on this device, as `.stignore` does: they aren't sent to the others.
 
 The first preview of a pair that syncs only with devices compares the folder with what each connected
