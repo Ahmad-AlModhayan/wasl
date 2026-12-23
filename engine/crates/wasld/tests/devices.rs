@@ -511,6 +511,116 @@ async fn an_address_outside_the_home_network_is_answered_only_while_a_pair_uses_
     assert!(!answers_a_scan(&a).await, "silent again");
 }
 
+/// Two devices in one group that see each other at `ip`, not connected.
+fn both_at(ip: &str, tailscale: bool) -> (Node, Node) {
+    let node = |name| node_with(name, |c| c.nets = at(ip, tailscale));
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    (a, b)
+}
+
+/// Links `from` to `to` over `path`, with nothing typed.
+async fn link(from: &Node, to: &Node, path: wasl_devices::LinkPath) {
+    let (from, to) = (
+        from.daemon.devices.clone().unwrap(),
+        to.daemon.devices.clone().unwrap(),
+    );
+    let made = from.endpoint().connect(to.local_addr().unwrap(), Some(to.id()));
+    from.adopt_link(made.await.unwrap(), path).await;
+    assert_eq!(vec![to.id()], from.connected());
+}
+
+/// How long a device takes at most to notice that a pair's reach was changed.
+const NOTICED: Duration = Duration::from_secs(6);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_to_public_addresses_close_once_no_pair_uses_the_internet() {
+    use wasl_core::Reach;
+    use wasl_devices::LinkPath;
+    let (a, b) = both_at("203.0.113.9", false);
+    set_reach(&a, Reach::LanAndInternet, false);
+    set_reach(&b, Reach::LanAndInternet, false);
+    link(&a, &b, LinkPath::Punched).await;
+    link(&b, &a, LinkPath::Punched).await;
+    let connected = |n: &Node| !n.daemon.devices.as_ref().unwrap().connected().is_empty();
+
+    set_reach(&a, Reach::LanAndInternet, true);
+    tokio::time::sleep(NOTICED).await;
+    assert!(connected(&a) && connected(&b), "a paused pair is still served");
+
+    set_reach(&a, Reach::Lan, false);
+    eventually("the connection A made closes", || !connected(&a)).await;
+    eventually("the one B made closes", || !connected(&b)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_at_home_over_tailscale_and_to_a_typed_address_stay_open() {
+    use wasl_devices::LinkPath;
+    let home = both_at("192.168.1.3", false);
+    let tailscale = both_at("100.101.2.3", true);
+    let typed = both_at("203.0.113.9", false);
+    link(&home.0, &home.1, LinkPath::Lan).await;
+    link(&tailscale.0, &tailscale.1, LinkPath::Private).await;
+    set_reach(&typed.1, wasl_core::Reach::LanAndInternet, false);
+    assert!(dials(&typed.0, &typed.1).await);
+    tokio::time::sleep(NOTICED).await;
+    for (what, (a, b)) in [("home", &home), ("Tailscale", &tailscale), ("typed", &typed)] {
+        let id = b.daemon.devices.as_ref().unwrap().id();
+        assert_eq!(vec![id], a.daemon.devices.as_ref().unwrap().connected(), "{what}");
+    }
+}
+
+/// A device being added has no pair yet, and none that may use the internet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_added_at_a_typed_address_stays_connected() {
+    use wasl_ipc::PairingStage::{Confirm, Paired};
+    let far = |c: &mut DeviceConfig| c.nets = at("203.0.113.9", false);
+    let (a, b) = (node_with("Laptop", far), node_with("Desktop", far));
+    set_reach(&b, wasl_core::Reach::LanAndInternet, false);
+    let (pa, pb) = (
+        a.daemon.pairing.clone().unwrap(),
+        b.daemon.pairing.clone().unwrap(),
+    );
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    let code = pb.invite().unwrap().short_code.unwrap();
+    pa.join_at(&code, &[db.local_addr().unwrap().to_string()])
+        .unwrap();
+    until(&a, Confirm).await;
+    until(&b, Confirm).await;
+    pa.confirm(true).unwrap();
+    pb.confirm(true).unwrap();
+    until(&a, Paired).await;
+    tokio::time::sleep(NOTICED).await;
+    assert_eq!(vec![db.id()], da.connected());
+}
+
+/// While no pair may use the internet a typed public address is not dialed, and the waits grow.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_that_may_use_the_internet_again_reconnects_within_seconds() {
+    use wasl_core::Reach;
+    let (a, b) = both_at("203.0.113.9", false);
+    set_reach(&b, Reach::LanAndInternet, false);
+    assert!(dials(&a, &b).await);
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    db.endpoint().close_accepted(|_| false);
+    eventually("the link is gone", || da.connected().is_empty()).await;
+    tokio::time::sleep(NOTICED).await;
+    assert!(da.connected().is_empty());
+    set_reach(&a, Reach::LanAndInternet, false);
+    eventually("linked again", || da.connected() == [db.id()]).await;
+}
+
 /// The packet path must not wait for the store: whoever holds it may be waiting for the endpoint.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_strangers_packet_never_waits_for_the_store() {

@@ -291,15 +291,18 @@ fn path_of(devices: &Devices, candidate: &holepunch::Candidate) -> crate::status
 /// Whether an enabled pair shared with devices has reach "LAN and internet", a paused one only with
 /// `paused`. A store that cannot say counts as no.
 pub(crate) fn uses_internet(s: &wasl_store::Store, paused: bool) -> bool {
-    s.list_pairs().is_ok_and(|pairs| {
-        pairs.iter().any(|p| {
-            p.enabled
-                && (paused || !p.paused)
-                && p.route != wasl_core::Route::Drive
-                && p.reach == Reach::LanAndInternet
-                && s.share_id(&p.id).ok().flatten().is_some()
-        })
-    })
+    ask_internet(s, paused).unwrap_or(false)
+}
+
+/// [`uses_internet`], or `None` when the store cannot say.
+pub(crate) fn ask_internet(s: &wasl_store::Store, paused: bool) -> Option<bool> {
+    for p in s.list_pairs().ok()? {
+        let may = p.enabled && (paused || !p.paused) && p.route != wasl_core::Route::Drive;
+        if may && p.reach == Reach::LanAndInternet && s.share_id(&p.id).ok()?.is_some() {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// Decides each round whether this device should use the internet, and through which account.
