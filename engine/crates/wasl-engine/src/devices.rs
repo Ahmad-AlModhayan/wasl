@@ -272,17 +272,17 @@ impl DeviceSync {
 
     /// Records what changed on disk since the last scan.
     pub async fn scan(&self) -> Result<ScanReport> {
-        self.scan_with(None).await
+        self.scan_with(None, ()).await
     }
 
     /// [`DeviceSync::scan`] for a preview: `watch` counts the files read, and its stop ends the
-    /// scan with [`EngineError::Cancelled`], recording nothing. It returns only once the reading
-    /// has stopped.
-    pub async fn scan_watched(&self, watch: &PreviewWatch) -> Result<ScanReport> {
-        self.scan_with(Some(watch.clone())).await
+    /// scan with [`EngineError::Cancelled`], leaving the index as it was. `hold` is kept until
+    /// the reading ends, also when the caller drops this call before: the pair's lock goes here.
+    pub async fn scan_watched(&self, watch: &PreviewWatch, hold: impl Send + 'static) -> Result<ScanReport> {
+        self.scan_with(Some(watch.clone()), hold).await
     }
 
-    async fn scan_with(&self, watch: Option<PreviewWatch>) -> Result<ScanReport> {
+    async fn scan_with(&self, watch: Option<PreviewWatch>, hold: impl Send + 'static) -> Result<ScanReport> {
         let (store, fs, pair_id, now) = (
             self.store.clone(),
             self.fs.clone(),
@@ -308,6 +308,7 @@ impl DeviceSync {
             }
         }
         let (report, rules) = tokio::task::spawn_blocking(move || {
+            let _hold = hold;
             let key_of = |rel: &str| reverse.get(rel).cloned().unwrap_or_else(|| rel.to_owned());
             let stop = watch.as_ref().map(|w| w.cancel_token().clone());
             let stopped = || stop.as_ref().is_some_and(|c| c.is_cancelled());
@@ -629,7 +630,12 @@ impl DeviceSync {
                     (e.version.vv.compare(&v.vv) == Causality::Dominates).then(|| (k.clone(), v.is_dir))
                 })
                 .collect();
-            keeps_no_folder_there(&mut gone, &remote);
+            let there: BTreeSet<String> = if gone.is_empty() {
+                BTreeSet::new()
+            } else {
+                let live = remote.iter().filter(|(_, v)| !v.deleted);
+                live.map(|(k, _)| k.clone()).collect()
+            };
             let remote = self.allowed(remote, &mut report)?;
             if !report.refused.is_empty() {
                 notes.push(Note::about(
@@ -662,16 +668,17 @@ impl DeviceSync {
                     same.insert(k.clone());
                 }
             }
+            // A held name stays there, and so does the folder it is in.
+            gone.retain(|(k, _)| !self.held(&clashing, k));
+            keeps_no_folder_there(&mut gone, &there);
             for (key, is_dir) in gone {
-                if !self.held(&clashing, &key) {
-                    out.entry(key.clone()).or_insert_with(|| Action::DeleteRemote {
-                        key,
-                        remote_id: String::new(),
-                        is_dir,
-                        reason: "deleted here".into(),
-                        why: Some(PlanReason::DeletedHere),
-                    });
-                }
+                out.entry(key.clone()).or_insert_with(|| Action::DeleteRemote {
+                    key,
+                    remote_id: String::new(),
+                    is_dir,
+                    reason: "deleted here".into(),
+                    why: Some(PlanReason::DeletedHere),
+                });
             }
             let mut not_read = 0;
             for (k, e) in &index.entries {
@@ -702,9 +709,16 @@ impl DeviceSync {
                     Some(v) if e.version.vv.compare(&v.vv) == Causality::DominatedBy => {}
                     // It may well have this one: its list wasn't read to the end.
                     None if truncated => not_read += 1,
-                    _ => {
-                        out.entry(k.clone())
-                            .or_insert_with(|| sent(k, here, "new here", PlanReason::NewHere));
+                    there => {
+                        // Deleted there, and not seen as deleted here: ours was edited since.
+                        let edited =
+                            there.is_some_and(|v| e.version.vv.compare(&v.vv) == Causality::Concurrent);
+                        let (reason, why) = if edited {
+                            ("changed here", PlanReason::ChangedHere)
+                        } else {
+                            ("new here", PlanReason::NewHere)
+                        };
+                        out.entry(k.clone()).or_insert_with(|| sent(k, here, reason, why));
                     }
                 }
             }
@@ -1591,15 +1605,15 @@ fn peer_entry(key: &str, v: &Version) -> RemoteEntry {
 /// What another device takes from here on its next pull.
 /// Takes out of `gone` (deleted here, still there) the folders that will stay there: one that
 /// holds something the deletion doesn't reach, such as a file edited there.
-fn keeps_no_folder_there(gone: &mut Vec<(String, bool)>, remote: &BTreeMap<String, Version>) {
+fn keeps_no_folder_there(gone: &mut Vec<(String, bool)>, there: &BTreeSet<String>) {
     let mut going: HashSet<String> = gone.iter().map(|(k, _)| k.clone()).collect();
     // Deepest first, so a folder that stays keeps the ones above it.
     for (key, _) in gone.iter().rev().filter(|(_, is_dir)| *is_dir) {
         let under = format!("{key}/");
-        let stays = remote
+        let stays = there
             .range(under.clone()..)
-            .take_while(|(k, _)| k.starts_with(&under))
-            .any(|(k, v)| !v.deleted && !going.contains(k));
+            .take_while(|k| k.starts_with(&under))
+            .any(|k| !going.contains(k));
         if stays {
             going.remove(key);
         }

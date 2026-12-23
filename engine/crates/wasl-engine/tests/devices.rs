@@ -2792,13 +2792,61 @@ async fn a_preview_scan_counts_files_and_stops_when_cancelled() {
             }
         })),
     );
-    let e = a.sync.scan_watched(&watch).await.unwrap_err();
+    let e = a.sync.scan_watched(&watch, ()).await.unwrap_err();
     assert!(matches!(e, EngineError::Cancelled), "{e:?}");
     assert_eq!(3, watch.progress().checked);
     assert_eq!(Phase::ScanningLocal, watch.progress().phase);
 
     let watch = PreviewWatch::new("p", Arc::new(CancelToken::default()), None);
-    let r = a.sync.scan_watched(&watch).await.unwrap();
+    let r = a.sync.scan_watched(&watch, ()).await.unwrap();
     assert_eq!(20, r.hashed, "the stopped scan recorded nothing");
     assert_eq!(20, watch.progress().checked);
+}
+
+/// Edited here after it was deleted there: it stays and is sent, and isn't called new.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_edited_here_and_deleted_there_is_not_called_new() {
+    let (a, b) = in_step().await;
+    std::fs::remove_file(b.root.join("x.tmp")).unwrap();
+    b.sync.scan().await.unwrap();
+    a.write("x.tmp", b"edited on A");
+    a.sync.scan().await.unwrap();
+    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    assert_eq!(vec![(PlanReason::ChangedHere, "x.tmp")], reasons(&p.plan.actions));
+}
+
+/// A caller that drops the preview does not free the pair while the files are still being read:
+/// what the scan was given to hold is kept until it ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_preview_scan_holds_the_pair_until_it_stops_reading() {
+    let a = Arc::new(Device::new(1));
+    a.write("f.bin", &noise(4096, 1));
+    let (reading, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let watch = PreviewWatch::new(
+        "p",
+        Arc::default(),
+        Some(Arc::new(move |p: &Progress| {
+            if p.checked == 1 {
+                reading.send(()).unwrap();
+                wait.lock().unwrap().recv().unwrap();
+            }
+        })),
+    );
+    let lock = Arc::new(());
+    let (d, held) = (a.clone(), lock.clone());
+    let scan = tokio::spawn(async move { d.sync.scan_watched(&watch, held).await });
+    started.recv().await.unwrap();
+    scan.abort();
+    assert!(scan.await.unwrap_err().is_cancelled());
+    assert_eq!(2, Arc::strong_count(&lock), "freed while still reading");
+    go_on.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while Arc::strong_count(&lock) > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("still held after the scan ended");
 }

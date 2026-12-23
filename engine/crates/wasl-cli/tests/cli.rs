@@ -2823,11 +2823,13 @@ fn device_preview() -> wasl_proto::Preview {
                 download_bytes: 20,
                 delete_remote: 1,
                 skips: 1,
+                // The daemon gives a warning among the notes too.
+                warnings: vec!["held back".into()],
                 ..PlanSummary::default()
             },
             blocked: false,
         },
-        notes: Vec::new(),
+        notes: vec!["held back".into()],
         infos: Vec::new(),
         sizes: Default::default(),
         note_words: Vec::new(),
@@ -2881,6 +2883,7 @@ async fn a_preview_between_devices_names_the_other_devices_not_drive() {
             assert!(r.stdout.contains(want), "{lang} {want}: {}", r.stdout);
         }
         assert!(!r.stdout.contains(drive), "{lang}: {}", r.stdout);
+        assert_eq!(1, r.stdout.matches("held back").count(), "{}", r.stdout);
     }
 }
 

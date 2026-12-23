@@ -2446,7 +2446,7 @@ pub const ENTRIES: &[Entry] = &[
     e(
         "refused.no_device_for_folder",
         Forms::single("This folder isn't offered to any device. Add a device, or offer it to one."),
-        Forms::single("هذا المجلد غير معروض على أي جهاز. أضف جهازًا، أو اعرضه على أحدها."),
+        Forms::single("هذا المجلد غير معروض على أي جهاز. أضف جهازًا، أو اعرضه على أحد الأجهزة."),
         None,
         &[],
         "No preview, and none will come until the person adds or picks a device.",
@@ -2944,7 +2944,7 @@ pub const ENTRIES: &[Entry] = &[
     e(
         "reason.same_name_two_spellings",
         Forms::single("The same name is spelled in two ways, so it doesn't sync until one is renamed"),
-        Forms::single("الاسم نفسه مكتوب بطريقتين، فلا يُزامَن حتى يُعاد تسمية أحدهما"),
+        Forms::single("الاسم نفسه مكتوب بطريقتين، فلا يُزامَن حتى تُعاد تسمية أحدهما"),
         None,
         &[],
         "Beside a skipped item in the preview of a folder that syncs between devices.",

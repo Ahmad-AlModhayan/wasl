@@ -1158,10 +1158,13 @@ async fn pair_preview(reference: &str, limit: usize, start: bool) -> R<u8> {
             )
         );
     }
-    for w in in_words(&s.warnings, &s.warning_words) {
+    let warnings = in_words(&s.warnings, &s.warning_words);
+    for w in &warnings {
         println!("{}", t!(Warning, w));
     }
-    for n in in_words(&pv.notes, &pv.note_words).iter().chain(&pv.infos) {
+    // The warnings are among the notes too: each is said once.
+    let notes = in_words(&pv.notes, &pv.note_words);
+    for n in notes.iter().filter(|n| !warnings.contains(n)).chain(&pv.infos) {
         println!("{}", t!(Note, n));
     }
     let lines: Vec<(String, String, String)> = pv

@@ -2082,7 +2082,7 @@ impl Devices {
             l = locks.acquire_within(&pair.id, LOCK_WAIT) => l,
             () = stop.cancelled() => return Err(EngineError::Cancelled),
         };
-        let Some(_pair_lock) = lock else {
+        let Some(pair_lock) = lock else {
             return Err(EngineError::said(
                 "wait.already_syncing",
                 Values::default().folder(&pair.name),
@@ -2100,7 +2100,10 @@ impl Devices {
             l = self.links_sharing(pair, share) => l?,
             () = stop.cancelled() => return Err(EngineError::Cancelled),
         };
-        sync.scan_watched(watch).await?;
+        // The scan keeps the lock too: a caller that drops this preview doesn't free the pair while
+        // its files are still being read.
+        let pair_lock = Arc::new(pair_lock);
+        sync.scan_watched(watch, pair_lock.clone()).await?;
         watch.enter(Phase::ListingRemote);
         let peers: Vec<&dyn PeerLink> = links.iter().map(|l| l as &dyn PeerLink).collect();
         let (mut preview, silent) = tokio::select! {
