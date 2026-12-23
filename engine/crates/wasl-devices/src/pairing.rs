@@ -233,7 +233,7 @@ impl Pairing {
     /// discovery is blocked. They only say where to knock: the code still has to prove itself.
     pub fn join_at(self: &Arc<Self>, code: &str, hints: &[String]) -> Result<(), String> {
         if self.busy() {
-            return Err("A pairing is already open. Finish or cancel it first.".into());
+            return Err("A device is already being added. Finish or cancel that first.".into());
         }
         let hints = hints
             .iter()
@@ -541,7 +541,7 @@ impl Pairing {
     /// The person here says the words match (`true`) or not.
     pub fn confirm(&self, accept: bool) -> Result<PairingStatus, String> {
         let mut guard = self.session.lock().unwrap_or_else(|p| p.into_inner());
-        let s = guard.as_mut().ok_or("No pairing is waiting for you.")?;
+        let s = guard.as_mut().ok_or("No device is waiting to be added.")?;
         let msgs = if accept { s.confirm(now()) } else { s.reject() };
         self.outbox.lock().unwrap_or_else(|p| p.into_inner()).extend(msgs);
         if accept {

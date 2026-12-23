@@ -259,8 +259,8 @@ falling back to English.
 - Note: The person typed something that isn't an 8-character pairing code (or a scanned code). Case, spaces and dashes don't matter. Shown beside the code field.
 - Values: none
 - Fix: none
-- English: That isn't a pairing code. It is 8 letters and numbers, like K7QM-2XNP.
-- Arabic: هذا ليس رمز اقتران. هو 8 أحرف وأرقام، مثل K7QM-2XNP.
+- English: That isn't a code for adding a device. The code is 8 letters and numbers, like K7QM-2XNP.
+- Arabic: هذا ليس رمز إضافة جهاز. الرمز 8 أحرف وأرقام، مثل K7QM-2XNP.
 
 ## `pair.wrong_code`
 
@@ -291,16 +291,16 @@ falling back to English.
 - Note: Pairing was refused because this device's Wasl is too old for the other device. No name: the two have not told each other their names yet.
 - Values: none
 - Fix: `update_wasl`
-- English: This device needs an update before the two can pair. Update Wasl on this device.
-- Arabic: يحتاج هذا الجهاز إلى تحديث قبل الاقتران. حدّث وصل على هذا الجهاز.
+- English: This device needs an update before you can add the other one. Update Wasl on this device.
+- Arabic: يحتاج هذا الجهاز إلى تحديث قبل إضافة الجهاز الآخر. حدّث وصل على هذا الجهاز.
 
 ## `pair.other_needs_update`
 
 - Note: Pairing was refused because the other device's Wasl is too old for this one. No name: the two have not told each other their names yet. No fix here: the update happens on the other device.
 - Values: none
 - Fix: none
-- English: The other device needs an update before the two can pair. Update Wasl on the other device.
-- Arabic: يحتاج الجهاز الآخر إلى تحديث قبل الاقتران. حدّث وصل على الجهاز الآخر.
+- English: The other device needs an update before you can add it. Update Wasl on the other device.
+- Arabic: يحتاج الجهاز الآخر إلى تحديث قبل إضافته. حدّث وصل على الجهاز الآخر.
 
 ## `pair.code_used`
 
@@ -323,7 +323,7 @@ falling back to English.
 - Note: A removed device tried to pair with its old identity. Nothing was used up on the other device. It starts clean on restart.
 - Values: none
 - Fix: none
-- English: This device was removed from your group. Restart Wasl on it, then pair it again as a new device.
+- English: This device was removed from your group. Restart Wasl on it, then add it again as a new device.
 - Arabic: أُزيل هذا الجهاز من مجموعتك. أعد تشغيل وصل عليه، ثم أضِفه من جديد كجهاز جديد.
 
 ## `pair.cancelled`
@@ -331,8 +331,8 @@ falling back to English.
 - Note: The person said the words don't match, cancelled, or the other device stopped pairing.
 - Values: none
 - Fix: none
-- English: Pairing was stopped on one of the devices. A mistyped code stops it too. Make a new code to try again.
-- Arabic: أُوقف الاقتران على أحد الجهازين. وإدخال رمز خاطئ يوقفه أيضًا. أنشئ رمزًا جديدًا للمحاولة مجددًا.
+- English: Adding the device was stopped on one of the two devices. A mistyped code stops it too. Make a new code to try again.
+- Arabic: أُوقفت إضافة الجهاز على أحد الجهازين. وإدخال رمز خاطئ يوقفها أيضًا. أنشئ رمزًا جديدًا للمحاولة مجددًا.
 
 ## `pair.timed_out`
 
@@ -355,8 +355,8 @@ falling back to English.
 - Note: Catch-all for a pairing that ended for a reason the catalogue doesn't name (the other device went quiet, the network broke).
 - Values: none
 - Fix: none
-- English: Pairing didn't work. Make a new code and try again.
-- Arabic: لم ينجح الاقتران. أنشئ رمزًا جديدًا وحاول مجددًا.
+- English: The device couldn't be added. Make a new code and try again.
+- Arabic: تعذّرت إضافة الجهاز. أنشئ رمزًا جديدًا وحاول مجددًا.
 
 ## `device.port_taken`
 
@@ -387,16 +387,16 @@ falling back to English.
 - Note: A connection to a device this one was paired with was refused because this device has a new key since (its key was cleared, or Wasl was installed again on its old data). The other device still lists the old one.
 - Values: none
 - Fix: none
-- English: This device was reset. Pair it again.
-- Arabic: أعيد ضبط هذا الجهاز. اقرنه من جديد.
+- English: This device was reset. Add it to your devices again.
+- Arabic: أُعيد ضبط هذا الجهاز. أضِفه إلى أجهزتك من جديد.
 
 ## `device.peer_was_reset`
 
 - Note: A connection to one of the person's devices was refused because a device with another key answered at an address saved for {device}. {device} is the old entry's name; the app offers to remove that entry and asks first.
 - Values: device
 - Fix: none
-- English: {device} was reset. Pair it again.
-- Arabic: أعيد ضبط {device}. اقرنه من جديد.
+- English: {device} was reset. Add it again.
+- Arabic: أُعيد ضبط {device}. أضِفه من جديد.
 
 ## `folder.needs_you`
 
@@ -1221,7 +1221,7 @@ falling back to English.
 - Note: Starting a second pairing.
 - Values: none
 - Fix: none
-- English: A pairing is already open. Finish or cancel it first.
+- English: A device is already being added. Finish or cancel that first.
 - Arabic: توجد عملية إضافة جهاز مفتوحة. أكملها أو ألغها أولًا.
 
 ## `pair.no_network`
@@ -1391,8 +1391,8 @@ falling back to English.
 - Note: Confirming when no pairing is open.
 - Values: none
 - Fix: none
-- English: No pairing is waiting for you.
-- Arabic: لا توجد عملية إضافة جهاز تنتظرك.
+- English: No device is waiting to be added.
+- Arabic: لا يوجد جهاز ينتظر إضافته.
 
 ## `refused.watch_whole_disk`
 
