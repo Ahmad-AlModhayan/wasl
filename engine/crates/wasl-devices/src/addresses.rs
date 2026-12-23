@@ -13,7 +13,7 @@
 //! message starts is as small as a hole punch: [`MAX_ANSWER_TARGETS`] addresses, one round at a
 //! time, a few a minute.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -69,6 +69,8 @@ pub(crate) struct AddressBook {
     /// What each member last sent, as sent: an address back in it (its Tailscale is on again) is
     /// news for the ways folders chose, though it was kept all along.
     sent: Mutex<HashMap<DeviceId, Vec<SocketAddr>>>,
+    /// Those with such news since the last round.
+    back: Mutex<HashSet<DeviceId>>,
     /// This device's addresses at the last round.
     joined: Mutex<Vec<IpAddr>>,
     /// Told when there may be a device to dial before the next minute.
@@ -105,6 +107,7 @@ impl AddressBook {
             heard: Mutex::default(),
             rounds: Mutex::new(HashMap::from([(FindBy::Automatic, Rounds::default())])),
             sent: Mutex::default(),
+            back: Mutex::default(),
             joined: Mutex::default(),
             news: Notify::new(),
         }
@@ -153,14 +156,12 @@ impl AddressBook {
             sent.insert(id, list.clone())
         };
         if before.is_some_and(|b| list.iter().any(|a| !b.contains(a))) {
-            let now = Instant::now();
-            let mut again = false;
-            for (_, r) in self.rounds().iter_mut().filter(|(by, _)| !by.is_automatic()) {
-                again |= r.answer(id, now) && r.again(id);
-            }
-            if again {
-                self.news.notify_one();
-            }
+            let mut rounds = self.rounds();
+            let ways = rounds.iter_mut().filter(|(by, _)| !by.is_automatic());
+            ways.for_each(|(_, r)| r.moved(id));
+            drop(rounds);
+            self.back().insert(id);
+            self.news.notify_one();
         }
         let mut new = false;
         let kept = self.update(id, |s| {
@@ -382,13 +383,32 @@ impl AddressBook {
             let due = rounds.due(id, now);
             if due {
                 rounds.started(id, now);
-            } else if !heard || !rounds.answer(id, now) {
+            } else if !heard || !all.entry(FindBy::Automatic).or_default().answer(id, now) {
+                // One count for all ways: a member's messages cost no more for a folder's choice.
                 return None;
             }
             due
         };
         let groups = self.to_dial_by(id, by, internet, metered);
         Some(if full { groups } else { few(groups) })
+    }
+
+    fn back(&self) -> MutexGuard<'_, HashSet<DeviceId>> {
+        self.back.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The devices that sent an address again since the last call which they had left out: news for
+    /// the ways folders chose only.
+    pub(crate) fn take_back(&self) -> HashSet<DeviceId> {
+        std::mem::take(&mut self.back())
+    }
+
+    /// `id` lost its usual connection but has another: the automatic way is tried now.
+    pub(crate) fn lost_usual(&self, id: DeviceId) {
+        if let Some(r) = self.rounds().get_mut(&FindBy::Automatic) {
+            r.again(id);
+        }
+        self.news.notify_one();
     }
 
     /// The devices heard from since the last call.
@@ -482,7 +502,10 @@ mod tests {
         let b = book(true);
         let (home, far) = (a("192.168.1.2:2222"), a("100.64.0.9:2222"));
         let by = FindBy::Tailscale;
-        let tries = |b: &AddressBook| b.round(id(), &by, false, false, false);
+        let tries = |b: &AddressBook| {
+            let heard = b.take_back().contains(&id());
+            b.round(id(), &by, heard, false, false)
+        };
         b.take_shared(id(), &[home, far]);
         assert_eq!(Some([vec![], vec![far], vec![]]), tries(&b), "that way only");
         // Its Tailscale goes off, and the waits grow.
@@ -498,6 +521,14 @@ mod tests {
         assert_eq!(None, tries(&b));
         b.take_shared(id(), &[home, far]);
         assert!(tries(&b).is_some());
+        // Going on and off costs no more rounds than any other message (SECURITY.md S2-5).
+        let mut more = 0;
+        for _ in 0..20 {
+            b.take_shared(id(), &[home]);
+            b.take_shared(id(), &[home, far]);
+            more += usize::from(tries(&b).is_some());
+        }
+        assert_eq!(4, more, "the one before was due by the clock");
         // The usual way's waits are as they were: nothing new was kept.
         assert_eq!(None, b.rounds().get(&FindBy::Automatic).unwrap().next(id()));
     }

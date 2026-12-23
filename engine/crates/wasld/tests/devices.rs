@@ -3200,7 +3200,11 @@ struct Relay(std::net::SocketAddr, tokio::task::JoinHandle<()>);
 #[cfg(not(target_os = "macos"))]
 impl Relay {
     async fn new(to: std::net::SocketAddr) -> Relay {
-        let front = tokio::net::UdpSocket::bind("127.0.0.2:0").await.unwrap();
+        Relay::at("127.0.0.2", to).await
+    }
+
+    async fn at(ip: &str, to: std::net::SocketAddr) -> Relay {
+        let front = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
         let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = front.local_addr().unwrap();
         let task = tokio::spawn(async move {
@@ -3271,10 +3275,34 @@ async fn a_typed_address_gets_a_connection_of_its_own_beside_the_usual_one() {
 #[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folders_own_connection_takes_over_when_the_usual_one_ends() {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let da = a.daemon.devices.clone().unwrap();
+    let db = b.daemon.devices.clone().unwrap();
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    // Each connection goes through a relay of its own, so the usual one can be cut alone.
+    let to = db.local_addr().unwrap();
+    let usual = Relay::at("127.0.0.4", to).await;
+    let far = Relay::new(to).await;
+    da.connect(usual.0).await.unwrap();
+    find_by(&a, &far.0.to_string()).await.unwrap();
+    eventually("a connection to the typed address", || {
+        da.further_connections() == 1
+    })
+    .await;
+    drop(usual);
+    da.end_usual_connection(&db.id());
+    eventually("the other to take its place", || da.further_connections() == 0).await;
+    assert!(da.connected().contains(&db.id()), "still online");
+    assert!(crosses(&b, &a, "song.txt").await);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folders_own_connection_does_not_keep_the_usual_one_from_coming_back() {
     let (a, b) = pair_up().await;
     let da = a.daemon.devices.clone().unwrap();
     let db = b.daemon.devices.clone().unwrap();
-    // The usual connection goes through a relay of its own, so it can be cut alone.
     let far = Relay::new(db.local_addr().unwrap()).await;
     find_by(&a, &far.0.to_string()).await.unwrap();
     eventually("a connection to the typed address", || {
@@ -3282,9 +3310,30 @@ async fn a_folders_own_connection_takes_over_when_the_usual_one_ends() {
     })
     .await;
     da.end_usual_connection(&db.id());
-    eventually("the other to take its place", || da.further_connections() == 0).await;
-    assert!(da.connected().contains(&db.id()), "still online");
-    assert!(crosses(&b, &a, "song.txt").await);
+    eventually("the usual one to end", || !da.connected().contains(&db.id())).await;
+    eventually("the usual one to be back", || da.connected().contains(&db.id())).await;
+    assert_eq!(1, da.further_connections(), "beside the folder's own");
+}
+
+/// Two folders ask for one way, and only the one that is not paused may use the internet for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_folder_does_not_hold_up_another_with_the_same_way() {
+    let (a, b) = pair_up().await;
+    let da = a.daemon.devices.clone().unwrap();
+    let id = b.daemon.devices.as_ref().unwrap().id();
+    for (name, share, paused) in [("q", 7, true), ("r", 8, false)] {
+        let root = a.data.with_file_name(name);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut pair = Pair::new(name, name, root.to_str().unwrap());
+        pair.route = Route::Devices;
+        pair.reach = wasl_core::Reach::LanAndInternet;
+        pair.paused = paused;
+        pair.find_by = "203.0.113.5:4242".to_owned().into();
+        let s = a.daemon.store.lock();
+        s.create_pair(&pair).unwrap();
+        s.set_share_id(name, &ShareId([share; 16]).to_hex()).unwrap();
+    }
+    assert_eq!(vec![("203.0.113.5:4242".to_owned(), true)], da.ways_to(&id));
 }
 
 /// A folder is offered to the others whichever way its devices are to find each other.

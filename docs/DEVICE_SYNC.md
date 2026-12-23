@@ -309,7 +309,8 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   When the one connection to a device does not take a folder's way, a further one is made for such folders, with
   waits of its own and after the automatic round (`Devices::redial`), and closed within a minute of no folder
   asking for it. Those waits also start again when the device sends an address it left out the time before, as when
-  its Tailscale is back on. If the usual connection ends, a further one takes its place. Membership news,
+  its Tailscale is back on. If the usual connection ends, the automatic round
+  runs at once, and only where it leads nowhere a further one takes its place. Membership news,
   names and addresses keep going over the usual connection. A folder whose way leads to none of its devices says so in one sentence
   (`FolderStatus.route_note`: `folder.none_at_home`, `folder.none_on_tailscale`, `folder.none_at_address`).
 - **Tailscale counts as the home network** (`wasl-net::nets`): a pair with reach `lan` also syncs over

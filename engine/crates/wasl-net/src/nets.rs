@@ -399,7 +399,11 @@ impl Nets {
     /// or cable beside Wi-Fi) may send from another one than it is dialed at.
     pub fn answers(&self, by: &FindBy, ip: IpAddr) -> bool {
         match by.socket_addr(1) {
-            Some(typed) => self.kind(typed.ip()) == self.kind(ip),
+            Some(typed) => {
+                let kind = self.kind(typed.ip());
+                // An address in Tailscale's range while it is off here is nowhere, not the internet.
+                kind == self.kind(ip) && (kind != NetKind::Public || may_leave_home(by))
+            }
             None => self.takes(by, ip),
         }
     }
@@ -575,6 +579,22 @@ mod tests {
             assert_eq!(NetKind::Home, kind(&with, ip), "{ip}");
         }
         assert!(with.is_private_net("100.64.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_typed_address_is_answered_on_the_network_it_is_on() {
+        let on = nets(vec![iface("tailscale0", "100.64.0.1", true)]);
+        let off = nets(vec![iface("tailscale0", "100.64.0.1", false)]);
+        let ask = |n: &Nets, typed: &str, from: &str| {
+            n.answers(&FindBy::from(typed.to_owned()), from.parse().unwrap())
+        };
+        assert!(ask(&on, "192.168.1.5", "192.168.1.6"));
+        assert!(!ask(&on, "192.168.1.5", "100.64.0.9"));
+        assert!(!ask(&on, "192.168.1.5", "203.0.113.5"));
+        assert!(ask(&on, "100.64.0.7", "100.64.0.9"));
+        assert!(ask(&on, "203.0.113.5", "203.0.113.9"));
+        assert!(!ask(&off, "100.64.0.7", "203.0.113.5"));
+        assert!(!ask(&off, "100.64.0.7", "100.64.0.7"));
     }
 
     #[test]

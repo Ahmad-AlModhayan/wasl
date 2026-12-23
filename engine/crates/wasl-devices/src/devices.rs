@@ -1235,7 +1235,7 @@ impl Devices {
         }
     }
 
-    /// A folder was saved: a way it asks for from now on is looked for at once.
+    /// A folder was saved: a way it is the first to ask for is looked for at once.
     pub fn folder_saved(&self) {
         self.addresses.news.notify_one();
     }
@@ -1261,7 +1261,6 @@ impl Devices {
         // The ways folders ask for, where no connection takes them yet.
         let mut ways = self.chosen_ways(&others);
         self.drop_unasked(&ways);
-        self.promote();
         let asked: Vec<(DeviceId, FindBy)> = ways.iter().map(|w| (w.0, w.1.clone())).collect();
         self.addresses.keep_ways(&asked);
         ways.retain(|(id, by, internet)| self.link_by(*id, by, *internet).is_none());
@@ -1272,9 +1271,13 @@ impl Devices {
         let looked_for = missing.iter().chain(&ways);
         let ids: Vec<(DeviceId, FindBy)> = looked_for.map(|w| (w.0, w.1.clone())).collect();
         self.dial_round(missing, &heard).await;
+        // A device the automatic way didn't lead to may still have a folder's connection.
+        self.promote();
         // Only then, and where that led nowhere they can use: the usual connection is made the
         // automatic way, not the way of one folder.
         ways.retain(|(id, by, internet)| self.link_by(*id, by, *internet).is_none());
+        let mut heard = heard;
+        heard.extend(self.addresses.take_back());
         self.dial_round(ways, &heard).await;
         self.addresses.next_round(&ids)
     }
@@ -1395,6 +1398,13 @@ impl Devices {
         self.routed.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Tests only: the ways folders ask for to reach `id`, and whether with the internet.
+    #[doc(hidden)]
+    pub fn ways_to(&self, id: &DeviceId) -> Vec<(String, bool)> {
+        let ways = self.chosen_ways(&[*id]).into_iter();
+        ways.map(|(_, by, far)| (by.as_str().to_owned(), far)).collect()
+    }
+
     /// Tests only: ends the usual connection to `id`, as a network that went away would.
     #[doc(hidden)]
     pub fn end_usual_connection(&self, id: &DeviceId) {
@@ -1425,9 +1435,11 @@ impl Devices {
                 if !s.share_allows(&p.id, &id.to_string()).unwrap_or(false) {
                     continue;
                 }
-                let way = (*id, p.find_by.clone(), internet);
-                if !out.contains(&way) {
-                    out.push(way);
+                // Once for each way, with the internet if any of its folders may use it: they share
+                // the connection and the waits, and each asks again what it may use itself.
+                match out.iter_mut().find(|(i, by, _)| i == id && *by == p.find_by) {
+                    Some((_, _, far)) => *far |= internet,
+                    None => out.push((*id, p.find_by.clone(), internet)),
                 }
             }
         }
@@ -1799,7 +1811,13 @@ impl Devices {
             d.note_seen(link.peer());
             d.addresses.linked(link.peer());
             d.links().retain(|_, l| l.is_open());
-            d.promote();
+            let id = link.peer();
+            d.routed().retain(|(l, _)| l.is_open());
+            let further = d.routed().iter().any(|(l, _)| l.peer() == id);
+            if further && !d.links().contains_key(&id) {
+                // The automatic way first; then the other takes its place ([`Devices::redial`]).
+                d.addresses.lost_usual(id);
+            }
             d.changed();
         });
     }
