@@ -175,15 +175,19 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
   back from there, and waits as well. A file read within two seconds of its own time is read once
   more by the next scan, because a coarse clock can give a later save the same time.
 - **What is left of that gap** is the time between the last look at a place and the swap, well under
-  a millisecond:
+  a millisecond on a disk in this computer:
   - A program that puts a new file over the old one is not noticed on Windows, or on a disk where
     two files can't change places (Android's shared storage, FAT, some network drives).
   - One that writes into the old file is found after the swap there too, and its text put back, if
     the bin could take a link to that file. It can't on Android's shared storage, on FAT, or when
-    the bin is on another disk.
-  - A new file is only looked for, not refused by the disk, on Android's shared storage and some
-    network drives.
-  - Folders reached through Android's folder picker have the gap in all three cases.
+    the bin is on another disk. If another program holds the new file open by then, the text stays
+    in the bin.
+  - A new file is only looked for, not refused by the disk, on Android's shared storage, on some
+    network drives and on FAT disks in a Mac.
+  - Folders reached through Android's folder picker have the gap in all these cases, and a file
+    saved there in the moment it is deleted is in the bin.
+  - If Wasl is stopped in the same moment, the file can be left in its folder under a name of digits
+    that ends in `.wasl-part`.
 
 **Drive as a participant** (route `drive_and_devices`): each file Wasl uploads carries its vv in
 `appProperties["wasl.vv"]` (compact: per entry a varint short-ID index into the group's device

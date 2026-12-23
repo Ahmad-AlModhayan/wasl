@@ -452,15 +452,15 @@ impl Apply {
     /// the version that went up. `false`: left alone.
     pub(crate) async fn remove_uploaded(&self, rel: &str, size: u64, mtime: i64) -> Result<bool> {
         let r = rel.to_owned();
-        let now = self.fs(move |fs| fs.stat(&r)).await?;
-        if now
-            .as_ref()
-            .is_none_or(|n| n.is_dir || n.size != size || n.mtime_ms != mtime)
-        {
+        let seen = FsEntry {
+            name: name_of(rel).to_owned(),
+            is_dir: false,
+            size,
+            mtime_ms: mtime,
+        };
+        if !self.fs(move |fs| fs.remove_unless_saved(&r, &seen)).await? {
             return Ok(false);
         }
-        let r = rel.to_owned();
-        self.fs(move |fs| fs.remove_file(&r)).await?;
         kill_point!(self, AfterBin);
         Ok(true)
     }

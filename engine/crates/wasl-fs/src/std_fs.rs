@@ -60,8 +60,8 @@ impl StdFs {
         Ok(p)
     }
 
-    /// Moves the file at `rel` to the bin: its location there, and whether that was a rename.
-    fn to_bin(&self, rel: &str) -> io::Result<(String, bool)> {
+    /// Moves the file at `rel` to the bin: its location there, and how it went.
+    fn to_bin(&self, rel: &str, seen: Option<&FsEntry>) -> io::Result<(String, Moved)> {
         let src = self.path(rel)?;
         if rel.is_empty() {
             return Err(io::Error::new(
@@ -80,8 +80,8 @@ impl StdFs {
             );
             let target = self.bin_path(&location)?;
             if fs::symlink_metadata(&target).is_err() {
-                let renamed = move_file(&src, &target)?;
-                return Ok((location, renamed));
+                let moved = move_file(&src, &target, seen)?;
+                return Ok((location, moved));
             }
         }
     }
@@ -160,20 +160,56 @@ macro_rules! moment {
     ($point:literal) => {};
 }
 
-/// Moves `from` to `to`, copying when they are on different volumes. A file saved while it is
-/// copied stays, and the copy goes: the caller tries again. Whether it was a rename, so that `to`
-/// is the very file `from` was.
-fn move_file(from: &Path, to: &Path) -> io::Result<bool> {
-    if fs::rename(from, to).is_ok() {
-        return Ok(true);
+/// How [`move_file`] ended.
+#[derive(PartialEq)]
+enum Moved {
+    /// `to` is the very file `from` was.
+    Renamed,
+    Copied,
+    /// Somebody saved `from` in the meantime: it is still there, and `to` isn't.
+    Saved,
+}
+
+/// Moves `from` to `to`, copying when they are on different volumes. A copy is of the file as it was
+/// `seen`, when given.
+fn move_file(from: &Path, to: &Path, seen: Option<&FsEntry>) -> io::Result<Moved> {
+    #[cfg(test)]
+    let other_disk = tests::OTHER_DISK.get();
+    #[cfg(not(test))]
+    let other_disk = false;
+    if !other_disk && fs::rename(from, to).is_ok() {
+        return Ok(Moved::Renamed);
     }
     let before = stamp(from)?;
-    fs::copy(from, to)?;
-    if stamp(from)? != before {
-        let _ = fs::remove_file(to);
-        return Err(io::Error::other("the file was saved while it was moved"));
+    if let Some(seen) = seen
+        && !is_as_seen(from, seen)?
+    {
+        return Ok(Moved::Saved);
     }
-    fs::remove_file(from).map(|()| false)
+    fs::copy(from, to)?;
+    moment!("after the copy to the bin");
+    match remove_if(from, |p| Ok(stamp(p)? == before)) {
+        Ok(true) => Ok(Moved::Copied),
+        kept => {
+            let _ = fs::remove_file(to);
+            kept.map(|_| Moved::Saved)
+        }
+    }
+}
+
+/// Removes the file at `p` if `same` finds it is the one meant. It is taken aside for that, so what
+/// is looked at is what goes; another one gets its name back. Whether it was removed.
+fn remove_if(p: &Path, same: impl Fn(&Path) -> io::Result<bool>) -> io::Result<bool> {
+    let held = held_name(p);
+    fs::rename(p, &held)?;
+    let done = match same(&held) {
+        Ok(true) => fs::remove_file(&held).map(|()| true),
+        other => other,
+    };
+    if !matches!(done, Ok(true)) {
+        move_own(&held, p).map_err(|e| keep_beside(&held, p, e))?;
+    }
+    done
 }
 
 /// Whether nothing has the name `to`: an error of kind `AlreadyExists` when something has, in
@@ -503,6 +539,11 @@ impl LocalFs for StdFs {
         // Here the swap can't hand back what it replaced. A program that put another file in the
         // place since the look above is not noticed: that is the gap left on Windows and on disks
         // that can't exchange two files.
+        // The look comes again, because a refused step may have taken a while.
+        if !as_seen(&target)? {
+            return Ok(None);
+        }
+        moment!("after the last look");
         fs::rename(staged, &target)?;
         moment!("after the swap");
         if let Some(copy) = linked
@@ -589,7 +630,10 @@ impl LocalFs for StdFs {
     }
 
     fn move_to_bin(&self, rel: &str) -> io::Result<String> {
-        self.to_bin(rel).map(|(location, _)| location)
+        match self.to_bin(rel, None)? {
+            (_, Moved::Saved) => Err(io::Error::other("the file was saved while it was moved")),
+            (location, _) => Ok(location),
+        }
     }
 
     fn bin_unless_saved(&self, rel: &str, seen: &FsEntry) -> io::Result<Option<String>> {
@@ -598,14 +642,29 @@ impl LocalFs for StdFs {
             return Ok(None);
         }
         moment!("before the move to the bin");
-        let (location, renamed) = self.to_bin(rel)?;
+        let (location, moved) = self.to_bin(rel, Some(seen))?;
+        if moved == Moved::Saved {
+            return Ok(None);
+        }
         // What went is there to look at. If the name is taken again by now, that is a newer save,
         // and this one stays in the bin.
         let binned = self.bin_path(&location)?;
-        if renamed && !is_as_seen(&binned, seen).unwrap_or(true) && move_own(&binned, &src).is_ok() {
+        if moved == Moved::Renamed
+            && !is_as_seen(&binned, seen).unwrap_or(true)
+            && move_own(&binned, &src).is_ok()
+        {
             return Ok(None);
         }
         Ok(Some(location))
+    }
+
+    fn remove_unless_saved(&self, rel: &str, seen: &FsEntry) -> io::Result<bool> {
+        let p = self.path(rel)?;
+        if !is_as_seen(&p, seen)? {
+            return Ok(false);
+        }
+        moment!("before the removal");
+        remove_if(&p, |p| is_as_seen(p, seen))
     }
 
     fn bin_copy(&self, rel: &str) -> io::Result<Option<String>> {
@@ -685,6 +744,8 @@ mod tests {
     thread_local! {
         static SAVES: RefCell<Saves> = RefCell::default();
         pub(super) static PLAIN_DISK: Cell<bool> = const { Cell::new(false) };
+        /// The bin is on another disk than the folder.
+        pub(super) static OTHER_DISK: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Called by the code under test at each named point.
@@ -859,14 +920,8 @@ mod tests {
                 assert_eq!(None, f.replace().unwrap(), "{plain} {point}");
                 assert_eq!("by hand!", f.read("a.txt"), "{plain} {point}");
 
-                // Another file put over it in the very last moment: only a disk that lets two
-                // files change places can tell.
                 let f = Folder::new();
                 let a = f.root.join("a.txt");
-                if point == "before the swap" && !f.can_exchange() {
-                    assert!(plain || !cfg!(target_os = "macos"));
-                    continue;
-                }
                 at(point, save_over(&a, "by hand!"));
                 assert_eq!(None, f.replace().unwrap(), "{plain} {point}");
                 assert_eq!("by hand!", f.read("a.txt"), "{plain} {point}");
@@ -894,14 +949,60 @@ mod tests {
         }
     }
 
+    /// With the bin on another disk a copy goes there, and only the file that was copied is removed.
+    #[test]
+    fn a_file_saved_while_it_is_copied_or_removed_stays() {
+        OTHER_DISK.set(true);
+        let f = Folder::new();
+        let a = f.root.join("a.txt");
+        let place = |over| -> Box<dyn FnOnce()> {
+            match over {
+                true => Box::new(save_over(&a, "by hand")),
+                false => Box::new(write_into(&a, "by hand")),
+            }
+        };
+        let old = || {
+            fs::write(&a, "earlier").unwrap();
+            filetime::set_file_mtime(&a, FileTime::from_unix_time(1_700_000_000, 0)).unwrap();
+            f.fs.stat("a.txt").unwrap().unwrap()
+        };
+        let binned = || fs::read_dir(&f.fs.bin_dir).unwrap().count();
+        for over in [false, true] {
+            for point in ["before the move to the bin", "after the copy to the bin"] {
+                let seen = old();
+                at(point, place(over));
+                assert_eq!(None, f.fs.bin_unless_saved("a.txt", &seen).unwrap(), "{point}");
+                assert_eq!("by hand", f.read("a.txt"), "{point}");
+                assert_eq!((vec!["a.txt".to_owned()], 0), (f.names(), binned()), "{point}");
+            }
+
+            let seen = old();
+            at("before the removal", place(over));
+            assert!(!f.fs.remove_unless_saved("a.txt", &seen).unwrap());
+            assert_eq!("by hand", f.read("a.txt"));
+            assert_eq!(vec!["a.txt"], f.names());
+        }
+        let seen = old();
+        assert!(f.fs.remove_unless_saved("a.txt", &seen).unwrap());
+        assert!(f.names().is_empty());
+        let seen = old();
+        assert!(f.fs.bin_unless_saved("a.txt", &seen).unwrap().is_some());
+        assert_eq!((0, 1), (f.names().len(), binned()));
+    }
+
     /// The staged file's name is written to by the next download: nothing a person needs may be
     /// there, whatever stops the swap.
     #[test]
     fn a_stop_right_after_the_swap_leaves_nothing_the_next_download_writes_into() {
-        for point in ["before the swap", "after the swap"] {
+        for point in ["nowhere", "after the swap"] {
             let f = Folder::new();
             let a = f.root.join("a.txt");
-            at("before the swap", write_into(&a, "by hand!"));
+            let save = if f.can_exchange() {
+                "before the swap"
+            } else {
+                "after the last look"
+            };
+            at(save, write_into(&a, "by hand!"));
             if point == "after the swap" {
                 at(point, || panic!("stopped"));
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.replace())).unwrap_err();
@@ -921,7 +1022,7 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         let f = Folder::new();
         let a = f.root.join("a.txt");
-        at("before the swap", write_into(&a, "by hand!"));
+        at("after the last look", write_into(&a, "by hand!"));
         let busy = std::rc::Rc::new(RefCell::new(None));
         let (slot, place) = (busy.clone(), a.clone());
         at("after the swap", move || {
@@ -967,6 +1068,18 @@ mod tests {
         }
     }
 
+    /// Where two files can't change places, a save into the old file is found after the swap.
+    #[test]
+    fn a_save_into_the_old_file_after_the_last_look_is_put_back() {
+        PLAIN_DISK.set(true);
+        let f = Folder::new();
+        let a = f.root.join("a.txt");
+        at("after the last look", write_into(&a, "by hand!"));
+        assert_eq!(None, f.replace().unwrap());
+        assert_eq!("by hand!", f.read("a.txt"));
+        assert_eq!(vec!["a.txt"], f.names());
+    }
+
     /// Saved right before the swap and once more right after it: the later one is there.
     #[test]
     fn the_last_of_two_saves_around_the_swap_stays() {
@@ -974,7 +1087,12 @@ mod tests {
             PLAIN_DISK.set(plain);
             let f = Folder::new();
             let a = f.root.join("a.txt");
-            at("before the swap", write_into(&a, "first save"));
+            let point = if f.can_exchange() {
+                "before the swap"
+            } else {
+                "after the last look"
+            };
+            at(point, write_into(&a, "first save"));
             at("after the swap", save_over(&a, "second save"));
             f.replace().unwrap();
             assert_eq!("second save", f.read("a.txt"));

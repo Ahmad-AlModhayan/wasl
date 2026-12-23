@@ -141,6 +141,19 @@ pub trait LocalFs: Send + Sync {
         }
     }
 
+    /// [`LocalFs::remove_file`] for the file the caller saw as `seen`. `false`: somebody saved it
+    /// since, and it stays.
+    ///
+    /// This default looks right before it removes the file. One saved between the two is lost.
+    fn remove_unless_saved(&self, rel: &str, seen: &FsEntry) -> io::Result<bool> {
+        match self.stat(rel)? {
+            Some(now) if (now.is_dir, now.size, now.mtime_ms) == (seen.is_dir, seen.size, seen.mtime_ms) => {
+                self.remove_file(rel).map(|()| true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Puts a binned file back at `rel` (which must not exist).
     fn restore_from_bin(&self, location: &str, rel: &str) -> io::Result<()>;
 
