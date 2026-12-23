@@ -1170,7 +1170,7 @@ impl DeviceSync {
                     copy_key,
                 } => {
                     let r = self
-                        .resolve(&mut index, &key, copy_key.as_deref(), &mut changed)
+                        .resolve(&mut index, &key, &winner, copy_key.as_deref(), &mut changed)
                         .await;
                     match r {
                         Ok(put_aside) => {
@@ -1228,7 +1228,8 @@ impl DeviceSync {
             if !made_again.is_empty() {
                 let now = self.clock.now_ms();
                 unused.extend(load_unused(&s, &self.pair.id, now)?);
-                unused.retain(|k| index.get(k).is_none_or(|l| l.deleted));
+                // What the index says of a folder that still waits is not saved.
+                unused.retain(|k| waiting.keys.contains(k) || index.get(k).is_none_or(|l| l.deleted));
                 save_unused(&s, &self.pair.id, &unused, now)?;
                 s.remove_setting(&arriving_key)?;
             }
@@ -1441,6 +1442,18 @@ impl DeviceSync {
         })
     }
 
+    /// Whether the folder `v` arrives where only a stopped pull left one ([`unused_key`]): that one is
+    /// nobody's, so it is not in the way. Left to wait, `v` would not be recorded while what is in
+    /// it is, and the next scan would take the folder for one made here.
+    fn unused_here(&self, key: &str, v: &Version) -> io::Result<bool> {
+        if v.deleted || !v.is_dir {
+            return Ok(false);
+        }
+        let now = self.clock.now_ms();
+        let noted = load_unused(&self.store.lock(), &self.pair.id, now).is_ok_and(|u| u.contains(key));
+        Ok(noted && self.fs.stat(&self.lp(key))?.is_some_and(|d| d.is_dir))
+    }
+
     async fn take(
         &self,
         link: &dyn PeerLink,
@@ -1458,7 +1471,7 @@ impl DeviceSync {
             record(index, key, v.clone(), 0, 0);
             return Ok(());
         }
-        if !self.clean(index, key).map_err(later)? {
+        if !self.clean(index, key).map_err(later)? && !self.unused_here(key, v).map_err(later)? {
             return Err(Deferred::Later);
         }
         // Everything below changes the disk only through the apply layer, which looks at the item
@@ -1784,9 +1797,13 @@ impl DeviceSync {
         &self,
         index: &mut Index,
         key: &str,
+        winner: &Version,
         copy_key: Option<&str>,
         changed: &mut Vec<String>,
     ) -> Result<bool, Deferred> {
+        if self.unused_here(key, winner).map_err(later)? {
+            return Ok(false); // Nothing of anyone's to keep.
+        }
         if !self.clean(index, key).map_err(later)? {
             return Err(Deferred::Later);
         }
@@ -2135,7 +2152,7 @@ fn arriving_key(pair_id: &str) -> String {
 /// The setting that holds the empty folders a pull made for something that never arrived and that
 /// can't be removed yet: `[since, [key, ...]]`. Scans leave them out and try to remove them again. One
 /// is given up, and then counts like any other folder, once it holds something, once the index has a
-/// folder there again, or [`UNUSED_FOR_MS`] after it was first noted.
+/// folder there again and no step for it waits, or [`UNUSED_FOR_MS`] after it was first noted.
 fn unused_key(pair_id: &str) -> String {
     format!("unused:{pair_id}")
 }

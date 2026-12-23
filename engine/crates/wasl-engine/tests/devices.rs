@@ -3545,3 +3545,82 @@ async fn a_folder_that_stays_open_after_a_stop_is_given_up_after_a_day() {
     assert_eq!(2, a.sync.scan().await.unwrap().changed, "d and d/e");
     assert_eq!(0, a.sync.scan().await.unwrap().changed);
 }
+
+/// A stopped pull left the empty folder `d`, and a program has it open. B makes `d` again and deletes it
+/// before A has the file in it: `d` stays deleted.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_noted_folder_made_and_deleted_again_elsewhere_stays_deleted() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("d/x.txt", b"one");
+    settle(&[&a, &b]).await;
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    b.write("d/x.txt", b"edited on B");
+    b.sync.scan().await.unwrap();
+    a.restart(Some(FaultPlan::stop_at(0)));
+    a.sync.scan().await.unwrap();
+    assert!(a.sync.pull(&a.link_to(&b)).await.is_err());
+    a.restart(None);
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .custom_flags(0x0200_0000)
+        .open(a.root.join("d"));
+    std::fs::remove_dir_all(b.root.join("d")).unwrap();
+    settle(&[&a, &b]).await;
+    b.write("d/e/x.txt", b"made again");
+    b.sync.scan().await.unwrap();
+    // Gone before A asks for it, and before B's next scan.
+    std::fs::remove_dir_all(b.root.join("d")).unwrap();
+    a.pull_from(&b).await;
+    for _ in 0..3 {
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+    }
+    assert!(!b.root.join("d").exists());
+    drop(open);
+    settle(&[&a, &b]).await;
+    assert_eq!(
+        (false, false),
+        (a.root.join("d").exists(), b.root.join("d").exists())
+    );
+}
+
+/// The same folder, and B keeps what it made: everything arrives while the program still has `d` open, and
+/// `d` is B's folder then, not one made here. Also when both had deleted `d` without knowing of each other.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_made_again_elsewhere_arrives_where_a_stopped_pull_left_an_empty_one() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for apart in [false, true] {
+        let (mut a, b) = (Device::new(1), Device::new(2));
+        a.write("d/x.txt", b"one");
+        settle(&[&a, &b]).await;
+        std::fs::remove_dir_all(a.root.join("d")).unwrap();
+        b.write("d/x.txt", b"edited on B");
+        b.sync.scan().await.unwrap();
+        a.restart(Some(FaultPlan::stop_at(0)));
+        a.sync.scan().await.unwrap();
+        assert!(a.sync.pull(&a.link_to(&b)).await.is_err());
+        a.restart(None);
+        let _open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .custom_flags(0x0200_0000)
+            .open(a.root.join("d"))
+            .unwrap();
+        std::fs::remove_dir_all(b.root.join("d")).unwrap();
+        b.sync.scan().await.unwrap();
+        if !apart {
+            settle(&[&a, &b]).await;
+        }
+        b.write("d/e/x.txt", b"made again");
+        b.sync.scan().await.unwrap();
+        assert_eq!(0, a.pull_from(&b).await.deferred, "apart: {apart}");
+        assert_eq!(b.files(), a.files());
+        assert_eq!(0, a.sync.scan().await.unwrap().changed, "apart: {apart}");
+        settle(&[&a, &b]).await;
+        assert_eq!(vec!["d/e/x.txt"], a.files().into_keys().collect::<Vec<_>>());
+    }
+}
