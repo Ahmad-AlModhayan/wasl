@@ -786,7 +786,10 @@ impl PeerService for Host {
             .as_ref()
             .and_then(|(_, n)| n.clone())
             .unwrap_or_else(|| "New device".into());
-        if !self.devices.members().iter().any(|d| d.id == paired.id) {
+        if self.devices.members().iter().any(|d| d.id == paired.id) {
+            // Added by another device before: the words checked here say it is this person's.
+            self.devices.keep_device(paired.id).map_err(PeerError::Remote)?;
+        } else {
             self.devices
                 .add_member(paired.pk, &name, now())
                 .map_err(PeerError::Remote)?;

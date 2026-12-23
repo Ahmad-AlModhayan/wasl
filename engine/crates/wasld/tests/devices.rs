@@ -2814,6 +2814,17 @@ async fn a_device_another_one_added_is_offered_folders_once_it_is_kept() {
     );
 }
 
+/// A device another one added is new here. Pairing with it here too says it is ours: the words were
+/// checked on both.
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_with_a_new_device_keeps_it() {
+    let (_a, b, c) = three_with_a_apart().await;
+    share_with_all(&b, "Everyone").await;
+    pair_with_code(&b, &c).await;
+    assert!(devices_info(&b).await.devices.iter().all(|d| d.known));
+    offers_until(&c, "C is offered the folder", |o| !o.is_empty()).await;
+}
+
 /// Asked over the internet, a device leaves out the folders it keeps to the home network. That is
 /// no withdrawal: back home, a folder declined before is not asked about again.
 #[tokio::test(flavor = "multi_thread")]

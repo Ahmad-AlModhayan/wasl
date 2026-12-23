@@ -367,6 +367,25 @@ fn removing_a_folder_answers_the_offers_of_it() {
 }
 
 #[test]
+fn a_folder_declined_once_is_not_asked_about_by_the_next_device() {
+    let mut s = store();
+    let projects = [offer("s1", "Projects")];
+    s.put_received_offers("WASL-A", &projects, 1).unwrap();
+    s.put_received_offers("WASL-B", &projects, 1).unwrap();
+    s.set_offer_state("s1", "WASL-A", OfferState::Declined).unwrap();
+    s.put_received_offers("WASL-C", &[offer("s1", "Projects"), offer("s2", "Photos")], 2)
+        .unwrap();
+    let state = |s: &Store, share, from| s.received_offer(share, from).unwrap().unwrap().state;
+    assert_eq!(OfferState::Declined, state(&s, "s1", "WASL-C"));
+    assert_eq!(OfferState::New, state(&s, "s2", "WASL-C"));
+    assert_eq!(
+        OfferState::New,
+        state(&s, "s1", "WASL-B"),
+        "on screen already: it stays"
+    );
+}
+
+#[test]
 fn a_declined_offer_outlasts_an_answer_that_may_leave_folders_out() {
     let mut s = store();
     s.put_received_offers("WASL-A", &[offer("s1", "Projects"), offer("s2", "Photos")], 1)

@@ -448,8 +448,9 @@ impl Store {
     /// Takes in what `from` offers now. `from` is the device the transport authenticated, never a
     /// value from the offer, and each offer is kept under (share, sender): a member offering
     /// another device's share ID adds its own row beside the real sender's, never in its place
-    /// (security review 2026-10). New offers are added as `new`, first seen at `now` (this
-    /// device's clock); known ones get the latest name and counts, their state and first sighting
+    /// (security review 2026-10). New offers are added as `new`, or as
+    /// declined when the person declined the same folder from another device: each device that has
+    /// it would ask again. They are first seen at `now` (this device's clock); known ones get the latest name and counts, their state and first sighting
     /// stay; offers from `from` it no longer makes are dropped unless accepted. True if anything
     /// changed.
     pub fn put_received_offers(&mut self, from: &str, offers: &[NewOffer], now: i64) -> Result<bool> {
@@ -475,7 +476,10 @@ impl Store {
         {
             let mut put = tx.prepare_cached(
                 "INSERT INTO received_offers (share, from_device, name, files, bytes, first_seen, state)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'new')
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+                         CASE WHEN EXISTS (SELECT 1 FROM received_offers
+                                           WHERE share = ?1 AND state = 'declined')
+                              THEN 'declined' ELSE 'new' END)
                  ON CONFLICT (share, from_device) DO UPDATE SET
                    name = excluded.name, files = excluded.files, bytes = excluded.bytes
                  WHERE (received_offers.name, received_offers.files, received_offers.bytes)

@@ -84,7 +84,7 @@ The two combine: a pair served to all known devices may also list devices, which
 **Offering.** An offer is a pair this device would serve to that peer, by the one rule of §3.2: the peer is on the pair's list, or the pair is shared with all devices and the peer is known here. Nothing else is kept about it. So (2026-12; before, only the list counted, and a device added later was served the pair but never told of it):
 
 - A device added later is offered every pair shared with all devices, whichever of the two showed the pairing code: each knows the other once the words were checked.
-- A device that arrived through another device is offered nothing until the person here keeps it (§3.1), then the same pairs. Keeping it tells it to ask now.
+- A device that arrived through another device is offered nothing until the person here keeps it (§3.1), then the same pairs. Keeping it tells it to ask now. Showing it a pairing code here keeps it too: the words were checked.
 - A pair shared with chosen devices is offered to those and no others.
 - A removed device is offered nothing from that moment: its requests are refused, and its note and its places on lists are gone.
 - With more pairs than one answer holds (64), the ones that list the peer come first.
@@ -105,8 +105,9 @@ The two combine: a pair served to all known devices may also list devices, which
   - Two devices offering the same share make two offers, shown apart with their senders; accepting or declining names the sender. A member offering another device's share ID (security review 2026-10) adds its own offer beside the real sender's and can never replace it.
 - **Asked once.** Every pair shared with all devices is in each answer, so what the person said has to last:
   - An answer that came from beyond the home network leaves out the pairs the sender keeps to it. A declined offer that is missing from such an answer stays declined; otherwise it would come back as new after every trip.
+  - Several devices can offer one share. Once it is declined, a device that starts offering it later is kept as declined too. Offers of it that are on screen already stay, each with its sender.
   - Removing the pair here, or stopping its share, marks every offer of that share as declined. The other devices still sync the folder and still offer it. It can be accepted again from the declined ones (`wasl device offers --all`).
-- An offer the sender no longer makes, asked at home, is dropped, unless it was accepted. Offered again on purpose, a declined one is new again. (Not built yet: an accepted pair saying the sharing stopped; its pulls are refused with `NotShared`.)
+- An offer the sender no longer makes, asked at home, is dropped, unless it was accepted. Offered again on purpose, a declined one is new again, unless another device's offer of the same share is still declined. (Not built yet: an accepted pair saying the sharing stopped; its pulls are refused with `NotShared`.)
 
 **What the person sees:**
 - "*Laptop* offers you *Projects* (1,240 files, 2.1 GB)".
