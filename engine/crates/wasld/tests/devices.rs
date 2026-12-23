@@ -1533,6 +1533,17 @@ async fn a_folder_taken_over_from_syncthing_sends_only_what_differs() {
     }
 
     a.daemon.run("p", Trigger::Preview).await;
+    // This side is started by now, so only the other one is left to start.
+    let left = preview_of(&a).await.unwrap();
+    let keys: Vec<&str> = left.note_words.iter().map(|w| w.key.as_str()).collect();
+    assert_eq!(vec!["wait.start_on_that_device"], keys);
+    let wait = &left.note_words[0];
+    assert!(
+        wait.text.contains("Start the folder on Desktop."),
+        "{}",
+        wait.text
+    );
+    assert_ne!(wait.text, wait.in_lang(Lang::Ar).text);
     let p = preview_of(&b).await.unwrap();
     let s = &p.plan.summary;
     assert_eq!(FILES as u32, s.unchanged, "already the same: {s:?}");

@@ -2454,6 +2454,9 @@ impl Devices {
             }
         };
         let files = preview.plan.summary.local_files;
+        // Read now: this folder may have been started while it was compared.
+        let status = self.store.lock().get_pair(&pair.id)?.map(|p| p.status);
+        let held_here = status.is_some_and(|s| s.hold_for_preview && !s.approve_once);
         if files > 0 {
             for m in self.members().iter() {
                 let note = if waiting.contains(&m.id) {
@@ -2461,11 +2464,16 @@ impl Devices {
                         1 => "the one file here isn't compared with it".to_owned(),
                         n => format!("the {n} files here aren't compared with it"),
                     };
+                    let (key, start) = if held_here {
+                        ("wait.not_compared_yet", "either device first".to_owned())
+                    } else {
+                        ("wait.start_on_that_device", m.name.clone())
+                    };
                     Note::new(
-                        "wait.not_compared_yet",
+                        key,
                         Values::default().device(&m.name).count(files.into()),
                         format!(
-                            "{} still waits for its preview of this folder, so {here} yet. Files that are the same on both aren't copied again. Start the folder on either device first.",
+                            "{} still waits for its preview of this folder, so {here} yet. Files that are the same on both aren't copied again. Start the folder on {start}.",
                             m.name
                         ),
                     )

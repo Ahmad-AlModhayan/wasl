@@ -623,8 +623,7 @@ mod tests {
         &frame[4..]
     }
 
-    proptest! {
-        /// That a folder waits for its preview is an optional field: a device from before it neither says
+    /// That a folder waits for its preview is an optional field: a device from before it neither says
     /// it nor trips on it.
     #[test]
     fn waiting_for_a_preview_is_optional_on_a_page() {
@@ -639,16 +638,21 @@ mod tests {
             next_since: 7,
             more: false,
         });
-        let mut page: IndexPage = decode(&before).unwrap();
+        let mut page: IndexPage = decode(body(&before)).unwrap();
         assert!(!page.waits_for_preview, "not said");
         assert_eq!(before, encode(&page), "a page that doesn't wait reads as it did");
         page.waits_for_preview = true;
-        let read: Before = decode(&encode(&page)).unwrap();
+        let read: Before = decode(body(&encode(&page))).unwrap();
         assert_eq!(7, read.next_since);
-        assert!(decode::<IndexPage>(&encode(&page)).unwrap().waits_for_preview);
+        assert!(
+            decode::<IndexPage>(body(&encode(&page)))
+                .unwrap()
+                .waits_for_preview
+        );
     }
 
-    #[test]
+    proptest! {
+        #[test]
         fn requests_round_trip(req in request()) {
             prop_assert_eq!(decode_request(body(&encode(&req))).unwrap(), req);
         }

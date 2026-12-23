@@ -2766,7 +2766,7 @@ async fn a_folder_that_will_stay_is_not_listed_as_deleted() {
     b.sync.scan().await.unwrap();
     let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     assert!(folder_deleted(&p), "{:?}", p.plan.actions);
-    let (p, _) = b.sync.preview(&[&b.link_to(&a)]).await.unwrap();
+    let (p, _, _) = b.sync.preview(&[&b.link_to(&a)]).await.unwrap();
     assert!(folder_deleted(&p), "{:?}", p.plan.actions);
 
     // Edited in it here.
@@ -2775,7 +2775,7 @@ async fn a_folder_that_will_stay_is_not_listed_as_deleted() {
     let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     assert!(!folder_deleted(&p), "{:?}", p.plan.actions);
     // And seen from the side that deleted it: the other one keeps it.
-    let (p, _) = b.sync.preview(&[&b.link_to(&a)]).await.unwrap();
+    let (p, _, _) = b.sync.preview(&[&b.link_to(&a)]).await.unwrap();
     assert!(!folder_deleted(&p), "{:?}", p.plan.actions);
 
     // Left out by a rule here.
