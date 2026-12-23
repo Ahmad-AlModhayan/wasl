@@ -454,30 +454,65 @@ async fn a_connection_closed_with_the_choice_still_says_why() {
         }
         eventually("the connection is closed", || devices(&a).connected().is_empty()).await;
         assert_eq!(Some("folder.refused_way"), note(&a).as_deref());
-        if !preview {
-            // Synced before, so nothing else holds the folder.
-            let s = a.daemon.store.lock();
-            let mut st = s.get_pair("p").unwrap().unwrap().status;
-            st.last_success_at = Some(1);
-            s.set_pair_status("p", &st).unwrap();
-        }
-        if !preview {
-            assert_eq!("folder.refused_way", folder_now(&a).words.key);
-        }
+        synced_before(&a);
+        assert_eq!("folder.refused_way", folder_now(&a).words.key);
     }
 }
 
-/// The connection ends the same way when the folder is switched off there: then nothing is said
-/// about a way.
+/// So nothing but its devices holds the folder.
+fn synced_before(n: &Node) {
+    let s = n.daemon.store.lock();
+    let mut p = s.get_pair("p").unwrap().unwrap();
+    p.status.last_success_at = Some(1);
+    p.status.hold_for_preview = false;
+    s.set_pair_status("p", &p.status).unwrap();
+}
+
+/// Nothing runs while the other device closes the connection.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_folder_switched_off_there_is_not_said_to_go_another_way() {
+async fn a_connection_closed_in_a_quiet_moment_says_why() {
     let (a, b) = two();
-    let way = many_files_over(&a, &b, INTERNET, 60_000).await;
-    let choose = choose_after(&way, &b, json!({ "enabled": false }));
-    let (refused, ()) = tokio::join!(preview_of(&a), choose);
-    let key = refused.unwrap_err().entry.expect("words of the catalogue").key;
-    assert!(key.starts_with("wait."), "{key}");
+    let way = Way::new(INTERNET, &b).await;
+    devices(&a).connect(way.addr).await.unwrap();
+    synced_before(&a);
+    save(&b, json!({ "find_by": "home_network", "reach": "lan" }))
+        .await
+        .unwrap();
+    eventually("the connection is closed", || devices(&a).connected().is_empty()).await;
+    eventually("it says why", || folder_now(&a).words.key == "folder.refused_way").await;
+    refused_as(&a, "folder.refused_way", Some("Desktop")).await;
+}
+
+/// A refusal is forgotten once the other device lists the folder again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_taken_back_is_not_the_reason_later() {
+    let (a, b) = two();
+    let way = Way::new(TAILSCALE, &b).await;
+    devices(&a).connect(way.addr).await.unwrap();
+    find_by(&b, "home_network").await.unwrap();
+    refused_as(&a, "folder.refused_way", Some("Desktop")).await;
+    find_by(&b, "automatic").await.unwrap();
+    preview_of(&a).await.unwrap();
+    devices(&b).close();
+    eventually("B is gone", || devices(&a).connected().is_empty()).await;
+    refused_as(&a, "wait.device_not_connected", Some("Desktop")).await;
     assert_ne!(Some("folder.refused_way"), note(&a).as_deref());
+}
+
+/// The connection ends the same way when the folder is switched off there, or only taken off the
+/// internet: nobody chose a way then, and nothing is said about one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_closed_for_something_else_says_nothing_about_a_way() {
+    for change in [json!({ "enabled": false }), json!({ "reach": "lan" })] {
+        let (a, b) = two();
+        let way = many_files_over(&a, &b, INTERNET, 60_000).await;
+        let choose = choose_after(&way, &b, change);
+        let (refused, ()) = tokio::join!(preview_of(&a), choose);
+        let key = refused.unwrap_err().entry.expect("words of the catalogue").key;
+        assert!(key.starts_with("wait."), "{key}");
+        eventually("the connection is closed", || devices(&a).connected().is_empty()).await;
+        assert_ne!(Some("folder.refused_way"), note(&a).as_deref());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

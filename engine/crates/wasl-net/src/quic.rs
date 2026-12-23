@@ -72,7 +72,8 @@ const CLOSE_PROTOCOL: u32 = 2;
 const CLOSE_UNTRUSTED: u32 = 3;
 /// The folders named in the reason ([`ShareId`]s, one after the other) are served another way only.
 const CLOSE_OTHER_WAY: u32 = 4;
-/// So many fit in the one packet a connection ends with.
+/// So many fit in the one packet a connection ends with. Of a folder past them the device learns only
+/// that the connection ended.
 const CLOSE_NAMES: usize = 60;
 
 /// Closes `conn`, naming the folders `other_way` that its device may have another way only: on a slow
@@ -424,13 +425,14 @@ impl Endpoint {
     pub fn close_accepted_from(
         &self,
         beyond: impl Fn(DeviceId, SocketAddr) -> bool,
-        other_way: impl Fn(DeviceId) -> Vec<ShareId>,
+        other_way: impl Fn(DeviceId, SocketAddr) -> Vec<ShareId>,
     ) {
         // Asked without the lock: it may take a while, and every new connection needs the lock.
         let open: Vec<_> = self.accepted.open().values().cloned().collect();
         for (peer, conn) in open {
-            if beyond(peer, plain(conn.remote_address())) {
-                close_naming(&conn, &other_way(peer));
+            let from = plain(conn.remote_address());
+            if beyond(peer, from) {
+                close_naming(&conn, &other_way(peer, from));
             }
         }
     }

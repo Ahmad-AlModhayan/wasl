@@ -2213,6 +2213,7 @@ impl Devices {
             link.closed().await;
             let Some(d) = me.upgrade() else { return };
             d.note_seen(&d.group(), link.peer());
+            d.note_refused_by_closing(&link);
             d.addresses.linked(link.peer());
             d.links().retain(|_, l| l.is_open());
             let id = link.peer();
@@ -2262,19 +2263,21 @@ impl Devices {
         };
         let links: Vec<QuicLink> = self.links().values().cloned().collect();
         for link in links.iter().filter(|l| beyond(l.peer(), l.remote_addr())) {
-            link.close_for_other_way(&self.shared_with(link.peer()));
+            link.close_for_other_way(&self.kept_from(link.peer(), link.remote_addr()));
         }
         self.endpoint
-            .close_accepted_from(beyond, |peer| self.shared_with(peer));
+            .close_accepted_from(beyond, |peer, from| self.kept_from(peer, from));
     }
 
-    /// The folders that sync with `peer`, by the rule that decides whom each is served to.
-    fn shared_with(&self, peer: DeviceId) -> Vec<ShareId> {
+    /// The folders that sync with `peer`, by the rule that decides whom each is served to, but not
+    /// the way it comes from `from`: a person chose another one here.
+    fn kept_from(&self, peer: DeviceId, from: SocketAddr) -> Vec<ShareId> {
         let s = self.store.lock();
         let pairs = s.list_pairs().unwrap_or_default();
         let served = pairs
             .iter()
-            .filter(|p| syncs(p) && s.share_allows(&p.id, &peer.to_string()).unwrap_or(false));
+            .filter(|p| syncs(p) && !self.nets.answers(&p.find_by, from.ip()))
+            .filter(|p| s.share_allows(&p.id, &peer.to_string()).unwrap_or(false));
         served
             .filter_map(|p| ShareId::from_hex(&s.share_id(&p.id).ok()??))
             .collect()
@@ -2646,6 +2649,29 @@ impl Devices {
         refused
     }
 
+    /// Keeps what the other device said when it closed `link`: which folders it serves another way.
+    /// Nothing need be running here, and nobody can be asked any more.
+    fn note_refused_by_closing(&self, link: &QuicLink) {
+        let ip = link.remote_addr().ip();
+        let refused: Vec<_> = {
+            let s = self.store.lock();
+            let named = |id: &str| {
+                let share = ShareId::from_hex(&s.share_id(id).ok()??)?;
+                link.closed_for_other_way(share).then_some(())
+            };
+            let pairs = s.list_pairs().unwrap_or_default().into_iter();
+            let went = |p: &Pair| {
+                let far = p.reach != wasl_core::Reach::Lan || self.nets.kind(ip) != NetKind::Public;
+                syncs(p) && far && self.nets.takes(&p.find_by, ip)
+            };
+            pairs
+                .filter(|p| went(p) && named(&p.id).is_some())
+                .map(|p| ((p.id, link.peer()), p.find_by))
+                .collect()
+        };
+        self.refused_by().extend(refused);
+    }
+
     /// The connected devices this pair syncs with.
     fn links_for(&self, pair: &Pair) -> Vec<QuicLink> {
         let members: HashSet<DeviceId> = self.members().iter().map(|m| m.id).collect();
@@ -2738,15 +2764,20 @@ impl Devices {
                 if left.load(Ordering::Relaxed) {
                     return Ok(None);
                 }
-                let Some(link) = links.iter().find(|l| l.failed.load(Ordering::Relaxed)) else {
-                    return Err(e);
+                let failed = links.iter().find(|l| l.failed.load(Ordering::Relaxed));
+                let Some(link) = failed else {
+                    // What a device sent made no sense; which one isn't known.
+                    let all: Vec<DeviceId> = links.iter().map(|l| l.peer()).collect();
+                    return Err(match e {
+                        EngineError::Integrity(_) => self.no_answer(&all, pair),
+                        e => e,
+                    });
                 };
                 // Its connection broke: once more over another, or with the other devices.
                 if !link.link.is_open() && cut < PREVIEW_CUTS {
                     return Ok(None);
                 }
-                let values = self.names_of(&[link.peer()]).folder(&pair.name);
-                Err(EngineError::said("wait.device_no_answer", values))
+                Err(self.no_answer(&[link.peer()], pair))
             };
             let heard = tokio::select! {
                 h = heard => h?,
@@ -2807,6 +2838,11 @@ impl Devices {
         Ok(preview)
     }
 
+    /// Why there is no preview of `pair`: these devices couldn't be compared with.
+    fn no_answer(&self, of: &[DeviceId], pair: &Pair) -> EngineError {
+        EngineError::said("wait.device_no_answer", self.names_of(of).folder(&pair.name))
+    }
+
     /// The names of these devices, for a sentence.
     fn names_of(&self, of: &[DeviceId]) -> Values {
         let members = self.members();
@@ -2843,9 +2879,19 @@ impl Devices {
         for link in self.links_for(pair) {
             let link = RunLink::new(self, link, pair, left);
             match link.shared().await {
-                Ok(s) if s.contains(&share) => links.push(link),
+                Ok(s) if s.contains(&share) => {
+                    if self
+                        .refused_by()
+                        .remove(&(pair.id.clone(), link.peer()))
+                        .is_some()
+                    {
+                        self.changed();
+                    }
+                    links.push(link);
+                }
                 Ok(_) if self.ask_other_way(&link, share, pair).await => another_way.push(link.peer()),
                 Ok(_) => without.push(link.peer()),
+                Err(_) if link.link.closed_for_other_way(share) => another_way.push(link.peer()),
                 // A connection that no longer answers is no connection.
                 Err(_) => {}
             }
