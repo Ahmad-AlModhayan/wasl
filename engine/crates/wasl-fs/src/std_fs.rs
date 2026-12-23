@@ -151,20 +151,24 @@ fn move_file(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Gives the file `from` the name `to`, which must be free: an error of kind `AlreadyExists` when
 /// it is not, in whatever spelling the disk takes for the same name. The disk decides in one step.
-/// Some can't (Android's shared storage, some network drives): there the name is looked at right
-/// before the move, and a file made between the two is still replaced.
+/// Some can't (Android's shared storage, some network drives): there the look right before the
+/// move is all there is, and a file made between the two is still replaced. The look comes first
+/// everywhere, because Windows lets a name go over another name of the same file.
 fn move_new(from: &Path, to: &Path) -> io::Result<()> {
-    match offered().and_then(|()| rename_new(from, to)) {
-        Err(e) if not_offered(&e) => {}
-        done => return done,
-    }
     match fs::symlink_metadata(to) {
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} exists", to.display()),
-        )),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
-        Err(e) => Err(e),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} exists", to.display()),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    moment!("after the look");
+    match offered().and_then(|()| rename_new(from, to)) {
+        Err(e) if not_offered(&e) => fs::rename(from, to),
+        done => done,
     }
 }
 
@@ -680,10 +684,13 @@ mod tests {
     fn a_file_made_right_before_a_new_one_takes_its_name_stays() {
         let f = Folder::new();
         let staged = f.staged("a.txt");
-        // Where the disk has no such step, the look before the move is all there is.
-        for plain in [false, true] {
+        for (plain, point) in [
+            (false, "after the look"),
+            (false, "before the swap"),
+            (true, "before the swap"),
+        ] {
             PLAIN_DISK.set(plain);
-            at("before the swap", write_into(&f.root.join("a.txt"), "by hand"));
+            at(point, write_into(&f.root.join("a.txt"), "by hand"));
             let err = f.fs.install_new(&staged, "a.txt", None).unwrap_err();
             assert_eq!(io::ErrorKind::AlreadyExists, err.kind(), "{err}");
             assert_eq!("by hand", f.read("a.txt"));
@@ -702,13 +709,19 @@ mod tests {
             for (theirs, arriving) in [("A.txt", "a.txt"), ("CAF\u{c9}.txt", "caf\u{e9}.txt")] {
                 let f = Folder::new();
                 let staged = f.staged(arriving);
-                at("before the swap", write_into(&f.root.join(theirs), "by hand"));
+                let point = if plain {
+                    "before the swap"
+                } else {
+                    "after the look"
+                };
+                at(point, write_into(&f.root.join(theirs), "by hand"));
                 let done = f.fs.install_new(&staged, arriving, None);
                 assert_eq!("by hand", f.read(theirs));
                 match done {
                     // Both names are there, so they are two places.
                     Ok(new) => {
-                        assert!(!cfg!(any(windows, target_os = "macos")));
+                        let folds = cfg!(any(windows, target_os = "macos"));
+                        assert!(!folds, "{arriving} beside {theirs}");
                         assert_eq!("arrived", f.read(&new.name));
                     }
                     Err(e) => assert_eq!(io::ErrorKind::AlreadyExists, e.kind(), "{e}"),
