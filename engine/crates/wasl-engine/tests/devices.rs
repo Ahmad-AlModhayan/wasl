@@ -612,6 +612,17 @@ impl PeerLink for OneChunkAtATime {
     async fn offers(&self) -> wasl_net::PeerResult<Vec<wasl_net::Offer>> {
         self.link.offers().await
     }
+
+    async fn addresses(
+        &self,
+        ours: Vec<std::net::SocketAddr>,
+    ) -> wasl_net::PeerResult<Vec<std::net::SocketAddr>> {
+        self.link.addresses(ours).await
+    }
+
+    async fn about(&self) -> wasl_net::PeerResult<wasl_net::peer::About> {
+        self.link.about().await
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1303,6 +1314,17 @@ impl PeerLink for HookLink {
     async fn offers(&self) -> wasl_net::PeerResult<Vec<wasl_net::Offer>> {
         self.inner.offers().await
     }
+
+    async fn addresses(
+        &self,
+        ours: Vec<std::net::SocketAddr>,
+    ) -> wasl_net::PeerResult<Vec<std::net::SocketAddr>> {
+        self.inner.addresses(ours).await
+    }
+
+    async fn about(&self) -> wasl_net::PeerResult<wasl_net::peer::About> {
+        self.inner.about().await
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1780,6 +1802,144 @@ async fn a_moved_file_that_is_open_here_is_deleted_at_a_later_pull() {
     assert!(!a.root.join("docs/a.txt").exists());
 }
 
+/// The last entry another device read is one whose deletion waits here: it is kept out of the pages,
+/// and the other device does not read the folder from the start again because of that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_deletion_at_the_end_of_the_index_costs_no_second_reading() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("a.txt", b"a");
+    a.sync.scan().await.unwrap();
+    a.write("z.txt", b"z");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    let hash = blake3::hash(b"z").to_hex().to_string();
+    let put_off = serde_json::json!({ "another": { "z.txt": hash } }).to_string();
+    a.store
+        .lock()
+        .set_setting("put_off_deletions:p", &put_off)
+        .unwrap();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let link = AskedFrom(b.link_to(&a), asked.clone());
+    b.sync.pull(&link).await.unwrap();
+    assert!(!asked.lock().unwrap().contains(&0), "{asked:?}");
+    assert_eq!(2, b.files().len());
+}
+
+/// Passes everything on, and notes where each page was asked from.
+struct AskedFrom(LocalLink, Arc<Mutex<Vec<u64>>>);
+
+#[async_trait::async_trait]
+impl PeerLink for AskedFrom {
+    fn peer(&self) -> DeviceId {
+        self.0.peer()
+    }
+    async fn shared(&self) -> wasl_net::PeerResult<Vec<ShareId>> {
+        self.0.shared().await
+    }
+    async fn changes_since(&self, p: ShareId, s: u64, l: usize) -> wasl_net::PeerResult<wasl_net::IndexPage> {
+        self.1.lock().unwrap().push(s);
+        self.0.changes_since(p, s, l).await
+    }
+    async fn chunk_list(
+        &self,
+        _: ShareId,
+        _: &str,
+        _: wasl_chunk::Hash,
+    ) -> wasl_net::PeerResult<wasl_chunk::ChunkList> {
+        Err(wasl_net::PeerError::Remote("gone".into()))
+    }
+    async fn chunk(&self, _: ShareId, _: wasl_chunk::Hash) -> wasl_net::PeerResult<Vec<u8>> {
+        Err(wasl_net::PeerError::Remote("gone".into()))
+    }
+    async fn notify(&self, p: ShareId, seq: u64) -> wasl_net::PeerResult<()> {
+        self.0.notify(p, seq).await
+    }
+    async fn pair(&self, r: wasl_net::PairRound) -> wasl_net::PeerResult<wasl_net::PairReply> {
+        self.0.pair(r).await
+    }
+    async fn group_ops(&self, h: Vec<wasl_net::OpId>) -> wasl_net::PeerResult<Vec<wasl_net::GroupOp>> {
+        self.0.group_ops(h).await
+    }
+    async fn group_changed(&self) -> wasl_net::PeerResult<()> {
+        self.0.group_changed().await
+    }
+    async fn offers(&self) -> wasl_net::PeerResult<Vec<wasl_net::Offer>> {
+        self.0.offers().await
+    }
+    async fn addresses(
+        &self,
+        ours: Vec<std::net::SocketAddr>,
+    ) -> wasl_net::PeerResult<Vec<std::net::SocketAddr>> {
+        self.0.addresses(ours).await
+    }
+    async fn about(&self) -> wasl_net::PeerResult<wasl_net::peer::About> {
+        self.0.about().await
+    }
+}
+
+/// A pair that moves to another folder leaves its waiting deletions behind: a file there with the
+/// same name and content is not deleted, and the other devices are told of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_deletion_stays_behind_when_the_pair_moves_to_another_folder() {
+    let (a, b) = renamed_and_moved_out();
+    let hash = blake3::hash(b"kept").to_hex().to_string();
+    let put_off = serde_json::json!({ a.id().to_string(): { "kept.txt": hash } }).to_string();
+    b.store
+        .lock()
+        .set_setting("put_off_deletions:p", &put_off)
+        .unwrap();
+    let mut moved = b.store.lock().get_pair("p").unwrap().unwrap();
+    moved.local_root = format!("{}-2", moved.local_root);
+    assert!(b.store.lock().update_pair(&moved).unwrap());
+    let left = b.store.lock().setting("put_off_deletions:p").unwrap();
+    assert_eq!(None, left);
+}
+
+/// A rule that leaves a file out keeps it from a deletion that was still waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_deletion_does_not_touch_a_file_left_out_since() {
+    let (a, mut b) = (Device::new(1), Device::new(2));
+    a.write("docs/a.txt", b"a");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    let hash = blake3::hash(b"a").to_hex().to_string();
+    let put_off = serde_json::json!({ a.id().to_string(): { "docs/a.txt": hash } }).to_string();
+    b.store
+        .lock()
+        .set_setting("put_off_deletions:p", &put_off)
+        .unwrap();
+    b.pair.ordered_rules = Some(vec!["a.txt".into()]);
+    b.restart(None);
+    b.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    assert_eq!((1, 0), (b.files().len(), b.bin_count()));
+}
+
+/// A file a rule leaves out here, in a folder another device renamed by case, moves along on this
+/// disk and is still told to no one, under either name: a third device keeps its copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_left_out_file_in_a_followed_folder_rename_is_told_to_no_one() {
+    let (a, mut b, c) = (Device::new(1), Device::new(2), Device::new(3));
+    a.write("Docs/a.txt", b"a");
+    a.write("Docs/x.txt", b"x");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    c.pull_from(&a).await;
+    b.pair.ordered_rules = Some(vec!["x.txt".into()]);
+    b.restart(None);
+    b.sync.scan().await.unwrap();
+    std::fs::rename(a.root.join("Docs"), a.root.join("docs")).unwrap();
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    assert_eq!(b"x".to_vec(), b.files()["docs/x.txt"]);
+    let told = c.link_to(&b).changes_since(SHARE, 0, 1000).await.unwrap();
+    let told: Vec<String> = told.entries.into_iter().map(|(k, _)| k).collect();
+    assert!(told.contains(&"docs/a.txt".to_owned()), "{told:?}");
+    assert!(!told.iter().any(|k| k.ends_with("x.txt")), "{told:?}");
+    c.pull_from(&b).await;
+    assert!(c.files().values().any(|v| v == b"x"), "{:?}", c.files().keys());
+}
+
 /// Answers with the index, then gives no chunks: the connection broke after the plan.
 struct NoChunks(LocalLink);
 
@@ -1819,6 +1979,15 @@ impl PeerLink for NoChunks {
     }
     async fn offers(&self) -> wasl_net::PeerResult<Vec<wasl_net::Offer>> {
         self.0.offers().await
+    }
+    async fn addresses(
+        &self,
+        ours: Vec<std::net::SocketAddr>,
+    ) -> wasl_net::PeerResult<Vec<std::net::SocketAddr>> {
+        self.0.addresses(ours).await
+    }
+    async fn about(&self) -> wasl_net::PeerResult<wasl_net::peer::About> {
+        self.0.about().await
     }
 }
 
@@ -2191,6 +2360,17 @@ impl PeerLink for TamperLink {
     async fn offers(&self) -> wasl_net::PeerResult<Vec<wasl_net::Offer>> {
         self.inner.offers().await
     }
+
+    async fn addresses(
+        &self,
+        ours: Vec<std::net::SocketAddr>,
+    ) -> wasl_net::PeerResult<Vec<std::net::SocketAddr>> {
+        self.inner.addresses(ours).await
+    }
+
+    async fn about(&self) -> wasl_net::PeerResult<wasl_net::peer::About> {
+        self.inner.about().await
+    }
 }
 
 /// The name a Windows disk gives `key` on this device's side of a pull.
@@ -2344,4 +2524,166 @@ async fn a_name_the_disk_refuses_is_skipped_and_named_and_not_tried_again() {
     assert_eq!(vec!["fine.txt".to_owned()], names_of(&b));
     let again = pull_tampered(&b, &a, "REPORT_1.DOC", "REPORT~1.DOC").await;
     assert_eq!((0, 0), (again.deferred, again.received), "{again:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_added_later_deletes_nothing_on_the_other_device() {
+    // SRS FR-G5: what the new rule covers stays where it is on every device.
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("Songs/a.flac", b"a");
+    a.write("Podcasts/news.mp3", b"news");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    a.pull_from(&b).await;
+
+    a.pair.ordered_rules = Some(vec!["/Podcasts".into()]);
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    let r = b.pull_from(&a).await;
+    assert_eq!((0, 0), (r.deleted, b.bin_count()), "{r:?}");
+    assert_eq!(a.files(), b.files());
+
+    // A device that joins now is not told of it.
+    let c = Device::new(3);
+    c.pull_from(&a).await;
+    assert_eq!(vec!["Songs/a.flac"], c.files().into_keys().collect::<Vec<_>>());
+
+    // Changed while left out: nothing travels. Once the rule goes, the newer content wins and
+    // everyone has it.
+    a.write("Podcasts/news.mp3", b"newer");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    assert_eq!(b"news".to_vec(), b.files()["Podcasts/news.mp3"]);
+    a.pair.ordered_rules = None;
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    for d in [&b, &c] {
+        let r = d.pull_from(&a).await;
+        assert_eq!((0, 0), (r.conflicts, r.deleted), "{r:?}");
+        assert_eq!(a.files(), d.files());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unchanged_file_is_reported_again_once_its_rule_goes() {
+    let mut a = Device::new(1);
+    a.write("x.txt", b"x");
+    a.sync.scan().await.unwrap();
+    for rules in [Some(vec!["x.txt".to_owned()]), None] {
+        a.pair.ordered_rules = rules;
+        a.restart(None);
+        a.sync.scan().await.unwrap();
+    }
+    let c = Device::new(3);
+    c.pull_from(&a).await;
+    assert_eq!(a.files(), c.files());
+}
+
+/// The entry another device had read up to is left out by a rule now: that device reads the folder
+/// from the start once, loses nothing, and goes on from there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_over_the_last_entry_read_costs_the_others_one_reading() {
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("a.txt", b"a");
+    a.sync.scan().await.unwrap();
+    a.write("z.txt", b"z");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    let peer = b.link_to(&a).peer().to_string();
+    let read = || b.store.lock().peer_since("p", &peer).unwrap();
+    let before = read();
+
+    a.pair.ordered_rules = Some(vec!["z.txt".into()]);
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    let r = b.pull_from(&a).await;
+    assert_eq!((0, 0, 0), (r.deleted, r.conflicts, b.bin_count()), "{r:?}");
+    assert_eq!(2, b.files().len());
+    let after = read();
+    assert!(0 < after && after < before, "{after} of {before}");
+    b.pull_from(&a).await;
+    assert_eq!(after, read(), "settled");
+
+    a.write("a.txt", b"edited");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    assert_eq!(a.files()["a.txt"], b.files()["a.txt"]);
+    assert_eq!(2, b.files().len());
+}
+
+/// Links in the folder aren't followed, and rules behind one are named, not lost.
+#[cfg(unix)]
+#[test]
+fn rules_behind_a_link_are_named_as_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Music");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(dir.path().join("rules"), "*.tmp").unwrap();
+    std::os::unix::fs::symlink("../rules", root.join(".stignore")).unwrap();
+    let fs = StdFs::new(&root, dir.path().join("bin"));
+    let got = wasl_engine::syncthing_folder(&fs, wasl_proto::Lang::En).unwrap();
+    assert!(got.is_syncthing && got.rules.is_empty());
+    assert_eq!("syncthing.unreadable", got.problems[0].words.key);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_that_goes_brings_back_what_the_other_device_has() {
+    // While a rule leaves a folder out here, it is deleted here and changed there. Neither is the
+    // other's business until the rule goes, and then nothing is deleted there.
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    for rel in ["Podcasts/one.mp3", "Podcasts/two.mp3"] {
+        a.write(rel, rel.as_bytes());
+    }
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    a.pair.ordered_rules = Some(vec!["/Podcasts".into()]);
+    a.restart(None);
+    std::fs::remove_dir_all(a.root.join("Podcasts")).unwrap();
+    b.write("Podcasts/two.mp3", b"edited there");
+    b.write("Podcasts/three.mp3", b"new there");
+    b.sync.scan().await.unwrap();
+    a.pull_from(&b).await;
+    b.pull_from(&a).await;
+    assert!(a.files().is_empty() && b.files().len() == 3);
+
+    a.pair.ordered_rules = None;
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    let r = b.pull_from(&a).await;
+    assert_eq!((0, 0), (r.deleted, b.bin_count()), "{r:?}");
+    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let s = p.plan.summary;
+    assert_eq!((3, 0, 0), (s.downloads, s.conflicts, s.delete_local), "{s:?}");
+    a.pull_from(&b).await;
+    assert_eq!(3, a.files().len());
+    assert_eq!(b.files(), a.files());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_file_where_a_rule_was_is_never_replaced_by_an_old_one() {
+    // `x.txt` was changed there, and deleted here under a rule. The rule goes while the other
+    // device is away, and a new `x.txt` is made here: both contents are kept.
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("x.txt", b"first");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    a.pair.ordered_rules = Some(vec!["x.txt".into()]);
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    std::fs::remove_file(a.root.join("x.txt")).unwrap();
+    a.pair.ordered_rules = None;
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    b.write("x.txt", b"edited there");
+    b.sync.scan().await.unwrap();
+    a.write("x.txt", b"new here");
+    a.pull_from(&b).await;
+    b.pull_from(&a).await;
+    a.pull_from(&b).await;
+    assert_eq!(a.files(), b.files());
+    let kept: Vec<Vec<u8>> = a.files().into_values().collect();
+    assert!(
+        kept.contains(&b"new here".to_vec()) && kept.contains(&b"edited there".to_vec()),
+        "{kept:?}"
+    );
 }

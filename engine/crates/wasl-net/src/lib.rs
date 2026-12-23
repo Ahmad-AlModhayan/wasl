@@ -39,3 +39,4 @@ pub use peer::{
     IndexPage, LocalLink, Offer, PairReply, PairRound, PeerError, PeerLink, PeerResult, PeerService, ShareId,
 };
 pub use quic::{Endpoint, QuicError, QuicLink, Trust};
+pub use stun::Admit;

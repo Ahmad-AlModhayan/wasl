@@ -164,6 +164,14 @@ async fn two_phones_pair_share_and_sync_through_the_binding() {
             .iter()
             .any(|d| d.connected && d.path.is_some())
     );
+    for _ in 0..100 {
+        if a.devices.info().devices.iter().all(|d| d.kind.is_some()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let kinds: Vec<_> = a.devices.info().devices.iter().map(|d| d.kind).collect();
+    assert_eq!(vec![Some(wasl_proto::DeviceKind::Phone); 2], kinds);
 
     std::fs::write(a.root.join("photo.jpg"), b"pixels").unwrap();
     let r = a.devices.sync_pair("p".into()).await.unwrap();
@@ -200,6 +208,38 @@ async fn paired() -> (Phone, Phone) {
     b.devices.connect(a.devices.info().listen.unwrap()).await.unwrap();
     a.devices.connect(b.devices.info().listen.unwrap()).await.unwrap();
     (a, b)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::result_large_err)]
+async fn a_renamed_phone_is_renamed_on_the_other_one() {
+    let (a, b) = paired().await;
+    let id = a
+        .devices
+        .info()
+        .devices
+        .into_iter()
+        .find(|d| d.this_device)
+        .unwrap()
+        .id;
+    // The app calls from its own threads, outside any runtime.
+    let engine = a.engine.clone();
+    std::thread::spawn(move || engine.set_device_name("هاتف العمل".into(), wasl_proto::Lang::En))
+        .join()
+        .unwrap()
+        .unwrap();
+    for _ in 0..200 {
+        if b.devices
+            .info()
+            .devices
+            .iter()
+            .any(|d| d.id == id && d.name == "هاتف العمل")
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the other phone never heard the new name");
 }
 
 #[tokio::test(flavor = "multi_thread")]

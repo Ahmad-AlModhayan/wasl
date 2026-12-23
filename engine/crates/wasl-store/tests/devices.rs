@@ -7,7 +7,7 @@ use common::root;
 use std::collections::HashMap;
 use wasl_core::Route;
 use wasl_core::nway::{Index, Scanned};
-use wasl_store::{ChunkRow, NewOffer, OfferState, Pair, Store};
+use wasl_store::{ChunkRow, NewOffer, OLD_INDEX_LIMIT, OfferState, Pair, Store};
 
 fn store() -> Store {
     let s = Store::open_in_memory().unwrap();
@@ -133,6 +133,25 @@ fn deleting_a_pair_clears_its_device_state() {
             .unwrap();
         assert_eq!(0, n, "{table}");
     }
+}
+
+#[test]
+fn a_new_index_starts_above_every_number_used_before() {
+    let s = store();
+    let now = 1_800_000_000_000;
+    let first = s.next_index_start(now).unwrap();
+    assert!(first > OLD_INDEX_LIMIT, "above the indexes of earlier releases");
+    // A scan of a million files within the second, and the pair is accepted again.
+    let again = s.next_index_start(now + 1_000).unwrap();
+    assert!(again > first + 1_000_000, "{first} {again}");
+    // The clock is set back, or stands at zero.
+    let back = s.next_index_start(now - 86_400_000).unwrap();
+    assert!(back > again + 1_000_000, "{again} {back}");
+    assert!(s.next_index_start(-5).unwrap() > back);
+    // The database is lost, and with it the last start: the clock has moved on.
+    assert!(store().next_index_start(now + 60_000).unwrap() > first + 1_000_000);
+    // With no clock at all it is still above an earlier release's counts.
+    assert!(store().next_index_start(0).unwrap() >= OLD_INDEX_LIMIT);
 }
 
 #[test]
@@ -490,9 +509,11 @@ fn moving_a_pair_drops_its_device_state_vault_records_and_share() {
         "the share went, so devices no longer sync it"
     );
     assert!(got.status.hold_for_preview);
-    let idx = s.load_index("p").unwrap().unwrap();
-    assert!(idx.entries.is_empty());
-    assert_eq!(seq, idx.seq, "other devices keep reading this device's index");
+    assert_eq!(None, s.load_index("p").unwrap());
+    assert!(
+        s.next_index_start(0).unwrap() > seq,
+        "other devices keep reading this device's index"
+    );
     assert_eq!(0, s.peer_since("p", "peer").unwrap());
     assert_eq!(None, s.chunk_list("p", "big.bin", &[9; 32]).unwrap());
     assert!(s.locate_chunks("p", &[1; 32]).unwrap().is_empty());
@@ -548,4 +569,24 @@ fn accepting_onto_a_pair_that_was_shared_before_starts_over() {
         st.hold_for_preview && !st.pending_approval && !st.approve_once,
         "{st:?}"
     );
+}
+
+#[test]
+fn a_devices_kind_is_kept_with_its_note_and_goes_with_it() {
+    let mut s = store();
+    assert!(
+        !s.set_device_kind("WASL-A", "phone").unwrap(),
+        "no note: not a member"
+    );
+    s.set_device_known("WASL-A", true).unwrap();
+    assert!(s.device_kinds().unwrap().is_empty(), "it hasn't said");
+    assert!(s.set_device_kind("WASL-A", "phone").unwrap());
+    assert!(!s.set_device_kind("WASL-A", "phone").unwrap(), "nothing new");
+    s.set_device_known("WASL-A", false).unwrap();
+    assert_eq!(
+        vec![("WASL-A".to_owned(), "phone".to_owned())],
+        s.device_kinds().unwrap()
+    );
+    s.forget_device("WASL-A").unwrap();
+    assert!(s.device_kinds().unwrap().is_empty());
 }

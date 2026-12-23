@@ -31,23 +31,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use futures_util::StreamExt;
+use futures_util::stream::{self, FuturesUnordered};
 use tokio::sync::mpsc;
 use wasl_chunk::{ChunkList, Hash};
 use wasl_core::{PlanSummary, RunStatus};
-use wasl_engine::{DeviceService, DeviceSync, EngineError, RunOutcome, SystemClock, Trigger};
+use wasl_engine::{DeviceService, DeviceSync, EngineError, Preview, RunOutcome, SystemClock, Trigger};
 use wasl_fs::LocalFs;
 use wasl_net::compress;
 use wasl_net::discover::{Lan, Token};
 use wasl_net::group::{Screened, SignerThrottle};
 use wasl_net::{
-    DeviceId, DeviceKey, Endpoint, GroupOp, GroupOps, IndexPage, KeyStore, NetKind, Nets, OpId, PairReply,
-    PairRound, PeerError, PeerLink, PeerResult, PeerService, QuicError, QuicLink, ShareId, Trust,
+    Admit, DeviceId, DeviceKey, Endpoint, GroupOp, GroupOps, IndexPage, KeyStore, NetKind, Nets, OpId,
+    PairReply, PairRound, PeerError, PeerLink, PeerResult, PeerService, QuicError, QuicLink, ShareId, Trust,
 };
 use wasl_proto::{
-    DeviceFacts, DeviceNeedsUpdate, DeviceStatus, FolderPeer, FolderStatus, Lang, UpdateSide, device_status,
+    DeviceFacts, DeviceKind, DeviceNeedsUpdate, DeviceStatus, FolderPeer, FolderStatus, Lang, UpdateSide,
+    device_status,
+    devices::{UNNAMED_DEVICE, fit_name},
 };
 use wasl_store::{NewOffer, OfferState, Pair, RunStats, SharedStore};
 
+use crate::addresses::AddressBook;
 use crate::status::{DeviceInfo, DevicePort, LinkPath, OfferInfo, OfferStatus, PairSharing};
 
 /// An offer this device no longer has from that device: withdrawn, or the device left the group.
@@ -108,6 +113,19 @@ pub const GROUP_EVERY: Duration = Duration::from_secs(60);
 pub const DISCOVERY_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 /// Devices found on the LAN dialed at once.
 pub const DISCOVERY_DIALS: usize = 4;
+/// How long a saved address is tried before the next one of its kind is tried beside it.
+const REDIAL_STAGGER: Duration = Duration::from_millis(250);
+/// How long the first exchange over a connection made to a saved address may take.
+const FIRST_EXCHANGE: Duration = Duration::from_secs(10);
+/// How long the answer to "may a pair use the internet" is reused: strangers' packets ask it.
+const INTERNET_FRESH: Duration = Duration::from_secs(1);
+/// How long a yes to it still counts while the store is busy.
+const INTERNET_STALE: Duration = Duration::from_secs(10);
+/// The least time between two rounds of dialing saved addresses.
+const REDIAL_GAP: Duration = Duration::from_secs(1);
+/// How long a connection to a device that has just been reached again gets to show that it still
+/// works.
+const OLD_LINK_ANSWERS: Duration = Duration::from_secs(2);
 /// Most offers kept from one device, and in all (docs/INTRODUCTIONS.md §4).
 pub const MAX_OFFERS_PER_DEVICE: usize = 64;
 pub const MAX_OFFERS_KEPT: usize = 256;
@@ -115,19 +133,43 @@ pub const MAX_OFFERS_KEPT: usize = 256;
 /// Is told when what the screens show about devices changed on its own (an arrival, an offer).
 pub type OnChange = Arc<dyn Fn() + Send + Sync>;
 
+/// The setting with the name the person gave this device.
+pub const NAME_SETTING: &str = "device_name";
+
+/// The setting with the name a member last said it has, since the group's name for it is the one
+/// it was added under.
+fn peer_name_setting(id: &DeviceId) -> String {
+    format!("peer_name:{id}")
+}
+
+/// This device's name: the one its person chose, else `default`.
+fn own_name(store: &SharedStore, default: &str) -> String {
+    let chosen = store.lock().setting(NAME_SETTING).ok().flatten();
+    chosen
+        .and_then(|n| fit_name(&n))
+        .or_else(|| fit_name(default))
+        .unwrap_or_else(|| UNNAMED_DEVICE.into())
+}
+
+/// Keeps the name `peer` says it has. True if it is news.
+fn note_peer_name(store: &SharedStore, peer: DeviceId, said: &str) -> bool {
+    let Some(name) = fit_name(said) else { return false };
+    let key = peer_name_setting(&peer);
+    let s = store.lock();
+    if s.setting(&key).ok().flatten().as_deref() == Some(name.as_str()) {
+        return false;
+    }
+    s.set_setting(&key, &name).is_ok()
+}
+
 /// Bidi controls: they could make a name read as another (security review 2026-10).
 fn is_bidi(c: char) -> bool {
     matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
-/// A device name as shown and kept: no control or bidi characters, at most 64 of them, not blank.
+/// A device name as shown and kept: see [`fit_name`].
 pub fn clean_name(n: &str) -> Option<String> {
-    let n: String = n
-        .chars()
-        .filter(|c| !c.is_control() && !is_bidi(*c))
-        .take(64)
-        .collect();
-    (!n.trim().is_empty()).then_some(n)
+    fit_name(n)
 }
 
 /// An offered folder's name as shown and kept: cleaned like a device name, at most 128 bytes.
@@ -175,6 +217,8 @@ pub struct DeviceConfig {
     pub discover: bool,
     /// The networks this device is on.
     pub nets: Nets,
+    /// What this device is; it tells the others of its group.
+    pub kind: DeviceKind,
 }
 
 impl Default for DeviceConfig {
@@ -183,6 +227,7 @@ impl Default for DeviceConfig {
             listen: SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)),
             discover: true,
             nets: Nets::system(),
+            kind: DeviceKind::Desktop,
         }
     }
 }
@@ -197,10 +242,15 @@ struct StartPort {
 
 /// Opens the endpoint at `listen`, or at a free port when that one stays in use. Returns whether
 /// it was in use.
-fn bind(listen: SocketAddr, key: &DeviceKey, trust: &Trust) -> Result<(Endpoint, bool), QuicError> {
+fn bind(
+    listen: SocketAddr,
+    key: &DeviceKey,
+    trust: &Trust,
+    admit: &Admit,
+) -> Result<(Endpoint, bool), QuicError> {
     let start = std::time::Instant::now();
     loop {
-        match Endpoint::bind(listen, key, trust.clone()) {
+        match Endpoint::bind_admitting(listen, key, trust.clone(), Some(admit.clone())) {
             // Windows answers "access denied" for a port another program holds alone or the
             // system set aside.
             Err(QuicError::Bind(e))
@@ -215,11 +265,39 @@ fn bind(listen: SocketAddr, key: &DeviceKey, trust: &Trust) -> Result<(Endpoint,
                     continue;
                 }
                 let any = SocketAddr::new(listen.ip(), 0);
-                return Endpoint::bind(any, key, trust.clone()).map(|e| (e, true));
+                return Endpoint::bind_admitting(any, key, trust.clone(), Some(admit.clone()))
+                    .map(|e| (e, true));
             }
             other => return other.map(|e| (e, false)),
         }
     }
+}
+
+/// Whom the endpoint listens to: the home network and this device's Tailscale network, and anyone
+/// only while a pair may use the internet (a paused one is still served, so it counts).
+///
+/// Asked for each packet with the endpoint locked, so it never waits for the store: whoever holds
+/// the store may be waiting for the endpoint. A packet dropped meanwhile is sent again.
+fn admitting(store: &SharedStore, nets: &Nets) -> Admit {
+    let (store, nets) = (store.clone(), nets.clone());
+    let internet: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+    Arc::new(move |from: SocketAddr| {
+        // Not known yet counts as beyond both networks; QUIC sends a first packet again.
+        if matches!(nets.kind_known(from.ip()), Some(NetKind::Home | NetKind::Private)) {
+            return true;
+        }
+        let mut known = internet.lock().unwrap_or_else(|p| p.into_inner());
+        let last = known.map(|(at, answer)| (at.elapsed(), answer));
+        if let Some((_, answer)) = last.filter(|(age, _)| *age < INTERNET_FRESH) {
+            return answer;
+        }
+        let Some(store) = store.try_lock() else {
+            return last.is_some_and(|(age, answer)| answer && age < INTERNET_STALE);
+        };
+        let answer = crate::reach::uses_internet(&store, true);
+        *known = Some((std::time::Instant::now(), answer));
+        answer
+    })
 }
 
 /// The port the person chose, if any.
@@ -233,6 +311,10 @@ pub struct Devices {
     /// This value, for the tasks that watch links (they must not keep the devices alive).
     me: Weak<Devices>,
     key: DeviceKey,
+    /// The name the system gives this device, used until its person chooses one.
+    default_name: String,
+    /// The runtime this opened on: a rename comes from threads outside it.
+    rt: tokio::runtime::Handle,
     pairing: PairingHost,
     group: Arc<Mutex<GroupOps>>,
     group_path: PathBuf,
@@ -240,6 +322,9 @@ pub struct Devices {
     throttle: Mutex<SignerThrottle>,
     endpoint: Endpoint,
     nets: Nets,
+    /// Where the other devices are.
+    addresses: Arc<AddressBook>,
+    kind: DeviceKind,
     /// The port asked for in [`DeviceConfig::listen`], the one this start tried, and whether that
     /// one was in use.
     port: StartPort,
@@ -259,8 +344,8 @@ pub struct Devices {
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// This device is on a metered network (mobile data): ask peers to compress harder.
     metered: AtomicBool,
-    /// Told when arrivals or offers change (see [`Devices::on_change`]).
-    on_change: Mutex<Option<OnChange>>,
+    /// Told when arrivals, offers or names change (see [`Devices::on_change`]).
+    on_change: Arc<Mutex<Option<OnChange>>>,
 }
 
 /// The store setting set when a member of the group refused this device's key as removed.
@@ -287,7 +372,10 @@ impl Devices {
         device_name: &str,
         cfg: &DeviceConfig,
     ) -> Result<(Arc<Devices>, mpsc::UnboundedReceiver<String>), String> {
+        let rt = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
         let mut key = DeviceKey::load_or_create(key_store).map_err(|e| e.to_string())?;
+        let default_name = device_name;
+        let device_name = &own_name(&store, default_name);
         let group_path = data_dir.join("group.json");
         let group = match load_group(&group_path)? {
             Some(g) => g,
@@ -323,8 +411,8 @@ impl Devices {
         let me = key.public();
         // Members only, and never this device's own key from elsewhere. While a pairing code is
         // open any key may connect, but the gate below lets a non-member do nothing but pair,
-        // and trust is asked again before every request, so a stranger is cut off as soon as
-        // the code closes.
+        // and trust is asked again before every request, so a stranger is cut off at its
+        // next request once the code closes.
         let trust: Trust = Arc::new(move |pk: &[u8; 32]| {
             *pk != me
                 && (g.lock().unwrap_or_else(|p| p.into_inner()).state().trusts_key(pk)
@@ -332,7 +420,8 @@ impl Devices {
         });
         let tried = chosen_port(&store).unwrap_or(cfg.listen.port());
         let listen = SocketAddr::new(cfg.listen.ip(), tried);
-        let (endpoint, taken) = bind(listen, &key, &trust).map_err(|e| e.to_string())?;
+        let (endpoint, taken) =
+            bind(listen, &key, &trust, &admitting(&store, &cfg.nets)).map_err(|e| e.to_string())?;
         let port = StartPort {
             configured: cfg.listen.port(),
             tried,
@@ -340,6 +429,7 @@ impl Devices {
         };
         let (tx, rx) = mpsc::unbounded_channel();
         let (group_tx, group_rx) = mpsc::unbounded_channel();
+        let on_change: Arc<Mutex<Option<OnChange>>> = Arc::new(Mutex::new(None));
         let folders = open_folder.clone();
         let service = DeviceService::new(
             store.clone(),
@@ -349,21 +439,32 @@ impl Devices {
             },
         )
         .with_nets(cfg.nets.clone());
+        let listening = endpoint.local_addr().ok();
+        let addresses = Arc::new(AddressBook::new(store.clone(), cfg.nets.clone(), listening));
         endpoint.serve(Arc::new(Gate {
             inner: Arc::new(service),
+            addresses: addresses.clone(),
+            kind: cfg.kind,
             group: group.clone(),
             pairing: pairing.clone(),
             group_changed: group_tx,
+            store: store.clone(),
+            default_name: default_name.to_owned(),
+            on_change: on_change.clone(),
         }));
         let devices = Arc::new_cyclic(|me| Devices {
             me: me.clone(),
             key,
+            default_name: default_name.to_owned(),
+            rt,
             pairing,
             group,
             group_path,
             throttle: Mutex::new(SignerThrottle::default()),
             endpoint,
             nets: cfg.nets.clone(),
+            addresses,
+            kind: cfg.kind,
             port,
             links: Mutex::new(HashMap::new()),
             paths: Mutex::new(HashMap::new()),
@@ -376,11 +477,13 @@ impl Devices {
             lan: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             metered: AtomicBool::new(false),
-            on_change: Mutex::new(None),
+            on_change,
         });
         devices.note_members();
+        devices.forget_strangers_addresses();
         let exchange = tokio::spawn(exchange_groups(Arc::downgrade(&devices), group_rx));
-        devices.tasks().push(exchange);
+        let redial = tokio::spawn(redial_saved(Arc::downgrade(&devices), devices.addresses.clone()));
+        devices.tasks().extend([exchange, redial]);
         if cfg.discover {
             devices.clone().start_discovery();
         }
@@ -518,9 +621,51 @@ impl Devices {
         .map_err(|e| e.to_string())
     }
 
-    /// The group's members.
+    /// This device's name: the one its person chose, else the system's.
+    pub fn name(&self) -> String {
+        own_name(&self.store, &self.default_name)
+    }
+
+    /// Tells connected members this device's new name, and the apps that it changed. A member
+    /// this device holds no connection to asks for it at its next exchange.
+    pub fn name_changed(&self) {
+        let mine = self.name();
+        for link in self.links().values() {
+            let (link, mine, me) = (link.clone(), mine.clone(), self.me.clone());
+            self.rt.spawn(async move {
+                let answer = link.exchange_names(&mine).await;
+                if let (Ok(theirs), Some(d)) = (answer, me.upgrade())
+                    && note_peer_name(&d.store, link.peer(), &theirs)
+                {
+                    d.changed();
+                }
+            });
+        }
+        self.changed();
+    }
+
+    /// The group's members, each under the name it goes by now: the group keeps the name it was
+    /// added under, which a signed operation can't change.
     pub fn members(&self) -> Vec<wasl_net::GroupDevice> {
-        self.group().state().devices().to_vec()
+        let mut members = self.group().state().devices().to_vec();
+        let me = self.key.id();
+        for m in &mut members {
+            let now = if m.id == me {
+                Some(self.name())
+            } else {
+                let said = self
+                    .store
+                    .lock()
+                    .setting(&peer_name_setting(&m.id))
+                    .ok()
+                    .flatten();
+                said.and_then(|n| fit_name(&n))
+            };
+            if let Some(now) = now {
+                m.name = now;
+            }
+        }
+        members
     }
 
     /// Every group operation, to hand to a device joining or to another member.
@@ -611,13 +756,13 @@ impl Devices {
     /// known here.
     pub fn device_infos(&self) -> Vec<DeviceInfo> {
         let (me, connected) = (self.key.id(), self.connected());
-        let notes: HashMap<String, bool> = self
-            .store
-            .lock()
-            .device_notes()
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+        let (notes, kinds): (HashMap<String, bool>, HashMap<String, String>) = {
+            let s = self.store.lock();
+            (
+                s.device_notes().unwrap_or_default().into_iter().collect(),
+                s.device_kinds().unwrap_or_default().into_iter().collect(),
+            )
+        };
         self.members()
             .into_iter()
             .map(|m| DeviceInfo {
@@ -628,6 +773,11 @@ impl Devices {
                 added_at: m.added_at,
                 added_by: (m.added_by != m.id).then(|| m.added_by.to_string()),
                 known: m.id == me || notes.get(&m.id.to_string()).copied().unwrap_or(false),
+                kind: if m.id == me {
+                    Some(self.kind)
+                } else {
+                    kinds.get(&m.id.to_string()).and_then(|k| DeviceKind::parse(k))
+                },
                 name: m.name,
             })
             .collect()
@@ -781,6 +931,24 @@ impl Devices {
         Ok(changed)
     }
 
+    /// Asks the member at the other end of `link` what it is and keeps the answer. One from an
+    /// earlier version can't say, and a kind this version doesn't know is left out.
+    async fn fetch_kind(&self, link: &QuicLink) -> Result<(), String> {
+        let about = link.about().await.map_err(|e| e.to_string())?;
+        let Some(kind) = about.kind.as_deref().and_then(DeviceKind::parse) else {
+            return Ok(());
+        };
+        let new = self
+            .store
+            .lock()
+            .set_device_kind(&link.peer().to_string(), kind.as_str())
+            .map_err(|e| e.to_string())?;
+        if new {
+            self.changed();
+        }
+        Ok(())
+    }
+
     /// Folders the group's members offer this device, oldest first, each sender apart (a share
     /// offered by two devices shows twice). Offers from a device no longer in the group are left
     /// out, and so are offers of a folder a pair here already syncs: a device that accepted this
@@ -913,9 +1081,7 @@ impl Devices {
             let op = g.remove_device(id, &self.key).map_err(|e| e.to_string())?;
             g.insert(op.clone()).map_err(|e| e.to_string())?;
             // Closed while the group is locked, as in `receive_ops`, and before a save that may fail.
-            if let Some(link) = self.links().remove(&id) {
-                link.close();
-            }
+            self.close_untrusted(&g);
             save_group(&self.group_path, &g)?;
             op
         };
@@ -964,6 +1130,10 @@ impl Devices {
             // group is unlocked: no one sees a device untrusted but still connected. And before
             // the save, so a failed save leaves no such link open either.
             self.close_untrusted(&g);
+            // A device whose adding no longer counts, its adder being removed, is on no list of
+            // removed devices, but was a member.
+            self.endpoint
+                .close_accepted(|id| before.device(id).is_none() || g.state().device(id).is_some());
         }
         if g.heads() != heads {
             // New operations, counting or waiting for their parents: kept across restarts.
@@ -986,7 +1156,7 @@ impl Devices {
 
     /// Asks the member at the other end of `link` for the group operations this device lacks and
     /// takes them in, then for the folders it offers (docs/INTRODUCTIONS.md §3.3: on every link,
-    /// every minute and whenever it says something changed). True if the members changed.
+    /// every minute and whenever it says something changed), and swaps addresses with it. True if the members changed.
     pub async fn exchange_group(&self, link: &QuicLink) -> Result<bool, String> {
         let heads = self.group().heads();
         let ops = link.group_ops(heads).await.map_err(|e| e.to_string())?;
@@ -996,7 +1166,111 @@ impl Devices {
             self.receive_ops(&ops)?
         };
         let _ = self.fetch_offers(link).await;
+        // A device from before names were exchanged can't read this and answers with an error:
+        // it keeps the name the group has for it.
+        if let Ok(theirs) = link.exchange_names(&self.name()).await
+            && note_peer_name(&self.store, link.peer(), &theirs)
+        {
+            self.changed();
+        }
+        // A device from before this answers with an error, and is found as it was before.
+        if let Ok(theirs) = link.addresses(self.addresses.own()).await {
+            let g = self.group();
+            if g.state().device(&link.peer()).is_some() {
+                self.addresses.take_shared(link.peer(), &theirs);
+            }
+        }
+        let _ = self.fetch_kind(link).await;
         Ok(changed)
+    }
+
+    /// Drops the saved addresses of devices that are not in the group.
+    fn forget_strangers_addresses(&self) {
+        let g = self.group();
+        let members: Vec<DeviceId> = g.state().devices().iter().map(|d| d.id).collect();
+        self.addresses.keep_only(&members);
+    }
+
+    /// Looks for the devices that are not connected now, not when their wait is over: a person
+    /// opened the app, or asked for a sync or a connection.
+    pub fn look_for_devices(&self) {
+        self.addresses.ask();
+    }
+
+    /// Dials the saved addresses of the members this device has no link to, of each when its wait
+    /// is over or it has just sent its addresses ([`AddressBook::round`]). Without any network
+    /// nobody is dialed. Returns when to come back.
+    async fn redial(&self) -> tokio::time::Instant {
+        let heard = self.addresses.take_heard();
+        if !self.addresses.on_a_network() {
+            return self.addresses.next_round(&[]);
+        }
+        let connected = self.connected();
+        let mut missing = self.members();
+        self.addresses.expect(&missing);
+        missing.retain(|m| m.id != self.id() && !connected.contains(&m.id));
+        let ids: Vec<DeviceId> = missing.iter().map(|m| m.id).collect();
+        if missing.is_empty() {
+            return self.addresses.next_round(&ids);
+        }
+        let internet = crate::reach::uses_internet(&self.store.lock(), false);
+        let metered = self.metered.load(Ordering::Relaxed);
+        let round = missing.into_iter().filter_map(|m| {
+            let addrs = self
+                .addresses
+                .round(m.id, heard.contains(&m.id), internet, metered)?;
+            Some((m.id, addrs))
+        });
+        stream::iter(round)
+            .for_each_concurrent(DISCOVERY_DIALS, |(id, groups)| async move {
+                // At home first; Tailscale only when nothing there answers, then typed addresses.
+                for addrs in groups {
+                    if self.dial_first(id, &addrs, internet).await {
+                        return;
+                    }
+                }
+            })
+            .await;
+        self.addresses.next_round(&ids)
+    }
+
+    /// Dials `id` at `addrs`, each a moment after the one before, and keeps the first connection
+    /// made. True once the device is connected. Only `id` is accepted, and only as a member:
+    /// whoever else has the address now never sees this device's certificate.
+    async fn dial_first(&self, id: DeviceId, addrs: &[SocketAddr], internet: bool) -> bool {
+        let mut dials: FuturesUnordered<_> = addrs
+            .iter()
+            .zip(0u32..)
+            .map(|(addr, i)| async move {
+                tokio::time::sleep(REDIAL_STAGGER * i).await;
+                // Asked again now: Tailscale may have gone down since the list was made.
+                if !internet && self.nets.kind(addr.ip()) == NetKind::Public {
+                    return None;
+                }
+                let member = self.members_only();
+                let only: Trust =
+                    Arc::new(move |pk: &[u8; 32]| DeviceId::from_public_key(pk) == id && member(pk));
+                let dial = self.endpoint.connect_trusting(*addr, only);
+                let link = tokio::time::timeout(DISCOVERY_DIAL_TIMEOUT, dial).await;
+                Some((*addr, link.ok()?.ok()?))
+            })
+            .collect();
+        while let Some(dialed) = dials.next().await {
+            let Some((addr, link)) = dialed else { continue };
+            let Some(link) = self.keep_link(&link, self.path_to(addr)).await else {
+                return false;
+            };
+            // On its own, and not for long: a member that answers slowly must not keep the others
+            // from being dialed. The next exchange is a minute away.
+            let me = self.me.clone();
+            tokio::spawn(async move {
+                if let Some(d) = me.upgrade() {
+                    let _ = tokio::time::timeout(FIRST_EXCHANGE, d.exchange_group(&link)).await;
+                }
+            });
+            return true;
+        }
+        false
     }
 
     /// [`Devices::exchange_group`] with every connected member.
@@ -1035,7 +1309,10 @@ impl Devices {
             let mut g = self.group();
             *g = joined;
             self.close_untrusted(&g);
+            // Members of the group this device left, which the new one never heard of.
+            self.endpoint.close_accepted(|id| g.state().device(id).is_some());
         }
+        self.forget_strangers_addresses();
         self.store
             .lock()
             .set_device_known(&DeviceId::from_public_key(peer_pk).to_string(), true)
@@ -1058,11 +1335,14 @@ impl Devices {
         self.close_untrusted(&self.group());
     }
 
-    /// [`Self::drop_untrusted`] with the group already locked. Locks are taken group first, then
-    /// links.
+    /// [`Self::drop_untrusted`] with the group already locked, for connections in both directions:
+    /// a removed device is cut off now, not at its next request. One that came for a pairing code
+    /// and was never a member is refused at its next request instead: the answer that says why the
+    /// pairing ended may still be on its way to it. Locks are taken group first, then links.
     fn close_untrusted(&self, g: &GroupOps) {
         let mut members: HashSet<DeviceId> = g.state().devices().iter().map(|d| d.id).collect();
-        if !members.contains(&self.key.id()) {
+        let here = members.contains(&self.key.id());
+        if !here {
             members.clear();
         }
         self.links().retain(|id, link| {
@@ -1072,6 +1352,9 @@ impl Devices {
             }
             keep
         });
+        let removed = g.state().removed();
+        self.endpoint
+            .close_accepted(|id| here && (members.contains(id) || !removed.contains(id)));
     }
 
     /// Whether `pk` belongs to a member of the group.
@@ -1083,12 +1366,12 @@ impl Devices {
         &self.endpoint
     }
 
-    /// Keeps a connection made elsewhere (a hole punch), replacing an older one to that device,
+    /// Keeps a connection made elsewhere (a hole punch), unless one to that device still works,
     /// and compares groups with it.
-    pub fn adopt_link(self: &Arc<Self>, link: QuicLink, path: LinkPath) {
-        if !self.keep_link(&link, path) {
+    pub async fn adopt_link(self: &Arc<Self>, link: QuicLink, path: LinkPath) {
+        let Some(link) = self.keep_link(&link, path).await else {
             return;
-        }
+        };
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let me = self.clone();
             rt.spawn(async move {
@@ -1147,9 +1430,21 @@ impl Devices {
             .copied()
     }
 
+    /// Connects to the device at `addr`, an address the person here typed, and keeps the address
+    /// for that device: it is dialed again whenever the device is not connected. Returns who it is.
+    pub async fn connect(&self, addr: SocketAddr) -> Result<DeviceId, ConnectError> {
+        self.look_for_devices();
+        let id = self.dial(addr).await?;
+        let g = self.group();
+        if g.state().device(&id).is_some() {
+            self.addresses.note_typed(id, addr);
+        }
+        Ok(id)
+    }
+
     /// Connects to the device at `addr` (it must be in the group), then compares groups with it.
     /// Returns who it is.
-    pub async fn connect(&self, addr: SocketAddr) -> Result<DeviceId, ConnectError> {
+    pub(crate) async fn dial(&self, addr: SocketAddr) -> Result<DeviceId, ConnectError> {
         // Members only, whatever pairing is open: a stranger at `addr` is refused before it sees
         // this device's certificate.
         let link = self
@@ -1157,12 +1452,17 @@ impl Devices {
             .connect_trusting(addr, self.members_only())
             .await
             .map_err(|e| self.connect_error(e))?;
-        let path = self.path_to(addr);
-        if !self.keep_link(&link, path) {
-            return Err(NOT_IN_GROUP.to_owned().into());
-        }
-        let _ = self.exchange_group(&link).await;
-        Ok(link.peer())
+        self.settle(link, addr)
+            .await
+            .ok_or_else(|| NOT_IN_GROUP.to_owned().into())
+    }
+
+    /// Keeps `link`, made to `addr`, and compares groups over the connection that stays. Returns
+    /// who it is; `None` if the device is not a member.
+    async fn settle(&self, link: QuicLink, addr: SocketAddr) -> Option<DeviceId> {
+        let link = self.keep_link(&link, self.path_to(addr)).await?;
+        let _ = tokio::time::timeout(FIRST_EXCHANGE, self.exchange_group(&link)).await;
+        Some(link.peer())
     }
 
     /// A refused connection as the apps get it: a version mismatch is typed, with the device's
@@ -1186,23 +1486,56 @@ impl Devices {
         }
     }
 
-    /// Keeps `link`, replacing an older one to that device, if the device is a member; closes it
-    /// otherwise. Checked and kept with the group locked, so a removal taking effect meanwhile
-    /// cannot leave the link open.
-    fn keep_link(&self, link: &QuicLink, path: LinkPath) -> bool {
-        let g = self.group();
-        if g.state().device(&link.peer()).is_none() {
-            link.close();
-            return false;
+    /// Keeps `link`, just made, if the device is a member, and returns the connection to use. When
+    /// one to that device is there already and still works, that one stays and `link` is closed: a
+    /// transfer may be running on it. Only a connection beyond the home network gives way to one
+    /// on it, which pairs kept to the home network need. `None`, with `link` closed, if the device
+    /// is not a member. Checked and kept with the group locked, so a removal taking effect
+    /// meanwhile cannot leave the link open.
+    async fn keep_link(&self, link: &QuicLink, path: LinkPath) -> Option<QuicLink> {
+        let id = link.peer();
+        let current = || self.links().get(&id).filter(|l| l.is_open()).cloned();
+        loop {
+            let old = current();
+            let stays = match &old {
+                Some(old) => {
+                    let nearer = matches!(path, LinkPath::Lan | LinkPath::Private) && !self.on_lan(old);
+                    !nearer && old.answers(OLD_LINK_ANSWERS).await
+                }
+                None => false,
+            };
+            let g = self.group();
+            if g.state().device(&id).is_none() {
+                link.close();
+                return None;
+            }
+            // The other connection closed, or another was made, while this one waited: look again.
+            let unchanged = match (&old, current()) {
+                (Some(old), Some(now)) => old.is_same(&now),
+                (None, None) => true,
+                _ => false,
+            };
+            if !unchanged {
+                continue;
+            }
+            self.addresses.heard_from(id);
+            if let Some(old) = old.filter(|_| stays) {
+                link.close();
+                self.note_seen(id);
+                return Some(old);
+            }
+            self.set_path(id, path);
+            self.tune(link, path);
+            if let Some(old) = self.links().insert(id, link.clone()) {
+                old.close();
+            }
+            self.note_seen(id);
+            if path != LinkPath::Punched {
+                self.addresses.note_worked(id, link.remote_addr());
+            }
+            self.watch_link(link);
+            return Some(link.clone());
         }
-        self.set_path(link.peer(), path);
-        self.tune(link, path);
-        if let Some(old) = self.links().insert(link.peer(), link.clone()) {
-            old.close();
-        }
-        self.note_seen(link.peer());
-        self.watch_link(link);
-        true
     }
 
     /// Notes that `id` was reachable just now, for "last seen" (issue #32).
@@ -1228,6 +1561,7 @@ impl Devices {
             link.closed().await;
             let Some(d) = me.upgrade() else { return };
             d.note_seen(link.peer());
+            d.addresses.heard_from(link.peer());
             d.links().retain(|_, l| l.is_open());
             d.changed();
         });
@@ -1237,7 +1571,10 @@ impl Devices {
     /// until one is a member. Only LAN addresses are dialed. Returns who it is.
     pub async fn connect_found(&self, addrs: &[SocketAddr]) -> Option<DeviceId> {
         for addr in wasl_net::discover::lan_addrs(addrs.iter().copied()) {
-            if let Ok(Ok(id)) = tokio::time::timeout(DISCOVERY_DIAL_TIMEOUT, self.connect(addr)).await {
+            let dial = self.endpoint.connect_trusting(addr, self.members_only());
+            if let Ok(Ok(link)) = tokio::time::timeout(DISCOVERY_DIAL_TIMEOUT, dial).await
+                && let Some(id) = self.settle(link, addr).await
+            {
                 return Some(id);
             }
         }
@@ -1298,6 +1635,9 @@ impl Devices {
     /// that shares the pair, and tells them when something changed here.
     /// `trigger` is what started the run, as its history row says.
     pub async fn sync_pair(&self, pair: &Pair, trigger: Trigger) -> RunOutcome {
+        if trigger == Trigger::Manual {
+            self.look_for_devices();
+        }
         if let Some(held) = self.held_for_preview(pair) {
             return held;
         }
@@ -1330,9 +1670,9 @@ impl Devices {
         }
         // News of the group first, so a device removed elsewhere gets nothing from this run.
         self.exchange_groups().await;
-        let mut result;
+        let (mut result, mut ignored);
         loop {
-            result = self.sync_once(pair).await;
+            (result, ignored) = self.sync_once(pair).await;
             let more = self
                 .again
                 .lock()
@@ -1342,8 +1682,10 @@ impl Devices {
                 break;
             }
         }
+        // Also when no device answered: the scan alone may have changed what the folder holds.
+        let _ = self.store.lock().store_folder_bytes(&pair.id);
         if pair.route == wasl_core::Route::Devices {
-            self.record(pair, &result, trigger);
+            self.record(pair, &result, ignored, trigger);
         }
         result
     }
@@ -1389,7 +1731,7 @@ impl Devices {
 
     /// A pair synced only with devices records its runs like a Drive pair (a Drive-and-devices
     /// pair's status comes from its Drive run).
-    fn record(&self, pair: &Pair, outcome: &RunOutcome, trigger: Trigger) {
+    fn record(&self, pair: &Pair, outcome: &RunOutcome, ignored: u32, trigger: Trigger) {
         if outcome.status == RunStatus::Skipped {
             return;
         }
@@ -1403,7 +1745,7 @@ impl Devices {
         // A row in the history, like a Drive run's (#148).
         static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let run_id = format!("dev-{now:x}-{:x}", RUNS.fetch_add(1, Ordering::Relaxed));
-        let stats = outcome
+        let mut stats = outcome
             .summary
             .as_ref()
             .map_or_else(RunStats::default, |m| RunStats {
@@ -1414,6 +1756,7 @@ impl Devices {
                 bytes_down: m.download_bytes,
                 ..RunStats::default()
             });
+        stats.ignored = ignored;
         if s.start_run(&run_id, &pair.id, trigger.as_str(), now).is_ok() {
             let failure = outcome.error_kind.filter(|_| outcome.status == RunStatus::Failed);
             let _ = s.finish_run_with_kind(
@@ -1440,39 +1783,8 @@ impl Devices {
         let _ = s.set_pair_status(&pair.id, &st);
     }
 
-    async fn sync_once(&self, pair: &Pair) -> RunOutcome {
-        let stored = self.store.lock().share_id(&pair.id);
-        let share = match stored {
-            Ok(Some(s)) => match ShareId::from_hex(&s) {
-                Some(s) => s,
-                None => {
-                    return outcome(
-                        RunStatus::Failed,
-                        Some("This pair's device share is damaged.".into()),
-                    );
-                }
-            },
-            Ok(None) => {
-                return outcome(RunStatus::Skipped, Some(NOT_SHARED.into()));
-            }
-            Err(e) => return outcome(RunStatus::Failed, Some(e.to_string())),
-        };
-        let fs = match (self.open_folder)(pair) {
-            Ok(fs) => fs,
-            Err(e) => return outcome(RunStatus::Failed, Some(e.to_string())),
-        };
-        let sync = DeviceSync::new(
-            self.store.clone(),
-            fs,
-            pair.clone(),
-            share,
-            self.key.id(),
-            Arc::new(SystemClock),
-        );
-        let scan = match sync.scan().await {
-            Ok(s) => s,
-            Err(e) => return failed(e),
-        };
+    /// The connected devices this pair syncs with.
+    fn links_for(&self, pair: &Pair) -> Vec<QuicLink> {
         let members: HashSet<DeviceId> = self.members().iter().map(|m| m.id).collect();
         // A pair kept to the LAN is never synced over a link beyond it (security review 2026-10,
         // FR-N11).
@@ -1490,13 +1802,98 @@ impl Devices {
         // Only the devices this pair is shared with here, by the rule that decides whom it is
         // served to (docs/INTRODUCTIONS.md §3.2): nothing is taken from, or announced to, a
         // device off its list or still new here (security review 2026-10).
-        let links: Vec<QuicLink> = {
-            let s = self.store.lock();
-            links
-                .into_iter()
-                .filter(|l| s.share_allows(&pair.id, &l.peer().to_string()).unwrap_or(false))
-                .collect()
+        let s = self.store.lock();
+        links
+            .into_iter()
+            .filter(|l| s.share_allows(&pair.id, &l.peer().to_string()).unwrap_or(false))
+            .collect()
+    }
+
+    /// What the pair's next sync with the connected devices would do: this folder is scanned and
+    /// compared with what each device that shares the pair reports. No file is moved, changed or
+    /// asked for. Refused, in the words a run uses, when there is no device to compare with.
+    pub async fn preview(&self, pair: &Pair) -> wasl_engine::Result<Preview> {
+        let refused = |why: &str| EngineError::Other(why.to_owned());
+        let share = self
+            .store
+            .lock()
+            .share_id(&pair.id)?
+            .ok_or_else(|| refused(NOT_SHARED))?;
+        let share =
+            ShareId::from_hex(&share).ok_or_else(|| refused("This pair's device share is damaged."))?;
+        let Some(_pair_lock) = self.pair_locks().acquire_within(&pair.id, LOCK_WAIT).await else {
+            return Err(refused("Already syncing"));
         };
+        let sync = DeviceSync::new(
+            self.store.clone(),
+            (self.open_folder)(pair)?,
+            pair.clone(),
+            share,
+            self.key.id(),
+            Arc::new(SystemClock),
+        );
+        let mut links = Vec::new();
+        for link in self.links_for(pair) {
+            if link.shared().await.is_ok_and(|s| s.contains(&share)) {
+                links.push(link);
+            }
+        }
+        if links.is_empty() {
+            return Err(refused(NO_PEER));
+        }
+        sync.scan().await?;
+        let peers: Vec<&dyn PeerLink> = links.iter().map(|l| l as &dyn PeerLink).collect();
+        let (mut preview, silent) = sync.preview(&peers).await?;
+        if preview.plan.summary.local_files > 0 {
+            for m in self.members().iter().filter(|m| silent.contains(&m.id)) {
+                let note = format!(
+                    "{} reports no files in this folder yet. If the folder waits for its preview there, start it there first, then look here again.",
+                    m.name
+                );
+                preview.plan.summary.warnings.push(note.clone());
+                preview.notes.push(note);
+            }
+        }
+        Ok(preview)
+    }
+
+    async fn sync_once(&self, pair: &Pair) -> (RunOutcome, u32) {
+        let stored = self.store.lock().share_id(&pair.id);
+        let share = match stored {
+            Ok(Some(s)) => match ShareId::from_hex(&s) {
+                Some(s) => s,
+                None => {
+                    return (
+                        outcome(
+                            RunStatus::Failed,
+                            Some("This pair's device share is damaged.".into()),
+                        ),
+                        0,
+                    );
+                }
+            },
+            Ok(None) => {
+                return (outcome(RunStatus::Skipped, Some(NOT_SHARED.into())), 0);
+            }
+            Err(e) => return (outcome(RunStatus::Failed, Some(e.to_string())), 0),
+        };
+        let fs = match (self.open_folder)(pair) {
+            Ok(fs) => fs,
+            Err(e) => return (outcome(RunStatus::Failed, Some(e.to_string())), 0),
+        };
+        let sync = DeviceSync::new(
+            self.store.clone(),
+            fs,
+            pair.clone(),
+            share,
+            self.key.id(),
+            Arc::new(SystemClock),
+        );
+        let scan = match sync.scan().await {
+            Ok(s) => s,
+            Err(e) => return (failed(e), 0),
+        };
+        let links = self.links_for(pair);
         let (mut taken, mut deferred, mut failures) = (0, 0, Vec::new());
         let (mut synced_with, mut summary) = (0usize, PlanSummary::default());
         let mut clashes: Vec<String> = Vec::new();
@@ -1504,9 +1901,15 @@ impl Devices {
         for link in &links {
             match link.shared().await {
                 Ok(shared) if shared.contains(&share) => synced_with += 1,
-                Ok(_) => continue,
+                Ok(_) => {
+                    if let Err(e) = sync.not_shared_by(link.peer()) {
+                        failures.push(format!("{}: {e}", link.peer()));
+                    }
+                    continue;
+                }
                 Err(_) => {
-                    self.links().remove(&link.peer());
+                    // Only this one: a newer connection may have taken its place meanwhile.
+                    self.links().retain(|_, l| !l.is_same(link));
                     continue;
                 }
             }
@@ -1541,7 +1944,7 @@ impl Devices {
         }
         if synced_with == 0 && failures.is_empty() {
             // Nothing was synced: no device that has this folder is connected (#148).
-            return outcome(RunStatus::Skipped, Some(NO_PEER.into()));
+            return (outcome(RunStatus::Skipped, Some(NO_PEER.into())), scan.ignored);
         }
         // Nothing is uploaded: what changed here reaches the others when they pull from it.
         let mut message = format!(
@@ -1570,10 +1973,7 @@ impl Devices {
         clashes.dedup();
         if !clashes.is_empty() {
             // ADR-0004 rule 2: named until one of them is renamed.
-            let note = format!(
-                "These names are the same name, so they don't sync until one is renamed: {}",
-                clashes.join(", ")
-            );
+            let note = wasl_engine::same_names_note(&clashes);
             message = format!("{message}. {note}");
             summary.warnings.push(note);
         }
@@ -1588,7 +1988,7 @@ impl Devices {
             )
         };
         done.summary = Some(summary);
-        done
+        (done, scan.ignored)
     }
 
     /// Stops discovery, the group exchange and the endpoint.
@@ -1617,20 +2017,27 @@ type PairingHost = Arc<Mutex<Option<Arc<dyn PeerService>>>>;
 /// What the endpoint serves: sync requests for members only, pairing rounds while a code is open.
 struct Gate {
     inner: Arc<DeviceService>,
+    addresses: Arc<AddressBook>,
+    kind: DeviceKind,
     group: Arc<Mutex<GroupOps>>,
     pairing: PairingHost,
     /// Members that said their group changed, to ask for the news.
     group_changed: mpsc::UnboundedSender<DeviceId>,
+    store: SharedStore,
+    default_name: String,
+    on_change: Arc<Mutex<Option<OnChange>>>,
 }
 
 impl Gate {
+    /// Whether `peer` is a member. One that asks for anything is there: noted for the next time it
+    /// is away.
     fn member(&self, peer: DeviceId) -> bool {
-        self.group
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .state()
-            .device(&peer)
-            .is_some()
+        let group = self.group.lock().unwrap_or_else(|p| p.into_inner());
+        let member = group.state().device(&peer).is_some();
+        if member {
+            self.addresses.heard_from(peer);
+        }
+        member
     }
 }
 
@@ -1713,12 +2120,50 @@ impl PeerService for Gate {
         self.inner.offers(peer).await
     }
 
+    async fn name(&self, peer: DeviceId, theirs: String) -> PeerResult<String> {
+        if !self.member(peer) {
+            return Err(PeerError::NotShared);
+        }
+        if note_peer_name(&self.store, peer, &theirs) {
+            let told = self.on_change.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(told) = told {
+                told();
+            }
+        }
+        Ok(own_name(&self.store, &self.default_name))
+    }
+
+    async fn addresses(&self, peer: DeviceId, theirs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        {
+            // Kept with the group locked, so a removal cannot slip in between.
+            let g = self.group.lock().unwrap_or_else(|p| p.into_inner());
+            if g.state().device(&peer).is_none() {
+                return Vec::new();
+            }
+            if self.addresses.hear(peer) {
+                self.addresses.take_shared(peer, &theirs);
+            }
+        }
+        self.addresses.own()
+    }
+
+    async fn about(&self, peer: DeviceId) -> wasl_net::peer::About {
+        wasl_net::peer::About {
+            kind: self.member(peer).then(|| self.kind.as_str().to_owned()),
+        }
+    }
+
     fn for_remote(&self, remote: SocketAddr) -> Option<Arc<dyn PeerService>> {
         Some(Arc::new(Gate {
             inner: Arc::new(self.inner.from_remote(remote)),
+            addresses: self.addresses.clone(),
+            kind: self.kind,
             group: self.group.clone(),
             pairing: self.pairing.clone(),
             group_changed: self.group_changed.clone(),
+            store: self.store.clone(),
+            default_name: self.default_name.clone(),
+            on_change: self.on_change.clone(),
         }))
     }
 }
@@ -1746,6 +2191,33 @@ async fn exchange_groups(devices: Weak<Devices>, mut changed: mpsc::UnboundedRec
     }
 }
 
+/// Dials the saved addresses of members this device has no link to ([`Devices::redial`]): at start,
+/// then when the next one is due, and at once when one sends its addresses or a person asks. Ends
+/// with the devices.
+async fn redial_saved(devices: Weak<Devices>, book: Arc<AddressBook>) {
+    let mut next = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(next) => {}
+            _ = book.news.notified() => {}
+        }
+        let Some(d) = devices.upgrade() else { return };
+        // Dialing can take seconds: nobody else holding the devices any more ends it, so they can
+        // stop listening.
+        let unused = async {
+            while devices.strong_count() > 1 {
+                tokio::time::sleep(REDIAL_STAGGER).await;
+            }
+        };
+        next = tokio::select! {
+            next = d.redial() => next,
+            _ = unused => return,
+        };
+        drop(d);
+        tokio::time::sleep(REDIAL_GAP).await;
+    }
+}
+
 fn outcome(status: RunStatus, message: Option<String>) -> RunOutcome {
     RunOutcome {
         run_id: String::new(),
@@ -1767,7 +2239,8 @@ fn fresh_group(key: &DeviceKey, device_name: &str, path: &Path) -> Result<GroupO
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let (g, _) = GroupOps::create(key, device_name, now).map_err(|e| e.to_string())?;
+    let name = fit_name(device_name).unwrap_or_else(|| UNNAMED_DEVICE.into());
+    let (g, _) = GroupOps::create(key, &name, now).map_err(|e| e.to_string())?;
     save_group(path, &g)?;
     Ok(g)
 }
@@ -1807,6 +2280,16 @@ mod tests {
         assert_eq!(Some("evil.exe".into()), clean_name("\u{202E}evil.exe\u{2066}"));
         assert_eq!(None, clean_name("\u{200F} \n"));
         assert_eq!(64, clean_name(&"x".repeat(100)).unwrap().chars().count());
+    }
+
+    /// The group takes a name of at most 128 bytes: a computer or phone named with many emoji
+    /// still starts its group.
+    #[test]
+    fn a_long_device_name_still_starts_a_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = DeviceKey::generate().unwrap();
+        let name = "🎵".repeat(40);
+        fresh_group(&key, &name, &dir.path().join("group.json")).unwrap();
     }
 
     #[test]

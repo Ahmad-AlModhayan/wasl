@@ -102,6 +102,17 @@ pub const MAX_OFFERS: usize = 64;
 /// Longest folder name in an offer, in bytes.
 pub const MAX_OFFER_NAME_BYTES: usize = 128;
 
+/// What a device tells the others of its group about itself. Read with defaults, so it can grow.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct About {
+    /// `desktop`, `laptop` or `phone`; text, so a later kind doesn't fail an earlier reader. At
+    /// most [`MAX_KIND_BYTES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+pub const MAX_KIND_BYTES: usize = 32;
+
 /// A pair a device offers another (Introductions, 2026-10): one it would serve to that device,
 /// because the device is on the pair's list. Data to show, never a command: accepting it is the
 /// person's choice on the receiving device.
@@ -197,6 +208,22 @@ pub trait PeerService: Send + Sync {
         Vec::new()
     }
 
+    /// Hears the name `peer` goes by and answers with this device's.
+    async fn name(&self, _peer: DeviceId, _theirs: String) -> PeerResult<String> {
+        Err(PeerError::Protocol("this device doesn't exchange names".into()))
+    }
+
+    /// `peer` can be reached at `theirs`. Answers with this device's own addresses; only a member
+    /// is listened to or answered.
+    async fn addresses(&self, _peer: DeviceId, _theirs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        Vec::new()
+    }
+
+    /// What this device is. Only a member is told.
+    async fn about(&self, _peer: DeviceId) -> About {
+        About::default()
+    }
+
     /// The service to answer one request that came from `remote`, when it depends on where the
     /// request came from (`None`: this one). A pair kept to the LAN is refused to a connection
     /// from beyond it this way (security review 2026-10, FR-N11).
@@ -224,6 +251,11 @@ pub trait PeerLink: Send + Sync {
     /// The pairs the peer offers this device. A device too old to know the request reads as
     /// offering nothing.
     async fn offers(&self) -> PeerResult<Vec<Offer>>;
+    /// Tells the peer where this device can be reached and asks the same of it. A device from
+    /// before this answers with a protocol error.
+    async fn addresses(&self, ours: Vec<SocketAddr>) -> PeerResult<Vec<SocketAddr>>;
+    /// What the peer says it is. A device from before this request answers with a protocol error.
+    async fn about(&self) -> PeerResult<About>;
 }
 
 /// A link that calls the other device's service directly, as `me`.
@@ -302,6 +334,14 @@ impl PeerLink for LocalLink {
             return Err(PeerError::Protocol("offers break the limits".into()));
         }
         Ok(offers)
+    }
+
+    async fn addresses(&self, ours: Vec<SocketAddr>) -> PeerResult<Vec<SocketAddr>> {
+        Ok(self.service.addresses(self.me, ours).await)
+    }
+
+    async fn about(&self) -> PeerResult<About> {
+        Ok(self.service.about(self.me).await)
     }
 }
 

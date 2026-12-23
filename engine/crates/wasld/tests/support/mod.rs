@@ -15,7 +15,7 @@ use wasl_store::Pair;
 pub const CURRENT: &str = env!("CARGO_BIN_EXE_wasld");
 /// How long any one wait lasts before the test fails with the daemon logs.
 pub const WAIT: Duration = Duration::from_secs(60);
-const PAIR_ID: &str = "two-daemons";
+pub const PAIR_ID: &str = "two-daemons";
 
 /// One `wasld` process and the folders it owns.
 pub struct Device {

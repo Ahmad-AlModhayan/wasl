@@ -14,7 +14,8 @@ const COLUMNS: &str =
     propagate_deletions, mass_delete_guard, docs_export, docs_format, preserve_mtime, vault_id,
     gitignore, presets_json, interval_minutes, instant_sync, created_at, updated_at,
     last_run_at, last_success_at, last_status, last_error, last_error_kind, consecutive_failures,
-    pending_approval, approve_once, hold_for_preview";
+    pending_approval, approve_once, hold_for_preview,
+    ordered_rules";
 
 fn lines(v: &[String]) -> String {
     v.join("\n")
@@ -105,6 +106,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Pair> {
             approve_once: r.get(40)?,
             hold_for_preview: r.get(41)?,
         },
+        ordered_rules: r.get::<_, Option<String>>(42)?.map(unlines),
     })
 }
 
@@ -128,6 +130,12 @@ pub fn repointed(before: &Pair, after: &Pair) -> bool {
         )
 }
 
+/// The settings row holding a pair's folder size. A row of `settings`, not a column, so a build
+/// without it opens the database unchanged.
+pub(crate) fn folder_bytes_key(pair_id: &str) -> String {
+    format!("folder_bytes:{pair_id}")
+}
+
 impl Store {
     /// Creates a pair with its options and status.
     pub fn create_pair(&self, p: &Pair) -> Result<()> {
@@ -135,7 +143,7 @@ impl Store {
         self.conn.execute(
             &format!("INSERT INTO pairs ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
                 ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
-                ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42)"),
+                ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43)"),
             rusqlite::params_from_iter(values(p)),
         )?;
         Ok(())
@@ -151,9 +159,9 @@ impl Store {
     /// goes too: they still hold the old folder, and a share kept under the same pair would merge
     /// their old files into the new folder once the preview is approved. Sharing again offers the
     /// new folder. The pair is held for its preview, like a new pair. History, the bin and the
-    /// op-log are kept. The devices index keeps its sequence number, so other devices still read
-    /// what this device indexes next; its old entries go without tombstones, so nothing is
-    /// deleted on them.
+    /// op-log are kept. The next devices index starts above this one
+    /// ([`Store::next_index_start`]), so other devices still read what this device indexes next;
+    /// the old entries go without tombstones, so nothing is deleted on them.
     ///
     /// Every save goes through here, so no app can move a pair without the reset. A run in flight
     /// would write the old files' state back after it: the engine's `Engine::update_pair` refuses
@@ -190,6 +198,7 @@ impl Store {
         for table in [
             "file_state",
             "device_index",
+            "device_index_meta",
             "peer_progress",
             "chunk_lists",
             "chunks",
@@ -208,19 +217,49 @@ impl Store {
             "DELETE FROM upload_sessions WHERE substr(session_key, 1, length(?1) + 1) = ?1 || '|'",
             [&p.id],
         )?;
+        // Deletions that waited in the old folder (wasl-engine's devices) are not for the new one.
+        tx.execute(
+            "DELETE FROM settings WHERE key = 'put_off_deletions:' || ?1",
+            [&p.id],
+        )?;
         tx.execute(
             "UPDATE pairs SET hold_for_preview = 1, pending_approval = 0, approve_once = 0 WHERE id = ?1",
             [&p.id],
         )?;
+        tx.execute("DELETE FROM settings WHERE key = ?1", [folder_bytes_key(&p.id)])?;
         tx.commit()?;
         Ok(true)
     }
 
-    /// Bytes in the pair's folder at its last sync: the sizes its baseline records for this
-    /// device's side, or the devices index for a pair that only syncs with devices. Read from
-    /// what the last run saw, not from a new walk, so every status answer can carry it. None
-    /// before the first sync.
+    /// Bytes in the pair's folder at its last sync, as stored when that run ended
+    /// ([`Store::store_folder_bytes`]), so every status answer can carry it without adding up
+    /// every file. With nothing stored (before the first run ends, or a pair synced by an older
+    /// build) it is added up here, and not kept: only the end of a run stores it. None before
+    /// the first sync.
     pub fn folder_bytes(&self, pair_id: &str) -> Result<Option<u64>> {
+        match self
+            .setting(&folder_bytes_key(pair_id))?
+            .and_then(|v| v.parse().ok())
+        {
+            Some(bytes) => Ok(Some(bytes)),
+            None => self.sum_folder_bytes(pair_id),
+        }
+    }
+
+    /// Works the folder's size out and stores it for [`Store::folder_bytes`]: the sizes the
+    /// pair's baseline records for this device's side, or the devices index for a pair that only
+    /// syncs with devices. Called when a run ends, and by device sync, which records no run of its
+    /// own for a pair that also syncs with Drive.
+    pub fn store_folder_bytes(&self, pair_id: &str) -> Result<Option<u64>> {
+        let bytes = self.sum_folder_bytes(pair_id)?;
+        match bytes {
+            Some(b) => self.set_setting(&folder_bytes_key(pair_id), &b.to_string())?,
+            None => self.remove_setting(&folder_bytes_key(pair_id))?,
+        }
+        Ok(bytes)
+    }
+
+    fn sum_folder_bytes(&self, pair_id: &str) -> Result<Option<u64>> {
         let (rows, bytes): (i64, i64) = self.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_dir = 0 THEN size END), 0)
              FROM file_state WHERE pair_id = ?1 AND side = ?2",
@@ -232,18 +271,18 @@ impl Store {
         }
         let (rows, bytes): (i64, i64) = self.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_dir = 0 THEN local_size END), 0)
-             FROM device_index WHERE pair_id = ?1 AND deleted = 0",
+             FROM device_index WHERE pair_id = ?1 AND deleted = 0 AND seq > 0",
             [pair_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         Ok((rows > 0).then(|| to_u64(bytes)))
     }
 
-    /// Files the last run that carried out its plan (a success or a partial run) left alone on
+    /// What the last run that carried out its plan (a success or a partial run) left alone on
     /// purpose: the planner's skips (names Drive or this device can't hold, files over the size
-    /// limit, and the like). Runs that stopped, failed or were blocked never finished a plan and
-    /// don't count. Files the ignore rules leave out never reach the plan and aren't counted.
-    /// None before such a run, or when its stats can't be read.
+    /// limit, and the like) and what the ignore rules left out ([`crate::RunStats::ignored`]).
+    /// Runs that stopped, failed or were blocked never finished a plan and don't count. None
+    /// before such a run, or when its stats can't be read.
     pub fn last_skipped(&self, pair_id: &str) -> Result<Option<u32>> {
         let stats: Option<String> = self
             .conn
@@ -257,7 +296,7 @@ impl Store {
         Ok(stats.and_then(|s| {
             serde_json::from_str::<crate::RunStats>(&s)
                 .ok()
-                .map(|st| st.skipped)
+                .map(|st| st.skipped.saturating_add(st.ignored))
         }))
     }
 
@@ -303,6 +342,7 @@ impl Store {
         if deleted == 0 && self.pair_has_agent_changes(pair_id)? {
             return Err(StoreError::AgentChangesPending);
         }
+        self.remove_setting(&folder_bytes_key(pair_id))?;
         Ok(())
     }
 
@@ -393,7 +433,11 @@ impl Store {
 
 /// Writes the options columns of `pairs` (everything but the status) from `p`.
 fn save_options(conn: &rusqlite::Connection, p: &Pair) -> Result<()> {
-    let v = values(p);
+    let mut v = values(p);
+    // The ordered rules are the last value; `None` keeps the stored ones.
+    let rules = v.pop().unwrap_or(rusqlite::types::Value::Null);
+    v.truncate(33);
+    v.push(rules);
     conn.execute(
         "UPDATE pairs SET name = ?2, account_id = ?3, local_root = ?4, storage_mode = ?5, drive_folder_id = ?6,
             remote_path = ?7, drive_id = ?8, route = ?9, reach = ?10, method = ?11, conflict_policy = ?12,
@@ -401,9 +445,10 @@ fn save_options(conn: &rusqlite::Connection, p: &Pair) -> Result<()> {
             exclude_patterns = ?18, excluded_subfolders = ?19, sync_hidden = ?20, size_limit = ?21,
             propagate_deletions = ?22, mass_delete_guard = ?23, docs_export = ?24, docs_format = ?25,
             preserve_mtime = ?26, vault_id = ?27, gitignore = ?28, presets_json = ?29, interval_minutes = ?30,
-            instant_sync = ?31, updated_at = ?33
+            instant_sync = ?31, updated_at = ?33,
+            ordered_rules = COALESCE(?34, ordered_rules)
          WHERE id = ?1",
-        rusqlite::params_from_iter(v.into_iter().take(33)),
+        rusqlite::params_from_iter(v),
     )?;
     Ok(())
 }
@@ -463,6 +508,7 @@ fn values(p: &Pair) -> Vec<rusqlite::types::Value> {
         flag(s.pending_approval),
         flag(s.approve_once),
         flag(s.hold_for_preview),
+        p.ordered_rules.as_deref().map_or(Null, |r| Text(lines(r))),
     ];
     v
 }

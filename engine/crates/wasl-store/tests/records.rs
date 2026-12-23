@@ -78,6 +78,7 @@ fn full_pair() -> Pair {
         docs_format: DocsFormat::Pdf,
         preserve_mtime: false,
         vault_id: Some("v1".into()),
+        ordered_rules: Some(vec!["!/Keep".into(), "(?i)*.tmp".into()]),
         honor_gitignore: true,
         presets: vec!["node".into(), "rust".into()],
         interval_minutes: 30,
@@ -522,7 +523,7 @@ fn a_v1_database_upgrades_without_losing_its_baseline() {
         .unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(14, s.schema_version().unwrap());
+    assert_eq!(16, s.schema_version().unwrap());
     let p = s.get_pair("p").unwrap().unwrap();
     assert_eq!(
         ("P", true, StorageMode::Files),
@@ -561,4 +562,77 @@ fn skipped_counts_the_last_run_that_carried_out_its_plan() {
         s.last_skipped("p").unwrap(),
         "unreadable stats are unknown, not zero"
     );
+}
+
+#[test]
+fn a_forgotten_device_leaves_no_name_behind() {
+    let mut s = Store::open_in_memory().unwrap();
+    s.set_setting("peer_name:WASL-AAAA", "Desk").unwrap();
+    s.set_setting("peer_name:WASL-BBBB", "Phone").unwrap();
+    s.set_setting("device_name", "Mine").unwrap();
+    s.forget_device("WASL-AAAA").unwrap();
+    assert_eq!(None, s.setting("peer_name:WASL-AAAA").unwrap());
+    assert!(s.setting("peer_name:WASL-BBBB").unwrap().is_some());
+    s.forget_all_devices().unwrap();
+    assert_eq!(None, s.setting("peer_name:WASL-BBBB").unwrap());
+    assert_eq!(Some("Mine".into()), s.setting("device_name").unwrap());
+}
+
+/// An app from before the ordered rules saves a pair without them: they stay. An empty list clears.
+#[test]
+fn a_save_that_does_not_know_the_ordered_rules_keeps_them() {
+    let s = Store::open_in_memory().unwrap();
+    let mut p = Pair::new("p", "Music", "/music");
+    p.route = wasl_core::Route::Devices;
+    p.ordered_rules = Some(vec!["!/Keep".into(), "*".into()]);
+    s.create_pair(&p).unwrap();
+    let mut older = serde_json::to_value(&p).unwrap();
+    older.as_object_mut().unwrap().remove("ordered_rules");
+    older["name"] = "Songs".into();
+    s.update_pair(&serde_json::from_value(older).unwrap()).unwrap();
+    let got = s.get_pair("p").unwrap().unwrap();
+    assert_eq!(
+        ("Songs", &p.ordered_rules),
+        (got.name.as_str(), &got.ordered_rules)
+    );
+    p.ordered_rules = Some(Vec::new());
+    s.update_pair(&p).unwrap();
+    assert_eq!(Some(Vec::new()), s.get_pair("p").unwrap().unwrap().ordered_rules);
+}
+
+/// Status reads the folder's size from what was stored at the end of the last run, not by adding
+/// up every file each time.
+#[test]
+fn a_folders_size_is_stored_at_the_end_of_a_run_and_read_from_there() {
+    let mut s = store_with(&["p"]);
+    assert_eq!(None, s.folder_bytes("p").unwrap());
+    s.put_baseline("p", &entry("a.txt")).unwrap();
+    assert_eq!(Some(1), s.store_folder_bytes("p").unwrap());
+    s.put_baseline("p", &entry("b.txt")).unwrap();
+    assert_eq!(
+        Some(1),
+        s.folder_bytes("p").unwrap(),
+        "the stored size, not a new sum"
+    );
+    assert_eq!(Some(2), s.store_folder_bytes("p").unwrap());
+    assert_eq!(Some(2), s.folder_bytes("p").unwrap());
+    // Nothing stored (a pair synced by an older build): added up, and reading it writes nothing,
+    // so a size read in the middle of a run is never the one kept.
+    s.remove_setting("folder_bytes:p").unwrap();
+    assert_eq!(Some(2), s.folder_bytes("p").unwrap());
+    assert_eq!(None, s.setting("folder_bytes:p").unwrap());
+    // Whatever ends a run stores the size: a restore as much as a sync.
+    s.start_run("r1", "p", "manual", 1).unwrap();
+    s.finish_run("r1", RunStatus::Success, &Default::default(), None, 2)
+        .unwrap();
+    assert_eq!(Some("2".into()), s.setting("folder_bytes:p").unwrap());
+    // A run cut off by a crash leaves no size to trust.
+    s.start_run("r2", "p", "manual", 3).unwrap();
+    s.put_baseline("p", &entry("c.txt")).unwrap();
+    s.close_stale_runs("interrupted", 4).unwrap();
+    assert_eq!(None, s.setting("folder_bytes:p").unwrap());
+    assert_eq!(Some(3), s.folder_bytes("p").unwrap());
+    s.store_folder_bytes("p").unwrap();
+    s.delete_pair("p").unwrap();
+    assert_eq!(None, s.setting("folder_bytes:p").unwrap(), "gone with the pair");
 }

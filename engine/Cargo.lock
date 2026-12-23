@@ -4076,6 +4076,7 @@ name = "wasl-devices"
 version = "0.5.0"
 dependencies = [
  "async-trait",
+ "futures-util",
  "serde",
  "serde_json",
  "tempfile",
@@ -4192,6 +4193,7 @@ dependencies = [
  "ignore",
  "regex",
  "tempfile",
+ "unicode-normalization",
  "wasl-core",
  "wasl-proto",
 ]
@@ -4257,6 +4259,7 @@ dependencies = [
  "wasl-devices",
  "wasl-engine",
  "wasl-fs",
+ "wasl-ignore",
  "wasl-net",
  "wasl-proto",
  "wasl-store",
@@ -4338,6 +4341,7 @@ version = "0.5.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "dirs",
  "getrandom 0.3.4",
  "keyring",
  "nix 0.31.3",

@@ -36,6 +36,8 @@ use wasl_engine::{
     SystemClock, Trigger, VersionRef,
 };
 use wasl_fs::{LocalFs, StdFs};
+use wasl_proto::devices::{DeviceName, typed_name};
+use wasl_proto::syncthing::SyncthingFolder;
 use wasl_store::{
     BinEntry, BinSide, ConflictRecord, NewBinEntry, Pair, PairEvent, PairTotals, RunEvent, RunRecord,
     SharedStore, StorageMode, Store,
@@ -67,6 +69,27 @@ pub enum WaslError {
     /// `create_pair_typed`, `update_pair_typed` or `delete_pair_typed` ([`PairRuleError`]).
     #[error("{detail}")]
     PairRule { detail: String },
+}
+
+/// Why [`WaslEngine::set_device_name`] didn't take the name.
+// A uniffi error enum can't box a record, and the refusal is returned once per tap.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum DeviceNameError {
+    /// Nothing in the name, or too much of it: the catalogue's entry, in the language asked for.
+    #[error("{}", words.text)]
+    Refused { words: wasl_proto::Rendered },
+    /// Anything else, in English.
+    #[error("{detail}")]
+    Failed { detail: String },
+}
+
+impl From<WaslError> for DeviceNameError {
+    fn from(e: WaslError) -> Self {
+        DeviceNameError::Failed {
+            detail: e.to_string(),
+        }
+    }
 }
 
 /// Why [`WaslEngine::create_pair_typed`], [`WaslEngine::update_pair_typed`] or
@@ -734,9 +757,26 @@ impl WaslEngine {
 
     // ---------------------------------------------------------------- running
 
-    /// The dry run (FR-F1). Dropping the call (leaving the preview screen) stops its work.
+    /// Whether a folder is one Syncthing kept in step, and what its rules become in a pair, with
+    /// the reasons for what isn't carried over in `lang`. `root` is a path (`Files`) or a tree URI
+    /// (`Saf`). Changes nothing.
+    pub fn syncthing_folder(
+        &self,
+        root: String,
+        storage_mode: StorageMode,
+        lang: wasl_proto::Lang,
+    ) -> Result<SyncthingFolder, WaslError> {
+        let mut folder = Pair::new("syncthing", "", &root);
+        folder.storage_mode = storage_mode;
+        let fs = self.env.local_fs(&folder)?;
+        Ok(wasl_engine::syncthing_folder(fs.as_ref(), lang)?)
+    }
+
+    /// The dry run (FR-F1): against Drive, or against the connected devices for a pair that syncs
+    /// only with them. Dropping the call (leaving the preview screen) stops its work.
     pub async fn preview(&self, id: String) -> Result<Preview, WaslError> {
-        let preview = self.engine.preview(&id).await;
+        let devices = self.devices();
+        let preview = self.pairs.preview(&self.engine, devices.as_deref(), &id).await;
         self.touched();
         Ok(preview?)
     }
@@ -1088,7 +1128,53 @@ impl WaslEngine {
     }
 
     pub fn set_setting(&self, key: String, value: String) -> Result<(), WaslError> {
+        // The device name keeps its own rules, whichever way it is set.
+        if key == wasl_devices::NAME_SETTING {
+            let named = self.set_device_name(value, wasl_proto::Lang::En);
+            return named.map(drop).map_err(|e| WaslError::Other {
+                detail: e.to_string(),
+            });
+        }
         Ok(self.engine.store().lock().set_setting(&key, &value)?)
+    }
+
+    // ---------------------------------------------------------------- this phone's name
+
+    /// The name this phone goes by, with device sync on or off.
+    pub fn device_name(&self) -> Result<DeviceName, WaslError> {
+        let chosen = self
+            .engine
+            .store()
+            .lock()
+            .setting(wasl_devices::NAME_SETTING)?
+            .is_some();
+        let name = self.engine.device_name()?;
+        Ok(DeviceName { name, chosen })
+    }
+
+    /// Chooses that name; devices already paired learn it. A name with nothing in it, or too
+    /// long, is refused in `lang` ([`DeviceNameError::Refused`]).
+    // A uniffi error enum can't box a record, and the refusal is returned once per tap.
+    #[allow(clippy::result_large_err)]
+    pub fn set_device_name(
+        &self,
+        name: String,
+        lang: wasl_proto::Lang,
+    ) -> Result<DeviceName, DeviceNameError> {
+        let name = typed_name(&name).map_err(|refused| {
+            let words =
+                wasl_proto::words::render(refused.key(), &Default::default(), lang, None, &[], &mut |_| {});
+            DeviceNameError::Refused { words }
+        })?;
+        self.engine
+            .store()
+            .lock()
+            .set_setting(wasl_devices::NAME_SETTING, &name)
+            .map_err(WaslError::from)?;
+        if let Some(devices) = self.devices() {
+            devices.name_changed();
+        }
+        Ok(self.device_name()?)
     }
 }
 

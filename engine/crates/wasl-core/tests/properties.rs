@@ -450,3 +450,99 @@ proptest! {
         prop_assert!(is_quiet(&last), "not idempotent: {:?}", last.actions);
     }
 }
+
+/// What holds a name in [`exports_never_take_a_name`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Holds {
+    Nothing,
+    DeviceFile,
+    DriveFile,
+    SyncedFile,
+    GoogleDoc,
+    /// A Google Doc on Drive and a device file with its exact title.
+    DocAndDeviceFile,
+}
+
+const DOC_NAMES: [&str; 6] = [
+    "Report",
+    "Report.docx",
+    "Report (Google Doc)",
+    "Report (Google Doc).docx",
+    "Report (Google Doc 2).docx",
+    "Report (Google Doc 3).docx",
+];
+
+fn holds() -> impl Strategy<Value = Holds> {
+    use Holds::*;
+    proptest::sample::select(vec![
+        Nothing,
+        DeviceFile,
+        DriveFile,
+        SyncedFile,
+        GoogleDoc,
+        GoogleDoc,
+        DocAndDeviceFile,
+    ])
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 512,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct("tests/properties.proptest-regressions"))),
+        ..ProptestConfig::default()
+    })]
+
+    /// The export of a Google Doc never lands on a real file, whether the plan holds it or only
+    /// knows its name is taken, nor on another export.
+    #[test]
+    fn exports_never_take_a_name(
+        held in proptest::array::uniform6(holds()),
+        unseen in proptest::array::uniform6(proptest::bool::weighted(0.2)),
+        mode in mode(),
+        policy in policy(),
+    ) {
+        use wasl_core::identity::name_key;
+        let mut input = PlanInput::default();
+        let mut real = std::collections::BTreeSet::new();
+        for ((name, holds), unseen) in DOC_NAMES.iter().zip(held).zip(unseen) {
+            let key = (*name).to_owned();
+            if holds != Holds::Nothing {
+                input.local_rel_by_key.insert(key.clone(), key.clone());
+            }
+            if !matches!(holds, Holds::Nothing | Holds::GoogleDoc) {
+                real.insert(name_key(name));
+            }
+            if matches!(holds, Holds::DeviceFile | Holds::SyncedFile | Holds::DocAndDeviceFile) {
+                input.local.insert(key.clone(), LocalEntry { rel: key.clone(), is_dir: false, size: SIZE, mtime: 1 });
+            }
+            let doc = matches!(holds, Holds::GoogleDoc | Holds::DocAndDeviceFile);
+            if doc || matches!(holds, Holds::DriveFile | Holds::SyncedFile) {
+                input.remote.insert(key.clone(), RemoteEntry {
+                    key: key.clone(),
+                    id: format!("id {name}"),
+                    name: key.clone(),
+                    is_dir: false,
+                    size: (!doc).then_some(SIZE),
+                    md5: (!doc).then(|| "m".to_owned()),
+                    mtime: 1,
+                    version: Some(1),
+                    google_mime: doc.then(|| wasl_core::docs::GOOGLE_DOC.to_owned()),
+                    parent_id: None,
+                });
+            }
+            if unseen && holds == Holds::Nothing {
+                input.taken.insert(name.to_uppercase());
+                real.insert(name_key(name));
+            }
+        }
+        wasl_core::identity::hold_same_titles(&mut input);
+        let plan = Planner::new(config(mode, policy, true)).plan_with(&input, |_| "m".to_owned());
+        let mut exported = std::collections::BTreeSet::new();
+        for a in &plan.actions {
+            if let Action::Export { key, local_rel, .. } = a {
+                prop_assert!(exported.insert(name_key(local_rel)), "two exports land on {local_rel}");
+                prop_assert!(!real.contains(&name_key(local_rel)), "{key} is exported onto {local_rel}");
+            }
+        }
+    }
+}

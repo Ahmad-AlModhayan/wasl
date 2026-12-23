@@ -18,6 +18,12 @@ pub struct ChunkRow {
     pub len: u64,
 }
 
+/// The setting that holds where the newest index started ([`Store::next_index_start`]).
+const INDEX_START: &str = "device_index_start";
+
+/// Indexes of earlier releases count from 0 and stay far below this; newer ones start above it.
+pub const OLD_INDEX_LIMIT: u64 = 1 << 40;
+
 impl Store {
     /// The share ID of a pair, if it is shared with devices.
     pub fn share_id(&self, pair_id: &str) -> Result<Option<String>> {
@@ -180,6 +186,26 @@ impl Store {
         Ok(())
     }
 
+    /// Where a new index of any pair starts counting: above every number an index of this device
+    /// used before. Another device remembers how far it read by (its pair, this device), not by
+    /// index, so an index that started at 0 again would have its first changes skipped there.
+    ///
+    /// The clock keeps that true after the database is lost. The last start, kept in the settings,
+    /// keeps it true when the clock is set back.
+    pub fn next_index_start(&self, now_ms: i64) -> Result<u64> {
+        // A million numbers for each millisecond: no index grows faster than its clock.
+        let by_clock = to_u64(now_ms).saturating_mul(1 << 20).min(1 << 62);
+        let last = match self.setting(INDEX_START)? {
+            Some(s) => s
+                .parse::<u64>()
+                .map_err(|e| StoreError::Corrupt(format!("{INDEX_START}: {e}")))?,
+            None => 0,
+        };
+        let start = by_clock.max(last.saturating_add(OLD_INDEX_LIMIT));
+        self.set_setting(INDEX_START, &start.to_string())?;
+        Ok(start)
+    }
+
     /// How far this device has read `peer`'s index of a pair.
     pub fn peer_since(&self, pair_id: &str, peer: &str) -> Result<u64> {
         let since: Option<i64> = self
@@ -199,6 +225,13 @@ impl Store {
              ON CONFLICT (pair_id, peer) DO UPDATE SET since = excluded.since",
             params![pair_id, peer, to_i64(since)],
         )?;
+        Ok(())
+    }
+
+    /// Forgets how far every peer's index of the pair was read: each is read from its start again.
+    pub fn forget_peer_progress(&self, pair_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM peer_progress WHERE pair_id = ?1", [pair_id])?;
         Ok(())
     }
 

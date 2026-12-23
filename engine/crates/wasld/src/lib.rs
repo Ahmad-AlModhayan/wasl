@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod disk;
 pub mod env;
 mod journal;
+pub mod kind;
 #[cfg(feature = "miqyas")]
 pub mod miqyas;
 pub mod oauth;
@@ -15,6 +16,7 @@ pub mod provider;
 mod reasons;
 pub mod schedule;
 pub mod status;
+mod suggest;
 pub mod tokens;
 pub mod vault;
 pub mod vaults;
@@ -22,14 +24,27 @@ pub mod views;
 
 use daemon::{Daemon, DaemonConfig, Ipc};
 use std::sync::Arc;
-use wasl_ipc::{Paths, Server};
+use wasl_ipc::{Handler, Paths, Server};
+
+/// The local socket of `paths`, which only the current user can open (and SYSTEM, on Windows).
+fn bind<H: Handler>(paths: &Paths, handler: H) -> std::io::Result<Server<H>> {
+    let (handler, version) = (Arc::new(handler), env!("CARGO_PKG_VERSION"));
+    #[cfg(windows)]
+    {
+        Server::bind_with(paths, handler, version, wasl_vfs_windows::pipe::create)
+    }
+    #[cfg(not(windows))]
+    {
+        Server::bind(paths, handler, version)
+    }
+}
 
 /// Opens the engine, binds the socket and serves until a client asks it to stop.
 pub async fn serve(paths: &Paths, cfg: DaemonConfig, timing: schedule::Timing) -> Result<(), String> {
     let daemon = Daemon::open(cfg)?;
     daemon.keep_out_of_pairs(paths.runtime.clone());
-    let server = Server::bind(paths, Arc::new(Ipc(daemon.clone())), env!("CARGO_PKG_VERSION"))
-        .map_err(|e| format!("Cannot open the local socket: {e}"))?;
+    let server =
+        bind(paths, Ipc(daemon.clone())).map_err(|e| format!("Cannot open the local socket: {e}"))?;
     daemon.attach_events(server.events());
     let statusing = tokio::spawn(status::run(daemon.clone(), server.events()));
     let serving = tokio::spawn(server.serve());
@@ -44,11 +59,7 @@ pub async fn serve(paths: &Paths, cfg: DaemonConfig, timing: schedule::Timing) -
         // Content left by an earlier run (a crash before the system took it) goes first.
         host.forget_all_content();
         let at = host.paths();
-        match Server::bind(
-            &at,
-            Arc::new(provider::ProviderIpc(host)),
-            env!("CARGO_PKG_VERSION"),
-        ) {
+        match bind(&at, provider::ProviderIpc(host)) {
             Ok(s) => Some(tokio::spawn(s.serve())),
             Err(e) => {
                 eprintln!(

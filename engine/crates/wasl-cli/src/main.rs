@@ -347,6 +347,14 @@ pub enum DeviceCmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Shows the name this computer goes by on your other devices, or changes it.
+    ///
+    /// Example: wasl device name "Study PC"
+    Name {
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Shows the port other devices reach this computer on, or chooses one ("default" for the
     /// usual one). A new port is used from Wasl's next start.
     Port {

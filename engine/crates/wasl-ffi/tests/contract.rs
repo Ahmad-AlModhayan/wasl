@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use wasl_core::conditions::{Conditions, DeviceState};
 use wasl_core::{RunStatus, SyncMode};
 use wasl_engine::Trigger;
-use wasl_mobile::{EngineInit, Platform, SafBridge, TokenSource, WaslEngine, WaslError};
+use wasl_mobile::{DeviceNameError, EngineInit, Platform, SafBridge, TokenSource, WaslEngine, WaslError};
+use wasl_proto::Lang;
 use wasl_store::{Pair, StorageMode};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -246,6 +247,16 @@ async fn the_binding_surface_runs_a_pair_end_to_end() {
         got.status.hold_for_preview,
         "the first run after the move is a preview"
     );
+    // This phone's own name, with device sync off.
+    let named = engine.device_name().unwrap();
+    assert_eq!(("Pixel", false), (named.name.as_str(), named.chosen));
+    let named = engine.set_device_name(" هاتفي 📱 ".into(), Lang::En).unwrap();
+    assert_eq!(("هاتفي 📱", true), (named.name.as_str(), named.chosen));
+    let Err(DeviceNameError::Refused { words }) = engine.set_device_name("  ".into(), Lang::Ar) else {
+        panic!("an empty name is refused in words")
+    };
+    assert_eq!("refused.device_name_empty", words.key);
+    assert!(engine.set_setting("device_name".into(), " ".into()).is_err());
     engine.set_setting("device_name".into(), "جهازي".into()).unwrap();
     assert_eq!(
         Some("جهازي".into()),
@@ -258,6 +269,71 @@ async fn the_binding_surface_runs_a_pair_end_to_end() {
 
 /// ADR-0001, ticket #35: the phone's `create_pair` wrote any pair to the store, while the desktop
 /// checked it. Now both go through the same rules, and every new pair waits for its preview.
+/// A folder Syncthing kept in step says so and what its rules become; any other says it isn't one.
+/// A pair that syncs only with devices is never previewed against Drive.
+#[tokio::test]
+async fn a_syncthing_folder_says_what_its_rules_become() {
+    let server = mock_drive("x").await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = WaslEngine::new(
+        init(dir.path(), &server),
+        Arc::new(Tokens { asked: Mutex::new(0) }),
+        Arc::new(Device { saf: None }),
+        None,
+    )
+    .unwrap();
+    let root = dir.path().join("Music");
+    std::fs::create_dir_all(root.join(".stfolder")).unwrap();
+    let at = root.to_str().unwrap().to_owned();
+    let ask = |lang| engine.syncthing_folder(at.clone(), StorageMode::Files, lang);
+    let bare = ask(Lang::En).unwrap();
+    assert!(bare.is_syncthing && bare.rules.is_empty() && bare.problems.is_empty());
+
+    std::fs::write(root.join(".stignore"), "!/Keep\n*.tmp\n[a-\n").unwrap();
+    let (en, ar) = (ask(Lang::En).unwrap(), ask(Lang::Ar).unwrap());
+    assert_eq!((2, 1), (en.rules.len(), en.problems.len()));
+    let (p, words) = (&en.problems[0], &ar.problems[0].words);
+    assert_eq!(
+        (".stignore", 3, "[a-", false),
+        (p.file.as_str(), p.line, p.text.as_str(), p.carried)
+    );
+    assert_eq!(
+        ("syncthing.bad_pattern", "syncthing.bad_pattern"),
+        (p.words.key.as_str(), words.key.as_str())
+    );
+    assert_ne!(p.words.text, words.text, "worded in each language");
+
+    let mut taken = pair(&at, StorageMode::Files);
+    taken.route = wasl_core::Route::Devices;
+    taken.ordered_rules = Some(en.rules.clone());
+    let mut bad = taken.clone();
+    bad.ordered_rules = Some(vec!["![a-".into(), "*".into()]);
+    let e = engine.create_pair(bad).unwrap_err();
+    assert!(e.to_string().contains("![a-"), "{e}");
+    engine.create_pair(taken).unwrap();
+    assert_eq!(
+        Some(en.rules),
+        engine.pair("p".into()).unwrap().unwrap().ordered_rules
+    );
+    let e = engine.preview("p".into()).await.unwrap_err();
+    assert!(e.to_string().contains("Device sync is off"), "{e}");
+
+    std::fs::create_dir_all(dir.path().join("Plain")).unwrap();
+    let plain = dir.path().join("Plain").to_str().unwrap().to_owned();
+    assert!(
+        !engine
+            .syncthing_folder(plain, StorageMode::Files, Lang::En)
+            .unwrap()
+            .is_syncthing
+    );
+    let gone = dir.path().join("Gone").to_str().unwrap().to_owned();
+    assert!(
+        engine
+            .syncthing_folder(gone, StorageMode::Files, Lang::En)
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn creating_a_pair_checks_the_pair_rules_and_holds_it_for_its_preview() {
     let server = mock_drive("x").await;

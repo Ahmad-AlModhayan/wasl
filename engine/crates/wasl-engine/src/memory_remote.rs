@@ -193,6 +193,21 @@ impl MemoryRemote {
         true
     }
 
+    /// Takes the item back out of the bin, as a user would on the web. With `touched` it is then the
+    /// most recently changed item, so a listing prefers it to another of the same name.
+    pub fn restore(&self, id: &str, touched: bool) -> bool {
+        let mut s = self.st();
+        let t = tick(&mut s);
+        let Some(n) = s.nodes.get_mut(id) else {
+            return false;
+        };
+        n.trashed = false;
+        if touched {
+            n.mtime = t;
+        }
+        true
+    }
+
     /// Content of the live file at `path`.
     pub fn content(&self, path: &str) -> Option<Vec<u8>> {
         let s = self.st();

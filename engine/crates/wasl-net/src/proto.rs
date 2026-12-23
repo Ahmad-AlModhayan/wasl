@@ -14,6 +14,8 @@
 //! [`MAX_KEY_BYTES`]. Hashes, chunk bytes and chunk lists travel as CBOR byte strings; chunk lists
 //! use their compact wire form from `wasl-chunk`.
 
+use std::net::SocketAddr;
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -21,8 +23,9 @@ use wasl_chunk::{ChunkList, Hash};
 
 use crate::group::{GroupOp, MAX_OPS, OpId};
 use crate::peer::{
-    IndexPage, MAX_CHUNK_BYTES, MAX_GROUP_HEADS, MAX_OFFER_NAME_BYTES, MAX_OFFERS, MAX_PAGE_ENTRIES,
-    MAX_PAIR_MESSAGES, MAX_PAIR_NAME_BYTES, Offer, PairReply, PairRound, PeerError, ShareId,
+    About, IndexPage, MAX_CHUNK_BYTES, MAX_GROUP_HEADS, MAX_KIND_BYTES, MAX_OFFER_NAME_BYTES, MAX_OFFERS,
+    MAX_PAGE_ENTRIES, MAX_PAIR_MESSAGES, MAX_PAIR_NAME_BYTES, Offer, PairReply, PairRound, PeerError,
+    ShareId,
 };
 
 /// The newest protocol version this build speaks.
@@ -186,6 +189,17 @@ pub enum Request {
     /// that predates offers cannot decode this and answers with a protocol error, which the asker
     /// reads as no offers.
     Offers,
+    /// The name the asker goes by now, answered with the answering device's
+    /// ([`Response::Name`]): the group keeps the name a device was added under. A device that
+    /// predates this cannot decode it and answers with a protocol error.
+    Name(String),
+    /// The asker's own home-network and Tailscale addresses, for the answering device to find it
+    /// at (at most [`MAX_ADDRESSES`]). They are the asker's alone: the message names no device. A
+    /// device that predates this answers with a protocol error.
+    Addresses(Vec<SocketAddr>),
+    /// What the answering device is ([`About`]). A device that predates it answers with a protocol
+    /// error, as for [`Request::Offers`].
+    About,
 }
 
 /// The answer to a [`Request`].
@@ -208,7 +222,13 @@ pub enum Response {
     /// The answer to [`Request::Offers`]: at most [`MAX_OFFERS`], names of at most
     /// [`MAX_OFFER_NAME_BYTES`].
     Offers(Vec<Offer>),
+    /// The answer to [`Request::Name`], at most [`MAX_PAIR_NAME_BYTES`].
+    Name(String),
     Error(PeerError),
+    /// The answer to [`Request::Addresses`]: the answering device's own, under the same limit.
+    Addresses(Vec<SocketAddr>),
+    /// The answer to [`Request::About`].
+    About(About),
 }
 
 impl Request {
@@ -226,6 +246,12 @@ impl Request {
             }
             Request::Group { heads } if heads.len() > MAX_GROUP_HEADS => {
                 Err(ProtoError::Limit(format!("{} group heads", heads.len())))
+            }
+            Request::Name(name) if name.len() > MAX_PAIR_NAME_BYTES => {
+                Err(ProtoError::Limit("device name too long".into()))
+            }
+            Request::Addresses(list) if list.len() > MAX_ADDRESSES => {
+                Err(ProtoError::Limit(format!("{} addresses", list.len())))
             }
             _ => Ok(()),
         }
@@ -253,11 +279,20 @@ impl Response {
             Response::Group(ops) if ops.len() > MAX_OPS => {
                 Err(ProtoError::Limit(format!("{} group operations", ops.len())))
             }
+            Response::Name(name) if name.len() > MAX_PAIR_NAME_BYTES => {
+                Err(ProtoError::Limit("device name too long".into()))
+            }
+            Response::About(about) if about.kind.as_ref().is_some_and(|k| k.len() > MAX_KIND_BYTES) => {
+                Err(ProtoError::Limit("device kind too long".into()))
+            }
             Response::Offers(offers) if offers.len() > MAX_OFFERS => {
                 Err(ProtoError::Limit(format!("{} offers", offers.len())))
             }
             Response::Offers(offers) if offers.iter().any(|o| o.name.len() > MAX_OFFER_NAME_BYTES) => {
                 Err(ProtoError::Limit("offer name too long".into()))
+            }
+            Response::Addresses(list) if list.len() > MAX_ADDRESSES => {
+                Err(ProtoError::Limit(format!("{} addresses", list.len())))
             }
             Response::Chunk(bytes) if bytes.len() > MAX_CHUNK_BYTES => {
                 Err(ProtoError::Limit(format!("chunk of {} bytes", bytes.len())))
@@ -283,6 +318,9 @@ impl Response {
 fn is_zero(v: &u8) -> bool {
     *v == 0
 }
+
+/// Most addresses a device sends for itself.
+pub const MAX_ADDRESSES: usize = 8;
 
 /// Longest error text a peer may send.
 pub const MAX_ERROR_BYTES: usize = 1024;
@@ -631,6 +669,24 @@ mod tests {
             decode_response(body(&encode(&flood))),
             Err(ProtoError::Limit(_))
         ));
+    }
+
+    #[test]
+    fn what_a_device_is_round_trips_and_is_bounded() {
+        assert_eq!(
+            decode_request(body(&encode(&Request::About))).unwrap(),
+            Request::About
+        );
+        let about = |kind: &str| {
+            Response::About(About {
+                kind: Some(kind.into()),
+            })
+        };
+        assert_eq!(
+            decode_response(body(&encode(&about("phone")))).unwrap(),
+            about("phone")
+        );
+        assert!(decode_response(body(&encode(&about(&"k".repeat(MAX_KIND_BYTES + 1))))).is_err());
     }
 
     #[test]

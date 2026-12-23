@@ -15,8 +15,9 @@ use wasl_drive::{DriveClient, DriveClientConfig, DriveEndpoints, DriveError};
 use wasl_engine::{Engine, EngineConfig, EngineError, Progress, ProgressListener, SystemClock, Trigger};
 use wasl_ipc::{
     AcceptConfirmation, Account, DaemonStatus, DriveFolder, ErrorKind, Event, IgnoreExplanation,
-    PROTOCOL_VERSION, PairState, PeerState, RemoteError, Request, ok,
+    PROTOCOL_VERSION, PairState, PeerState, RemoteError, Request, SuggestedKind, ok,
 };
+use wasl_proto::devices::{DeviceName, NameRefused, typed_name};
 use wasl_proto::words::Values;
 use wasl_proto::{FolderStatus, Lang, overall_status};
 use wasl_store::{Pair, SharedStore, Store};
@@ -39,6 +40,9 @@ pub struct DaemonConfig {
     pub view_backend: Option<Arc<dyn crate::views::Backend>>,
     /// How often a view reads its Drive folder again.
     pub view_refresh: Duration,
+    /// The person's own folders, offered when a synced folder is added; `None` is this
+    /// computer's ([`crate::suggest::user_folders`]).
+    pub user_folders: Option<Vec<(SuggestedKind, PathBuf)>>,
 }
 
 pub struct Daemon {
@@ -66,6 +70,12 @@ pub struct Daemon {
     own_dirs: Arc<Mutex<Vec<PathBuf>>>,
     /// The pair rules, shared with the phone (ADR-0001).
     pairs: wasl_pairs::Pairs,
+    user_folders: Vec<(SuggestedKind, PathBuf)>,
+    /// One lock per pair, held while it is read and saved again, so a patch keeps what another
+    /// edit just wrote. Per pair: a folder move waits on Drive, and another pair's Pause must not.
+    edits: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Room left on the pairs' drives, asked for off the status path.
+    free_space: crate::disk::FreeSpace,
     /// The agent accept waiting for the person's confirmation, if any (one at a time).
     confirming: Arc<Mutex<Option<Pending>>>,
     /// How long each changeset waits before its next confirmation (after a refusal).
@@ -142,7 +152,6 @@ impl Daemon {
             let ev = events.clone();
             Arc::new(wasl_devices::Pairing::new(
                 d.clone(),
-                &cfg.device_name,
                 Arc::new(move || {
                     if let Some(tx) = ev.get() {
                         let _ = tx.send(Event::Changed);
@@ -238,6 +247,9 @@ impl Daemon {
             signing_in: Arc::new(tokio::sync::Mutex::new(None)),
             own_dirs,
             pairs,
+            user_folders: cfg.user_folders.unwrap_or_else(crate::suggest::user_folders),
+            edits: Mutex::new(HashMap::new()),
+            free_space: Default::default(),
             confirming: Arc::new(Mutex::new(None)),
             cooldowns: Mutex::new(Cooldowns::default()),
             unnamed_logged: Mutex::default(),
@@ -369,6 +381,37 @@ impl Daemon {
         })
     }
 
+    /// This computer's name, with device sync on or off.
+    fn device_name(&self) -> Result<DeviceName, RemoteError> {
+        let chosen = self
+            .store
+            .lock()
+            .setting(wasl_devices::NAME_SETTING)
+            .map_err(store_err)?
+            .is_some();
+        let name = self.engine.device_name().map_err(engine_err)?;
+        Ok(DeviceName { name, chosen })
+    }
+
+    fn set_device_name(&self, typed: &str) -> Result<DeviceName, RemoteError> {
+        let name = typed_name(typed).map_err(|refused| {
+            let message = match refused {
+                NameRefused::Empty => "The device name is empty.",
+                NameRefused::TooLong => "The device name is too long.",
+            };
+            RemoteError::refused(ErrorKind::Invalid, refused.key(), Values::default(), message)
+        })?;
+        self.store
+            .lock()
+            .set_setting(wasl_devices::NAME_SETTING, &name)
+            .map_err(store_err)?;
+        match &self.devices {
+            Some(d) => d.name_changed(),
+            None => self.emit(Event::Changed),
+        }
+        self.device_name()
+    }
+
     fn pairing_or_off(&self) -> Result<&Arc<wasl_devices::Pairing>, RemoteError> {
         self.pairing.as_ref().ok_or_else(|| {
             RemoteError::refused(
@@ -465,6 +508,18 @@ impl Daemon {
             .collect()
     }
 
+    /// Waits for, and holds, the right to edit the pair ([`Daemon::edits`]).
+    async fn editing(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self
+            .edits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(id.to_owned())
+            .or_default()
+            .clone();
+        lock.lock_owned().await
+    }
+
     pub fn status(&self, lang: Lang) -> Result<DaemonStatus, RemoteError> {
         let pairs = self.pairs()?;
         let devices = self
@@ -491,7 +546,7 @@ impl Daemon {
                 folder_bytes,
                 skipped,
                 peers: self.peers(&pair.id, &devices),
-                free_bytes: crate::disk::free_bytes(&pair.local_root),
+                free_bytes: self.free_space.get(&pair.local_root),
                 status: folders.iter().find(|f| f.pair_id == pair.id).cloned(),
                 pair,
             });
@@ -527,7 +582,7 @@ impl Daemon {
         let mut logged = self.unnamed_logged.lock().unwrap_or_else(|p| p.into_inner());
         let statuses = self
             .engine
-            .folder_statuses(lang, &|p| crate::disk::free_bytes(&p.local_root), &mut |line| {
+            .folder_statuses(lang, &|p| self.free_space.get(&p.local_root), &mut |line| {
                 if logged.insert(line.clone()) {
                     eprintln!("{line}");
                 }
@@ -687,7 +742,31 @@ impl Daemon {
                 self.emit(Event::Changed);
                 ok(())
             }
+            Request::PatchPair { id, changes, lang } => {
+                let lang = lang.unwrap_or(Lang::En);
+                let _edit = self.editing(&id).await;
+                let pair = self
+                    .store
+                    .lock()
+                    .get_pair(&id)
+                    .map_err(store_err)?
+                    .ok_or_else(|| {
+                        RemoteError::refused(
+                            ErrorKind::NotFound,
+                            "refused.no_pair",
+                            Values::default(),
+                            format!("No pair {id}"),
+                        )
+                    })?;
+                self.pairs
+                    .update(e, patched(&pair, changes)?)
+                    .await
+                    .map_err(|err| pair_err(err, lang))?;
+                self.emit(Event::Changed);
+                ok(())
+            }
             Request::UpdatePair { pair, lang } => {
+                let _edit = self.editing(&pair.id).await;
                 // The same pair rules and the same save as the phone's (ADR-0001, wasl#12).
                 let lang = lang.unwrap_or(Lang::En);
                 self.pairs
@@ -706,6 +785,11 @@ impl Daemon {
                 ok(())
             }
             Request::SetPaused { id, paused, reason } => {
+                // A sync stops at once, whatever edit of the pair is still under way.
+                if paused {
+                    e.cancel(&id);
+                }
+                let _edit = self.editing(&id).await;
                 if paused {
                     e.cancel(&id);
                 }
@@ -717,7 +801,11 @@ impl Daemon {
                 ok(())
             }
             Request::Preview { id } => {
-                let mut preview = e.preview(&id).await.map_err(engine_err)?;
+                let mut preview = self
+                    .pairs
+                    .preview(e, self.devices.as_deref(), &id)
+                    .await
+                    .map_err(engine_err)?;
                 if let Some(lang) = wasl_ipc::server::request_lang() {
                     let summary = &mut preview.plan.summary;
                     summary.held = summary.held.take().map(|h| h.in_lang(lang));
@@ -841,6 +929,23 @@ impl Daemon {
                 self.emit(Event::Changed);
                 ok(n)
             }
+            Request::EmptyBinExpecting { expected } => {
+                let n = e
+                    .empty_bin_expecting(expected)
+                    .await
+                    .map_err(engine_err)?
+                    .map_err(|held| {
+                        RemoteError::refused(
+                            ErrorKind::Busy,
+                            "refused.bin_changed",
+                            Values::default().count(u64::from(held)),
+                            format!("The bin holds {held} item(s), not {expected}; nothing was deleted"),
+                        )
+                    })?;
+                self.emit(Event::Changed);
+                ok(n)
+            }
+            Request::SuggestedFolders => ok(crate::suggest::folders(&self.pairs, &self.user_folders)),
             Request::AgentBegin {
                 path,
                 actor,
@@ -1008,6 +1113,16 @@ impl Daemon {
                 self.emit(Event::Changed);
                 ok(())
             }
+            Request::SyncthingFolder { folder, lang } => {
+                // Only read, so the bin is never used.
+                let fs = wasl_fs::StdFs::new(&folder, std::env::temp_dir());
+                let found = tokio::task::spawn_blocking(move || {
+                    wasl_engine::syncthing_folder(&fs, lang.unwrap_or(Lang::En))
+                })
+                .await
+                .map_err(|e| engine_err(wasl_engine::EngineError::Other(e.to_string())))?;
+                ok(found.map_err(engine_err)?)
+            }
             Request::IgnoreExplain { pair_id, path } => {
                 let is_dir = self
                     .store
@@ -1062,6 +1177,8 @@ impl Daemon {
                 create,
             } => ok(self.resolve_drive_path(&account, &path, create).await?),
             Request::Devices => ok(self.devices_info()),
+            Request::DeviceName => ok(self.device_name()?),
+            Request::SetDeviceName { name } => ok(self.set_device_name(&name)?),
             Request::DevicePort { lang } => ok(self.devices_or_off()?.port(lang)),
             Request::SetDevicePort { port, lang } => {
                 let d = self.devices_or_off()?;
@@ -1089,6 +1206,12 @@ impl Daemon {
                 }
                 d.remove_member(id).map_err(refusal)?;
                 self.emit(Event::Changed);
+                ok(())
+            }
+            Request::LookForDevices => {
+                if let Some(d) = &self.devices {
+                    d.look_for_devices();
+                }
                 ok(())
             }
             Request::ConnectDevice { address } => {
@@ -1137,6 +1260,7 @@ impl Daemon {
                 Err(err)
             }
             Request::SharePair { id, share } => {
+                let _edit = self.editing(&id).await;
                 self.devices_or_off()?;
                 // Without a code, a pair already shared keeps its code: a new one would cut off
                 // the devices using it.
@@ -1194,6 +1318,7 @@ impl Daemon {
             }
             Request::ShareCode { id } => ok(self.store.lock().share_id(&id).map_err(store_err)?),
             Request::UnsharePair { id } => {
+                let _edit = self.editing(&id).await;
                 let s = self.store.lock();
                 let pair = s.get_pair(&id).map_err(store_err)?.ok_or_else(|| {
                     RemoteError::refused(
@@ -1217,6 +1342,7 @@ impl Daemon {
                 None => ok(Option::<wasl_ipc::PairSharing>::None),
             },
             Request::ShareWith { id, all, devices } => {
+                let _edit = self.editing(&id).await;
                 let d = self.devices_or_off()?;
                 let ids = devices
                     .iter()
@@ -1356,6 +1482,11 @@ impl Daemon {
                 ok(())
             }
             Request::Setting { key } => ok(self.store.lock().setting(&key).map_err(store_err)?),
+            // The device name keeps its own rules, whichever way it is set.
+            Request::SetSetting { key, value } if key == wasl_devices::NAME_SETTING => {
+                self.set_device_name(&value)?;
+                ok(())
+            }
             Request::SetSetting { key, value } => {
                 self.store.lock().set_setting(&key, &value).map_err(store_err)?;
                 self.emit(Event::Changed);
@@ -1463,6 +1594,29 @@ fn held_summary(json: &str) -> Option<serde_json::Value> {
         summary["held"] = serde_json::to_value(held.in_lang(lang)).ok()?;
     }
     Some(summary)
+}
+
+/// `pair` with the fields `changes` names ([`Request::PatchPair`]).
+fn patched(pair: &Pair, changes: serde_json::Value) -> Result<Pair, RemoteError> {
+    let invalid = |why: String| RemoteError::new(ErrorKind::Invalid, why);
+    let serde_json::Value::Object(changes) = changes else {
+        return Err(invalid(
+            "The changes to a pair are an object of its fields".into(),
+        ));
+    };
+    let mut fields = serde_json::to_value(pair).map_err(|e| invalid(e.to_string()))?;
+    for (name, value) in changes {
+        // Who the pair is, and what only the engine writes.
+        match fields.get_mut(&name) {
+            Some(field) if !["id", "status", "created_at"].contains(&name.as_str()) => *field = value,
+            _ => {
+                return Err(invalid(format!(
+                    "\"{name}\" is not a field of a pair that can be changed"
+                )));
+            }
+        }
+    }
+    serde_json::from_value(fields).map_err(|e| invalid(format!("Not a pair's value: {e}")))
 }
 
 /// A pair operation's error as the desktop answers it: a broken rule is `Invalid` with the
@@ -2128,5 +2282,61 @@ mod confirm_tests {
             !shown.contains(&token) && shown.contains("claude-code"),
             "{shown}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokens::MemorySecrets;
+
+    /// #104: asking a hung network mount for its room blocked the whole status answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drive_that_does_not_answer_does_not_delay_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(DaemonConfig {
+            data_dir: dir.path().join("data"),
+            oauth: OAuthConfig {
+                client_id: "test".into(),
+                client_secret: "test".into(),
+                auth_url: "http://127.0.0.1:9/auth".into(),
+                token_url: "http://127.0.0.1:9/token".into(),
+                userinfo_url: "http://127.0.0.1:9/userinfo".into(),
+                scopes: vec![],
+            },
+            secrets: Arc::new(MemorySecrets::default()),
+            vault_keys: Arc::new(MemorySecrets::default()),
+            drive_endpoints: None,
+            open_browser: false,
+            device_name: "Test PC".into(),
+            sign_in_timeout: Duration::from_secs(10),
+            devices: None,
+            view_backend: None,
+            view_refresh: Duration::from_secs(300),
+            user_folders: Some(Vec::new()),
+        })
+        .unwrap();
+        let folder = dir.path().join("Sync");
+        daemon
+            .store
+            .lock()
+            .create_pair(&Pair::new("p1", "Sync", folder.to_str().unwrap()))
+            .unwrap();
+        let (_never, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        daemon.free_space.answer_with(move |_| {
+            let _ = wait.lock().unwrap().recv();
+            None
+        });
+        let status = daemon.clone();
+        let answered = tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::task::spawn_blocking(move || status.status(Lang::En)),
+        )
+        .await
+        .expect("status answered while the drive did not")
+        .unwrap()
+        .unwrap();
+        assert_eq!(None, answered.pairs[0].free_bytes);
     }
 }

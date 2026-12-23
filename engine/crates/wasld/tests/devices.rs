@@ -55,6 +55,7 @@ fn config(data: PathBuf, secrets: Arc<MemorySecrets>, name: &str) -> DaemonConfi
         }),
         view_backend: None,
         view_refresh: Duration::from_secs(300),
+        user_folders: Some(Vec::new()),
     }
 }
 
@@ -132,7 +133,7 @@ async fn join(a: &Node, b: &Node) {
         a.daemon.devices.clone().unwrap(),
         b.daemon.devices.clone().unwrap(),
     );
-    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    da.add_member(db.public_key(), &db.name(), 1).unwrap();
     db.join(&da.group_ops(), &da.public_key()).unwrap();
     assert_eq!(da.members(), db.members());
     assert_eq!(db.id(), da.connect(db.local_addr().unwrap()).await.unwrap());
@@ -146,6 +147,7 @@ fn at(ip: &str, tailscale: bool) -> wasl_net::Nets {
         name: "tun0".into(),
         ip: ip.parse().unwrap(),
         up: true,
+        broadcast: None,
     });
     let route = adapter.clone().map(|a| a.ip);
     wasl_net::Nets::new(
@@ -155,20 +157,34 @@ fn at(ip: &str, tailscale: bool) -> wasl_net::Nets {
     .with_loopback_as(ip.parse().unwrap())
 }
 
+/// Dials `to` and gives up after a while: a device that refuses this address stays silent.
+async fn dials(from: &Node, to: &Node) -> bool {
+    let to = to.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    let dial = from.daemon.devices.as_ref().unwrap().connect(to);
+    matches!(
+        tokio::time::timeout(Duration::from_secs(4), dial).await,
+        Ok(Ok(_))
+    )
+}
+
 /// Whether B's file reaches A when each sees the other at a Tailscale address, with Tailscale's
 /// adapter up on each or not. The pair is kept to the home network, on both.
 async fn syncs_over_tailscale(ip: &str, on_a: bool, on_b: bool) -> bool {
     let a = node_with("Phone", |c| c.nets = at(ip, on_a));
     let b = node_with("Desktop", |c| c.nets = at(ip, on_b));
-    join(&a, &b).await;
-    let path = if on_a {
-        wasl_devices::LinkPath::Private
-    } else {
-        wasl_devices::LinkPath::Direct
-    };
     let da = a.daemon.devices.clone().unwrap();
     let db = b.daemon.devices.clone().unwrap();
-    assert_eq!(Some(path), da.path_of(&db.id()));
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    // Each lets the other in only while its own Tailscale is up.
+    let (to_b, to_a) = tokio::join!(dials(&a, &b), dials(&b, &a));
+    assert_eq!((on_b, on_a), (to_b, to_a), "{ip}");
+    let path = match (on_a, on_b) {
+        (_, false) => None,
+        (true, true) => Some(wasl_devices::LinkPath::Private),
+        (false, true) => Some(wasl_devices::LinkPath::Direct),
+    };
+    assert_eq!(path, da.path_of(&db.id()));
     std::fs::write(b.root.join("song.txt"), b"x").unwrap();
     b.daemon.run("p", Trigger::Manual).await;
     a.daemon.run("p", Trigger::Manual).await;
@@ -185,10 +201,217 @@ async fn a_pair_kept_to_the_lan_syncs_over_tailscale_while_its_adapter_is_up() {
     }
 }
 
-/// A loopback port nothing uses now.
+/// Whether `n` answers a QUIC packet of a version nobody speaks, as a scan for open ports sends.
+async fn answers_a_scan(n: &Node) -> bool {
+    let scan = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut packet = [0u8; 1200];
+    packet[..7].copy_from_slice(&[0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8, 9]);
+    let to = n.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    scan.send_to(&packet, to).await.unwrap();
+    let mut answer = [0u8; 1500];
+    let got = scan.recv_from(&mut answer);
+    tokio::time::timeout(Duration::from_millis(700), got)
+        .await
+        .is_ok()
+}
+
+/// Sets how far `n`'s pair may go.
+fn set_reach(n: &Node, reach: wasl_core::Reach, paused: bool) {
+    let mut pair = n.daemon.store.lock().get_pair("p").unwrap().unwrap();
+    pair.reach = reach;
+    pair.paused = paused;
+    n.daemon.store.lock().update_pair(&pair).unwrap();
+}
+
+/// A sees B at a public address, B sees A at home; both in one group, not connected.
+fn a_with_b_outside() -> (Node, Node) {
+    let a = node_with("Desktop", |c| c.nets = at("203.0.113.9", false));
+    let b = node("Phone");
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Phone", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    (a, b)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_outside_the_home_network_is_answered_only_while_a_pair_uses_the_internet() {
+    use wasl_core::Reach;
+    let (a, b) = a_with_b_outside();
+    assert!(!answers_a_scan(&a).await, "home only: silent");
+    assert!(!dials(&b, &a).await, "home only: a member is not let in either");
+    assert!(answers_a_scan(&b).await, "B sees the same address at home");
+
+    // The setting is changed while A runs.
+    set_reach(&a, Reach::LanAndInternet, false);
+    set_reach(&b, Reach::LanAndInternet, false);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(answers_a_scan(&a).await);
+    assert!(dials(&b, &a).await);
+    std::fs::write(a.root.join("song.txt"), b"x").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    b.daemon.run("p", Trigger::Manual).await;
+    assert!(b.root.join("song.txt").exists());
+
+    // A paused pair is still served.
+    set_reach(&a, Reach::LanAndInternet, true);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(answers_a_scan(&a).await);
+
+    set_reach(&a, Reach::Lan, false);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(!answers_a_scan(&a).await, "silent again");
+}
+
+/// The packet path must not wait for the store: whoever holds it may be waiting for the endpoint.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_strangers_packet_never_waits_for_the_store() {
+    let (a, _b) = a_with_b_outside();
+    let store = a.daemon.store.clone();
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _s = store.lock();
+        held.send(()).unwrap();
+        let _ = released.recv_timeout(Duration::from_secs(20));
+    });
+    holding.recv().unwrap();
+    assert!(!answers_a_scan(&a).await);
+    let took = endpoint_lock(&a);
+    let _ = release.send(());
+    holder.join().unwrap();
+    assert!(took < Duration::from_secs(3), "held up by the store: {took:?}");
+}
+
+/// How long `n`'s endpoint takes to give its own lock. By the system's clock, on this thread: a
+/// blocked endpoint can hold up the runtime's timers too.
+fn endpoint_lock(n: &Node) -> Duration {
+    let start = std::time::Instant::now();
+    n.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    start.elapsed()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_strangers_packet_never_waits_for_a_route() {
+    // Tailscale is up, and the sender's address is in its range but reached another way.
+    let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = lookups.clone();
+    let adapter = wasl_net::nets::Interface {
+        name: "Tailscale".into(),
+        ip: "100.64.0.1".parse().unwrap(),
+        up: true,
+        broadcast: None,
+    };
+    let a = node_with("Desktop", |c| {
+        c.nets = wasl_net::Nets::new(
+            Arc::new(move || Ok(vec![adapter.clone()])),
+            Arc::new(move |_| {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(300));
+                None
+            }),
+        )
+        .with_loopback_as("100.64.0.9".parse().unwrap());
+    });
+    let to = a.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    let from = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let start = std::time::Instant::now();
+    let mut longest = Duration::ZERO;
+    while start.elapsed() < Duration::from_secs(1) {
+        for _ in 0..50 {
+            from.send_to(&[0xc0; 60], to).unwrap();
+        }
+        longest = longest.max(endpoint_lock(&a));
+    }
+    let lookups = lookups.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        longest < Duration::from_millis(250),
+        "held up by a lookup: {longest:?}"
+    );
+    assert!((1..=2).contains(&lookups), "{lookups} lookups");
+}
+
+/// Two devices on the internet that meet through their offers and dial each other at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_on_the_internet_still_meet_in_the_middle() {
+    use wasl_net::{holepunch, rendezvous};
+    let far = |c: &mut DeviceConfig| c.nets = at("203.0.113.9", false);
+    let (a, b) = (node_with("Desktop", far), node_with("Phone", far));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Phone", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    set_reach(&a, wasl_core::Reach::LanAndInternet, false);
+    set_reach(&b, wasl_core::Reach::LanAndInternet, false);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let rv = Arc::new(rendezvous::MemoryRendezvous::new());
+    let cfg = || holepunch::PunchConfig {
+        lead: Duration::from_millis(300),
+        answer_wait: Duration::from_secs(10),
+        poll: Duration::from_millis(50),
+        ..holepunch::PunchConfig::default()
+    };
+    let addrs = |d: &wasl_devices::Devices| rendezvous::Addrs {
+        lan: vec![d.local_addr().unwrap()],
+        ..rendezvous::Addrs::default()
+    };
+    let answering = {
+        let (rv, db) = (rv.clone(), db.clone());
+        tokio::spawn(async move {
+            let mut guard = rendezvous::ReplayGuard::new(256);
+            loop {
+                let got = holepunch::answer(
+                    db.endpoint(),
+                    wasl_core::Reach::LanAndInternet,
+                    rv.as_ref(),
+                    db.key(),
+                    &addrs(&db),
+                    &|pk: &[u8; 32]| db.trusts_key(pk),
+                    &|_: &wasl_net::DeviceId| true,
+                    &mut guard,
+                    &mut holepunch::AnswerLimits::default(),
+                    &cfg(),
+                )
+                .await
+                .unwrap();
+                if let Some((_, made)) = got.into_iter().next() {
+                    return made.is_ok();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    };
+    let dialed = holepunch::dial(
+        da.endpoint(),
+        wasl_core::Reach::LanAndInternet,
+        rv.as_ref(),
+        da.key(),
+        &addrs(&da),
+        db.id(),
+        &|pk: &[u8; 32]| da.trusts_key(pk),
+        &cfg(),
+    )
+    .await;
+    assert!(dialed.is_ok());
+    assert!(answering.await.unwrap());
+}
+
+/// A loopback port nothing uses now. Below those the system hands out, or a test running beside this one could be
+/// given it before it is used.
 fn free_port() -> u16 {
-    let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    s.local_addr().unwrap().port()
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    loop {
+        let n = std::process::id() + NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = u16::try_from(12_000 + n % 16_000).unwrap();
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -262,6 +485,358 @@ async fn a_chosen_port_is_used_from_the_next_start() {
     assert!(!p.restart_needed);
 }
 
+/// `n` started again on a copy of its data, at the port and networks `change` gives it.
+fn restarted(n: &Node, name: &str, change: impl FnOnce(&mut DeviceConfig)) -> Arc<Daemon> {
+    let mut cfg = config(restart_copy(n, "restarted"), n.secrets.clone(), name);
+    change(cfg.devices.as_mut().unwrap());
+    Daemon::open(cfg).unwrap()
+}
+
+/// Waits until `from` has a link of its own to `to`.
+async fn linked(from: &Daemon, to: &Daemon) {
+    let (d, id) = (from.devices.clone().unwrap(), to.devices.as_ref().unwrap().id());
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while !d.connected().contains(&id) {
+        assert!(std::time::Instant::now() < end, "no link after 20 s");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// B in A's group, with A finding B on its own: nobody types an address.
+async fn meet(a: &Node, b: &Node) {
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    assert_eq!(Some(db.id()), da.connect_found(&[db.local_addr().unwrap()]).await);
+}
+
+/// What `n` keeps about where `id` is.
+fn saved(n: &Node, id: &wasl_net::DeviceId) -> Option<String> {
+    n.daemon.store.lock().device_addresses(&id.to_string()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_both_restart_they_reconnect_over_tailscale_with_no_typing() {
+    let (pa, pb) = (free_port(), free_port());
+    let on = |port: u16| {
+        move |c: &mut DeviceConfig| {
+            c.listen.set_port(port);
+            c.nets = at("100.101.2.3", true);
+        }
+    };
+    let (a, b) = (node_with("Phone", on(pa)), node_with("Desktop", on(pb)));
+    meet(&a, &b).await;
+    // B never dialed A by hand: it has A's address from A, and dials back.
+    linked(&b.daemon, &a.daemon).await;
+    a.daemon.devices.as_ref().unwrap().close();
+    b.daemon.devices.as_ref().unwrap().close();
+
+    let a2 = restarted(&a, "Phone", on(pa));
+    let b2 = restarted(&b, "Desktop", on(pb));
+    linked(&a2, &b2).await;
+    linked(&b2, &a2).await;
+    let (da, db) = (a2.devices.clone().unwrap(), b2.devices.clone().unwrap());
+    assert_eq!(Some(wasl_devices::LinkPath::Private), da.path_of(&db.id()));
+    assert_eq!(Some(wasl_devices::LinkPath::Private), db.path_of(&da.id()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_tailscale_address_is_not_dialed_while_tailscale_is_off() {
+    let (pa, pb) = (free_port(), free_port());
+    let on = |port: u16, tailscale: bool| {
+        move |c: &mut DeviceConfig| {
+            c.listen.set_port(port);
+            c.nets = at("100.101.2.3", tailscale);
+        }
+    };
+    let (a, b) = (
+        node_with("Phone", on(pa, true)),
+        node_with("Desktop", on(pb, true)),
+    );
+    meet(&a, &b).await;
+    linked(&b.daemon, &a.daemon).await;
+    a.daemon.devices.as_ref().unwrap().close();
+    // The address could be a stranger's on a carrier's network now.
+    let a2 = restarted(&a, "Phone", on(pa, false));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(a2.devices.as_ref().unwrap().connected().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_fell_back_to_a_free_port_sends_its_real_one() {
+    let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let taken = held.local_addr().unwrap().port();
+    let a = node_with("Phone", |c| c.nets = at("100.101.2.3", true));
+    let b = node_with("Desktop", |c| {
+        c.nets = at("100.101.2.3", true);
+        c.listen.set_port(taken);
+    });
+    let db = b.daemon.devices.clone().unwrap();
+    assert!(db.port(Lang::En).taken);
+    // B dials A, so A knows only what B tells it.
+    let da = a.daemon.devices.clone().unwrap();
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    db.connect_found(&[da.local_addr().unwrap()]).await.unwrap();
+    let kept = saved(&a, &db.id()).unwrap();
+    assert!(
+        kept.contains(&db.local_addr().unwrap().to_string()) && !kept.contains(&format!(":{taken}")),
+        "{kept}"
+    );
+    linked(&a.daemon, &b.daemon).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_found_again_during_a_transfer_does_not_cut_it() {
+    let (a, b) = pair_up().await;
+    let mut noise = vec![0u8; 40 << 20];
+    for (i, w) in noise.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let mixed = (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        w.copy_from_slice(
+            &(mixed ^ (mixed >> 29))
+                .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                .to_le_bytes(),
+        );
+    }
+    std::fs::write(b.root.join("big.bin"), &noise).unwrap();
+    b.daemon.run("p", Trigger::Manual).await;
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    let run = {
+        let a = a.daemon.clone();
+        tokio::spawn(async move { a.run("p", Trigger::Manual).await })
+    };
+    // Discovery finds B over and over, from the start of the run to its end.
+    let mut found = 0;
+    while !run.is_finished() {
+        assert_eq!(Some(db.id()), da.connect_found(&[db.local_addr().unwrap()]).await);
+        found += 1;
+    }
+    let out = run.await.unwrap();
+    assert_eq!(RunStatus::Success, out.status, "{out:?}");
+    assert!(
+        std::fs::read(a.root.join("big.bin")).unwrap() == noise,
+        "all of it"
+    );
+    assert!(found > 1, "found during the run");
+}
+
+/// Passes packets between whoever sends to it and `to`, until it is told to stop: then both ends
+/// hear nothing any more, as when a device loses its power or its network.
+fn passage(to: std::net::SocketAddr) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
+    let front = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+    let back = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+    let addr = front.local_addr().unwrap();
+    let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let from = Arc::new(std::sync::Mutex::new(None));
+    for (rx, tx, out) in [(front.clone(), back.clone(), true), (back, front, false)] {
+        rx.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let (cut, from) = (cut.clone(), from.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0; 65536];
+            while !cut.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok((n, sender)) = rx.recv_from(&mut buf) else {
+                    continue;
+                };
+                if cut.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let target = if out {
+                    *from.lock().unwrap() = Some(sender);
+                    Some(to)
+                } else {
+                    *from.lock().unwrap()
+                };
+                let _ = target.map(|t| tx.send_to(&buf[..n], t));
+            }
+        });
+    }
+    (addr, cut)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_connection_gives_way_to_the_new_one() {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    let (through, cut) = passage(db.local_addr().unwrap());
+    da.connect(through).await.unwrap();
+    std::fs::write(b.root.join("new.txt"), b"x").unwrap();
+    b.daemon.run("p", Trigger::Manual).await;
+    cut.store(true, std::sync::atomic::Ordering::Relaxed);
+    // The connection still looks open, and would for half a minute.
+    assert_eq!(vec![db.id()], da.connected());
+    let start = std::time::Instant::now();
+    assert_eq!(Some(db.id()), da.connect_found(&[db.local_addr().unwrap()]).await);
+    a.daemon.run("p", Trigger::Manual).await;
+    assert!(a.root.join("new.txt").exists() && start.elapsed() < Duration::from_secs(10));
+}
+
+/// A device that takes long to say what it shares.
+struct Slow(Arc<tokio::sync::Notify>);
+
+#[async_trait::async_trait]
+impl wasl_net::PeerService for Slow {
+    async fn shared(&self, _: wasl_net::DeviceId) -> Vec<ShareId> {
+        self.0.notify_one();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        Vec::new()
+    }
+    async fn changes_since(
+        &self,
+        _: wasl_net::DeviceId,
+        _: ShareId,
+        _: u64,
+        _: usize,
+    ) -> wasl_net::PeerResult<wasl_net::IndexPage> {
+        Err(wasl_net::PeerError::NotShared)
+    }
+    async fn chunk_list(
+        &self,
+        _: wasl_net::DeviceId,
+        _: ShareId,
+        _: &str,
+        _: wasl_chunk::Hash,
+    ) -> wasl_net::PeerResult<wasl_chunk::ChunkList> {
+        Err(wasl_net::PeerError::NotShared)
+    }
+    async fn chunk(
+        &self,
+        _: wasl_net::DeviceId,
+        _: ShareId,
+        _: wasl_chunk::Hash,
+    ) -> wasl_net::PeerResult<Vec<u8>> {
+        Err(wasl_net::PeerError::NotShared)
+    }
+    async fn notify(&self, _: wasl_net::DeviceId, _: ShareId, _: u64) {}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_whose_connection_is_replaced_leaves_the_new_one() {
+    let a = node("Laptop");
+    let da = a.daemon.devices.clone().unwrap();
+    let key = wasl_net::DeviceKey::generate().unwrap();
+    da.add_member(key.public(), "Desktop", 1).unwrap();
+    let loopback = "127.0.0.1:0".parse().unwrap();
+    let b = wasl_net::Endpoint::bind(loopback, &key, Arc::new(|_| true)).unwrap();
+    let asked = Arc::new(tokio::sync::Notify::new());
+    b.serve(Arc::new(Slow(asked.clone())));
+    let at = b.local_addr().unwrap();
+    let mut pair = a.daemon.store.lock().get_pair("p").unwrap().unwrap();
+    pair.reach = wasl_core::Reach::LanAndInternet;
+    a.daemon.store.lock().update_pair(&pair).unwrap();
+    // A connection beyond the home network, which gives way to the one discovery makes.
+    let far = da.endpoint().connect(at, Some(b.id())).await.unwrap();
+    da.adopt_link(far, wasl_devices::LinkPath::Punched).await;
+    let run = {
+        let da = da.clone();
+        tokio::spawn(async move { da.sync_pair(&pair, Trigger::Schedule).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), asked.notified())
+        .await
+        .unwrap();
+    assert_eq!(Some(b.id()), da.connect_found(&[at]).await);
+    let _ = run.await.unwrap();
+    assert_eq!(vec![b.id()], da.connected());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_typed_address_is_dialed_again_after_a_restart() {
+    // Beyond both networks, where only what was typed is known, with a pair that may go there.
+    let far = |c: &mut DeviceConfig| c.nets = at("203.0.113.9", false);
+    let (a, b) = (node_with("Laptop", far), node_with("Desktop", far));
+    for n in [&a, &b] {
+        let s = n.daemon.store.lock();
+        let mut p = s.get_pair("p").unwrap().unwrap();
+        p.reach = wasl_core::Reach::LanAndInternet;
+        s.update_pair(&p).unwrap();
+    }
+    join(&a, &b).await;
+    a.daemon.devices.as_ref().unwrap().close();
+    let a2 = restarted(&a, "Laptop", far);
+    linked(&a2, &b.daemon).await;
+
+    // With no pair on the internet it is not dialed on its own.
+    a2.devices.as_ref().unwrap().close();
+    {
+        let s = a.daemon.store.lock();
+        let mut p = s.get_pair("p").unwrap().unwrap();
+        p.reach = wasl_core::Reach::Lan;
+        s.update_pair(&p).unwrap();
+    }
+    let mut cfg = config(restart_copy(&a, "again"), a.secrets.clone(), "Laptop");
+    far(cfg.devices.as_mut().unwrap());
+    let a3 = Daemon::open(cfg).unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(a3.devices.as_ref().unwrap().connected().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn addresses_are_kept_only_for_the_member_that_sent_them() {
+    use wasl_net::PeerLink;
+    let nets = |c: &mut DeviceConfig| c.nets = at("192.168.1.9", false);
+    let (a, b, c) = (
+        node_with("Phone", nets),
+        node_with("Desktop", nets),
+        node_with("Tablet", nets),
+    );
+    let of = |n: &Node| n.daemon.devices.clone().unwrap();
+    let (da, db, dc) = (of(&a), of(&b), of(&c));
+    let at_a = da.local_addr().unwrap();
+    meet(&a, &b).await;
+    let addrs =
+        |list: &[&str]| -> Vec<std::net::SocketAddr> { list.iter().map(|a| a.parse().unwrap()).collect() };
+
+    // A stranger may connect while a pairing code is open. Nothing it says is kept, and it is
+    // told nothing.
+    a.daemon.pairing.as_ref().unwrap().invite().unwrap();
+    let link = dc
+        .endpoint()
+        .connect_trusting(at_a, Arc::new(|_| true))
+        .await
+        .unwrap();
+    assert_eq!(
+        Ok(Vec::new()),
+        link.addresses(addrs(&["192.168.1.66:4000"])).await
+    );
+    assert_eq!(None, saved(&a, &dc.id()));
+
+    // A member speaks for itself alone, and only of home and Tailscale addresses.
+    let before = saved(&a, &db.id());
+    da.add_member(dc.public_key(), "Tablet", 1).unwrap();
+    let sent = addrs(&[
+        "192.168.1.66:4000",
+        "100.70.1.1:4001",
+        "8.8.8.8:4002",
+        "192.168.1.66:53",
+        "0.0.0.0:4003",
+        "224.0.0.251:4004",
+        "169.254.1.1:4005",
+        "[2001:db8::1]:4006",
+    ]);
+    link.addresses(sent.clone()).await.unwrap();
+    let kept = saved(&a, &dc.id()).unwrap();
+    for (addr, keep) in sent
+        .iter()
+        .zip([true, true, false, false, false, false, false, false])
+    {
+        assert_eq!(keep, kept.contains(&format!("\"{addr}\"")), "{addr} in {kept}");
+    }
+    assert_eq!(before, saved(&a, &db.id()), "B's addresses are B's to change");
+
+    da.remove_member(dc.id()).unwrap();
+    assert_eq!(None, saved(&a, &dc.id()));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stranger_at_a_tailscale_address_is_refused() {
     let a = node_with("Phone", |c| c.nets = at("100.101.2.3", true));
@@ -282,6 +857,13 @@ async fn two_daemons_sync_a_pair_and_notify_each_other() {
     let (a, b) = pair_up().await;
     let mut b_notified = b.daemon.take_notifications().unwrap();
     std::fs::write(a.root.join("from-a.txt"), b"hello B").unwrap();
+    std::fs::write(a.root.join("left-out.log"), b"not for B").unwrap();
+    {
+        let s = a.daemon.store.lock();
+        let mut p = s.get_pair("p").unwrap().unwrap();
+        p.exclude_patterns = vec!["*.log".into()];
+        s.update_pair(&p).unwrap();
+    }
     std::fs::create_dir_all(a.root.join("نصوص")).unwrap();
     std::fs::write(a.root.join("نصوص/ملف.txt"), "مرحبا".as_bytes()).unwrap();
 
@@ -302,6 +884,11 @@ async fn two_daemons_sync_a_pair_and_notify_each_other() {
     );
     assert!(status.last_success_at.is_some());
     assert_eq!(
+        Some(1),
+        a.daemon.store.lock().last_skipped("p").unwrap(),
+        "a device run counts what the rules left out too"
+    );
+    assert_eq!(
         b"hello B".to_vec(),
         std::fs::read(b.root.join("from-a.txt")).unwrap()
     );
@@ -318,6 +905,28 @@ async fn two_daemons_sync_a_pair_and_notify_each_other() {
         b"hello A".to_vec(),
         std::fs::read(a.root.join("from-b.txt")).unwrap()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_device_says_what_it_is_and_the_others_keep_it() {
+    use wasl_proto::DeviceKind;
+    let a = node_with("Laptop", |c| c.kind = DeviceKind::Laptop);
+    let b = node_with("Desktop", |c| c.kind = DeviceKind::Phone);
+    join(&a, &b).await;
+    let seen = |n: &Node, id: wasl_net::DeviceId| {
+        let list = n.daemon.devices.as_ref().unwrap().device_infos();
+        list.into_iter().find(|d| d.id == id.to_string()).unwrap().kind
+    };
+    let (ia, ib) = (
+        a.daemon.devices.as_ref().unwrap().id(),
+        b.daemon.devices.as_ref().unwrap().id(),
+    );
+    assert_eq!(Some(DeviceKind::Laptop), seen(&a, ia), "itself");
+    eventually("A knows what B is", || seen(&a, ib) == Some(DeviceKind::Phone)).await;
+    eventually("B knows what A is", || seen(&b, ia) == Some(DeviceKind::Laptop)).await;
+    // Kept, for when the other is away.
+    let kinds = a.daemon.store.lock().device_kinds().unwrap();
+    assert!(kinds.contains(&(ib.to_string(), "phone".into())), "{kinds:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -398,10 +1007,271 @@ async fn a_removed_device_is_cut_off() {
     std::fs::write(a.root.join("after.txt"), b"secret").unwrap();
     a.daemon.run("p", Trigger::Manual).await;
 
-    // B still holds an old link to A: A refuses it now, and B gets nothing new.
+    // A closed B's own link too, and B gets nothing new.
     let rb = b.daemon.run("p", Trigger::Manual).await;
     assert!(!b.root.join("after.txt").exists(), "{:?}", rb.message);
     assert!(db.connect(da.local_addr().unwrap()).await.is_err());
+}
+
+/// `len` bytes that don't compress, different for each `seed`.
+fn music(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+fn put(n: &Node, rel: &str, bytes: &[u8], mtime_s: u64) {
+    let p = n.root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, bytes).unwrap();
+    let at = std::time::UNIX_EPOCH + Duration::from_secs(mtime_s);
+    std::fs::File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+}
+
+/// Every file in the folder: its bytes and time.
+fn tree(root: &std::path::Path) -> std::collections::BTreeMap<String, (Vec<u8>, std::time::SystemTime)> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            if e.path().is_dir() {
+                dirs.push(e.path());
+                continue;
+            }
+            let rel = e
+                .path()
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace('\\', "/");
+            let at = e.metadata().unwrap().modified().unwrap();
+            out.insert(rel, (std::fs::read(e.path()).unwrap(), at));
+        }
+    }
+    out
+}
+
+async fn preview_of(n: &Node) -> Result<wasl_engine::Preview, wasl_ipc::RemoteError> {
+    let v = n
+        .daemon
+        .handle(wasl_ipc::Request::Preview { id: "p".into() })
+        .await?;
+    Ok(serde_json::from_value(v).unwrap())
+}
+
+/// A folder two devices kept in step with Syncthing: the first preview says it is already the same,
+/// and only the one file that differs is ever sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_taken_over_from_syncthing_sends_only_what_differs() {
+    const FILES: usize = 300;
+    const CHANGED: usize = 200_000;
+    let (a, b) = pair_up().await;
+    for i in 0..FILES {
+        let (rel, bytes) = (
+            format!("Album {}/{i:03}.flac", i % 12),
+            music(2_000, i as u64 + 1),
+        );
+        put(&a, &rel, &bytes, 1_600_000_000 + i as u64);
+        put(&b, &rel, &bytes, 1_650_000_000 + 7 * i as u64);
+    }
+    // The same songs, their names spelled in another case or with the accent apart.
+    let spelled = [
+        ("Live/Song.flac", "Live/song.flac"),
+        ("Live/Caf\u{e9}.flac", "Live/Cafe\u{301}.flac"),
+    ];
+    for (n, (on_a, on_b)) in spelled.iter().enumerate() {
+        let bytes = music(2_000, 1_000 + n as u64);
+        put(&a, on_a, &bytes, 1_600_000_000);
+        put(&b, on_b, &bytes, 1_650_000_000);
+    }
+    put(&a, "Album 0/changed.flac", &music(CHANGED, 5_001), 1_600_000_000);
+    put(&b, "Album 0/changed.flac", &music(CHANGED, 5_002), 1_650_000_000);
+    // What Syncthing keeps for itself, and a folder its rules leave out, on one device each.
+    for own in [
+        ".stfolder/m.txt",
+        ".stversions/old.flac",
+        "Album 0/~syncthing~x.flac.tmp",
+        "Album 0/.syncthing.y.flac.tmp",
+        "Podcasts/news.mp3",
+        "Podcasts/skip/x.mp3",
+    ] {
+        put(&a, own, b"stays here", 1_600_000_000);
+    }
+    let stignore = "!/Podcasts/keep.mp3\n(?d)/Podcasts\n";
+    put(&a, ".stignore", stignore.as_bytes(), 1_600_000_000);
+    let asked = a
+        .daemon
+        .handle(wasl_ipc::Request::SyncthingFolder {
+            folder: a.root.to_str().unwrap().into(),
+            lang: Some(wasl_proto::Lang::Ar),
+        })
+        .await
+        .unwrap();
+    let asked: wasl_proto::syncthing::SyncthingFolder = serde_json::from_value(asked).unwrap();
+    assert!(asked.is_syncthing);
+    assert_eq!(2, asked.rules.len());
+    assert_eq!(1, asked.problems.len(), "the (?d) alone isn't carried: {asked:?}");
+    assert_eq!("syncthing.keeps_ignored", asked.problems[0].words.key);
+    assert!(asked.problems[0].words.text.contains("وصل"));
+
+    for (n, rules) in [(&a, Some(asked.rules.clone())), (&b, None)] {
+        let mut p = n.daemon.store.lock().get_pair("p").unwrap().unwrap();
+        p.sync_hidden = true;
+        p.ordered_rules = rules;
+        n.daemon.store.lock().update_pair(&p).unwrap();
+        let mut st = p.status;
+        st.hold_for_preview = true;
+        n.daemon.store.lock().set_pair_status("p", &st).unwrap();
+    }
+    let (was_a, was_b) = (tree(&a.root), tree(&b.root));
+
+    // The other side still waits for its own preview: it reports nothing, and that is said.
+    let early = preview_of(&b).await.unwrap();
+    assert!(
+        early.notes.iter().any(|n| n.contains("start it there first")),
+        "{:?}",
+        early.notes
+    );
+    assert_eq!(0, early.plan.summary.unchanged);
+
+    a.daemon.run("p", Trigger::Preview).await;
+    let p = preview_of(&b).await.unwrap();
+    let s = &p.plan.summary;
+    assert_eq!(FILES as u32, s.unchanged, "already the same: {s:?}");
+    assert_eq!(
+        (0, 0, 1, 0),
+        (s.uploads, s.downloads, s.conflicts, s.delete_local),
+        "{s:?}"
+    );
+    assert_eq!(4, s.skips, "both spellings of both names are held: {s:?}");
+    for (on_a, on_b) in &spelled {
+        assert!(
+            p.notes.iter().any(|n| n.contains(on_a) && n.contains(on_b)),
+            "{:?}",
+            p.notes
+        );
+    }
+    assert_eq!(was_b, tree(&b.root), "a preview changes nothing");
+    let held = b
+        .daemon
+        .store
+        .lock()
+        .get_pair("p")
+        .unwrap()
+        .unwrap()
+        .status
+        .hold_for_preview;
+    assert!(held, "and starts nothing");
+
+    let (mut bytes, mut files) = (0, 0);
+    for (n, trigger) in [
+        (&b, Trigger::Preview),
+        (&a, Trigger::Manual),
+        (&b, Trigger::Manual),
+        (&a, Trigger::Manual),
+    ] {
+        let s = n.daemon.run("p", trigger).await.summary.unwrap();
+        bytes += s.download_bytes;
+        files += s.downloads;
+    }
+    // Both versions of it: the one that won, and the other as the copy kept beside it.
+    assert_eq!((2, 2 * CHANGED as u64), (files, bytes));
+    let (now_a, now_b) = (tree(&a.root), tree(&b.root));
+    for (was, now) in [(&was_a, &now_a), (&was_b, &now_b)] {
+        for (rel, f) in was.iter().filter(|(r, _)| !r.contains("changed")) {
+            assert_eq!(Some(f), now.get(rel), "{rel} is as it was");
+        }
+        assert_eq!(was.len() + 1, now.len(), "only the kept copy is new");
+    }
+    assert!(
+        !now_b
+            .keys()
+            .any(|k| k.contains(".st") || k.contains("syncthing") || k.contains("Podcasts"))
+    );
+}
+
+/// The preview of a pair that syncs only with devices says why there is nothing to compare with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_devices_only_preview_names_why_it_cannot_compare() {
+    let a = node("Solo");
+    let e = preview_of(&a).await.unwrap_err();
+    assert_eq!(wasl_devices::NO_PEER, e.message);
+}
+
+/// The removed device's own connection, on which it asks nothing, ends with the removal: also while
+/// a pairing code is open, when any other device may be connected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_devices_open_connection_ends_at_once() {
+    for pairing in [false, true] {
+        let (a, b) = pair_up().await;
+        let (da, db) = (
+            a.daemon.devices.clone().unwrap(),
+            b.daemon.devices.clone().unwrap(),
+        );
+        let to_a = da.local_addr().unwrap();
+        let link = db.endpoint().connect(to_a, Some(da.id())).await.unwrap();
+        if pairing {
+            da.open_pairing(Arc::new(Nothing));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(link.is_open());
+        da.remove_member(db.id()).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(2), link.closed()).await;
+        assert!(ended.is_ok(), "still connected, pairing open: {pairing}");
+    }
+}
+
+/// Another member's news of the removal cuts the device off too, and members stay connected.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_of_a_removal_ends_only_the_removed_devices_connection() {
+    let (a, b) = pair_up().await;
+    let c = node("Phone");
+    join(&a, &c).await;
+    let [da, db, dc] = [&a, &b, &c].map(|n| n.daemon.devices.clone().unwrap());
+    db.receive_ops(&da.group_ops()).unwrap();
+    let to_b = db.local_addr().unwrap();
+    let from_a = da.endpoint().connect(to_b, Some(db.id())).await.unwrap();
+    let from_c = dc.endpoint().connect(to_b, Some(db.id())).await.unwrap();
+    let removal = da.remove_member(dc.id()).unwrap();
+    db.receive_ops(&[removal]).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(2), from_c.closed()).await;
+    assert!(ended.is_ok(), "C is still connected to B");
+    assert!(from_a.is_open());
+}
+
+/// C adds D while A removes C: once B hears of both, D is no member either, though nobody removed it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_whose_adding_no_longer_counts_is_disconnected_too() {
+    // Nobody is connected to A, so A does not hear of D from B.
+    let nodes = ["Laptop", "Desktop", "Phone", "Tablet"].map(node);
+    let [da, db, dc, dd] = nodes.each_ref().map(|n| n.daemon.devices.clone().unwrap());
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    da.add_member(dc.public_key(), "Phone", 2).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    dc.join(&da.group_ops(), &da.public_key()).unwrap();
+    dc.add_member(dd.public_key(), "Tablet", 3).unwrap();
+    dd.join(&dc.group_ops(), &dc.public_key()).unwrap();
+    db.receive_ops(&dc.group_ops()).unwrap();
+    let to_b = db.local_addr().unwrap();
+    let from_d = dd.endpoint().connect(to_b, Some(db.id())).await.unwrap();
+    let removal = da.remove_member(dc.id()).unwrap();
+    db.receive_ops(&[removal]).unwrap();
+    assert!(!db.trusts_key(&dd.public_key()));
+    assert!(!db.group_removed(&dd.id()));
+    let ended = tokio::time::timeout(Duration::from_secs(2), from_d.closed()).await;
+    assert!(ended.is_ok(), "D is still connected to B");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -804,15 +1674,11 @@ async fn a_removal_and_an_addition_reach_the_other_members() {
     assert!(!db.connected().contains(&dc.id()));
     std::fs::write(b.root.join("after.txt"), b"not for C").unwrap();
     b.daemon.run("p", Trigger::Manual).await;
-    // C's own link to B is still open on C's side. B's endpoint reads trust live, so C's next
-    // request over it closes it and C gets nothing; a new connection is refused at the handshake.
-    assert!(dc.connected().contains(&db.id()));
+    // B closes C's own link too, without waiting for C to ask for something, and C gets nothing; a
+    // new connection is refused at the handshake.
+    eventually("C's link to B closes", || !dc.connected().contains(&db.id())).await;
     c.daemon.run("p", Trigger::Manual).await;
     assert!(!c.root.join("after.txt").exists());
-    assert!(
-        !dc.connected().contains(&db.id()),
-        "B closed C's link at its request"
-    );
     assert!(dc.connect(db.local_addr().unwrap()).await.is_err());
 
     // D is paired through A; B, connected to A, trusts it too, and they sync directly.
@@ -836,18 +1702,21 @@ async fn a_removal_and_an_addition_reach_the_other_members() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pair_kept_to_the_lan_never_syncs_over_a_link_beyond_it() {
-    let (a, b) = pair_up().await;
+    let (a, b) = (node("Laptop"), node("Desktop"));
     let (da, db) = (
         a.daemon.devices.clone().unwrap(),
         b.daemon.devices.clone().unwrap(),
     );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    db.connect(da.local_addr().unwrap()).await.unwrap();
     // A's link to B is one made over the internet (as a hole punch would be).
     let link = da
         .endpoint()
         .connect(db.local_addr().unwrap(), Some(db.id()))
         .await
         .unwrap();
-    da.adopt_link(link, wasl_devices::LinkPath::Punched);
+    da.adopt_link(link, wasl_devices::LinkPath::Punched).await;
     std::fs::write(b.root.join("far.txt"), b"x").unwrap();
     b.daemon.run("p", Trigger::Manual).await;
     // Reach "LAN" (the default): nothing comes over it.
@@ -2071,7 +2940,10 @@ async fn removing_a_device_clears_every_row_kept_about_it() {
         assert!(before.contains(&t), "A holds a {t} row about B: {before:?}");
     }
 
+    assert!(saved(&a, &db.id()).is_some(), "A keeps the address typed for B");
+
     da.remove_member(db.id()).unwrap();
+    assert_eq!(None, saved(&a, &db.id()));
     assert!(
         rows_about(&a, &idb).is_empty(),
         "rows about the removed device remain: {:?}",
@@ -2272,4 +3144,71 @@ async fn a_device_on_another_protocol_version_is_refused_with_a_typed_reason() {
         .unwrap_err();
     assert_eq!(ErrorKind::Network, err.kind);
     assert!(err.needs_update.is_none());
+}
+
+async fn rename(n: &Node, name: &str) {
+    n.daemon
+        .handle(wasl_ipc::Request::SetDeviceName { name: name.into() })
+        .await
+        .unwrap();
+}
+
+/// What `n` calls the device `of` in its device list.
+fn name_of(n: &Node, of: &Node) -> String {
+    let id = of.daemon.devices.as_ref().unwrap().id();
+    let devices = n.daemon.devices.as_ref().unwrap();
+    let member = devices.members().into_iter().find(|m| m.id == id);
+    member.expect("a member").name
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_name_reaches_the_paired_devices_and_outlasts_a_restart() {
+    let (a, b) = pair_up().await;
+    rename(&a, "Study").await;
+    assert_eq!("Study", name_of(&a, &a));
+    eventually("B hears A's new name", || name_of(&b, &a) == "Study").await;
+    let listed = devices_info(&b).await.devices;
+    assert!(listed.iter().any(|d| !d.this_device && d.name == "Study"));
+
+    // B keeps it with A away: the copy has no connection to A.
+    let copy = restart_copy(&b, "restarted");
+    let back = Daemon::open(config(copy, b.secrets.clone(), "Desktop")).unwrap();
+    let devices = back.devices.clone().unwrap();
+    let a_id = a.daemon.devices.as_ref().unwrap().id();
+    let member = devices.members().into_iter().find(|m| m.id == a_id).unwrap();
+    assert_eq!("Study", member.name);
+}
+
+/// One side dialing is enough for both names: a device whose address was typed here may never
+/// dial back. A rename made while apart arrives at the next connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_travel_both_ways_over_one_connection() {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    rename(&a, "Study").await;
+    rename(&b, "مكتب").await;
+    da.connect(db.local_addr().unwrap()).await.unwrap();
+    eventually("B hears A", || name_of(&b, &a) == "Study").await;
+    eventually("A hears B", || name_of(&a, &b) == "مكتب").await;
+
+    // Only A holds a connection: A's rename is told at once, B's at A's next exchange.
+    rename(&a, "Studio").await;
+    eventually("B is told", || name_of(&b, &a) == "Studio").await;
+    rename(&b, "Kitchen").await;
+    da.exchange_groups().await;
+    assert_eq!("Kitchen", name_of(&a, &b));
+}
+
+/// A system that says no name: the daemon and the device list give the same stand-in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computer_with_no_name_has_one_name_everywhere() {
+    let n = node(" ");
+    let named = n.daemon.handle(wasl_ipc::Request::DeviceName).await.unwrap();
+    let devices = n.daemon.devices.as_ref().unwrap();
+    assert_eq!(devices.name(), named["name"].as_str().unwrap());
 }

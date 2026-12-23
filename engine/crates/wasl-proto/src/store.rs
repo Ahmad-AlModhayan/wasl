@@ -87,6 +87,13 @@ pub struct Pair {
     pub created_at: i64,
     pub updated_at: i64,
     pub status: PairStatus,
+    /// Ignore rules in order: the first that matches a path decides, and `!` keeps it (the syntax
+    /// is `wasl_ignore::ordered`'s). They come from Syncthing's `.stignore` when a folder is taken
+    /// over. `None` in a save leaves the stored ones as they are, so an app that doesn't know them
+    /// can't drop them; an empty list clears them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub ordered_rules: Option<Vec<String>>,
 }
 
 impl Pair {
@@ -127,6 +134,7 @@ impl Pair {
             created_at: 0,
             updated_at: 0,
             status: PairStatus::default(),
+            ordered_rules: None,
         }
     }
 }
@@ -217,6 +225,10 @@ pub struct RunStats {
     pub errors: u32,
     pub bytes_up: u64,
     pub bytes_down: u64,
+    /// Files and folders in this device's folder the ignore rules left out, a folder once: the
+    /// run never enters it. None of these are in `skipped`.
+    #[cfg_attr(feature = "ffi", uniffi(default = 0))]
+    pub ignored: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

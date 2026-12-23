@@ -8,6 +8,9 @@ use crate::{Result, Store, StoreError, to_i64, to_u64};
 use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+/// The settings that keep where a device can be reached start with this, then its ID.
+const ADDRESSES: &str = "device_addresses:";
+
 /// Where an offer this device received stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfferState {
@@ -220,11 +223,12 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Files and bytes in this device's index of a pair (deleted entries and folders left out).
+    /// Files and bytes in this device's index of a pair (deleted entries, folders and what a rule
+    /// leaves out, at sequence 0, not counted).
     pub fn index_totals(&self, pair_id: &str) -> Result<(u64, u64)> {
         let (files, bytes): (i64, i64) = self.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM device_index
-             WHERE pair_id = ?1 AND deleted = 0 AND is_dir = 0",
+             WHERE pair_id = ?1 AND deleted = 0 AND is_dir = 0 AND seq > 0",
             [pair_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -257,6 +261,24 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare_cached("SELECT device_id, known FROM device_notes ORDER BY device_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Keeps what `device` says it is in its note. True if that is new here; a device with no note
+    /// keeps none.
+    pub fn set_device_kind(&self, device: &str, kind: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE device_notes SET kind = ?2 WHERE device_id = ?1 AND kind IS NOT ?2",
+            params![device, kind],
+        )? > 0)
+    }
+
+    /// What each device that has said is: (device, kind).
+    pub fn device_kinds(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT device_id, kind FROM device_notes WHERE kind IS NOT NULL")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -298,8 +320,35 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// What is kept about where `device` can be reached, as `wasl-devices` wrote it. A row of the
+    /// settings rather than a table: a new table is a new schema version, and the release before
+    /// this one would then refuse the store.
+    pub fn device_addresses(&self, device: &str) -> Result<Option<String>> {
+        self.setting(&format!("{ADDRESSES}{device}"))
+    }
+
+    pub fn set_device_addresses(&self, device: &str, addresses: &str) -> Result<()> {
+        self.set_setting(&format!("{ADDRESSES}{device}"), addresses)
+    }
+
+    /// Drops the addresses of every device not in `devices`.
+    pub fn keep_device_addresses_of(&self, devices: &[String]) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key FROM settings WHERE key GLOB 'device_addresses:*'")?;
+        let keys = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        for key in keys {
+            if !devices.iter().any(|d| key.strip_prefix(ADDRESSES) == Some(d)) {
+                self.remove_setting(&key)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Forgets everything keyed to `device`: its note, when it was last seen, the folders shared
-    /// with it by name, the folders it offered and how far its indexes were read. For a device
+    /// with it by name, the folders it offered, how far its indexes were read and its addresses. For a device
     /// the group removed (wasl#13): nothing about it may resurface in a list. One transaction.
     pub fn forget_device(&mut self, device: &str) -> Result<()> {
         let tx = self.conn.transaction()?;
@@ -309,6 +358,8 @@ impl Store {
             "DELETE FROM pair_share_devices WHERE device_id = ?1",
             "DELETE FROM received_offers WHERE from_device = ?1",
             "DELETE FROM peer_progress WHERE peer = ?1",
+            "DELETE FROM settings WHERE key = 'peer_name:' || ?1",
+            "DELETE FROM settings WHERE key = 'device_addresses:' || ?1",
         ] {
             tx.execute(sql, [device])?;
         }
@@ -326,6 +377,9 @@ impl Store {
             "DELETE FROM pair_share_devices",
             "DELETE FROM received_offers",
             "DELETE FROM peer_progress",
+            // The names members said they go by (`peer_name:<id>`).
+            "DELETE FROM settings WHERE key >= 'peer_name:' AND key < 'peer_name;'",
+            "DELETE FROM settings WHERE key GLOB 'device_addresses:*'",
         ] {
             tx.execute(sql, [])?;
         }

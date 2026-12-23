@@ -7,7 +7,7 @@ use crate::error::{EngineError, Result};
 use crate::executor::Executor;
 use crate::remote::Remote;
 use crate::support::{CancelToken, Clock, HashCache, Phase, Progress, ProgressListener, Tracker, new_id};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,7 +20,9 @@ use wasl_core::{
 };
 use wasl_fs::LocalFs;
 use wasl_ignore::legacy::PathFilter;
+use wasl_ignore::ordered::OrderedRules;
 use wasl_ignore::{IgnoreRules, Preset};
+use wasl_proto::devices::{UNNAMED_DEVICE, fit_name};
 use wasl_store::{BinSide, EventLevel, Pair, PairStatus, RunEvent, RunStats, SharedStore, Store};
 
 /// What the platform provides.
@@ -232,6 +234,8 @@ pub(crate) struct Prepared {
     /// Device files left out of the plan because they couldn't be read, each with why: the run
     /// ends Partial, never a silent Success (#127).
     pub(crate) unreadable: Vec<String>,
+    /// Entries of this device's folder the ignore rules left out ([`RunStats::ignored`]).
+    pub(crate) ignored: u32,
 }
 
 /// The planner's result: the plan, how many files it hashed, the files it couldn't read and the
@@ -240,12 +244,12 @@ type Planned = (SyncPlan, usize, Vec<String>, Vec<(String, String)>, PlanInput);
 
 impl Engine {
     /// This device's name: the `device_name` setting, else the configured one.
-    pub(crate) fn device_name(&self) -> Result<String> {
-        Ok(self
-            .store
-            .lock()
-            .setting("device_name")?
-            .unwrap_or_else(|| self.config.device_name.clone()))
+    pub fn device_name(&self) -> Result<String> {
+        let chosen = self.store.lock().setting("device_name")?;
+        Ok(chosen
+            .and_then(|n| fit_name(&n))
+            .or_else(|| fit_name(&self.config.device_name))
+            .unwrap_or_else(|| UNNAMED_DEVICE.into()))
     }
 
     pub fn new(
@@ -852,6 +856,7 @@ impl Engine {
             return Err(EngineError::Cancelled);
         }
         let mut stats = exec.stats.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        stats.ignored = prepared.ignored;
         // Files the planner couldn't read count as items that couldn't sync.
         stats.errors = stats
             .errors
@@ -1029,23 +1034,27 @@ impl Engine {
         // Names that differ only in case or accents are clashes instead (docs/adr/0004).
         let listed_keys: std::collections::HashSet<&str> =
             listing.entries.iter().map(|e| e.key.as_str()).collect();
-        let (exact_dups, drive_clashes): (Vec<String>, Vec<String>) = listing
+        let (exact_dups, mut drive_clashes): (Vec<String>, Vec<String>) = listing
             .duplicates
             .iter()
             .cloned()
             .partition(|d| listed_keys.contains(d.as_str()));
-        if !exact_dups.is_empty() {
-            notes.push(format!(
-                "{} Drive item(s) weren't synced: another item in the same Drive folder has the same name, which Drive allows but a device folder doesn't. Rename or remove one of each on Drive and the next sync picks it up: {}",
-                exact_dups.len(),
-                exact_dups
-                    .iter()
-                    .take(5)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
+        // Unless a file synced in such a folder isn't in the listed one: it may be in the one left out,
+        // and would read as deleted on Drive. The folder waits, as a clash does.
+        // A pair that never deletes keeps going: nothing here is lost by it.
+        let deletes = match pair.method {
+            wasl_core::SyncMode::TwoWay => pair.propagate_deletions,
+            wasl_core::SyncMode::UploadMirror | wasl_core::SyncMode::DownloadMirror => true,
+            _ => false,
+        };
+        let synced = if deletes && !exact_dups.is_empty() {
+            self.store.lock().load_baseline(&pair.id)?
+        } else {
+            BTreeMap::new()
+        };
+        // The ignore rules are known after the scan; until then every synced file counts.
+        let mut waiting = drive_clashes.clone();
+        waiting.extend(split_unsure(&exact_dups, &synced, &listing.entries, |_, _| true).folders);
         if !listing.shortcuts.is_empty() {
             infos.push(format!(
                 "Drive shortcuts aren't synced ({}). To sync what one points to, pair that folder itself: {}",
@@ -1062,7 +1071,7 @@ impl Engine {
 
         if follow_renames {
             infos.extend(
-                self.follow_drive_renames(pair, &local, &listing.entries, &drive_clashes)
+                self.follow_drive_renames(pair, &local, &listing.entries, &waiting)
                     .await?,
             );
         }
@@ -1141,8 +1150,68 @@ impl Engine {
         }
 
         let mut local_by_key: BTreeMap<String, LocalEntry> = BTreeMap::new();
+        let mut taken: std::collections::BTreeSet<String> = Default::default();
+        let mut same_titles: Vec<String> = Vec::new();
+        let mut behind_exports: Vec<String> = Vec::new();
+        // The exports on the device by every name a file titled like their Google file can have here.
+        let mut exports_here: HashMap<String, wasl_core::BaselineEntry> = {
+            let scanned: std::collections::HashSet<&str> =
+                scan.entries.iter().map(|e| e.rel.as_str()).collect();
+            let here = baseline
+                .values()
+                .filter(|b| b.export_mime.is_some() && scanned.contains(b.local_rel.as_str()));
+            here.flat_map(|b| {
+                let mapped = mapped_local_rel_with(&b.key, &base_input, name_rules);
+                [(name_key(&b.key), b.clone()), (name_key(&mapped), b.clone())]
+            })
+            .collect()
+        };
+        // A device file that isn't synced itself, named like the Google file of one of those exports.
+        let named_like = |e: &LocalEntry, exports: &HashMap<String, wasl_core::BaselineEntry>| {
+            let b = exports.get(&name_key(&key_of(&e.rel)))?;
+            let own = e.is_dir || key_by_local_rel.contains_key(&e.rel);
+            (!own && e.rel != b.local_rel).then(|| b.clone())
+        };
+        let mut baseline = baseline;
+        let mut set_aside: Vec<(String, wasl_core::BaselineEntry)> = Vec::new();
+        if !(pair.docs_export && pair.method.downloads()) {
+            // No run removes an old export here once its Google file is gone. Its row then moves to the
+            // export's own name: the device file gets its key, and the export is still never uploaded.
+            for e in &scan.entries {
+                if let Some(b) = named_like(e, &exports_here)
+                    && !remote_by_key.contains_key(&b.key)
+                    && !baseline.contains_key(&b.local_rel)
+                {
+                    exports_here.retain(|_, x| x.key != b.key);
+                    baseline.remove(&b.key);
+                    local_rel_by_key.remove(&b.key);
+                    let row = wasl_core::BaselineEntry {
+                        key: b.local_rel.clone(),
+                        // Not that Google file any more: a rename of it on Drive is not followed here.
+                        remote_id: None,
+                        ..b.clone()
+                    };
+                    baseline.insert(row.key.clone(), row.clone());
+                    set_aside.push((b.key, row));
+                }
+            }
+        }
         for e in scan.entries {
-            let key = key_of(&e.rel);
+            let aside = set_aside.iter().find(|(_, row)| row.local_rel == e.rel);
+            let key = aside.map_or_else(|| key_of(&e.rel), |(_, row)| row.key.clone());
+            // An export stands under its Google file's key; a device file with that title is the same
+            // name. The export keeps the key, or it would be left behind as a file of its own.
+            if let Some(b) = named_like(&e, &exports_here) {
+                let on_drive = remote_by_key.get(&b.key).is_some_and(|r| r.google_mime.is_some());
+                let to = if on_drive {
+                    &mut same_titles
+                } else {
+                    &mut behind_exports
+                };
+                to.push(b.key.clone());
+                taken.insert(e.rel);
+                continue;
+            }
             local_rel_by_key.insert(key.clone(), e.rel.clone());
             local_by_key.insert(key, e);
         }
@@ -1151,6 +1220,7 @@ impl Engine {
             local: local_by_key,
             local_rel_by_key,
             remote: remote_by_key,
+            taken,
         };
         for k in input.remote.keys().cloned().collect::<Vec<_>>() {
             if !input.local_rel_by_key.contains_key(&k) {
@@ -1158,8 +1228,43 @@ impl Engine {
                 input.local_rel_by_key.insert(k, rel);
             }
         }
+        let ignored = scan.ignored;
         let rules = scan.rules;
         let unreadable = scan.unreadable;
+        // A file the pair no longer syncs keeps its row and is never deleted, so it holds nothing up.
+        let Unsure {
+            folders: unsure,
+            moved_from,
+            rest: exact_dups,
+        } = split_unsure(&exact_dups, &synced, &listing.entries, |k, b| {
+            !rules.is_ignored(k, false) && (pair.docs_export || b.export_mime.is_none())
+        });
+        if !unsure.is_empty() {
+            notes.push(format!(
+                "{} folder(s) weren't synced: Drive has another item with the same name in the same place, and files this device synced aren't in the one Drive lists (one may be back from Drive's bin). Nothing in them changed on either side. {}, and the next sync picks them up: {}",
+                unsure.len(),
+                // An encrypted file can only be read in the folder it was written to.
+                if pair.vault_id.is_some() {
+                    "On Drive, move the one that came back to the bin again. Don't move files from one to the other: this pair is encrypted, and a file can't be read in another folder"
+                } else {
+                    "On Drive, rename one of them, or move everything into one and remove the other"
+                },
+                unsure.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            ));
+            drive_clashes.extend(unsure.iter().chain(&moved_from).cloned());
+        }
+        if !exact_dups.is_empty() {
+            notes.push(format!(
+                "{} Drive item(s) weren't synced: another item in the same Drive folder has the same name, which Drive allows but a device folder doesn't. Rename or remove one of each on Drive and the next sync picks it up: {}",
+                exact_dups.len(),
+                exact_dups
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         let input = input
             .without_ignored(|k, d| rules.is_ignored(k, d))
             .without_ignored(|k, _| {
@@ -1171,11 +1276,43 @@ impl Engine {
             });
         // One name, one item (docs/adr/0004): the same file spelled two ways is one key, a name held
         // twice on one side stays out of the plan.
-        let checked = wasl_core::identity::check_names(input, &drive_clashes);
-        let input = checked.input;
-        if follow_renames && !checked.rekeyed.is_empty() {
+        let mut checked = wasl_core::identity::check_names(input, &drive_clashes);
+        // Those have a note of their own.
+        checked.clashes.retain(|c| {
+            !unsure
+                .iter()
+                .chain(&moved_from)
+                .any(|f| c == f || c.starts_with(&format!("{f}/")))
+        });
+        if !checked.moved_in.is_empty() {
+            notes.push(format!(
+                "{} file(s) moved into a folder that isn't syncing now wait with it, so the other side keeps them where they were: {}",
+                checked.moved_in.len(),
+                checked.moved_in.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        let mut input = checked.input;
+        same_titles.extend(wasl_core::identity::hold_same_titles(&mut input));
+        if !same_titles.is_empty() {
+            same_titles.sort();
+            notes.push(format!(
+                "{} file(s) on this device weren't synced: a Google file on Drive has exactly the same name. They stay here as they are. {}: {}",
+                same_titles.len(),
+                after_rename(pair.method),
+                same_titles.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !behind_exports.is_empty() {
+            behind_exports.sort();
+            notes.push(format!(
+                "{} file(s) on this device wait for a later sync: the Google file with exactly the same name is gone from its place on Drive, but its export is still on this device: {}",
+                behind_exports.len(),
+                behind_exports.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if follow_renames && !(set_aside.is_empty() && checked.rekeyed.is_empty()) {
             let mut s = self.store.lock();
-            for (old, row) in &checked.rekeyed {
+            for (old, row) in set_aside.iter().chain(&checked.rekeyed) {
                 s.put_baseline(&pair.id, row)?;
                 s.remove_baseline(&pair.id, old)?;
             }
@@ -1219,6 +1356,12 @@ impl Engine {
                 loop {
                     match planner.plan(&input, &known) {
                         wasl_core::PlanOutcome::Ready(plan) => {
+                            // An export goes only where the disk has nothing the plan can't see.
+                            let taken = exports_onto_unseen(fs.as_ref(), &plan, &input);
+                            if !taken.is_empty() {
+                                input.taken.extend(taken);
+                                continue;
+                            }
                             return Ok((plan, known.len(), unreadable, vanished, input));
                         }
                         wasl_core::PlanOutcome::NeedHashes(rels) => {
@@ -1314,6 +1457,7 @@ impl Engine {
             hashes,
             input,
             unreadable,
+            ignored,
         })
     }
 
@@ -1632,6 +1776,8 @@ pub struct IgnoreVerdict {
 
 /// Explain's source for Wasl's own partial and temporary files: no setting changes it.
 pub const INTERNAL_SOURCE: &str = "Wasl's own temporary files";
+/// As [`INTERNAL_SOURCE`], for the files Syncthing keeps for itself.
+pub const SYNCTHING_SOURCE: &str = "Syncthing's own files";
 
 /// Explain's note for a path that is not on the device and was never synced: the planner also
 /// skips a regular Drive file over the size limit, and explain does not list Drive.
@@ -1641,6 +1787,102 @@ pub const SIZE_LIMIT_LOCAL_ONLY: &str = "The size limit was checked against the 
 /// Follows [`SIZE_LIMIT_LOCAL_ONLY`] when the pair exports Google files: the planner never checks
 /// their size.
 pub const GOOGLE_ANY_SIZE: &str = "A Google file is exported whatever its size.";
+
+/// What [`split_unsure`] makes of the names Drive holds more than once.
+#[derive(Default)]
+struct Unsure {
+    /// The synced folders that wait, by their place on Drive.
+    folders: Vec<String>,
+    /// Where this device still has such a folder, when Drive has since renamed one above it.
+    moved_from: Vec<String>,
+    /// The other names.
+    rest: Vec<String>,
+}
+
+/// The local paths `plan` exports to that hold something on the disk other than that Google file's own
+/// export: a file a rule ignores, say, which the scan left out.
+fn exports_onto_unseen(fs: &dyn LocalFs, plan: &SyncPlan, input: &PlanInput) -> Vec<String> {
+    let mut out = Vec::new();
+    // What the plan knows is there: it keeps exports off those itself.
+    let seen: HashMap<String, &str> = input
+        .local
+        .values()
+        .map(|l| (name_key(&l.rel), l.rel.as_str()))
+        .collect();
+    for a in &plan.actions {
+        let wasl_core::Action::Export { local_rel, .. } = a else {
+            continue;
+        };
+        let known = seen
+            .get(&name_key(local_rel))
+            .is_some_and(|rel| *rel == local_rel.as_str() || fs.is_same_file(rel, local_rel).unwrap_or(true));
+        // A path that can't be looked at is left to the export itself, which then fails by name.
+        if !known && matches!(fs.stat(local_rel), Ok(Some(_))) {
+            out.push(local_rel.clone());
+        }
+    }
+    out.retain(|rel| !input.taken.contains(rel));
+    out
+}
+
+/// Splits `dups` (names Drive holds more than once in one folder, one of each listed) into the synced
+/// folders with a synced file that is not in the listing, and the rest. Such a file may well be in the
+/// item left out, so it can't be read as deleted, whichever of the two this device synced: one may be
+/// back from Drive's bin, or files may be on their way from one to the other. Folders alone hold no
+/// content and don't count.
+fn split_unsure(
+    dups: &[String],
+    baseline: &BTreeMap<String, wasl_core::BaselineEntry>,
+    listed: &[RemoteEntry],
+    syncs: impl Fn(&str, &wasl_core::BaselineEntry) -> bool,
+) -> Unsure {
+    let mut out = Unsure::default();
+    if dups.is_empty() {
+        return out;
+    }
+    let ids: HashMap<&str, &str> = listed.iter().map(|e| (e.id.as_str(), e.key.as_str())).collect();
+    // The nearest folder above `k` that Drive still lists, as synced and as it is there now.
+    let above = |k: &str| {
+        k.rmatch_indices('/').find_map(|(i, _)| {
+            let id = baseline.get(&k[..i]).filter(|b| b.is_dir)?.remote_id.as_deref()?;
+            Some((i, *ids.get(id)?))
+        })
+    };
+    let parts = |k: &str| k.split('/').count();
+    let mut unsure: BTreeSet<&String> = BTreeSet::new();
+    let mut moved_from: BTreeSet<String> = BTreeSet::new();
+    for (k, b) in baseline {
+        if b.is_dir || !b.remote_id.as_deref().is_some_and(|id| !ids.contains_key(id)) || !syncs(k, b) {
+            continue;
+        }
+        let holds = |k: &str, dup: &str| !same_name(k, dup) && same_name_or_under(k, dup);
+        let now = above(k)
+            .filter(|(i, dir)| k[..*i] != **dir)
+            .map(|(i, dir)| (dir, format!("{dir}{}", &k[i..])));
+        for dup in dups {
+            if holds(k, dup) {
+                unsure.insert(dup);
+            }
+            if let Some((dir, now)) = &now
+                && holds(now, dup)
+                && !same_name_or_under(dir, dup)
+            {
+                unsure.insert(dup);
+                // The same number of names from the end: `Q/D` is `P/D` here for `P/D/new.txt`.
+                let inside = parts(now) - parts(dup);
+                let here = k
+                    .rmatch_indices('/')
+                    .nth(inside - 1)
+                    .map_or(k.as_str(), |(i, _)| &k[..i]);
+                moved_from.insert(here.to_owned());
+            }
+        }
+    }
+    out.rest = dups.iter().filter(|d| !unsure.contains(d)).cloned().collect();
+    out.folders = unsure.into_iter().cloned().collect();
+    out.moved_from = moved_from.into_iter().collect();
+    out
+}
 
 /// Nothing else is at `to`. On a folder that folds case or accents, `to` may name the file being
 /// renamed itself (`Foo.txt` → `foo.txt`, #138): free only when it is that same file, never when a
@@ -1665,18 +1907,12 @@ fn google_titles(titles: &[&str]) -> String {
 /// Explain's note for a never-synced path under a name an export writes (`Notes.docx`): a Google
 /// file on Drive titled `Notes` or `Notes.docx` (an existing extension is not doubled), which
 /// explain does not list, is exported to it whatever its size. `titles` are those whose own key
-/// the rules keep; `replaces` when the file is on the device. The verdict stays the local file's.
-pub fn export_here_note(titles: &[&str], replaces: bool) -> String {
-    let mut note = format!(
-        "If a Google file {} is on Drive, it is exported here",
+/// the rules keep. Only for a path with no file on the device: one there keeps its name.
+pub fn export_here_note(titles: &[&str]) -> String {
+    format!(
+        "If a Google file {} is on Drive, it is exported here.",
         google_titles(titles)
-    );
-    note.push_str(if replaces {
-        " and this file goes to the recycle bin."
-    } else {
-        "."
-    });
-    note
+    )
 }
 
 /// Explain's note for a never-synced file here that a rule keeps: a Google file of one of these
@@ -1686,6 +1922,25 @@ pub fn export_beside_note(titles: &[&str]) -> String {
     format!(
         "If a Google file {} is on Drive, it is exported beside this file under a name of its own, and this file stays.",
         google_titles(titles)
+    )
+}
+
+/// What becomes of a device file held back for a Google file of its exact name, by the pair's method.
+fn after_rename(mode: wasl_core::SyncMode) -> &'static str {
+    match mode {
+        wasl_core::SyncMode::DownloadMirror => {
+            "This pair mirrors Drive, so if the Google file goes or gets another name, the next sync moves the file here to the recycle bin"
+        }
+        m if m.uploads() => "Rename one of each, on Drive or here, and the file syncs",
+        _ => "This pair only downloads, so they are never uploaded",
+    }
+}
+
+/// Explain's note for a never-synced file here when a Google file on Drive has its exact name.
+pub fn same_title_note(title: &str) -> String {
+    format!(
+        "If a Google file {} is on Drive, this file stays here and isn't synced while both have that name.",
+        google_titles(&[title])
     )
 }
 
@@ -1738,7 +1993,10 @@ impl Engine {
             let store = self.store.lock();
             match store.baseline_by_local_rel(pair_id, &key)? {
                 Some(b) => Some(b),
-                None => store.baseline_entry(pair_id, &key)?,
+                // Not the export of a Google file titled like a file that is here: they are two items.
+                None => store.baseline_entry(pair_id, &key)?.filter(|b| {
+                    b.export_mime.is_none() || !matches!(fs.stat(&key), Ok(Some(f)) if !f.is_dir)
+                }),
             }
         };
         // Like the scan and the planner, read files by local name and check rules on the key.
@@ -1782,6 +2040,9 @@ impl Engine {
                         RuleOrigin::Preset { preset, line } => format!("preset {}:{line}", preset.id()),
                         RuleOrigin::PairPatterns if m.pair_rule == Some(PairRule::Internal) => {
                             INTERNAL_SOURCE.to_owned()
+                        }
+                        RuleOrigin::PairPatterns if m.pair_rule == Some(PairRule::Syncthing) => {
+                            SYNCTHING_SOURCE.to_owned()
                         }
                         RuleOrigin::PairPatterns => "pair settings".to_owned(),
                         RuleOrigin::Unknown => "unknown".to_owned(),
@@ -1851,11 +2112,13 @@ impl Engine {
             }
             if !titles.is_empty() {
                 if exports && stem.is_some() {
-                    // A real file here keeps its name, so a Google file of another title is
-                    // exported beside it (#139). One with this very name shares its key and lands
-                    // here, as does any while a rule leaves this file out of the plan.
-                    let (beside, onto): (Vec<&str>, Vec<&str>) = if here.is_some() && !v.ignored {
-                        titles.iter().partition(|&&t| t != name)
+                    // A real file here keeps its name, ignored or not, so a Google file of another
+                    // title is exported beside it (#139).
+                    let (beside, onto): (Vec<&str>, Vec<&str>) = if here.is_some() {
+                        (
+                            titles.iter().copied().filter(|&t| t != name).collect(),
+                            Vec::new(),
+                        )
                     } else {
                         (Vec::new(), titles.clone())
                     };
@@ -1863,11 +2126,15 @@ impl Engine {
                         notes.push(export_beside_note(&beside));
                     }
                     if !onto.is_empty() {
-                        notes.push(export_here_note(&onto, here.is_some()));
+                        notes.push(export_here_note(&onto));
                     }
                 } else if !exports && (stat.is_none() || stem.is_some()) {
                     // On the device, only a name an export writes is a copy of a Google file.
                     notes.push(google_skipped_note(&titles));
+                }
+                // Google files rarely have an extension, so a name with another one needs no note.
+                if here.is_some() && (stem.is_some() || !name.contains('.')) && titles.contains(&name) {
+                    notes.push(same_title_note(name));
                 }
             }
             let note = (!notes.is_empty()).then(|| notes.join(" "));
@@ -1938,12 +2205,7 @@ pub fn excluded_by_pair_settings(pair: &Pair, folder: &str) -> bool {
     if folder.is_empty() {
         return false;
     }
-    let filter = PathFilter::new(
-        &pair.include_patterns,
-        &pair.exclude_patterns,
-        &pair.excluded_subfolders,
-        pair.sync_hidden,
-    );
+    let filter = path_filter(pair);
     folder
         .match_indices('/')
         .map(|(i, _)| &folder[..i])
@@ -1957,10 +2219,18 @@ pub(crate) fn rules_builder(pair: &Pair) -> wasl_ignore::rules::IgnoreRulesBuild
     IgnoreRules::builder()
         .presets(presets)
         .honor_gitignore(pair.honor_gitignore)
-        .pair_patterns(PathFilter::new(
-            &pair.include_patterns,
-            &pair.exclude_patterns,
-            &pair.excluded_subfolders,
-            pair.sync_hidden,
-        ))
+        .pair_patterns(path_filter(pair))
+}
+
+/// The pair's own patterns and ordered rules.
+fn path_filter(pair: &Pair) -> PathFilter {
+    PathFilter::new(
+        &pair.include_patterns,
+        &pair.exclude_patterns,
+        &pair.excluded_subfolders,
+        pair.sync_hidden,
+    )
+    .with_ordered(OrderedRules::new(
+        pair.ordered_rules.as_deref().unwrap_or_default(),
+    ))
 }

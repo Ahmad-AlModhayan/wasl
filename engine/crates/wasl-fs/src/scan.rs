@@ -19,6 +19,9 @@ pub struct ScanOutcome {
     pub rules: IgnoreRules,
     /// Rule files found, as (folder, kind, contents).
     pub rule_files: Vec<(String, FileKind, String)>,
+    /// Entries the rules left out. A left-out folder counts once: it is never entered, so what is
+    /// in it isn't known. Wasl's own working files aren't counted.
+    pub ignored: u32,
 }
 
 /// Largest rule file read; anything bigger is not a hand-written ignore file.
@@ -73,6 +76,7 @@ pub fn scan_under(
             unreadable: Vec::new(),
             rules,
             rule_files,
+            ignored: 0,
         });
     }
     walk(fs, builder, key_of, under.to_owned(), rule_files, cancelled)
@@ -113,6 +117,7 @@ fn walk(
     let mut rules = builder.clone().build().map_err(invalid)?;
     let mut entries = Vec::new();
     let mut unreadable = Vec::new();
+    let mut ignored = 0u32;
     let mut queue: VecDeque<String> = VecDeque::from([start.clone()]);
 
     while let Some(dir) = queue.pop_front() {
@@ -136,6 +141,9 @@ fn walk(
         for c in children {
             let rel = join(&dir, &c.name);
             if rules.is_ignored(&key_of(&rel), c.is_dir) {
+                if !crate::is_internal_name(&c.name) {
+                    ignored = ignored.saturating_add(1);
+                }
                 continue;
             }
             entries.push(LocalEntry {
@@ -154,6 +162,7 @@ fn walk(
         unreadable,
         rules,
         rule_files,
+        ignored,
     })
 }
 

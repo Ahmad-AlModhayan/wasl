@@ -5,8 +5,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// A participant's short id: the first 8 bytes of its device ID. `0` is Drive, for changes made
-/// outside Wasl.
+/// A participant's short id: one for each index of a pair on each device (`Index::me`). Indexes of
+/// earlier releases use the first 8 bytes of the device ID. `0` is Drive, for changes made outside
+/// Wasl.
 pub type ShortId = u64;
 
 /// The participant that stands for "changed on Drive by something other than Wasl".

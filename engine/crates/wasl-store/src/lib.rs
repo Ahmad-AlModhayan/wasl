@@ -34,7 +34,7 @@ mod views;
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 pub use agent::{
     AgentEntry, Changeset, ChangesetExt, ChangesetStatus, EarlierVersion, EntryKind, ManifestRow, SavedCopy,
@@ -43,7 +43,7 @@ pub use agent_undo::{
     DEFAULT_WATCH_IGNORES, JournalEntry, NextMeta, SnapshotOrigin, SnapshotRow, StatKey, Watch, WatchGap,
 };
 pub use bin::{BinEntry, BinSide, NewBinEntry, OVERWRITTEN};
-pub use devices::{ChunkRow, IndexRow};
+pub use devices::{ChunkRow, IndexRow, OLD_INDEX_LIMIT};
 pub use history::{ConflictRecord, EventLevel, RunEvent, RunRecord, RunStats};
 pub use introductions::{NewOffer, OfferState, ReceivedOffer};
 pub use oplog::{
@@ -72,6 +72,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0012_agent_undo.sql"),
     include_str!("../migrations/0013_device_seen.sql"),
     include_str!("../migrations/0014_run_error_kind.sql"),
+    include_str!("../migrations/0015_device_kind.sql"),
+    include_str!("../migrations/0016_ordered_rules.sql"),
 ];
 
 /// Schema versions whose migration rebuilds a table other tables point at. SQLite's way: foreign
@@ -385,6 +387,15 @@ impl SharedStore {
     /// Locks the store. A panic in another holder does not make the data unusable.
     pub fn lock(&self) -> MutexGuard<'_, Store> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The store, if nobody else holds it now: for code that must not wait.
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, Store>> {
+        match self.0.try_lock() {
+            Ok(s) => Some(s),
+            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
     }
 }
 

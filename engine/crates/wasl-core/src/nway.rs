@@ -67,6 +67,9 @@ pub struct IndexEntry {
 /// What one participant knows about a pair: every key it has, had (tombstones) or received.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Index {
+    /// The participant this index's own changes are counted under. One per index, not per device: a
+    /// device that starts a new index counts from 1 again, and under its old id its first versions
+    /// would look older than the ones others remember.
     pub me: ShortId,
     pub seq: u64,
     pub entries: BTreeMap<String, IndexEntry>,
@@ -97,6 +100,11 @@ impl Index {
             me,
             ..Self::default()
         }
+    }
+
+    /// An empty index whose first change gets the number after `seq`.
+    pub fn starting_after(me: ShortId, seq: u64) -> Self {
+        Index { seq, ..Self::new(me) }
     }
 
     pub fn get(&self, key: &str) -> Option<&Version> {
@@ -130,6 +138,40 @@ impl Index {
     /// Records a version received from another participant (or resolved with it).
     pub fn record(&mut self, key: &str, version: Version) {
         self.put(key, version);
+    }
+
+    /// Keeps the entry at `key` as it is without reporting it to anyone (sequence 0): a rule leaves
+    /// it out now. Its version stays, so once the rule goes its history goes on from there.
+    /// Returns whether that changed anything.
+    pub fn set_aside(&mut self, key: &str) -> bool {
+        self.entries
+            .get_mut(key)
+            .is_some_and(|e| std::mem::replace(&mut e.seq, 0) != 0)
+    }
+
+    /// Marks an entry that was set aside as gone here, at `now` (ms), without a new version and
+    /// still reported to no one: any live version of another participant brings it back.
+    pub fn forget_quietly(&mut self, key: &str, now: i64) {
+        if let Some(e) = self.entries.get_mut(key) {
+            e.version.deleted = true;
+            e.version.hash = None;
+            e.version.size = 0;
+            e.version.mtime = now.max(e.version.mtime);
+            e.seq = 0;
+        }
+    }
+
+    /// Whether the entry at `key` was [set aside](Index::set_aside).
+    pub fn is_aside(&self, key: &str) -> bool {
+        self.entries.get(key).is_some_and(|e| e.seq == 0)
+    }
+
+    /// Reports an entry that was set aside to the others again, as the version it is.
+    pub fn report_again(&mut self, key: &str) {
+        self.seq += 1;
+        if let Some(e) = self.entries.get_mut(key) {
+            e.seq = self.seq;
+        }
     }
 
     /// Entries changed after `seq` (what a peer asks for).

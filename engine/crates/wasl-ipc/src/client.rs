@@ -6,7 +6,7 @@ use crate::proto::VersionRange;
 use crate::proto::{
     AcceptConfirmation, Account, Behind, DaemonStatus, DevicePort, DevicesInfo, DriveFolder, ErrorKind,
     Event, Frame, IgnoreExplanation, NewVault, NewView, OfferInfo, PairSharing, PairingStatus, Passphrase,
-    RemoteError, Request, VaultFolder, VaultInfo, VaultUpgrade, View, ViewsInfo,
+    RemoteError, Request, SuggestedFolder, VaultFolder, VaultInfo, VaultUpgrade, View, ViewsInfo,
 };
 use crate::transport::{self, LineWriter};
 use serde::de::DeserializeOwned;
@@ -15,6 +15,8 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Mutex, mpsc, oneshot};
+use wasl_proto::devices::DeviceName;
+use wasl_proto::syncthing::SyncthingFolder;
 use wasl_proto::{
     BinEntry, Changeset, ChangesetDetails, ConflictChoice, ConflictDetails, ConflictRecord, ConflictUndo,
     DeletionReview, FileVersions, JournalReport, Lang, OplogFilter, OplogPage, Pair, Preview, RestoreResult,
@@ -225,6 +227,29 @@ impl Client {
     }
     pub async fn update_pair(&self, pair: Pair) -> Result<(), ClientError> {
         self.call(Request::UpdatePair { pair, lang: None }).await
+    }
+    /// Saves only the fields of the pair that `changes` names ([`Request::PatchPair`]).
+    pub async fn patch_pair(&self, id: &str, changes: serde_json::Value) -> Result<(), ClientError> {
+        self.call(Request::PatchPair {
+            id: id.into(),
+            changes,
+            lang: None,
+        })
+        .await
+    }
+    /// [`Client::patch_pair`] with a refusal by a pair rule worded in `lang`.
+    pub async fn patch_pair_in(
+        &self,
+        id: &str,
+        changes: serde_json::Value,
+        lang: Lang,
+    ) -> Result<(), ClientError> {
+        self.call(Request::PatchPair {
+            id: id.into(),
+            changes,
+            lang: Some(lang),
+        })
+        .await
     }
     /// [`Client::update_pair`] with a refusal by a pair rule worded in `lang`.
     pub async fn update_pair_in(&self, pair: Pair, lang: Lang) -> Result<(), ClientError> {
@@ -489,6 +514,14 @@ impl Client {
     pub async fn empty_bin(&self) -> Result<u32, ClientError> {
         self.call(Request::EmptyBin).await
     }
+    /// [`Client::empty_bin`] only while the bin holds `expected` items
+    /// ([`Request::EmptyBinExpecting`]).
+    pub async fn empty_bin_expecting(&self, expected: u32) -> Result<u32, ClientError> {
+        self.call(Request::EmptyBinExpecting { expected }).await
+    }
+    pub async fn suggested_folders(&self) -> Result<Vec<SuggestedFolder>, ClientError> {
+        self.call(Request::SuggestedFolders).await
+    }
     pub async fn ignore_explain(&self, pair_id: &str, path: &str) -> Result<IgnoreExplanation, ClientError> {
         self.call(Request::IgnoreExplain {
             pair_id: pair_id.into(),
@@ -496,8 +529,24 @@ impl Client {
         })
         .await
     }
+    /// Whether `folder` is one Syncthing kept in step, and what its rules become in a pair.
+    pub async fn syncthing_folder(&self, folder: &str, lang: Lang) -> Result<SyncthingFolder, ClientError> {
+        self.call(Request::SyncthingFolder {
+            folder: folder.into(),
+            lang: Some(lang),
+        })
+        .await
+    }
     pub async fn devices(&self) -> Result<DevicesInfo, ClientError> {
         self.call(Request::Devices).await
+    }
+    /// The name this computer goes by, with device sync on or off.
+    pub async fn device_name(&self) -> Result<DeviceName, ClientError> {
+        self.call(Request::DeviceName).await
+    }
+    /// Chooses that name; devices already paired learn it.
+    pub async fn set_device_name(&self, name: &str) -> Result<DeviceName, ClientError> {
+        self.call(Request::SetDeviceName { name: name.into() }).await
     }
     /// The port this computer listens on for its other devices.
     pub async fn device_port(&self, lang: Lang) -> Result<DevicePort, ClientError> {
@@ -509,6 +558,10 @@ impl Client {
     }
     pub async fn remove_device(&self, id: &str) -> Result<(), ClientError> {
         self.call(Request::RemoveDevice { id: id.into() }).await
+    }
+    /// Looks for the devices that are not connected now, as when an app is opened.
+    pub async fn look_for_devices(&self) -> Result<(), ClientError> {
+        self.call(Request::LookForDevices).await
     }
     /// Returns the ID of the device reached.
     pub async fn connect_device(&self, address: &str) -> Result<String, ClientError> {

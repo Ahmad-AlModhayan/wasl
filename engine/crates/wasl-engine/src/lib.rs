@@ -26,6 +26,7 @@ mod remote;
 mod run_items;
 mod status;
 mod support;
+mod syncthing;
 mod undo;
 mod vault_remote;
 mod vault_v2_remote;
@@ -40,13 +41,14 @@ pub use agent::{
 pub use apply::{BIN_RETENTION_MS, CHANGED_SINCE_PLANNED, CHANGED_SINCE_PLANNED_MESSAGE, MAX_LOCAL_VERSIONS};
 pub use devices::{
     DeviceService, DeviceSync, MAX_PULL_BYTES, MAX_PULL_ENTRIES, PullReport, ScanReport,
-    TOMBSTONE_RETENTION_MS, shares_by_id,
+    TOMBSTONE_RETENTION_MS, same_names_note, shares_by_id,
 };
 pub use drive_remote::DriveRemote;
 pub use engine::{
     ALREADY_RUNNING, Engine, EngineConfig, Environment, GOOGLE_ANY_SIZE, Guarded, HOLD_MESSAGE,
     INTERNAL_SOURCE, IgnoreVerdict, Preview, RunOutcome, SIZE_LIMIT_LOCAL_ONLY, STALLED, STOPPED, Trigger,
     excluded_by_pair_settings, export_beside_note, export_here_note, google_skipped_note, local_only_note,
+    same_title_note,
 };
 pub use error::{EngineError, FILE_GONE, NAME_REFUSED, Result};
 pub use journal::{JournalReport, MAX_CAPTURE, Version};
@@ -57,6 +59,7 @@ pub use pair_lock::{PairGuard, PairLocks};
 pub use plain_guard::PlainGuard;
 pub use remote::{ItemUpdate, Listing, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec};
 pub use support::{CancelToken, Clock, Phase, Progress, ProgressListener, SystemClock, stamp_utc};
+pub use syncthing::syncthing_folder;
 pub use undo::{
     KeepBy, SnapshotStats, UndoStore, WatchSnapshots, check_watch_root, hash_clones, snapshot_folder,
 };
