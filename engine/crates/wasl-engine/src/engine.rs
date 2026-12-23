@@ -249,7 +249,8 @@ pub struct Engine {
     /// Previews in progress, apart from runs: a preview is not a sync, but its screen shows which
     /// step it is on and leaving the screen stops it.
     previews: Mutex<HashMap<String, Arc<Active>>>,
-    /// Starts whose Drive run hasn't begun yet ([`Engine::unless_stopped`]).
+    /// Starts whose Drive run hasn't begun yet, and runs that may go to Drive again
+    /// ([`Engine::unless_stopped`], [`Engine::stop_pressed`]).
     waiting: Mutex<Vec<(String, Weak<CancelToken>)>>,
     /// Each pair's file hashes, kept between runs: the sync started from a preview reuses the
     /// preview's hashes instead of reading every file again.
@@ -442,17 +443,22 @@ impl Engine {
     /// devices go first). `None` when the person stopped the pair meanwhile: `work` is dropped, and
     /// the start ends there.
     pub async fn unless_stopped<T>(&self, pair_id: &str, work: impl Future<Output = T>) -> Option<T> {
-        let stop = Arc::new(CancelToken::default());
-        {
-            let mut waiting = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
-            waiting.retain(|(_, w)| w.strong_count() > 0);
-            waiting.push((pair_id.to_owned(), Arc::downgrade(&stop)));
-        }
+        let stop = self.stop_pressed(pair_id);
         tokio::select! {
             biased;
             () = stop.cancelled() => None,
             done = work => Some(done),
         }
+    }
+
+    /// Hears a stop of the pair for as long as it is kept, also while no Drive run of it is on: what
+    /// would start one after other work asks here first.
+    pub fn stop_pressed(&self, pair_id: &str) -> Arc<CancelToken> {
+        let stop = Arc::new(CancelToken::default());
+        let mut waiting = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
+        waiting.retain(|(_, w)| w.strong_count() > 0);
+        waiting.push((pair_id.to_owned(), Arc::downgrade(&stop)));
+        stop
     }
 
     fn stop_waiting(&self, stops: impl Fn(&str) -> bool) {

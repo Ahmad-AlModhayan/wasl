@@ -146,6 +146,7 @@ impl Pairs {
         } else {
             HashMap::new()
         };
+        let stop = engine.stop_pressed(pair_id);
         let with_devices = devices.sync_pair(&pair, trigger).await;
         // What the devices deleted or replaced here reaches Drive in this same run. Left for the next
         // one, it would be undone by a device that starts with this Drive folder meanwhile, and the two
@@ -168,12 +169,17 @@ impl Pairs {
                 Trigger::Preview => Trigger::Manual,
                 other => other,
             };
-            let then = engine.sync(pair_id, again).await;
-            // The second pass tells how things stand now, also when what failed in the first went
-            // through. After two that went through, the first says what was done.
-            let news = then.status != RunStatus::Success || drive.status != RunStatus::Success;
-            if then.status != RunStatus::Skipped && news {
-                drive = then;
+            // Stopped, paused, turned off or moved while the devices synced: Drive is left alone.
+            let now = self.store.lock().get_pair(pair_id).ok().flatten();
+            let wanted = !stop.is_cancelled()
+                && now.is_some_and(|now| {
+                    stopped(&now, trigger).is_none()
+                        && (pair.paused || !now.paused)
+                        && now.route == pair.route
+                        && !wasl_store::repointed(&pair, &now)
+                });
+            if wanted {
+                drive = then(drive, engine.sync(pair_id, again).await);
             }
         }
         PairRun {
@@ -296,6 +302,19 @@ fn skipped(message: &str) -> RunOutcome {
         summary: None,
         error_kind: None,
         blocker: None,
+    }
+}
+
+/// The outcome of a run's two passes with Drive: how things stand after the second, with what the
+/// first one did. A second pass that didn't run changes nothing.
+fn then(first: RunOutcome, second: RunOutcome) -> RunOutcome {
+    match (first.status, second.status) {
+        (_, RunStatus::Skipped) | (RunStatus::Success, RunStatus::Success) => first,
+        (_, RunStatus::Success | RunStatus::Partial) => RunOutcome {
+            summary: first.summary,
+            ..second
+        },
+        _ => second,
     }
 }
 

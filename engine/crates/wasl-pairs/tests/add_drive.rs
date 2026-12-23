@@ -32,6 +32,8 @@ impl PairsEnv for NoRules {
 struct Env {
     remote: Arc<MemoryRemote>,
     signed_out: Mutex<bool>,
+    /// Run once, when the devices part of a run opens the folder.
+    when_devices_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl Environment for Env {
     fn local_fs(&self, p: &Pair) -> wasl_engine::Result<Arc<dyn LocalFs>> {
@@ -74,6 +76,7 @@ fn node(name: &str, drive: &Arc<MemoryRemote>) -> Node {
     let env = Arc::new(Env {
         remote: drive.clone(),
         signed_out: Mutex::new(false),
+        when_devices_sync: Mutex::new(None),
     });
     let engine = Arc::new(Engine::new(
         store.clone(),
@@ -87,7 +90,12 @@ fn node(name: &str, drive: &Arc<MemoryRemote>) -> Node {
         &data,
         &MemoryKeyStore::default(),
         store.clone(),
-        Arc::new(move |p| files.local_fs(p)),
+        Arc::new(move |p| {
+            if let Some(hook) = files.when_devices_sync.lock().unwrap().take() {
+                hook();
+            }
+            files.local_fs(p)
+        }),
         name,
         &DeviceConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -1214,7 +1222,51 @@ async fn a_second_look_that_went_through_is_the_result() {
             message: "once".into(),
         },
     );
-    a.ok(Trigger::Schedule).await;
+    let r = a.ok(Trigger::Schedule).await;
+    assert_eq!(
+        Some(1),
+        r.summary.map(|s| s.uploads),
+        "what the first look did counts"
+    );
     assert_eq!(Some(RunStatus::Success), a.pair().status.last_status);
     assert_eq!(a.files(), on_drive(&drive));
+}
+
+/// Stop, or a pause, while the devices sync also holds back the second look at Drive, in a run the
+/// person started too: a manual run would go on in a paused folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_or_a_pause_while_the_devices_sync_leaves_drive_alone() {
+    for (why, partial) in [("stop", false), ("stop", true), ("pause", false), ("pause", true)] {
+        let (a, b, drive) = two().await;
+        a.write("keep.txt", "keep");
+        a.write("gone.txt", "gone");
+        settle(&a, &b).await;
+        a.add_drive(&drive).await.unwrap();
+        a.ok(Trigger::Preview).await;
+        if partial {
+            drive.poison("stuck.txt");
+            a.write("stuck.txt", "refused");
+        }
+        std::fs::remove_file(b.root.join("gone.txt")).unwrap();
+        b.devices.sync_pair(&b.pair(), Trigger::Manual).await;
+        let (engine, store) = (a.engine.clone(), a.store.clone());
+        *a.env.when_devices_sync.lock().unwrap() = Some(Box::new(move || match why {
+            "stop" => engine.cancel("p"),
+            _ => store.lock().set_paused("p", true, None).unwrap(),
+        }));
+        let lists = drive.calls("List");
+        a.run(Trigger::Manual).await;
+        assert!(a.env.when_devices_sync.lock().unwrap().is_none(), "{why}");
+        assert!(
+            !a.files().contains_key("gone.txt"),
+            "{why}: the devices part went through"
+        );
+        assert_eq!(1, drive.calls("List") - lists, "{why} {partial}");
+        assert!(on_drive(&drive).contains_key("gone.txt"), "{why} {partial}");
+        a.run(Trigger::Manual).await;
+        assert!(
+            !on_drive(&drive).contains_key("gone.txt"),
+            "the next one the person starts sends it"
+        );
+    }
 }
