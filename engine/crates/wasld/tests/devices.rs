@@ -2624,7 +2624,8 @@ async fn a_pair_shared_with_chosen_devices_is_served_only_to_them() {
         Some(PairSharing {
             share: SHARE.to_hex(),
             all_devices: false,
-            devices: vec![b_id.clone()]
+            devices: vec![b_id.clone()],
+            drive_kept_by: None,
         }),
         sharing
     );
@@ -2848,6 +2849,70 @@ async fn a_folder_is_offered_declined_withdrawn_and_accepted() {
     a.daemon.handle(share_with(vec![])).await.unwrap();
     db.exchange_groups().await;
     assert_eq!(OfferStatus::Accepted, offers(&b).await[0].status);
+}
+
+/// A folder that also syncs with Drive, taken on a device with no Google account: it syncs with
+/// devices only there and says who keeps the Drive copy. The one offering it keeps Drive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_also_syncs_with_drive_is_taken_for_devices_only() {
+    use wasl_ipc::Request;
+    let (a, b) = two_at_home().await;
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    for (id, route) in [("Projects", Route::DriveAndDevices), ("Photos", Route::Devices)] {
+        let folder = a.root.parent().unwrap().join(id);
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut pair = Pair::new(id, id, folder.to_str().unwrap());
+        pair.route = route;
+        if route == Route::DriveAndDevices {
+            pair.account_id = Some("me@example.com".into());
+            pair.drive_folder_id = Some("folder".into());
+        }
+        a.daemon.store.lock().create_pair(&pair).unwrap();
+        let share = Request::SharePairWith {
+            id: id.into(),
+            share: None,
+            all: false,
+            devices: vec![db.id().to_string()],
+        };
+        a.daemon.handle(share).await.unwrap();
+    }
+    db.exchange_groups().await;
+    let got = offers_until(&b, "B sees both", |o| o.len() == 2).await;
+    let kept_by = |id: String| db.sharing(&id).unwrap().unwrap().drive_kept_by;
+    let mut taken = Vec::new();
+    for (name, with_drive) in [("Projects", true), ("Photos", false)] {
+        let offer = got.iter().find(|o| o.name == name).unwrap();
+        assert_eq!(with_drive, offer.with_drive, "{name}");
+        let here = b.root.parent().unwrap().join(name);
+        let accept = Request::AcceptOffer {
+            share: offer.share.clone(),
+            from: offer.from_device.clone(),
+            local_root: here.to_string_lossy().into_owned(),
+            name: None,
+            lang: None,
+        };
+        let made: Pair = serde_json::from_value(b.daemon.handle(accept).await.unwrap()).unwrap();
+        assert_eq!((Route::Devices, None), (made.route, made.account_id));
+        assert_eq!(with_drive.then(|| "Laptop".to_string()), kept_by(made.id.clone()));
+        taken.push(made.id);
+    }
+    // Nothing changed on A: it still syncs with Drive, and with B.
+    let there = a.daemon.store.lock().get_pair("Projects").unwrap().unwrap();
+    assert_eq!(Route::DriveAndDevices, there.route);
+    assert_eq!(vec![id(&b)], da.sharing("Projects").unwrap().unwrap().devices);
+    assert_eq!(None, da.sharing("Projects").unwrap().unwrap().drive_kept_by);
+
+    // A stops syncing it with Drive: B hears at the next exchange.
+    a.daemon
+        .store
+        .lock()
+        .set_pair_route("Projects", Route::Devices)
+        .unwrap();
+    db.exchange_groups().await;
+    assert_eq!(None, kept_by(taken[0].clone()));
 }
 
 /// `n` shares a folder `name` of its own, with one file, with all its devices.
@@ -3594,6 +3659,7 @@ async fn removing_a_device_clears_every_row_kept_about_it() {
                 name: "Photos".into(),
                 files: 1,
                 bytes: 1,
+                with_drive: true,
             }],
             1,
         )
@@ -4600,6 +4666,7 @@ async fn a_folder_shared_with_chosen_devices_in_one_call_is_seen_by_no_other() {
         share,
         all_devices: false,
         devices: vec![id(&b)],
+        drive_kept_by: None,
     };
     assert_eq!(Some(sharing), da.sharing("Projects").unwrap());
     assert_eq!(0, asking.await.unwrap(), "C was never shown it");

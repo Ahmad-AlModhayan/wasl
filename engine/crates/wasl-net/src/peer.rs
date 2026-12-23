@@ -128,6 +128,10 @@ pub struct Offer {
     /// Files and bytes in the sender's index of the pair (informational).
     pub files: u64,
     pub bytes: u64,
+    /// Whether the sender also syncs the pair with Google Drive. An earlier version doesn't say,
+    /// which reads as no.
+    #[serde(default)]
+    pub with_drive: bool,
 }
 
 /// `name` cut to at most [`MAX_OFFER_NAME_BYTES`], on a character boundary.

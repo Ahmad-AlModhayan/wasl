@@ -1642,6 +1642,10 @@ async fn device_accept(reference: &str, folder: &str, from: Option<&str>, name: 
             pair.id
         )
     );
+    if o.with_drive && pair.route == wasl_proto::Route::Devices {
+        let from = Values::default().device(i18n::clean(&o.from_name));
+        println!("{}", words::say("folder.drive_kept_by", &from, None).text);
+    }
     Ok(OK)
 }
 

@@ -1055,6 +1055,7 @@ impl Devices {
                 name: clean_offer_name(&o.name).unwrap_or_default(),
                 files: o.files,
                 bytes: o.bytes,
+                with_drive: o.with_drive,
             })
             .collect();
         let changed = {
@@ -1133,6 +1134,7 @@ impl Devices {
                         OfferState::Declined => OfferStatus::Declined,
                         OfferState::Accepted => OfferStatus::Accepted,
                     },
+                    with_drive: o.with_drive,
                 })
             })
             .collect()
@@ -1223,7 +1225,11 @@ impl Devices {
     /// Who the pair `pair_id` is shared with, if it is shared; devices no longer in the group are
     /// left out.
     pub fn sharing(&self, pair_id: &str) -> Result<Option<PairSharing>, String> {
-        let members: HashSet<String> = self.members().iter().map(|m| m.id.to_string()).collect();
+        let members: HashMap<String, String> = self
+            .members()
+            .into_iter()
+            .map(|m| (m.id.to_string(), m.name))
+            .collect();
         let s = self.store.lock();
         let Some(share) = s.share_id(pair_id).map_err(|e| e.to_string())? else {
             return Ok(None);
@@ -1236,12 +1242,27 @@ impl Devices {
             .share_devices(pair_id)
             .map_err(|e| e.to_string())?
             .into_iter()
-            .filter(|d| members.contains(d))
+            .filter(|d| members.contains_key(d))
             .collect();
+        let here = s.get_pair(pair_id).map_err(|e| e.to_string())?;
+        let mut drive_kept_by = None;
+        if here.is_some_and(|p| p.route == wasl_core::Route::Devices) {
+            for o in s.received_offers().map_err(|e| e.to_string())? {
+                if o.share == share
+                    && o.state == OfferState::Accepted
+                    && o.with_drive
+                    && s.share_allows(pair_id, &o.from_device)
+                        .map_err(|e| e.to_string())?
+                {
+                    drive_kept_by = members.get(&o.from_device).cloned();
+                }
+            }
+        }
         Ok(Some(PairSharing {
             share,
             all_devices,
             devices,
+            drive_kept_by,
         }))
     }
 

@@ -35,6 +35,8 @@ struct Fake {
     alone: std::sync::atomic::AtomicBool,
     /// When set, sharing with devices is refused.
     share_refused: std::sync::atomic::AtomicBool,
+    /// The folder offered also syncs with Drive on the device that offers it.
+    offer_with_drive: std::sync::atomic::AtomicBool,
     /// Every folder is shared with one device already.
     shared: std::sync::atomic::AtomicBool,
     /// When set, removing a pair is refused.
@@ -498,6 +500,7 @@ impl Handler for Fake {
                 bytes: 2_100_000_000,
                 first_seen: 1,
                 status: wasl_ipc::OfferStatus::New,
+                with_drive: self.offer_with_drive.load(std::sync::atomic::Ordering::SeqCst),
             }]),
             Request::KeepDevice { id } => {
                 self.introductions.lock().unwrap().push(format!("keep {id}"));
@@ -523,6 +526,7 @@ impl Handler for Fake {
                     .push(format!("accept {share} {from} {name:?}"));
                 let mut p = pair("new-pair", "Projects");
                 p.local_root = local_root;
+                p.route = wasl_proto::Route::Devices;
                 ok(p)
             }
             Request::SharePair { id, .. } => {
@@ -535,6 +539,7 @@ impl Handler for Fake {
                     share: "00112233445566778899aabbccddeeff".into(),
                     all_devices: false,
                     devices: vec!["WASL-BBBB".into()],
+                    drive_kept_by: None,
                 }))
             }
             Request::SharePairWith { .. } if self.share_refused.load(std::sync::atomic::Ordering::SeqCst) => {
@@ -2141,6 +2146,26 @@ async fn offers_are_listed_accepted_and_declined() {
         ],
         *d.fake.introductions.lock().unwrap()
     );
+}
+
+/// A folder that also syncs with Drive on the other device says so once it is taken here, where it
+/// syncs with devices only.
+#[tokio::test(flavor = "multi_thread")]
+async fn accepting_a_folder_says_who_keeps_its_drive_copy() {
+    let d = start();
+    let folder = d.dir.path().join("Projects here");
+    let accept = ["device", "accept", "0011", folder.to_str().unwrap()];
+    let line = "Syncs with your devices; Drive copy is kept by هاتفي";
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert!(!r.stdout.contains("Drive"), "{}", r.stdout);
+    d.fake
+        .offer_with_drive
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert!(r.stdout.contains(line), "{}", r.stdout);
+    let r = wasl(d.dir.path(), "en", &["device", "offers", "--json"]).await;
+    assert!(r.stdout.contains("\"with_drive\": true"), "{}", r.stdout);
 }
 
 #[tokio::test(flavor = "multi_thread")]

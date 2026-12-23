@@ -205,6 +205,55 @@ async fn this_release_is_offered_a_folder_the_previous_one_names_it_on() {
     assert_eq!(1, offers_of_a_folder_for_all_devices(&old, &new, true).await);
 }
 
+/// An offer of a folder that also syncs with Drive crosses both ways between this release and the
+/// one before, which knows nothing of that part of it, and is accepted. Nothing is said about
+/// Drive for one from the release before.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offer_of_a_folder_with_drive_is_accepted_across_releases() {
+    let (_root, old, new) = mixed().await;
+    pair(&old, &new).await;
+    for (from, to) in [(&new, &old), (&old, &new)] {
+        let (cf, ct) = (from.client().await, to.client().await);
+        let id = format!("from-{}", id_of(from).await);
+        let mut p = Pair::new(&id, "Both ways", &from.folder.display().to_string());
+        p.route = Route::DriveAndDevices;
+        p.account_id = Some("me@example.com".into());
+        p.drive_folder_id = Some("folder".into());
+        p.reach = Reach::Lan;
+        p.status.hold_for_preview = true;
+        cf.create_pair(p).await.unwrap();
+        let share = cf.share_pair(&id, None).await.unwrap();
+        cf.share_with(&id, false, vec![id_of(to).await]).await.unwrap();
+        let offer = eventually("the offer to arrive", &[from, to], || async {
+            let offers = ct.offers().await.ok()?;
+            offers.into_iter().find(|o| o.share == share)
+        })
+        .await;
+        assert!(
+            !offer.with_drive,
+            "the release before doesn't say, or doesn't pass it on"
+        );
+        let here = to.home.join("..").join(format!("{id} taken"));
+        let made = ct
+            .accept_offer(&share, &offer.from_device, &here.to_string_lossy(), None)
+            .await
+            .unwrap();
+        assert_eq!(Route::Devices, made.route);
+        let sharing = ct.sharing(&made.id).await.unwrap().unwrap();
+        assert_eq!(None, sharing.drive_kept_by);
+        let there = cf
+            .pairs()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == id)
+            .unwrap();
+        assert_eq!(Route::DriveAndDevices, there.route);
+        cf.delete_pair(&id).await.unwrap();
+        ct.delete_pair(&made.id).await.unwrap();
+    }
+}
+
 /// A previous release's daemon that can't read the requests that watch and stop a preview isn't
 /// sent them, and the preview asked on the same connection is answered. From the release that has
 /// them on, it answers them.

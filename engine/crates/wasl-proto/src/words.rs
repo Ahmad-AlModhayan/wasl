@@ -471,6 +471,26 @@ pub const ENTRIES: &[Entry] = &[
         &[Folder, Device],
         "Beside a folder's status on the device that was refused: the person of {device} chose another way for the folder's devices to find each other than the one this device uses. It goes away when the folder syncs again.",
     ),
+    e(
+        "folder.drive_kept_by",
+        Forms::single("Syncs with your devices; Drive copy is kept by {device}"),
+        Forms::single("يتزامن مع أجهزتك، ويتولى {device} النسخة المحفوظة على Drive"),
+        None,
+        &[Device],
+        "A line that says how a folder syncs, on a device where it syncs only with the person's other devices. {device} is the name of the one that also syncs it with Google Drive.",
+    ),
+    e(
+        "offer.also_with_drive",
+        Forms::single(
+            "{device} also syncs this folder with Google Drive. You don't need a Google account here: it can sync with your devices only.",
+        ),
+        Forms::single(
+            "يزامن {device} هذا المجلد مع Google Drive أيضًا. لا تحتاج إلى حساب Google هنا، إذ يمكن أن يتزامن المجلد مع أجهزتك فقط.",
+        ),
+        None,
+        &[Device],
+        "Beside a folder another device offers, before the person accepts it, on a device with no Google account. {device} is the name of the device that offers it.",
+    ),
     // ---- a device in "my devices"
     e(
         "device.online",
