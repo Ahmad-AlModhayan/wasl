@@ -2016,6 +2016,35 @@ async fn a_text_that_lost_is_read_again_when_the_one_that_won_is_deleted() {
     assert_eq!((&left, &left), (&a.files(), &b.files()));
 }
 
+/// The same without a deletion: A's text won over B's, then A put one with an older time in its
+/// place before B had read it. Now B's wins, and both end with both texts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_that_lost_is_read_again_when_the_one_that_won_gets_an_older_time() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    let put = |d: &Device, text: &str, at: u64| {
+        d.write("x.txt", text.as_bytes());
+        let f = std::fs::File::options()
+            .write(true)
+            .open(d.root.join("x.txt"))
+            .unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at))
+            .unwrap();
+    };
+    put(&b, "on B", 1_700_000_500);
+    b.sync.scan().await.unwrap();
+    put(&a, "newer on A", 1_700_000_900);
+    a.pull_from(&b).await;
+    put(&a, "older on A", 1_700_000_100);
+    a.sync.scan().await.unwrap();
+    for _ in 0..3 {
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+    }
+    assert_eq!(a.files(), b.files());
+    assert_eq!(a.files()["x.txt"], b"on B");
+    assert!(a.files().values().any(|t| t == b"older on A"), "kept as a copy");
+}
+
 /// A puts a file where a folder was while B edits a file in the folder: both texts stay.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folder_replaced_by_a_file_while_a_file_in_it_is_edited_keeps_both() {
