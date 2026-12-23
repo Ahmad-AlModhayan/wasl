@@ -11,7 +11,7 @@ use wasl_core::RemoteEntry;
 use wasl_core::conditions::{Conditions, DeviceState};
 use wasl_engine::{
     Clock, Engine, EngineConfig, Environment, Listing, MemoryRemote, Progress, ProgressFn, Remote,
-    RemoteInfo, UploadSpec,
+    RemoteInfo, UploadSpec, Whereabouts,
 };
 use wasl_fs::{LocalFs, StdFs};
 use wasl_store::{Pair, SharedStore, Store};
@@ -362,6 +362,9 @@ impl Remote for Saving {
     async fn current(&self, id: &str) -> wasl_drive::Result<Option<RemoteInfo>> {
         self.inner.current(id).await
     }
+    async fn whereabouts(&self, id: &str) -> wasl_drive::Result<Whereabouts> {
+        self.inner.whereabouts(id).await
+    }
     async fn create_folder(&self, parent_id: &str, name: &str) -> wasl_drive::Result<RemoteInfo> {
         self.inner.create_folder(parent_id, name).await
     }
@@ -457,6 +460,9 @@ impl Remote for Damaging {
     async fn current(&self, id: &str) -> wasl_drive::Result<Option<RemoteInfo>> {
         self.inner.current(id).await
     }
+    async fn whereabouts(&self, id: &str) -> wasl_drive::Result<Whereabouts> {
+        self.inner.whereabouts(id).await
+    }
     async fn create_folder(&self, parent_id: &str, name: &str) -> wasl_drive::Result<RemoteInfo> {
         self.inner.create_folder(parent_id, name).await
     }
@@ -513,6 +519,10 @@ impl Remote for Slow {
     }
     async fn current(&self, id: &str) -> wasl_drive::Result<Option<RemoteInfo>> {
         self.inner.current(id).await
+    }
+    async fn whereabouts(&self, id: &str) -> wasl_drive::Result<Whereabouts> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.whereabouts(id).await
     }
     async fn create_folder(&self, parent_id: &str, name: &str) -> wasl_drive::Result<RemoteInfo> {
         self.inner.create_folder(parent_id, name).await
@@ -799,6 +809,9 @@ impl Remote for Hooked {
     }
     async fn current(&self, id: &str) -> wasl_drive::Result<Option<RemoteInfo>> {
         self.inner.current(id).await
+    }
+    async fn whereabouts(&self, id: &str) -> wasl_drive::Result<Whereabouts> {
+        self.inner.whereabouts(id).await
     }
     async fn create_folder(&self, parent_id: &str, name: &str) -> wasl_drive::Result<RemoteInfo> {
         self.inner.create_folder(parent_id, name).await

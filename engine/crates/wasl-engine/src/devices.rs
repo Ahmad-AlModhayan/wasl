@@ -650,10 +650,11 @@ impl DeviceSync {
         &self,
         link: &dyn PeerLink,
         mut since: u64,
-    ) -> Result<(BTreeMap<String, Version>, u64, bool)> {
+    ) -> Result<(BTreeMap<String, Version>, u64, bool, bool)> {
         let mut remote: BTreeMap<String, Version> = BTreeMap::new();
         let (max_entries, max_bytes) = self.pull_limit;
         let (mut collected, mut bytes, mut truncated) = (0usize, 0usize, false);
+        let mut waits = false;
         loop {
             let page: IndexPage = link
                 .changes_since(self.share, since, PAGE)
@@ -674,6 +675,7 @@ impl DeviceSync {
                 return Err(EngineError::Integrity("peer's index pages do not advance".into()));
             }
             since = page.next_since;
+            waits |= page.waits_for_preview;
             if !page.more {
                 break;
             }
@@ -683,7 +685,7 @@ impl DeviceSync {
                 break;
             }
         }
-        Ok((remote, since, truncated))
+        Ok((remote, since, truncated, waits))
     }
 
     /// Of what a peer sent, the entries this device acts on; the rest are counted in `report`.
@@ -759,17 +761,22 @@ impl DeviceSync {
     /// Each device is compared with this one, not with the others: one name spelled in two ways on
     /// two of them shows when it is pulled. A file only renamed to another spelling there shows as
     /// a download and a deletion; the pull renames it in place.
-    pub async fn preview(&self, links: &[&dyn PeerLink]) -> Result<(Preview, Vec<DeviceId>)> {
+    pub async fn preview(&self, links: &[&dyn PeerLink]) -> Result<(Preview, Vec<DeviceId>, Vec<DeviceId>)> {
         let index = self.load_index()?;
         let mine = |k: &str| index.entries.get(k).filter(|e| !e.version.deleted);
         let file = |v: &Version| !v.deleted && !v.is_dir;
         let mut out: BTreeMap<String, Action> = BTreeMap::new();
         let mut same: BTreeSet<String> = BTreeSet::new();
         let mut theirs: BTreeSet<String> = BTreeSet::new();
-        let (mut clashes, mut silent) = (BTreeSet::new(), Vec::new());
+        let (mut clashes, mut silent, mut waiting) = (BTreeSet::new(), Vec::new(), Vec::new());
         let mut notes: Vec<Note> = Vec::new();
         for link in links {
-            let (remote, _, truncated) = self.collect(*link, 0).await?;
+            let (remote, _, truncated, waits) = self.collect(*link, 0).await?;
+            // It gives no list to compare with, which is not the same as holding nothing.
+            if waits {
+                waiting.push(link.peer());
+                continue;
+            }
             let mut report = PullReport::default();
             // Deleted here after the last change there: its next pull deletes it too, also when a rule
             // leaves it out here by now.
@@ -974,6 +981,9 @@ impl DeviceSync {
             warning_words: notes.iter().map(|n| n.words.clone()).collect(),
             ..PlanSummary::default()
         };
+        if !waiting.is_empty() {
+            s.not_compared = s.local_files;
+        }
         let mut sizes = HashMap::new();
         for a in out.values() {
             match a {
@@ -1024,7 +1034,7 @@ impl DeviceSync {
             infos: Vec::new(),
             sizes,
         };
-        Ok((preview, silent))
+        Ok((preview, silent, waiting))
     }
 
     /// Takes out of a preview the folders that would be deleted here and will stay: a folder is
@@ -1072,7 +1082,7 @@ impl DeviceSync {
             self.scan().await?; // An earlier pull was stopped: its note is dealt with first.
         }
         let start = self.read_so_far(link).await?;
-        let (remote, since, truncated) = self.collect(link, start).await?;
+        let (remote, since, truncated, _) = self.collect(link, start).await?;
         let mut report = PullReport {
             truncated,
             ..PullReport::default()
@@ -2591,6 +2601,7 @@ impl PeerService for DeviceService {
                 entries: Vec::new(),
                 next_since: since,
                 more: false,
+                waits_for_preview: true,
             });
         };
         let (rows, more) = self
@@ -2603,6 +2614,7 @@ impl PeerService for DeviceService {
             entries: rows.into_iter().map(|(k, v, _)| (k, v)).collect(),
             next_since,
             more,
+            waits_for_preview: false,
         })
     }
 

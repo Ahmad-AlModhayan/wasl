@@ -1,7 +1,7 @@
 //! [`Remote`] over Google Drive: the Drive client for transfers, the account's node cache for
 //! listings (one crawl, then Changes deltas), and the store for resumable sessions.
 
-use crate::remote::{Listing, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec};
+use crate::remote::{Listing, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec, Whereabouts};
 use async_trait::async_trait;
 use std::path::Path;
 use std::sync::Arc;
@@ -140,6 +140,15 @@ impl Remote for DriveRemote {
             )));
         }
         Ok(Some(info(&f)))
+    }
+
+    async fn whereabouts(&self, id: &str) -> Result<Whereabouts> {
+        let fields = "id,name,mimeType,parents,trashed";
+        match self.client.get_file_fields(&self.account, id, fields).await {
+            Err(wasl_drive::DriveError::NotFound(_)) => Ok(Whereabouts::Gone),
+            Ok(f) if f.trashed => Ok(Whereabouts::Gone),
+            other => Ok(Whereabouts::In(other?.parents.and_then(|p| p.into_iter().next()))),
+        }
     }
 
     async fn create_folder(&self, parent_id: &str, name: &str) -> Result<RemoteInfo> {

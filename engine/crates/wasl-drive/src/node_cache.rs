@@ -253,6 +253,12 @@ impl Snapshot {
         self.by_id.get(id)
     }
 
+    /// `id`, or My Drive's own ID for its alias `root`: that is the one its items name as their
+    /// parent, so by the alias it would look empty.
+    fn real_id<'a>(&'a self, id: &'a str) -> &'a str {
+        if id == "root" { &self.root_id } else { id }
+    }
+
     pub fn children_of(&self, id: &str) -> &[DriveNode] {
         self.children
             .get(&Some(id.to_string()))
@@ -682,7 +688,7 @@ impl DriveNodeCache {
             return self.live_read(account, root_id, drive_id, true).await;
         }
         let mut out = SubtreeListing::default();
-        walk(&snap, root_id, "", &mut out);
+        walk(&snap, snap.real_id(root_id), "", &mut out);
         Ok(out)
     }
 
@@ -711,7 +717,8 @@ impl DriveNodeCache {
             return self.live_read(account, folder_id, drive_id, false).await;
         }
         let mut out = SubtreeListing::default();
-        take_children(snap.children_of(folder_id).iter().collect(), "", &mut out);
+        let kids = snap.children_of(snap.real_id(folder_id));
+        take_children(kids.iter().collect(), "", &mut out);
         Ok(out)
     }
 }
