@@ -22,7 +22,8 @@ use std::process::Command;
 use std::time::Duration;
 use support::{CURRENT, Device, PAIR_ID, eventually, expect_file, id_of, pair, share_folder};
 use wasl_core::{Reach, Route};
-use wasl_ipc::{Behind, ClientError};
+use wasl_ipc::{Behind, ClientError, Request};
+use wasl_proto::{FindBy, Lang};
 use wasl_store::Pair;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -353,25 +354,72 @@ async fn the_previous_releases_daemon_is_not_asked_what_it_cannot_read() {
     let client = old.client().await;
     client.create_pair(p).await.unwrap();
 
+    let id = || "watched".to_owned();
+    let lang = Lang::En;
+    let mut chosen = Pair::new("chosen", "Chosen", &old.folder.display().to_string());
+    chosen.route = Route::Devices;
+    chosen.reach = Reach::Lan;
+    chosen.find_by = FindBy::HomeNetwork;
+    // Every request the release before can't read, and those it would do without what was asked.
     let asked = [
-        client.preview_progress("watched").await.map(|_| ()),
-        client.cancel_preview("watched").await,
-        client.speed_limits().await.map(|_| ()),
-        client.set_speed_limits(Default::default()).await.map(drop),
+        Request::PatchPair {
+            id: id(),
+            changes: serde_json::json!({"name": "Renamed"}),
+            lang: None,
+        },
+        Request::PreviewProgress { id: id() },
+        Request::CancelPreview { id: id() },
+        Request::EmptyBinExpecting { expected: 0 },
+        Request::SuggestedFolders,
+        Request::SyncthingFolder {
+            folder: old.folder.display().to_string(),
+            lang: None,
+        },
+        Request::SpeedLimits,
+        Request::SetSpeedLimits {
+            limits: Default::default(),
+        },
+        Request::DeviceName,
+        Request::SetDeviceName { name: "Old".into() },
+        Request::DevicePort { lang },
+        Request::SetDevicePort { port: None, lang },
+        Request::LookForDevices,
+        Request::SharePairWith {
+            id: id(),
+            share: None,
+            all: true,
+            devices: Vec::new(),
+        },
+        Request::Diagnostics,
+        Request::UpdatePair {
+            pair: Pair { id: id(), ..chosen }.into(),
+            lang: None,
+        },
+        Request::InviteDevice {
+            find_by: FindBy::HomeNetwork,
+        },
+        Request::SetSetting {
+            key: "bin_retention_days".into(),
+            value: "365".into(),
+        },
     ];
-    for answer in asked {
-        match answer {
-            Ok(()) => assert!(client.protocol >= 2, "protocol {}", client.protocol),
-            Err(ClientError::NeedsUpdate { behind: Behind::Peer }) => assert!(client.protocol < 2),
-            Err(e) => panic!("{e:?}\n{}", old.logs()),
+    let mut wrong = Vec::new();
+    for request in asked {
+        let what = format!("{request:?}");
+        let answer = client.call::<serde_json::Value>(request);
+        match tokio::time::timeout(Duration::from_secs(20), answer).await {
+            Ok(Ok(_)) if client.protocol >= 2 => {}
+            Ok(Err(ClientError::NeedsUpdate { behind: Behind::Peer })) if client.protocol < 2 => {}
+            other => wrong.push(format!("{what}: {other:?}")),
         }
     }
-    // Nor is it asked to share a folder and say with whom in one step.
-    match client.share_pair_with("watched", None, true, Vec::new()).await {
-        Ok(_) => assert!(client.protocol >= 2, "protocol {}", client.protocol),
-        Err(ClientError::NeedsUpdate { behind: Behind::Peer }) => assert!(client.protocol < 2),
-        Err(e) => panic!("{e:?}\n{}", old.logs()),
-    }
+    assert!(
+        wrong.is_empty(),
+        "protocol {}:\n{}\n{}",
+        client.protocol,
+        wrong.join("\n"),
+        old.logs()
+    );
     // Whatever it answers, it is the daemon's answer, not a lost connection.
     let preview = client.preview("watched").await;
     assert!(

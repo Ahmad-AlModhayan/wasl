@@ -2,6 +2,7 @@
 //! JSON value per line.
 
 use crate::paths::Paths;
+use crate::proto::Frame;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::io;
@@ -25,6 +26,22 @@ pub struct LineReader {
     inner: BufReader<ReadHalf<BoxStream>>,
     buf: Vec<u8>,
     limit: usize,
+}
+
+/// What can be told of a request the daemon can't read: which answer the client waits for, and
+/// the name it asked by.
+#[derive(serde::Deserialize)]
+pub(crate) struct Unread {
+    pub id: u64,
+    pub request: UnreadRequest,
+    /// The language to answer in, itself perhaps one this daemon doesn't know.
+    #[serde(default)]
+    pub lang: serde_json::Value,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct UnreadRequest {
+    pub op: String,
 }
 
 pub struct LineWriter {
@@ -55,18 +72,45 @@ impl LineReader {
     /// wiped once the value is parsed or refused, and never left behind when it grows (security
     /// review S4-5). The parsed value owns its own copy: [`crate::Passphrase`] wipes that one.
     pub async fn read<T: DeserializeOwned>(&mut self) -> io::Result<Option<T>> {
-        let result = self.read_line().await;
+        let result = self.fill_line().await.and_then(|more| self.parse(more));
         self.buf.zeroize();
         result
     }
 
-    async fn read_line<T: DeserializeOwned>(&mut self) -> io::Result<Option<T>> {
+    /// [`LineReader::read`] for the daemon: a request it can't read, as a newer client sends one it
+    /// doesn't know, still gives the id to answer, and the lines after it are read.
+    pub(crate) async fn read_frame(&mut self) -> io::Result<Option<Result<Frame, Unread>>> {
+        let result = self.fill_line().await.and_then(|more| {
+            self.parse(more)
+                .map(|frame| frame.map(Ok))
+                .or_else(|e| match self.parse::<Unread>(more) {
+                    Ok(Some(unread)) => Ok(Some(Err(unread))),
+                    _ => Err(e),
+                })
+        });
+        self.buf.zeroize();
+        result
+    }
+
+    /// The line in the buffer as a value; None when the stream ended instead (`more` is false).
+    fn parse<T: DeserializeOwned>(&self, more: bool) -> io::Result<Option<T>> {
+        if !more {
+            return Ok(None);
+        }
+        let line = self.buf.strip_suffix(b"\n").unwrap_or(&self.buf);
+        serde_json::from_slice(line)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    /// Reads the next line into the buffer; false at the end of the stream.
+    async fn fill_line(&mut self) -> io::Result<bool> {
         self.buf.clear();
         loop {
             let available = self.inner.fill_buf().await?;
             if available.is_empty() {
                 return if self.buf.is_empty() {
-                    Ok(None)
+                    Ok(false)
                 } else {
                     Err(io::Error::new(io::ErrorKind::UnexpectedEof, "line cut short"))
                 };
@@ -81,10 +125,7 @@ impl LineReader {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "message too long"));
             }
             if done {
-                let line = self.buf.strip_suffix(b"\n").unwrap_or(&self.buf);
-                return serde_json::from_slice(line)
-                    .map(Some)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+                return Ok(true);
             }
         }
     }

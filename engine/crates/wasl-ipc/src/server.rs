@@ -3,8 +3,8 @@
 
 use crate::auth::{self, ClientProof, DaemonProof, Opening, Token, Welcome};
 use crate::paths::Paths;
-use crate::proto::{Event, Frame, RemoteError, Request, VersionRange};
-use crate::transport::{self, BoxStream, Listener};
+use crate::proto::{DAEMON_BEHIND, ErrorKind, Event, Frame, RemoteError, Request, VersionRange};
+use crate::transport::{self, BoxStream, Listener, Unread};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -171,7 +171,15 @@ async fn connection<H: Handler>(
     reader.set_limit(transport::MAX_LINE);
 
     let writer = Arc::new(Mutex::new(writer));
-    while let Some(frame) = reader.read::<Frame>().await? {
+    while let Some(frame) = reader.read_frame().await? {
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(Unread { id, request, lang }) => {
+                let err = unreadable(&request.op).worded(serde_json::from_value(lang).unwrap_or(None));
+                writer.lock().await.write(&Frame::Err { id, err }).await?;
+                continue;
+            }
+        };
         let Frame::Request { id, request, lang } = frame else {
             continue;
         };
@@ -243,6 +251,22 @@ async fn connection<H: Handler>(
         });
     }
     Ok(())
+}
+
+/// The answer to a request this daemon doesn't know, or one with a value it doesn't know: a newer
+/// client asked. What the request holds is never repeated (it can be a passphrase), only its name.
+fn unreadable(op: &str) -> RemoteError {
+    let op: String = op
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(40)
+        .collect();
+    RemoteError::refused(
+        ErrorKind::Unsupported,
+        DAEMON_BEHIND,
+        Default::default(),
+        format!("the running wasld can't read the request \"{op}\": it is older than the program that asked"),
+    )
 }
 
 /// Explains why the pipe could not be made. On Windows the name is per user and data folder, so
