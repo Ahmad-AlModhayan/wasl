@@ -38,19 +38,40 @@ pub struct Server<H: Handler> {
     unproven: Arc<Semaphore>,
 }
 
-/// How many connections may be in the handshake at once. Any local process can open the pipe;
-/// without a cap, one that opens thousands and never speaks holds a task and a buffer for each
-/// until the handshake timeout (security review 2026-10). This user's own clients finish the
-/// handshake in milliseconds, so they rarely need more than one or two.
+/// How many connections may be in the handshake at once. A program of this user can open the pipe
+/// without the token; without a cap, one that opens thousands and never speaks holds a task and a
+/// buffer for each until the handshake timeout (security review 2026-10). This user's own clients
+/// finish the handshake in milliseconds, so they rarely need more than one or two.
 pub const MAX_UNPROVEN: usize = 16;
 
 /// How long a client may take to finish the handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl<H: Handler> Server<H> {
-    /// Binds the socket and writes a fresh token. Fails if this user's daemon already runs.
+    /// Binds the socket and writes a fresh token. Fails if this user's daemon already runs. On
+    /// Windows the pipe has Windows' default access rule: `wasld` uses `Server::bind_with`.
     pub fn bind(paths: &Paths, handler: Arc<H>, version: impl Into<String>) -> io::Result<Server<H>> {
-        let listener = Listener::bind(paths).map_err(|e| in_use(paths, e))?;
+        Self::on(Listener::bind(paths), paths, handler, version)
+    }
+
+    /// [`Server::bind`] with every instance of the pipe made by `make`, under its access rule.
+    #[cfg(windows)]
+    pub fn bind_with(
+        paths: &Paths,
+        handler: Arc<H>,
+        version: impl Into<String>,
+        make: transport::MakePipe,
+    ) -> io::Result<Server<H>> {
+        Self::on(Listener::bind_with(paths, make), paths, handler, version)
+    }
+
+    fn on(
+        listener: io::Result<Listener>,
+        paths: &Paths,
+        handler: Arc<H>,
+        version: impl Into<String>,
+    ) -> io::Result<Server<H>> {
+        let listener = listener.map_err(|e| in_use(paths, e))?;
         let token = Token::create(&paths.token())?;
         let (events, _) = broadcast::channel(1024);
         Ok(Server {
@@ -235,7 +256,9 @@ fn in_use(paths: &Paths, e: io::Error) -> io::Error {
             return io::Error::new(
                 io::ErrorKind::AddrInUse,
                 format!(
-                    "the pipe name {} is in use by another program, so wasld cannot listen",
+                    "the pipe name {} is in use by another program, or by another user of this \
+                     computer, so wasld cannot listen. Close that program or sign that user out, \
+                     then start wasld again",
                     paths.pipe_name()
                 ),
             );
@@ -266,11 +289,20 @@ fn owner_is_wasld(paths: &Paths) -> bool {
 fn probe(name: &str, token: &Token) -> io::Result<bool> {
     use crate::auth::Hello;
     use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+    /// The holder, who may be another user, learns who this is and cannot act as this user.
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+    let since = std::time::Instant::now();
     let pipe = loop {
-        match std::fs::OpenOptions::new().read(true).write(true).open(name) {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(name)
+        {
             Ok(p) => break p,
             // All instances busy: a live daemon makes a new one at once.
-            Err(e) if e.raw_os_error() == Some(231) => {
+            Err(e) if e.raw_os_error() == Some(231) && since.elapsed() < HANDSHAKE_TIMEOUT => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => return Err(e),

@@ -42,7 +42,10 @@ holds at most one item per name key in a folder.
    case-sensitive device. Every key with that name, and everything under it, stays out of the
    plan on both sides and is named in the run's notes until one of them is renamed. Nothing is
    merged, binned or trashed (SRS FR-C7). Two items with exactly the same name in one Drive folder
-   keep the older rule: the newest syncs, the others are reported.
+   keep the older rule: the newest syncs, the others are reported. The exception is a folder with a
+   synced file that isn't in the listed one, in a pair that deletes: the file may be in the folder
+   left out, so the name waits like a clash until one of the two is renamed or gone. A synced file
+   moved into a waiting name, on either side, waits with it.
 3. **A rename made on the device stays a rename**: the old name synced and gone here, the new name
    only here. When Drive's copy is as synced, or gone, it syncs as an upload of the new name and
    the removal of the old one, like any rename made on the device; other devices then follow it by

@@ -20,7 +20,7 @@ mod support;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
-use support::{CURRENT, Device, expect_file, id_of, pair, share_folder};
+use support::{CURRENT, Device, PAIR_ID, eventually, expect_file, id_of, pair, share_folder};
 use wasl_core::{Reach, Route};
 use wasl_store::Pair;
 
@@ -121,6 +121,50 @@ async fn the_previous_release_invites_this_one_pairs_syncs_both_ways_and_removes
 async fn this_release_invites_the_previous_one_pairs_syncs_both_ways_and_removes_it() {
     let (_root, old, new) = mixed().await;
     pair_sync_both_ways_and_remove(&new, &old).await;
+}
+
+/// `a` offers the folder. `b` syncs a while, removes its pair and accepts the same share again on
+/// another folder: what is there reaches `a`, although `a` has read further in the old pair.
+async fn accept_the_same_share_again(a: &Device, b: &Device) {
+    pair(a, b).await;
+    share_folder(a, b).await;
+    let both = [a, b];
+    for n in 1..=8 {
+        let text = format!("edit {n}");
+        std::fs::write(b.path("notes.txt"), &text).unwrap();
+        expect_file(a, &both, "notes.txt", Some(&text)).await;
+    }
+
+    let (ca, cb) = (a.client().await, b.client().await);
+    let ida = id_of(a).await;
+    let share = ca.share_pair(PAIR_ID, None).await.unwrap(); // the code it has
+    let old = cb.status().await.unwrap().pairs.remove(0).pair;
+    cb.delete_pair(&old.id).await.unwrap();
+    let second = b.folder.with_file_name(format!("{} second", b.name));
+    std::fs::create_dir(&second).unwrap();
+    std::fs::write(second.join("new.txt"), "new here").unwrap();
+    let again = eventually("the share to be accepted again", &both, || async {
+        cb.accept_offer(&share, &ida, &second.display().to_string(), None)
+            .await
+            .ok()
+    })
+    .await;
+    cb.sync(&again.id, wasl_engine::Trigger::Preview).await.unwrap();
+    expect_file(a, &both, "new.txt", Some("new here")).await;
+}
+
+/// This tree's daemon accepts again, and the previous release reads its new folder from the start.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_previous_release_gets_the_files_of_a_share_this_one_accepts_again() {
+    let (_root, old, new) = mixed().await;
+    accept_the_same_share_again(&old, &new).await;
+}
+
+/// The previous release's daemon accepts again and counts from zero, and this tree notices.
+#[tokio::test(flavor = "multi_thread")]
+async fn this_release_gets_the_files_of_a_share_the_previous_one_accepts_again() {
+    let (_root, old, new) = mixed().await;
+    accept_the_same_share_again(&new, &old).await;
 }
 
 /// The previous release's command line connects to this tree's daemon and lists its pairs.

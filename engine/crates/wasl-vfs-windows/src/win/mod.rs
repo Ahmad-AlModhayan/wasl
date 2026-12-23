@@ -3,6 +3,7 @@
 //! in step with the pair's tree (`sync`) and the pin-state watcher (`watch`).
 
 mod cf;
+pub(crate) use cf::user_sid;
 mod fetch;
 mod sync;
 mod watch;

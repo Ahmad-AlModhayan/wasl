@@ -131,7 +131,7 @@ on the device (FR-O5).
 
 | | Mechanism | Crate / target | Notes |
 |---|---|---|---|
-| Windows | Cloud Files API (placeholders, hydrate on open), the OneDrive mechanism | `wasl-vfs-windows` | Calls Win32 through the `windows` crate: the only crate where `unsafe` is allowed, kept to thin wrappers with the safety reasoning written at each call |
+| Windows | Cloud Files API (placeholders, hydrate on open), the OneDrive mechanism | `wasl-vfs-windows` | Calls Win32 through the `windows` crate: the only crate where `unsafe` is allowed (it also holds the daemon's volume and pipe calls), kept to thin wrappers with the safety reasoning written at each call |
 | Linux | FUSE 3 mount (`fuser`) | `wasl-vfs::fuse` | The pair's folder becomes a mount while wasld runs |
 | macOS | File Provider extension (`NSFileProviderReplicatedExtension`), one domain per view | `macos-provider` (Swift, in the separate desktop client repo) talking to wasld; `wasld::provider` | Builds and is tested on a Mac; running it needs an Apple signing team (§2.6) |
 | Android | DocumentsProvider (exists since 1.1.4) | app | Reads through the engine's `Hydrator` so vault v2 and the cache are shared |
