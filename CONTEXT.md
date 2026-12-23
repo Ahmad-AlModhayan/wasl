@@ -27,7 +27,7 @@ is a typed reason, worded by the error catalogue (ADR-0003); Wasl is English fir
 and remote (ADR-0004). `Foo.txt` and `foo.txt`, or `أحمد` in NFC and NFD, are one name. A pair holds
 one item per name in a folder; a name held twice on one side is a **name clash**, left out of the
 sync and reported until one is renamed. _Avoid_: duplicate (that is Drive's word for two items with
-exactly the same name).
+exactly the same name; the newest of them syncs, unless a file synced in that folder isn't in it).
 
 **Vault**: a Drive folder whose files Wasl encrypts, names included, before they leave the device.
 A pair on a vault folder is linked to that vault; a plain pair never writes into one.

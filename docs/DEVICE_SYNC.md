@@ -115,13 +115,23 @@ kept locally on each device and changed only by pairing.
 ## 4. The sync model: version vectors (`wasl-core::vv`, `wasl-core::nway`)
 
 Today's planner compares two sides with one baseline. Device sync has N participants, so each
-file version carries a **version vector** (FR-C4): a map from short device ID to a counter.
+file version carries a **version vector** (FR-C4): a map from an index's short ID to a counter.
 
 - **Local index** per pair on each device: for each key, `{hash (BLAKE3), size, mtime, vv,
   deleted, seq}`. `seq` is a per-device sequence number that grows with each change, so peers ask
   "what changed since seq N".
+- **A new index** (a new pair, a pair pointed at another folder, a share accepted again after its
+  pair was removed) starts its `seq` above every number this device used before, and counts its
+  changes under a short ID of its own. Peers remember how far they read by pair and device, so they
+  read the new index from its first change, whatever release they run, and a file in it that has
+  the name of an earlier one is a conflict, not an older version.
+- **A device on an earlier release** starts at 0 again when it accepts a share again. A peer reads it
+  from the start when it finds nothing at or after the point it had read to, or was told meanwhile
+  that the device doesn't share the pair. Two things stay as they were for an index
+  started on the earlier release, and updating the device later doesn't repair them: changes are missed if its new count passed that point before the peer asked at all, and its own
+  file with the name of an earlier one is taken for the older version (its content goes to the bin).
 - **A local change** (scan finds size/mtime/hash differs from the index, FR-C1) increments this
-  device's counter in the key's vv. A deletion keeps a tombstone (`deleted: true`) with its vv
+  index's counter in the key's vv. A deletion keeps a tombstone (`deleted: true`) with its vv
   for 90 days, so a delete propagates instead of being undone by a peer that still has the file.
 - **Comparing a key** between local `L` and remote `R` (FR-C5):
   - `R.vv` dominates (≥ everywhere, > somewhere): take R (download, delete or rename).
@@ -269,6 +279,10 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
 - **One connection to each device:** when a handshake shows that a device is connected already, the
   new connection is closed and the old one stays, since a transfer may be running on it. The old one gives way
   when it no longer answers (2 seconds), or when it goes beyond the home network and the new one does not.
+- **What a device is**: each member tells the others whether it is a desktop, a laptop or a phone
+  (`Request::About`), for the icon beside its name. A computer with a battery of its own is a laptop.
+  The answer is kept, so it also shows while the device is away. A device on an earlier version
+  doesn't say, and its kind stays unknown.
 - **Tailscale counts as the home network** (`wasl-net::nets`): a pair with reach `lan` also syncs over
   a link to an address in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, on both ends, but only while this
   device has Tailscale's own adapter up and reaches that address through it. Mobile carriers use the same IPv4 range for their customers,

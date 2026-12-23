@@ -134,6 +134,7 @@ impl WaslDevices {
             },
             discover: init.discover,
             nets: wasl_net::Nets::system(),
+            kind: wasl_proto::DeviceKind::Phone,
         };
         // On a thread of its own: it may wait a moment for the port, and an app may open its
         // devices from its main thread.

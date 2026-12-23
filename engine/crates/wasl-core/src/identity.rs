@@ -43,6 +43,9 @@ pub struct NameCheck {
     pub rekeyed: Vec<(String, BaselineEntry)>,
     /// Paths whose name is held twice on one side, left out of this plan.
     pub clashes: Vec<String>,
+    /// Synced files moved into one of those on either side, under the name they were synced by. They
+    /// are left out too: their old place would read as deleted.
+    pub moved_in: Vec<String>,
 }
 
 fn is_under(key: &str, folder: &str) -> bool {
@@ -251,6 +254,72 @@ fn find_mapped_clashes(input: &PlanInput, clash: &mut BTreeSet<String>) {
     }
 }
 
+/// Holds back each device file whose key is a Google file's: one titled exactly like it. The two are
+/// different items, and the key goes to the Google file and its export, so the file stays as it is
+/// here under its name. Returns their keys, for the run to name. Once the Google file and its export
+/// are both gone, the export's row goes instead: it would hold the device file back for good.
+pub fn hold_same_titles(input: &mut PlanInput) -> Vec<String> {
+    let google: BTreeSet<&String> = input
+        .remote
+        .iter()
+        .filter(|(_, r)| r.google_mime.is_some())
+        .map(|(k, _)| k)
+        .collect();
+    let local = &input.local;
+    // The entry under the export's key is another file, so the scan did not find the export.
+    input.baseline.retain(|k, b| {
+        b.export_mime.is_none()
+            || google.contains(k)
+            || local
+                .get(k)
+                .is_none_or(|l| l.is_dir || same_name(&b.local_rel, &l.rel))
+    });
+    let (baseline, remote) = (&input.baseline, &input.remote);
+    let held: Vec<String> = input
+        .local
+        .iter()
+        .filter(|(k, l)| {
+            let export = baseline.get(*k).filter(|b| b.export_mime.is_some());
+            let google = remote.get(*k).is_some_and(|r| r.google_mime.is_some());
+            !l.is_dir
+                && (google || export.is_some())
+                && !export.is_some_and(|b| same_name(&b.local_rel, &l.rel))
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in &held {
+        input.taken.extend(input.local.remove(k).map(|l| l.rel));
+        input.local_rel_by_key.remove(k);
+    }
+    held
+}
+
+/// Synced files gone from their place on this device, with a new file like them (the size, and the
+/// time or the name) in a clash: they were moved there.
+fn moved_in_here(input: &PlanInput, clash: &BTreeSet<String>) -> Vec<String> {
+    let name = |rel: &str| rel.rsplit('/').next().unwrap_or(rel).to_owned();
+    let mut times: BTreeSet<(u64, i64)> = BTreeSet::new();
+    let mut names: BTreeSet<(u64, String)> = BTreeSet::new();
+    for (k, l) in &input.local {
+        let as_synced = |b: &BaselineEntry| b.local_size == l.size && b.local_mtime == l.mtime;
+        if !l.is_dir && in_clash(clash, k) && !input.baseline.get(k).is_some_and(as_synced) {
+            times.insert((l.size, l.mtime));
+            names.insert((l.size, name(&l.rel)));
+        }
+    }
+    input
+        .baseline
+        .iter()
+        .filter(|(k, b)| {
+            !b.is_dir
+                && !input.local.contains_key(*k)
+                && (times.contains(&(b.local_size, b.local_mtime))
+                    || names.contains(&(b.local_size, name(&b.local_rel))))
+        })
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
 /// Applies the name rule to `input`. `drive_clashes` are the Drive paths the listing left out
 /// because another item in the same folder has the same name.
 pub fn check_names(mut input: PlanInput, drive_clashes: &[String]) -> NameCheck {
@@ -268,7 +337,7 @@ pub fn check_names(mut input: PlanInput, drive_clashes: &[String]) -> NameCheck 
         .filter(|(k, _)| in_clash(&clash, k))
         .map(|(_, r)| r.id.as_str())
         .collect();
-    let moved_into_clash: BTreeSet<String> = input
+    let mut moved_in: BTreeSet<String> = input
         .baseline
         .iter()
         .filter(|(k, b)| {
@@ -277,15 +346,38 @@ pub fn check_names(mut input: PlanInput, drive_clashes: &[String]) -> NameCheck 
         })
         .map(|(k, _)| k.clone())
         .collect();
+    moved_in.extend(moved_in_here(&input, &clash));
+    moved_in.retain(|k| !in_clash(&clash, k));
+    // A synced folder gone here stays on Drive while something in it waits: trashing it would take
+    // that along. One gone on Drive goes from here only once it is empty, so it needs no hold.
+    let left: BTreeSet<String> = moved_in
+        .iter()
+        .chain(input.remote.keys().filter(|k| in_clash(&clash, k)))
+        .flat_map(|k| k.match_indices('/').map(|(i, _)| k[..i].to_owned()))
+        .filter(|dir| !input.local.contains_key(dir) && input.baseline.contains_key(dir))
+        .collect();
 
     let mut clashes: BTreeSet<String> = BTreeSet::new();
-    let input = input.without_ignored(|k, _| {
-        let hit = in_clash(&clash, k) || moved_into_clash.contains(k);
+    let rels = if clash.is_empty() {
+        BTreeMap::new()
+    } else {
+        input.local_rel_by_key.clone()
+    };
+    let mut input = input.without_ignored(|k, _| {
+        let hit = in_clash(&clash, k);
         if hit {
             clashes.insert(k.to_owned());
         }
-        hit
+        hit || moved_in.contains(k) || left.contains(k)
     });
+    // They wait, but their names are still theirs.
+    input.taken.extend(
+        clashes
+            .iter()
+            .chain(&moved_in)
+            .chain(drive_clashes)
+            .map(|k| rels.get(k).unwrap_or(k).clone()),
+    );
     // Report each spelling of a clashing name, not everything under a clashing folder.
     let mut reported: Vec<String> = Vec::new();
     for k in clashes.into_iter().chain(drive_clashes.iter().cloned()) {
@@ -300,6 +392,7 @@ pub fn check_names(mut input: PlanInput, drive_clashes: &[String]) -> NameCheck 
         input,
         rekeyed,
         clashes: reported,
+        moved_in: moved_in.into_iter().collect(),
     }
 }
 

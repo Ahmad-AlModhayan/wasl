@@ -67,6 +67,9 @@ pub struct IndexEntry {
 /// What one participant knows about a pair: every key it has, had (tombstones) or received.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Index {
+    /// The participant this index's own changes are counted under. One per index, not per device: a
+    /// device that starts a new index counts from 1 again, and under its old id its first versions
+    /// would look older than the ones others remember.
     pub me: ShortId,
     pub seq: u64,
     pub entries: BTreeMap<String, IndexEntry>,
@@ -97,6 +100,11 @@ impl Index {
             me,
             ..Self::default()
         }
+    }
+
+    /// An empty index whose first change gets the number after `seq`.
+    pub fn starting_after(me: ShortId, seq: u64) -> Self {
+        Index { seq, ..Self::new(me) }
     }
 
     pub fn get(&self, key: &str) -> Option<&Version> {

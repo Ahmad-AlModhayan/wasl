@@ -613,6 +613,10 @@ impl PeerLink for OneChunkAtATime {
     ) -> wasl_net::PeerResult<Vec<std::net::SocketAddr>> {
         self.link.addresses(ours).await
     }
+
+    async fn about(&self) -> wasl_net::PeerResult<wasl_net::peer::About> {
+        self.link.about().await
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1311,6 +1315,10 @@ impl PeerLink for HookLink {
     ) -> wasl_net::PeerResult<Vec<std::net::SocketAddr>> {
         self.inner.addresses(ours).await
     }
+
+    async fn about(&self) -> wasl_net::PeerResult<wasl_net::peer::About> {
+        self.inner.about().await
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1755,6 +1763,10 @@ impl PeerLink for TamperLink {
     ) -> wasl_net::PeerResult<Vec<std::net::SocketAddr>> {
         self.inner.addresses(ours).await
     }
+
+    async fn about(&self) -> wasl_net::PeerResult<wasl_net::peer::About> {
+        self.inner.about().await
+    }
 }
 
 /// The name a Windows disk gives `key` on this device's side of a pull.
@@ -1961,6 +1973,38 @@ async fn an_unchanged_file_is_reported_again_once_its_rule_goes() {
     let c = Device::new(3);
     c.pull_from(&a).await;
     assert_eq!(a.files(), c.files());
+}
+
+/// The entry another device had read up to is left out by a rule now: that device reads the folder
+/// from the start once, loses nothing, and goes on from there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_over_the_last_entry_read_costs_the_others_one_reading() {
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("a.txt", b"a");
+    a.sync.scan().await.unwrap();
+    a.write("z.txt", b"z");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    let peer = b.link_to(&a).peer().to_string();
+    let read = || b.store.lock().peer_since("p", &peer).unwrap();
+    let before = read();
+
+    a.pair.ordered_rules = Some(vec!["z.txt".into()]);
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    let r = b.pull_from(&a).await;
+    assert_eq!((0, 0, 0), (r.deleted, r.conflicts, b.bin_count()), "{r:?}");
+    assert_eq!(2, b.files().len());
+    let after = read();
+    assert!(0 < after && after < before, "{after} of {before}");
+    b.pull_from(&a).await;
+    assert_eq!(after, read(), "settled");
+
+    a.write("a.txt", b"edited");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    assert_eq!(a.files()["a.txt"], b.files()["a.txt"]);
+    assert_eq!(2, b.files().len());
 }
 
 /// Links in the folder aren't followed, and rules behind one are named, not lost.

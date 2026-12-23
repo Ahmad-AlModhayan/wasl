@@ -242,3 +242,95 @@ async fn a_rename_followed_from_drive_never_loses_the_file() {
     })
     .await;
 }
+
+/// A folder trashed on Drive while the device added a file in it is made again there. Stopped
+/// anywhere in that run, and with the old folder back from Drive's bin before the next one, the
+/// device's file stays here and the restored one stays on Drive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_restored_after_a_stop_while_it_was_made_again_loses_nothing() {
+    static OLD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    fn make() -> World {
+        let w = World::new();
+        w.write("D/a.txt", "a");
+        w.write("other.txt", "o");
+        futures_block(w.sync());
+        *OLD.lock().unwrap() = w.drive.id_of("Sync/D").unwrap();
+        w.write("D/new.txt", "only here");
+        assert!(w.drive.trash_path("Sync/D"));
+        w
+    }
+    fn stopped_then_restored(w: &World, _plan: Arc<FaultPlan>) -> Step<'_> {
+        Box::pin(async move {
+            w.sync().await;
+            assert!(w.drive.restore(&OLD.lock().unwrap(), true));
+        })
+    }
+    for_each_kill_point_in(make, stopped_then_restored, |seen| {
+        let at = format!("{:?}", seen.point);
+        assert_eq!(RunStatus::Success, seen.status, "{at}");
+        let here = seen.local.get("D/new.txt").map(String::as_str);
+        assert_eq!(Some("only here"), here, "{at}: {:?}", seen.local);
+        let there = seen.drive.get("D/a.txt").map(String::as_str);
+        assert_eq!(Some("a"), there, "{at}: {:?}", seen.drive);
+    })
+    .await;
+}
+
+/// A Google Doc exported next to a device file a rule ignores: wherever the run stops, that file
+/// keeps its name and content.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_next_to_an_ignored_file_never_touches_it() {
+    fn make() -> World {
+        let w = World::new();
+        w.write(".waslignore", "*.docx\n");
+        w.write("Plan.docx", "mine, ignored");
+        futures_block(w.sync());
+        w.drive.put_google_doc("Sync/Plan", wasl_core::docs::GOOGLE_DOC);
+        w
+    }
+    for_each_kill_point(make, |seen| {
+        let at = format!("{:?}", seen.point);
+        assert_eq!(RunStatus::Success, seen.status, "{at}");
+        for files in [&seen.local_at_stop, &seen.local] {
+            let mine = files.get("Plan.docx").map(String::as_str);
+            assert_eq!(Some("mine, ignored"), mine, "{at}: {files:?}");
+        }
+        assert_eq!(0, seen.binned, "{at}");
+        assert!(seen.trashed.is_empty(), "{at}: {:?}", seen.trashed);
+    })
+    .await;
+}
+
+/// Two Google Docs that would take the same name, next to a real file: wherever the run stops, the
+/// real file is untouched on both sides and the exports stay apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_exports_in_one_run_never_touch_the_real_file() {
+    fn make() -> World {
+        let w = World::new();
+        // One at a time, so every run passes the points in the counted order.
+        w.engine.store().lock().set_setting("concurrency", "1").unwrap();
+        w.write("Report.docx", "real");
+        futures_block(w.sync());
+        for title in ["Report", "Report (Google Doc)"] {
+            w.drive
+                .put_google_doc(&format!("Sync/{title}"), wasl_core::docs::GOOGLE_DOC);
+        }
+        w
+    }
+    for_each_kill_point(make, |seen| {
+        let at = format!("{:?}", seen.point);
+        assert_eq!(RunStatus::Success, seen.status, "{at}");
+        for files in [&seen.local_at_stop, &seen.local, &seen.drive] {
+            assert_eq!(Some("real"), files.get("Report.docx").map(String::as_str), "{at}");
+        }
+        let store = seen.world.engine.store().lock();
+        let rows = store.load_baseline(&seen.world.pair_id).unwrap();
+        assert_ne!(
+            rows["Report"].local_rel, rows["Report (Google Doc)"].local_rel,
+            "{at}"
+        );
+        assert_eq!(0, seen.binned, "{at}");
+        assert!(seen.trashed.is_empty(), "{at}: {:?}", seen.trashed);
+    })
+    .await;
+}
