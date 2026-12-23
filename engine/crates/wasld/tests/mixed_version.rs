@@ -20,7 +20,9 @@ mod support;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
-use support::{CURRENT, Device, PAIR_ID, eventually, expect_file, id_of, pair, share_folder};
+use support::{
+    CURRENT, Device, PAIR_ID, eventually, expect_file, expect_file_with, id_of, pair, share_folder,
+};
 use wasl_core::{Reach, Route};
 use wasl_ipc::{Behind, ClientError, Request};
 use wasl_proto::{FindBy, Lang};
@@ -479,5 +481,121 @@ async fn the_previous_releases_command_line_lists_the_pairs_of_this_daemon() {
             "the previous `wasl {}` does not list the pair:\n{stdout}\n{stderr}",
             args.join(" ")
         );
+    }
+}
+
+/// Every run these devices have in their history, once there was no new one for five seconds.
+async fn runs_until_quiet(all: &[&Device]) -> usize {
+    let begin = std::time::Instant::now();
+    let (mut n, mut since) = (0, std::time::Instant::now());
+    while since.elapsed() < Duration::from_secs(5) {
+        assert!(
+            begin.elapsed() < Duration::from_secs(50),
+            "still running: {n} runs"
+        );
+        let mut now = 0;
+        for d in all {
+            now += d.client().await.runs(None, 1000).await.unwrap().len();
+        }
+        if now != n {
+            (n, since) = (now, std::time::Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    n
+}
+
+async fn listen_of(d: &Device) -> String {
+    let info = d.client().await.devices().await.unwrap();
+    info.listen.expect("it listens")
+}
+
+/// Three devices, one of them on the previous release. A change made while one is away reaches it
+/// once it is back, with nobody asking for a sync, whichever release it runs. Then all three stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_changed_while_one_of_three_was_away_comes_and_then_all_are_quiet() {
+    let (root, mut old, mut new) = mixed().await;
+    let third = Device::start(CURRENT, root.path(), "Third").await;
+    pair(&new, &old).await;
+    pair(&new, &third).await;
+    share_folder(&new, &old).await;
+    let (cn, co, ct) = (new.client().await, old.client().await, third.client().await);
+    let (id_new, id_old, id_third) = (id_of(&new).await, id_of(&old).await, id_of(&third).await);
+    eventually(
+        "the first two to know the third",
+        &[&new, &old, &third],
+        || async {
+            let known = co.devices().await.ok()?.devices;
+            known.iter().any(|d| d.id == id_third).then_some(())
+        },
+    )
+    .await;
+    co.connect_device(&listen_of(&third).await).await.unwrap();
+    ct.connect_device(&listen_of(&old).await).await.unwrap();
+    let share = cn.share_pair(PAIR_ID, None).await.unwrap();
+    cn.share_with(PAIR_ID, false, vec![id_old.clone(), id_third.clone()])
+        .await
+        .unwrap();
+    let folder = third.folder.display().to_string();
+    let p = eventually("the third to accept", &[&new, &third], || async {
+        ct.accept_offer(&share, &id_new, &folder, None).await.ok()
+    })
+    .await;
+    ct.share_with(&p.id, false, vec![id_new.clone(), id_old.clone()])
+        .await
+        .unwrap();
+    let theirs = co.status().await.unwrap().pairs.remove(0).pair.id;
+    co.share_with(&theirs, false, vec![id_new, id_third])
+        .await
+        .unwrap();
+    ct.sync(&p.id, wasl_engine::Trigger::Preview).await.unwrap();
+    std::fs::write(new.path("first.txt"), "x").unwrap();
+    for d in [&old, &third] {
+        expect_file(d, &[&new, &old, &third], "first.txt", Some("x")).await;
+    }
+    drop((cn, co, ct));
+    let mut before = runs_until_quiet(&[&new, &old, &third]).await;
+
+    for (away_is_old, away_dials_first) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (away, here) = if away_is_old {
+            (&mut old, &new)
+        } else {
+            (&mut new, &old)
+        };
+        let first = if away_dials_first { "it" } else { "the other" };
+        let name = format!("while {} was away, {first} dials first.txt", away.name);
+        away.stop();
+        std::fs::write(here.path(&name), "x").unwrap();
+        expect_file_with(&third, &[here, &third], &name, Some("x"), false).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        away.restart().await;
+        let back = std::time::Instant::now();
+        // Loopback has no discovery, and its addresses are not dialed again after a restart.
+        let listens = [listen_of(away).await, listen_of(here).await];
+        let (ca, ch) = (away.client().await, here.client().await);
+        if away_dials_first {
+            ca.connect_device(&listens[1]).await.unwrap();
+            ch.connect_device(&listens[0]).await.unwrap();
+        } else {
+            ch.connect_device(&listens[0]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            ca.connect_device(&listens[1]).await.unwrap();
+        }
+        expect_file_with(away, &[&third], &name, Some("x"), false).await;
+        let after = back.elapsed();
+        println!("{name}: after {} ms", after.as_millis());
+        // Any service that has just started runs its folders once after about 7 seconds, and that
+        // brings the change in the other three cases: 0.5.0 tells only who is connected as it
+        // changes, and forgets what it is told before it has a connection of its own.
+        if away_is_old && away_dials_first {
+            assert!(after < Duration::from_secs(5), "told as it connects: {after:?}");
+        }
+        let third_listens = listen_of(&third).await;
+        ca.connect_device(&third_listens).await.unwrap();
+        third.client().await.connect_device(&listens[0]).await.unwrap();
+        let runs = runs_until_quiet(&[&new, &old, &third]).await;
+        println!("{} runs until quiet", runs - before);
+        assert!(runs - before <= 20, "{} runs for one file", runs - before);
+        before = runs;
     }
 }
