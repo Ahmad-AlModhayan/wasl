@@ -18,7 +18,9 @@
 //!
 //! A run that is skipped (its conditions, device sync off), fails, is blocked or is cancelled takes
 //! nothing, and the pair waits `Timing::skip_wait` before it tries again. A partial run takes what
-//! was seen before it and also waits, so its failed items are not retried on every tick.
+//! was seen before it and also waits, so its failed items are not retried on every tick. Each run in
+//! a row that fails, is blocked or is cancelled waits longer ([`backoff`]); a run that succeeds, a
+//! change to the pair or signing in again ends the wait ([`Standing`]).
 //!
 //! A run that fails for a passing reason (Drive can't be reached, is busy or has a problem) is
 //! retried by the engine's one policy (`wasl_proto::retry`): the pair runs again after a pause that
@@ -151,8 +153,8 @@ type Changes = Arc<Mutex<HashMap<String, Seen>>>;
 /// Runs the schedule until the daemon shuts down.
 pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
     let changed: Changes = Arc::new(Mutex::new(HashMap::new()));
-    // Pairs whose last run was skipped, and when they may try again.
-    let retry_at: Arc<Mutex<HashMap<String, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
+    // Pairs that wait before they are tried again.
+    let retry_at: Arc<Mutex<HashMap<String, Held>>> = Arc::new(Mutex::new(HashMap::new()));
     // Pairs this loop started a run for, until that run's bookkeeping is done.
     let started: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let mut watchers: HashMap<String, Watching> = HashMap::new();
@@ -202,12 +204,21 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
             use wasl_engine::Clock as _;
             wasl_engine::SystemClock.now_ms()
         };
+        let signed_out = signed_out(&daemon);
         for p in &pairs {
-            if daemon.engine.is_running(&p.id)
-                || lock(&started).contains(&p.id)
-                || lock(&retry_at).get(&p.id).is_some_and(|t| now < *t)
-            {
+            if daemon.engine.is_running(&p.id) || lock(&started).contains(&p.id) {
                 continue;
+            }
+            {
+                let mut waiting = lock(&retry_at);
+                if let Some(held) = waiting.get(&p.id) {
+                    // What it waited for may be over: tried at once, counting afresh.
+                    if held.as_of != Standing::of(p, &signed_out) {
+                        waiting.remove(&p.id);
+                    } else if now < held.until {
+                        continue;
+                    }
+                }
             }
             // A passing failure is retried on the policy's clock and nothing else starts the pair
             // before it: not its interval, not a change.
@@ -248,11 +259,31 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                             .flatten()
                             .is_some_and(|p| policy.plan(&p.status).is_some());
                     let wait = after_run(lock(&ch).get_mut(&id), &outcome, now, retried);
+                    // Read after the run, so what the run itself changed doesn't end the wait.
+                    let as_of = d
+                        .store
+                        .lock()
+                        .get_pair(&id)
+                        .ok()
+                        .flatten()
+                        .map(|p| Standing::of(&p, &signed_out(&d)));
                     let mut waiting = lock(&retry);
-                    if wait {
-                        waiting.insert(id, Instant::now() + skip_wait);
-                    } else {
-                        waiting.remove(&id);
+                    let before = waiting.get(&id).map_or(0, |h| h.failures);
+                    match as_of.filter(|_| wait) {
+                        Some(as_of) => {
+                            let (failures, pause) = match outcome.status {
+                                RunStatus::Failed | RunStatus::Blocked | RunStatus::Cancelled => {
+                                    (before + 1, backoff(skip_wait, before + 1))
+                                }
+                                RunStatus::Skipped => (before, skip_wait),
+                                _ => (0, skip_wait),
+                            };
+                            let until = Instant::now() + pause;
+                            waiting.insert(id, Held { until, failures, as_of });
+                        }
+                        None => {
+                            waiting.remove(&id);
+                        }
                     }
                 });
             }
@@ -263,6 +294,59 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
             let _ = daemon.engine.purge_expired_bin().await;
         }
     }
+}
+
+/// A pair waiting before it is tried again.
+struct Held {
+    until: Instant,
+    /// Runs in a row that failed, were blocked or were cancelled.
+    failures: u32,
+    as_of: Standing,
+}
+
+/// What may end a wait early: the person changed the pair, paused or resumed it, answered what
+/// stopped it, a run of theirs succeeded, or its account was signed in again.
+#[derive(PartialEq, Eq)]
+struct Standing {
+    updated_at: i64,
+    paused: bool,
+    hold_for_preview: bool,
+    pending_approval: bool,
+    approve_once: bool,
+    last_success_at: Option<i64>,
+    signed_out: bool,
+}
+
+impl Standing {
+    fn of(p: &Pair, signed_out: &HashSet<String>) -> Standing {
+        Standing {
+            updated_at: p.updated_at,
+            paused: p.paused,
+            hold_for_preview: p.status.hold_for_preview,
+            pending_approval: p.status.pending_approval,
+            approve_once: p.status.approve_once,
+            last_success_at: p.status.last_success_at,
+            signed_out: p.account_id.as_ref().is_some_and(|a| signed_out.contains(a)),
+        }
+    }
+}
+
+/// The accounts waiting to be signed in again.
+fn signed_out(daemon: &Daemon) -> HashSet<String> {
+    daemon
+        .store
+        .lock()
+        .accounts_to_sign_in()
+        .map(|accounts| accounts.into_iter().map(|(id, _)| id).collect())
+        .unwrap_or_default()
+}
+
+/// How long a pair waits after its `failures`th run in a row that got nowhere: with a `skip_wait`
+/// of a minute, 1, 2, 5 and then 15 minutes.
+fn backoff(skip_wait: Duration, failures: u32) -> Duration {
+    const STEPS: [u32; 4] = [1, 2, 5, 15];
+    let step = usize::try_from(failures.saturating_sub(1)).unwrap_or(usize::MAX);
+    skip_wait * STEPS[step.min(STEPS.len() - 1)]
 }
 
 /// Books a run's outcome and says whether the pair waits before trying again. A run that finished
