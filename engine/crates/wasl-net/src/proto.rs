@@ -200,6 +200,11 @@ pub enum Request {
     /// What the answering device is ([`About`]). A device that predates it answers with a protocol
     /// error, as for [`Request::Offers`].
     About,
+    /// Whether the answering device keeps this pair from the asker only because its person chose
+    /// another way for the devices to find each other than the one this request came. Asked when
+    /// [`Request::Shared`] leaves the pair out. A device that predates it answers with a protocol
+    /// error, as for [`Request::Offers`].
+    OtherWay(ShareId),
 }
 
 /// The answer to a [`Request`].
@@ -229,6 +234,8 @@ pub enum Response {
     Addresses(Vec<SocketAddr>),
     /// The answer to [`Request::About`].
     About(About),
+    /// The answer to [`Request::OtherWay`].
+    OtherWay(bool),
 }
 
 impl Request {
@@ -669,6 +676,14 @@ mod tests {
             decode_response(body(&encode(&flood))),
             Err(ProtoError::Limit(_))
         ));
+    }
+
+    #[test]
+    fn whether_a_pair_goes_another_way_round_trips() {
+        let asked = Request::OtherWay(ShareId([7; 16]));
+        assert_eq!(asked, decode_request(body(&encode(&asked))).unwrap());
+        let told = Response::OtherWay(true);
+        assert_eq!(told, decode_response(body(&encode(&told))).unwrap());
     }
 
     #[test]
