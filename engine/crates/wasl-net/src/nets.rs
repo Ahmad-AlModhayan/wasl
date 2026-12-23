@@ -596,11 +596,12 @@ mod tests {
         let n = nets(vec![
             iface("Wi-Fi", "fd00::4", true),
             iface("Wi-Fi", "fd00::5", true),
+            iface("Ethernet", "192.168.1.4", true),
             iface("Wi-Fi", "10.0.0.4", true),
         ]);
         let two = n.own_addrs("[::]:4000".parse().unwrap(), 2);
         assert_eq!(
-            vec!["10.0.0.4:4000", "[fd00::4]:4000"],
+            vec!["10.0.0.4:4000", "192.168.1.4:4000"],
             two.iter().map(ToString::to_string).collect::<Vec<_>>()
         );
         // The one the system goes out through is kept before others.
