@@ -1039,6 +1039,41 @@ async fn a_pair_shared_with_chosen_devices_is_served_only_to_them() {
     assert_eq!(vec![SHARE], a.service.shared(new).await);
 }
 
+/// A folder just shared has no index until its first sync: the offer still says how much is coming,
+/// and asking again doesn't look through the folder again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_offered_before_its_first_sync_says_how_much_is_coming() {
+    let a = Device::new(1);
+    a.write("one.txt", b"12345");
+    a.write("sub/two.txt", b"678");
+    a.write("left-out.bak", b"not sent");
+    let b = stranger(2);
+    let mut pair = a.store.lock().get_pair("p").unwrap().unwrap();
+    pair.user_ignores = vec!["*.bak".into()];
+    pair.updated_at += 1;
+    {
+        let mut s = a.store.lock();
+        s.update_pair(&pair).unwrap();
+        s.set_share_scope("p", true, &[b.to_string()]).unwrap();
+        assert_eq!((0, 0), s.index_totals("p").unwrap());
+    }
+    let offered = async || {
+        let o = a.service.offers(b).await.remove(0);
+        (o.files, o.bytes)
+    };
+    assert_eq!((2, 8), offered().await);
+
+    a.write("three.txt", b"9");
+    assert_eq!((2, 8), offered().await, "the count stands for a while");
+    pair.updated_at += 1;
+    a.store.lock().update_pair(&pair).unwrap();
+    assert_eq!((3, 9), offered().await, "an edited pair is counted again");
+
+    a.write("four.txt", b"10");
+    a.sync.scan().await.unwrap();
+    assert_eq!((4, 11), offered().await, "then the index says it");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn offers_are_the_pairs_that_list_the_asker() {
     let a = Device::new(1);

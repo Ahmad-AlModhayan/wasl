@@ -1284,6 +1284,56 @@ pub struct DeviceService {
     /// Where the request being answered came from (`None`: in process, or not known).
     remote: Option<SocketAddr>,
     nets: wasl_net::Nets,
+    counts: Arc<FolderCounts>,
+}
+
+/// What is in the folders offered before their first sync, when there is no index to ask.
+#[derive(Default)]
+struct FolderCounts {
+    /// By pair ID.
+    done: std::sync::Mutex<HashMap<String, FolderCount>>,
+    /// Held while a folder is counted: one at a time.
+    counting: tokio::sync::Mutex<()>,
+}
+
+#[derive(Clone, Copy)]
+struct FolderCount {
+    /// The pair's `updated_at` it was counted for: another ignore rule is another count.
+    of: i64,
+    at: std::time::Instant,
+    files: u64,
+    bytes: u64,
+}
+
+/// How long a count stands before the folder is looked through again: a device asks every minute.
+const COUNT_STANDS: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long an answer to "what do you offer me" waits for folders to be counted. The count goes on
+/// after that, and the next answer has it.
+const COUNT_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+impl FolderCounts {
+    fn last(&self, pair: &str) -> Option<FolderCount> {
+        self.done
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(pair)
+            .copied()
+    }
+
+    fn standing(&self, pair: &Pair) -> Option<FolderCount> {
+        self.last(&pair.id)
+            .filter(|c| c.of == pair.updated_at && c.at.elapsed() < COUNT_STANDS)
+    }
+}
+
+/// The files a sync of `pair` would send from this device's folder, and their bytes.
+fn count_folder(fs: &dyn LocalFs, pair: &Pair) -> std::io::Result<(u64, u64)> {
+    let scan = wasl_fs::scan(fs, crate::engine::rules_builder(pair), &str::to_owned, || false)?;
+    let files = scan
+        .entries
+        .iter()
+        .filter(|e| !e.is_dir && !wasl_fs::is_internal_name(name_of(&e.rel)));
+    Ok(files.fold((0, 0), |(n, bytes), e| (n + 1, bytes + e.size)))
 }
 
 impl DeviceService {
@@ -1300,6 +1350,7 @@ impl DeviceService {
             on_notify: Arc::new(on_notify),
             remote: None,
             nets: wasl_net::Nets::system(),
+            counts: Arc::default(),
         }
     }
 
@@ -1317,7 +1368,39 @@ impl DeviceService {
             on_notify: self.on_notify.clone(),
             remote: Some(remote),
             nets: self.nets.clone(),
+            counts: self.counts.clone(),
         }
+    }
+
+    /// Files and bytes `pair` holds here: from the index, or, before the first sync has made one,
+    /// counted in the folder. A count not done by `until` answers with the last one, else nothing.
+    async fn totals(&self, pair: &Pair, until: tokio::time::Instant) -> (u64, u64) {
+        let indexed = self.store.lock().index_totals(&pair.id).unwrap_or((0, 0));
+        if indexed.0 > 0 {
+            return indexed;
+        }
+        if self.counts.standing(pair).is_none() {
+            let (counts, open, wanted) = (self.counts.clone(), self.local_fs.clone(), pair.clone());
+            // Its own task, so it goes on when the wait below is over.
+            let count = tokio::spawn(async move {
+                let _one = counts.counting.lock().await;
+                if counts.standing(&wanted).is_some() {
+                    return;
+                }
+                let counted = tokio::task::spawn_blocking(move || {
+                    let fs = open(&wanted).ok()?;
+                    let (files, bytes) = count_folder(fs.as_ref(), &wanted).ok()?;
+                    Some((wanted.id, wanted.updated_at, files, bytes))
+                });
+                if let Ok(Some((id, of, files, bytes))) = counted.await {
+                    let at = std::time::Instant::now();
+                    let mut done = counts.done.lock().unwrap_or_else(|p| p.into_inner());
+                    done.insert(id, FolderCount { of, at, files, bytes });
+                }
+            });
+            let _ = tokio::time::timeout_at(until, count).await;
+        }
+        self.counts.last(&pair.id).map_or((0, 0), |c| (c.files, c.bytes))
     }
 
     /// The pair shared as `share`, if `peer` may sync it. The transport only lets members
@@ -1375,7 +1458,7 @@ impl PeerService for DeviceService {
     }
 
     /// The pairs that list `peer` by name and would be served to it now (§3.3): their name, and
-    /// files and bytes from this device's index.
+    /// files and bytes on this device ([`DeviceService::totals`]).
     async fn offers(&self, peer: DeviceId) -> Vec<Offer> {
         let listed = self
             .store
@@ -1383,6 +1466,7 @@ impl PeerService for DeviceService {
             .shares_offered_to(&peer.to_string())
             .unwrap_or_default();
         let mut out = Vec::new();
+        let until = tokio::time::Instant::now() + COUNT_WAIT;
         for (_, share) in listed {
             let Some(share) = ShareId::from_hex(&share) else {
                 continue;
@@ -1390,7 +1474,7 @@ impl PeerService for DeviceService {
             let Ok(pair) = self.pair(share, peer) else {
                 continue;
             };
-            let (files, bytes) = self.store.lock().index_totals(&pair.id).unwrap_or((0, 0));
+            let (files, bytes) = self.totals(&pair, until).await;
             out.push(Offer {
                 share,
                 name: wasl_net::peer::offer_name(&pair.name),
