@@ -219,6 +219,10 @@ messages! {
 
     ColId => "ID", "المعرّف";
     ColName => "NAME", "الاسم";
+    ColKind => "KIND", "النوع";
+    KindDesktop => "desktop", "حاسوب مكتبي";
+    KindLaptop => "laptop", "حاسوب محمول";
+    KindPhone => "phone", "هاتف";
     ColFolders => "FOLDERS", "المجلدان";
     ColState => "STATE", "الحالة";
     ColLastSync => "LAST SYNC", "آخر مزامنة";

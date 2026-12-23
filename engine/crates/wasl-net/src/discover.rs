@@ -110,6 +110,9 @@ const MOBILE_NAMES: [&str; 13] = [
 ///   carriers and VPNs often give), or Tailscale;
 /// - not on an interface with an IPv4 address that is not a home network's;
 /// - over IPv4 alone on one with a public IPv6 address, which home routers give every device.
+///
+/// An interface the system marks as point to point is not judged here: `mdns_sd` leaves those out
+/// itself. Check that it still does when it is updated.
 fn home_network(on: &Interface, all: &[Interface]) -> bool {
     if on.is_loopback() {
         return true;
@@ -158,12 +161,14 @@ pub struct Lan {
 
 impl Lan {
     pub fn new() -> Result<Self, DiscoverError> {
+        // every address: mDNS is multicast. Tests keep discovery off.
         Self::listing(if_addrs::get_if_addrs)
     }
 
     fn listing(
         lister: impl Fn() -> std::io::Result<Vec<Interface>> + Send + Sync + 'static,
     ) -> Result<Self, DiscoverError> {
+        // every address: mDNS is multicast. Tests keep discovery off.
         let daemon = ServiceDaemon::new().map_err(mdns_error)?;
         // Before anything is announced. The daemon asks again about every interface each 5 s
         // (`mdns_sd::IP_CHECK_INTERVAL_IN_SECS_DEFAULT`), so this follows the networks.
@@ -387,6 +392,7 @@ impl Default for RateLimit {
 
 /// Opens the socket probes arrive on: all IPv4 interfaces, `port` (normally [`PROBE_PORT`]).
 pub async fn bind_responder(port: u16) -> std::io::Result<UdpSocket> {
+    // every address: any device on the network may ask. Tests open their own on loopback.
     let socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))).await?;
     socket.set_broadcast(true)?;
     Ok(socket)
@@ -423,8 +429,19 @@ pub fn broadcast_target() -> SocketAddr {
 /// arrive within `wait`: each device's token and its QUIC address (the sender's IP, the port it
 /// announced). Its own token is skipped.
 pub async fn probe(token: Token, targets: &[SocketAddr], wait: Duration) -> std::io::Result<Vec<Found>> {
+    // every address: answers come from any device on the network. Tests use `probe_from`.
     let socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await?;
     socket.set_broadcast(true)?;
+    probe_from(&socket, token, targets, wait).await
+}
+
+/// [`probe`] on a socket the caller opened.
+async fn probe_from(
+    socket: &UdpSocket,
+    token: Token,
+    targets: &[SocketAddr],
+    wait: Duration,
+) -> std::io::Result<Vec<Found>> {
     let packet = Packet::Probe(token).encode();
     for target in targets {
         // One unreachable target (no route, broadcast refused) must not stop the others.
@@ -478,6 +495,7 @@ mod tests {
                 }),
                 IpAddr::V6(ip) => IfAddr::V6(if_addrs::Ifv6Addr {
                     ip,
+                    // every address: a made-up netmask; nothing is opened.
                     netmask: std::net::Ipv6Addr::UNSPECIFIED,
                     prefixlen,
                     broadcast: None,
@@ -580,6 +598,7 @@ mod tests {
 
     /// Whether the mDNS daemon announces on any interface while the system lists these.
     fn announces(lister: impl Fn() -> std::io::Result<Vec<Interface>> + Send + Sync + 'static) -> bool {
+        // every address: mDNS is multicast. Not run on Windows unless asked for.
         let lan = Lan::listing(lister).unwrap();
         let events = lan.daemon.monitor().unwrap();
         lan.announce(Token::random(), 4000).unwrap();
@@ -593,6 +612,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "opens a port on every address, so the firewall asks")]
     fn nothing_is_announced_where_no_network_is_a_home_network() {
         assert!(announces(if_addrs::get_if_addrs));
         assert!(!announces(|| Err(std::io::ErrorKind::Other.into())));
@@ -737,12 +757,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_directed_probe_is_answered() {
-        let socket = bind_responder(0).await.unwrap();
+        let here = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let socket = UdpSocket::bind(here).await.unwrap();
+        let asking = UdpSocket::bind(here).await.unwrap();
         let port = socket.local_addr().unwrap().port();
         let theirs = Token::random();
         tokio::spawn(respond(socket, theirs, 4242));
         let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let found = probe(Token::random(), &[target], Duration::from_millis(500))
+        let found = probe_from(&asking, Token::random(), &[target], Duration::from_millis(500))
             .await
             .unwrap();
         assert_eq!(
@@ -753,14 +775,16 @@ mod tests {
             }]
         );
         // A device does not answer its own probe.
-        let own = probe(theirs, &[target], Duration::from_millis(300))
+        let own = probe_from(&asking, theirs, &[target], Duration::from_millis(300))
             .await
             .unwrap();
         assert!(own.is_empty());
     }
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "opens a port on every address, so the firewall asks")]
     async fn a_broadcast_probe_is_answered_where_broadcast_works() {
+        // every address: broadcasts do not reach loopback. Not run on Windows unless asked for.
         let socket = bind_responder(0).await.unwrap();
         let port = socket.local_addr().unwrap().port();
         let theirs = Token::random();
@@ -776,7 +800,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(windows, ignore = "opens a port on every address, so the firewall asks")]
     async fn mdns_finds_an_announced_device_where_multicast_works() {
+        // every address: mDNS is multicast. Not run on Windows unless asked for.
         let (announcer, browser) = match (Lan::new(), Lan::new()) {
             (Ok(a), Ok(b)) => (a, b),
             (a, b) => {
@@ -805,7 +831,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(windows, ignore = "opens a port on every address, so the firewall asks")]
     async fn a_pairing_announcement_is_found_only_while_it_is_up() {
+        // every address: mDNS is multicast. Not run on Windows unless asked for.
         let (announcer, browser) = match (Lan::new(), Lan::new()) {
             (Ok(a), Ok(b)) => (a, b),
             (a, b) => {

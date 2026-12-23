@@ -14,6 +14,7 @@ use wasl_core::names::{conflict_name, numbered_conflict_name};
 use wasl_core::paths::{name_of, parent_of};
 use wasl_core::{Action, BaselineEntry, LocalEntry, RemoteEntry, SyncMode, SyncPlan};
 use wasl_fs::LocalFs;
+use wasl_proto::PlanReason;
 use wasl_store::{
     BinSide, ConflictRecord, EventLevel, NewBinEntry, OVERWRITTEN, Pair, RunEvent, RunStats, SharedStore,
 };
@@ -52,6 +53,26 @@ pub const CHANGED_WHILE_UPLOADING: &str =
 /// A file deleted on the device while it uploaded.
 pub const DELETED_WHILE_UPLOADING: &str =
     "Deleted on the device while it was uploading. The next sync treats it as deleted";
+
+/// The run's log words a skip by its exact text (`PlanReason::of_text`), so these must stay the same.
+#[cfg(test)]
+#[test]
+fn every_skip_of_a_run_has_its_typed_reason() {
+    let flagged = wasl_drive::DriveError::Http {
+        code: 403,
+        reason: Some("cannotDownloadAbusiveFile".into()),
+        message: String::new(),
+    };
+    let flagged = EngineError::Drive(flagged).user_message();
+    for (text, reason) in [
+        (CHANGED_WHILE_UPLOADING, PlanReason::ChangedWhileUploading),
+        (DELETED_WHILE_UPLOADING, PlanReason::DeletedWhileUploading),
+        (CHANGED_SINCE_PLANNED_MESSAGE, PlanReason::ChangedSincePlanned),
+        (flagged.as_str(), PlanReason::FlaggedByDrive),
+    ] {
+        assert_eq!(Some(reason), PlanReason::of_text(text), "{text}");
+    }
+}
 
 pub(crate) struct Executor {
     pub pair: Pair,
@@ -262,6 +283,7 @@ impl Executor {
                 parent_key,
                 name,
                 reason,
+                ..
             } => {
                 self.upload(
                     key,
@@ -292,12 +314,14 @@ impl Executor {
                 local_rel,
                 is_dir,
                 reason,
+                ..
             } => self.delete_local(key, local_rel, *is_dir, reason).await,
             Action::DeleteRemote {
                 key,
                 remote_id,
                 is_dir,
                 reason,
+                ..
             } => self.delete_remote(key, remote_id, *is_dir, reason).await,
             Action::Conflict {
                 key,
@@ -313,7 +337,9 @@ impl Executor {
                 local_rel,
             } => self.adopt(key, local, remote, local_rel).await,
             Action::Forget { key } => Ok(self.store.lock().remove_baseline(&self.pair.id, key)?),
-            Action::Skip { key, reason, warn } => {
+            Action::Skip {
+                key, reason, warn, ..
+            } => {
                 self.lock(&self.stats).skipped += 1;
                 let level = if *warn { EventLevel::Warn } else { EventLevel::Info };
                 self.event(level, "SKIP", Some(key), reason, None, 0);
@@ -389,6 +415,7 @@ impl Executor {
             message: message.to_owned(),
             detail,
             bytes,
+            words: None,
         });
     }
 
@@ -510,7 +537,7 @@ impl Executor {
                 EventLevel::Warn,
                 "SKIP",
                 Some(key),
-                "Not uploaded: it changed on Drive during this sync. The next sync keeps both versions",
+                PlanReason::ChangedOnDriveDuringSync.text(),
                 None,
                 0,
             );
@@ -663,7 +690,7 @@ impl Executor {
                     EventLevel::Warn,
                     "SKIP",
                     Some(key),
-                    "Kept on the device: it changed while it was uploading",
+                    PlanReason::KeptChangedWhileUploading.text(),
                     None,
                     0,
                 );
@@ -739,7 +766,7 @@ impl Executor {
                     EventLevel::Warn,
                     "SKIP",
                     Some(key),
-                    "Changed on Drive while it was downloading. The next sync downloads the latest version",
+                    PlanReason::ChangedWhileDownloading.text(),
                     None,
                     0,
                 );
@@ -994,7 +1021,7 @@ impl Executor {
                     EventLevel::Warn,
                     "SKIP",
                     Some(key),
-                    "Folder not empty on the device; left in place",
+                    PlanReason::FolderNotEmpty.text(),
                     None,
                     0,
                 );

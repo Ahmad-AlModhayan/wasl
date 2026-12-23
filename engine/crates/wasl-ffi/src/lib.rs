@@ -18,6 +18,7 @@ pub use on_demand::{
     CacheUsage, DEFAULT_CACHE_LIMIT, OnDemandFile, OnDemandOrigin, OnDemandReader, OnDemandRemotes,
     VaultItem, VaultLocks,
 };
+pub use run_items::words_in;
 pub use saf::{SafBridge, SafEntry};
 pub use status::StatusSink;
 pub use vaults::{NewVault, vault_v2_create, vault_v2_unlock, vault_version};
@@ -425,7 +426,24 @@ impl WaslEngine {
         platform: Arc<dyn Platform>,
         progress: Option<Arc<dyn ProgressSink>>,
     ) -> Result<Arc<WaslEngine>, WaslError> {
-        let store = SharedStore::new(Store::open(&init.db_path)?);
+        // Beside the database, in the app's private folder; before the database is opened, so a
+        // start that fails leaves a line.
+        let log = std::path::Path::new(&init.db_path)
+            .parent()
+            .map(|dir| wasl_store::Log::in_dir(dir.join("logs")));
+        if let Some(log) = &log {
+            static PANICS: std::sync::Once = std::sync::Once::new();
+            PANICS.call_once(|| log.record_panics());
+            log.started("phone");
+        }
+        let store = SharedStore::new(Store::open(&init.db_path).inspect_err(|_| {
+            if let Some(log) = &log {
+                log.event("error.open_database", &[]);
+            }
+        })?);
+        if let Some(log) = log {
+            store.lock().set_log(log);
+        }
         let bin_dir = PathBuf::from(&init.bin_dir);
         let defaults = DriveEndpoints::default();
         let endpoints = DriveEndpoints {
@@ -551,29 +569,32 @@ impl WaslEngine {
             s.put_baselines(&pair_id, &baseline)?;
             counts.baseline = u32::try_from(baseline.len()).unwrap_or(u32::MAX);
         }
-        for r in runs.iter().filter(|r| r.run.pair_id == pair_id) {
-            if s.run(&r.run.id)?.is_some() {
-                continue;
+        s.unlogged(|s| -> Result<(), WaslError> {
+            for r in runs.iter().filter(|r| r.run.pair_id == pair_id) {
+                if s.run(&r.run.id)?.is_some() {
+                    continue;
+                }
+                let run = &r.run;
+                s.start_run(&run.id, &pair_id, &run.trigger, run.started_at)?;
+                // A run Drive Sync never finished ended when the app stopped; it cannot resume here.
+                let status = if run.status == RunStatus::Running {
+                    RunStatus::Failed
+                } else {
+                    run.status
+                };
+                s.finish_run_with_kind(
+                    &run.id,
+                    status,
+                    &run.stats,
+                    run.message.as_deref(),
+                    run.error_kind,
+                    run.ended_at.unwrap_or(run.started_at),
+                )?;
+                s.append_events(&run.id, &r.events)?;
+                counts.runs += 1;
             }
-            let run = &r.run;
-            s.start_run(&run.id, &pair_id, &run.trigger, run.started_at)?;
-            // A run Drive Sync never finished ended when the app stopped; it cannot resume here.
-            let status = if run.status == RunStatus::Running {
-                RunStatus::Failed
-            } else {
-                run.status
-            };
-            s.finish_run_with_kind(
-                &run.id,
-                status,
-                &run.stats,
-                run.message.as_deref(),
-                run.error_kind,
-                run.ended_at.unwrap_or(run.started_at),
-            )?;
-            s.append_events(&run.id, &r.events)?;
-            counts.runs += 1;
-        }
+            Ok(())
+        })?;
         for c in conflicts.iter().filter(|c| c.pair_id == pair_id && !c.resolved) {
             if s.conflict(&c.id)?.is_none() {
                 s.add_conflict(c)?;

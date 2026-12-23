@@ -47,7 +47,9 @@ fn pair_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<PairEvent> {
             message: r.get(7)?,
             detail: r.get(8)?,
             bytes: to_u64(r.get(9)?),
-        },
+            words: None,
+        }
+        .worded(),
     })
 }
 

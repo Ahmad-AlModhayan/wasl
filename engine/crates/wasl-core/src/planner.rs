@@ -15,6 +15,8 @@ use crate::model::{
 use crate::names::{NameRules, to_local_name_with};
 use crate::paths::{depth, name_of, parent_of};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use wasl_proto::words::Values;
+use wasl_proto::{Note, PlanReason};
 
 /// Content hashes of local files by local relative path (MD5 hex on Drive pairs).
 pub type Hashes = BTreeMap<String, String>;
@@ -223,7 +225,7 @@ struct Ctx<'a> {
     input: &'a PlanInput,
     hashes: &'a Hashes,
     actions: Vec<Action>,
-    warnings: Vec<String>,
+    warnings: Vec<Note>,
     delete_samples: Vec<String>,
     n: Counts,
     missing: BTreeSet<String>,
@@ -366,9 +368,13 @@ impl<'a> Ctx<'a> {
                 && o.local_hash.as_deref() == Some(hash)
         });
         if let Some((_, o)) = hit {
-            self.warnings.push(format!(
-                "'{}' may hold an export of the Google file '{key}' that an earlier version of Wasl wrote over it. If it isn't the real file, restore it from Drive's version history (Drive keeps 30 days).",
-                o.local_rel
+            self.warnings.push(Note::new(
+                "note.may_hold_google_copy",
+                Values::default().file(o.local_rel.clone()).other(key),
+                format!(
+                    "'{}' may hold an export of the Google file '{key}' that an earlier version of Wasl wrote over it. If it isn't the real file, restore it from Drive's version history (Drive keeps 30 days).",
+                    o.local_rel
+                ),
             ));
         }
     }
@@ -449,7 +455,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn upload(&mut self, key: &str, l: &LocalEntry, r: Option<&RemoteEntry>, reason: &str) {
+    fn upload(&mut self, key: &str, l: &LocalEntry, r: Option<&RemoteEntry>, why: PlanReason) {
         self.n.uploads += 1;
         self.n.upload_bytes += l.size;
         self.actions.push(Action::Upload {
@@ -458,7 +464,8 @@ impl<'a> Ctx<'a> {
             existing_remote_id: r.map(|r| r.id.clone()),
             parent_key: parent_of(key).to_owned(),
             name: name_of(key).to_owned(),
-            reason: reason.to_owned(),
+            reason: why.text().to_owned(),
+            why: Some(why),
         });
     }
 
@@ -468,7 +475,7 @@ impl<'a> Ctx<'a> {
         r: &RemoteEntry,
         l: Option<&LocalEntry>,
         local_rel: &str,
-        reason: &str,
+        why: PlanReason,
     ) {
         self.n.downloads += 1;
         self.n.download_bytes += r.size.unwrap_or(0);
@@ -477,11 +484,12 @@ impl<'a> Ctx<'a> {
             remote: r.clone(),
             local_rel: local_rel.to_owned(),
             overwrites: l.is_some(),
-            reason: reason.to_owned(),
+            reason: why.text().to_owned(),
+            why: Some(why),
         });
     }
 
-    fn delete_local(&mut self, key: &str, local_rel: &str, is_dir: bool, reason: &str) {
+    fn delete_local(&mut self, key: &str, local_rel: &str, is_dir: bool, why: PlanReason) {
         self.n.delete_local += 1;
         if !is_dir {
             self.sample_delete(format!("device: {local_rel}"));
@@ -490,11 +498,12 @@ impl<'a> Ctx<'a> {
             key: key.to_owned(),
             local_rel: local_rel.to_owned(),
             is_dir,
-            reason: reason.to_owned(),
+            reason: why.text().to_owned(),
+            why: Some(why),
         });
     }
 
-    fn delete_remote(&mut self, key: &str, r: &RemoteEntry, is_dir: bool, reason: &str) {
+    fn delete_remote(&mut self, key: &str, r: &RemoteEntry, is_dir: bool, why: PlanReason) {
         self.n.delete_remote += 1;
         if !is_dir {
             self.sample_delete(format!("Drive: {key}"));
@@ -503,7 +512,8 @@ impl<'a> Ctx<'a> {
             key: key.to_owned(),
             remote_id: r.id.clone(),
             is_dir,
-            reason: reason.to_owned(),
+            reason: why.text().to_owned(),
+            why: Some(why),
         });
     }
 
@@ -524,11 +534,17 @@ impl<'a> Ctx<'a> {
         });
     }
 
-    fn skip(&mut self, key: &str, reason: impl Into<String>, warn: bool) {
+    fn skip(&mut self, key: &str, why: PlanReason, warn: bool) {
+        self.skip_as(key, why, why.text().to_owned(), warn);
+    }
+
+    /// `reason` is the older English, for the one reason that names a value in it.
+    fn skip_as(&mut self, key: &str, why: PlanReason, reason: String, warn: bool) {
         self.n.skips += 1;
         self.actions.push(Action::Skip {
             key: key.to_owned(),
-            reason: reason.into(),
+            reason,
+            why: Some(why),
             warn,
         });
     }
@@ -641,14 +657,14 @@ impl<'a> Ctx<'a> {
                     && propagate
                     && matches!(mode, SyncMode::TwoWay | SyncMode::DownloadMirror)
                 {
-                    self.delete_local(key, local_rel, true, "folder removed on Drive");
+                    self.delete_local(key, local_rel, true, PlanReason::FolderRemovedOnDrive);
                 } else if mode == SyncMode::DownloadMirror {
-                    self.delete_local(key, local_rel, true, "mirror: folder not on Drive");
+                    self.delete_local(key, local_rel, true, PlanReason::MirrorFolderNotOnDrive);
                 } else if mode.uploads() {
                     if base.is_some() && mode == SyncMode::TwoWay && propagate {
                         // parity: reached when the baseline row was a file; 1.1.4 plans a folder
                         // deletion here (the executor only removes empty folders).
-                        self.delete_local(key, local_rel, true, "folder removed on Drive");
+                        self.delete_local(key, local_rel, true, PlanReason::FolderRemovedOnDrive);
                     } else {
                         self.mkdir_remote(key);
                     }
@@ -659,15 +675,15 @@ impl<'a> Ctx<'a> {
                     // Trashing the folder would take Drive's new files with it (after downloading them, so
                     // they would then be deleted on the device too). The synced files in it are deleted
                     // one by one; the folder stays.
-                    self.skip(key, "kept on Drive: it has new or changed files", true);
+                    self.skip(key, PlanReason::FolderKeptOnDrive, true);
                 } else if base_dir
                     && mode.uploads()
                     && propagate
                     && matches!(mode, SyncMode::TwoWay | SyncMode::UploadMirror)
                 {
-                    self.delete_remote(key, r, true, "folder removed on device");
+                    self.delete_remote(key, r, true, PlanReason::FolderRemovedHere);
                 } else if mode == SyncMode::UploadMirror {
-                    self.delete_remote(key, r, true, "mirror: folder not on device");
+                    self.delete_remote(key, r, true, PlanReason::MirrorFolderNotHere);
                 } else if mode.downloads() {
                     self.mkdir_local(key, local_rel);
                 }
@@ -704,12 +720,7 @@ impl<'a> Ctx<'a> {
             // A regular file now sits where a Google Doc used to be: drop the export mirror; the file
             // syncs normally on the next run.
             if l.is_some() && base.is_some_and(|b| !self.shared_with_a_live_export(key, b)) {
-                self.delete_local(
-                    key,
-                    local_rel,
-                    false,
-                    "Google Doc replaced by a regular file on Drive",
-                );
+                self.delete_local(key, local_rel, false, PlanReason::GoogleFileReplaced);
             } else {
                 self.forget(key);
             }
@@ -718,11 +729,7 @@ impl<'a> Ctx<'a> {
         if !self.cfg.mode.downloads() || !self.cfg.docs_export {
             if r.is_some() {
                 self.forget_real_row(key, base);
-                self.skip(
-                    key,
-                    "Google Docs file ignored (export disabled or upload mode)",
-                    false,
-                );
+                self.skip(key, PlanReason::GoogleFileLeftOut, false);
             } else if l.is_none() {
                 self.forget(key);
             }
@@ -731,7 +738,7 @@ impl<'a> Ctx<'a> {
         let Some(r) = r else {
             // The doc was removed on Drive: remove the local export too (it is never the source of truth).
             if l.is_some() && base.is_some_and(|b| !self.shared_with_a_live_export(key, b)) {
-                self.delete_local(key, local_rel, false, "exported Google Doc removed on Drive");
+                self.delete_local(key, local_rel, false, PlanReason::GoogleFileRemoved);
             } else {
                 self.forget(key);
             }
@@ -740,7 +747,8 @@ impl<'a> Ctx<'a> {
         let google_mime = r.google_mime.as_deref().unwrap_or_default();
         let Some(target) = export_target(google_mime, self.cfg.docs_format == DocsFormat::Pdf) else {
             self.forget_real_row(key, base);
-            self.skip(key, format!("no export format for {google_mime}"), false);
+            let why = PlanReason::GoogleFileNoFormat;
+            self.skip_as(key, why, format!("{} {google_mime}", why.text()), false);
             return;
         };
         // A Google file never takes another item's local name: the export would overwrite that
@@ -769,38 +777,56 @@ impl<'a> Ctx<'a> {
                 .as_ref()
                 .and_then(|c| c.get(&name_key(was)))
                 .is_some_and(|keys| keys.iter().any(|k| *k != key && !k.is_empty()));
-            let becomes = if name_key(was) == name_key(&export_rel) {
-                "the edited copy goes to the recycle bin and the Drive version is exported again".to_owned()
+            let (words, becomes) = if name_key(was) == name_key(&export_rel) {
+                (
+                    "note.google_copy_edited_binned",
+                    "the edited copy goes to the recycle bin and the Drive version is exported again"
+                        .to_owned(),
+                )
             } else if claimed {
-                format!(
-                    "the edited copy goes to the recycle bin if another file takes that name here, and stays otherwise. The Drive version is exported to '{export_rel}'"
+                (
+                    "note.google_copy_edited_name_taken",
+                    format!(
+                        "the edited copy goes to the recycle bin if another file takes that name here, and stays otherwise. The Drive version is exported to '{export_rel}'"
+                    ),
                 )
             } else if self.cfg.mode == SyncMode::DownloadMirror {
-                format!(
-                    "the Drive version is exported to '{export_rel}'. This pair mirrors Drive, so the next sync moves the edited copy to the recycle bin"
+                (
+                    "note.google_copy_edited_mirror",
+                    format!(
+                        "the Drive version is exported to '{export_rel}'. This pair mirrors Drive, so the next sync moves the edited copy to the recycle bin"
+                    ),
                 )
             } else {
-                format!(
-                    "it stays there as a file of its own and the Drive version is exported to '{export_rel}'"
+                (
+                    "note.google_copy_edited_kept",
+                    format!(
+                        "it stays there as a file of its own and the Drive version is exported to '{export_rel}'"
+                    ),
                 )
             };
-            self.warnings.push(format!(
-                "Local copy of exported doc '{was}' was modified on the device; {becomes} (Google Docs cannot be uploaded back)."
+            self.warnings.push(Note::new(
+                words,
+                Values::default().file(was).other(export_rel.clone()),
+                format!(
+                    "Local copy of exported doc '{was}' was modified on the device; {becomes} (Google Docs cannot be uploaded back)."
+                ),
             ));
         }
         if changed || drifted {
+            let why = if drifted {
+                PlanReason::GoogleCopyEdited
+            } else {
+                PlanReason::GoogleFileChanged
+            };
             self.n.exports += 1;
             self.actions.push(Action::Export {
                 key: key.to_owned(),
                 remote: r.clone(),
                 local_rel: export_rel,
                 mime: target.mime.to_owned(),
-                reason: if drifted {
-                    "restoring Google Doc export (local copy modified)"
-                } else {
-                    "Google Doc changed on Drive"
-                }
-                .to_owned(),
+                reason: why.text().to_owned(),
+                why: Some(why),
             });
         }
     }
@@ -822,7 +848,7 @@ impl<'a> Ctx<'a> {
             let remote_too_big =
                 l.is_none() && r.is_some_and(|r| r.size.unwrap_or(0) > limit) && base.is_none();
             if local_too_big || remote_too_big {
-                self.skip(key, SIZE_LIMIT_SKIP, false);
+                self.skip(key, PlanReason::SizeLimit, false);
                 return Ok(());
             }
         }
@@ -887,11 +913,13 @@ impl<'a> Ctx<'a> {
         match cfg.mode {
             SyncMode::TwoWay => match local_side {
                 Absent => match remote_side {
-                    New(r) | Changed(r) | Unchanged(r) => self.download(key, r, l, local_rel, "new on Drive"),
+                    New(r) | Changed(r) | Unchanged(r) => {
+                        self.download(key, r, l, local_rel, PlanReason::NewOnDrive)
+                    }
                     Deleted | Absent => self.forget(key),
                 },
                 New(l_entry) => match remote_side {
-                    Absent | Deleted => self.upload(key, l_entry, r, "new on device"),
+                    Absent | Deleted => self.upload(key, l_entry, r, PlanReason::NewHere),
                     New(r_entry) | Changed(r_entry) | Unchanged(r_entry) => {
                         self.adopt_or_conflict(key, l_entry, r_entry, local_rel)?
                     }
@@ -904,25 +932,20 @@ impl<'a> Ctx<'a> {
                     }
                     Changed(r_entry) | New(r_entry) => {
                         if !self.adopt_if_same(key, l, r, local_rel)? {
-                            self.download(key, r_entry, l, local_rel, "changed on Drive");
+                            self.download(key, r_entry, l, local_rel, PlanReason::ChangedOnDrive);
                         }
                     }
                     Deleted => {
                         if cfg.propagate_deletions {
-                            self.delete_local(key, local_rel, false, "deleted on Drive");
+                            self.delete_local(key, local_rel, false, PlanReason::DeletedOnDrive);
                         } else {
-                            self.upload(
-                                key,
-                                l_entry,
-                                r,
-                                "re-uploading: deleted on Drive but deletions are not propagated",
-                            );
+                            self.upload(key, l_entry, r, PlanReason::DeletedOnDriveSentAgain);
                         }
                     }
-                    Absent => self.upload(key, l_entry, r, "missing on Drive"),
+                    Absent => self.upload(key, l_entry, r, PlanReason::MissingOnDrive),
                 },
                 Changed(l_entry) => match remote_side {
-                    Unchanged(_) | Absent | Deleted => self.upload(key, l_entry, r, "changed on device"),
+                    Unchanged(_) | Absent | Deleted => self.upload(key, l_entry, r, PlanReason::ChangedHere),
                     Changed(r_entry) | New(r_entry) => {
                         self.adopt_or_conflict(key, l_entry, r_entry, local_rel)?
                     }
@@ -930,19 +953,13 @@ impl<'a> Ctx<'a> {
                 Deleted => match remote_side {
                     Unchanged(r_entry) => {
                         if cfg.propagate_deletions {
-                            self.delete_remote(key, r_entry, false, "deleted on device");
+                            self.delete_remote(key, r_entry, false, PlanReason::DeletedHere);
                         } else {
-                            self.download(
-                                key,
-                                r_entry,
-                                l,
-                                local_rel,
-                                "restoring: deleted on device but deletions are not propagated",
-                            );
+                            self.download(key, r_entry, l, local_rel, PlanReason::DeletedHereBroughtBack);
                         }
                     }
                     Changed(r_entry) | New(r_entry) => {
-                        self.download(key, r_entry, l, local_rel, "changed on Drive after local delete")
+                        self.download(key, r_entry, l, local_rel, PlanReason::ChangedOnDriveAfterDelete)
                     }
                     Deleted | Absent => self.forget(key),
                 },
@@ -950,17 +967,13 @@ impl<'a> Ctx<'a> {
             SyncMode::UploadOnly | SyncMode::UploadThenDelete => match local_side {
                 New(l_entry) | Changed(l_entry) => {
                     if !self.adopt_if_same(key, l, r, local_rel)? {
-                        self.upload(key, l_entry, r, "new or changed on device");
+                        self.upload(key, l_entry, r, PlanReason::NewOrChangedHere);
                     }
                 }
                 Unchanged(_) => {
                     if r.is_none() && base.is_some_and(|b| b.remote_id.is_some()) {
                         // Already uploaded once; Drive deleted it on purpose.
-                        self.skip(
-                            key,
-                            "already uploaded once; not re-uploading after Drive deletion",
-                            false,
-                        );
+                        self.skip(key, PlanReason::AlreadyUploaded, false);
                     } else if r.is_some() && remote_side.is_changed() {
                         self.refresh(key, l, r, local_rel);
                     }
@@ -975,32 +988,32 @@ impl<'a> Ctx<'a> {
             SyncMode::UploadMirror => match local_side {
                 New(l_entry) | Changed(l_entry) => {
                     if !self.adopt_if_same(key, l, r, local_rel)? {
-                        self.upload(key, l_entry, r, "mirror: device version");
+                        self.upload(key, l_entry, r, PlanReason::MirrorHere);
                     }
                 }
                 Unchanged(l_entry) => match remote_side {
                     Changed(_) | New(_) => {
                         if !self.adopt_if_same(key, l, r, local_rel)? {
-                            self.upload(key, l_entry, r, "mirror: overwriting Drive change");
+                            self.upload(key, l_entry, r, PlanReason::MirrorHereOverDrive);
                         }
                     }
-                    Deleted | Absent => self.upload(key, l_entry, r, "mirror: missing on Drive"),
+                    Deleted | Absent => self.upload(key, l_entry, r, PlanReason::MirrorMissingOnDrive),
                     Unchanged(_) => {}
                 },
                 Deleted | Absent => match r {
-                    Some(r) => self.delete_remote(key, r, false, "mirror: not on device"),
+                    Some(r) => self.delete_remote(key, r, false, PlanReason::MirrorNotHere),
                     None => self.forget(key),
                 },
             },
             SyncMode::DownloadOnly | SyncMode::DownloadThenDelete => match remote_side {
                 New(r_entry) | Changed(r_entry) => {
                     if !self.adopt_if_same(key, l, r, local_rel)? {
-                        self.download(key, r_entry, l, local_rel, "new or changed on Drive");
+                        self.download(key, r_entry, l, local_rel, PlanReason::NewOrChangedOnDrive);
                     }
                 }
                 Unchanged(_) => {
                     if l.is_none() && base.is_some_and(|b| b.local_hash.is_some()) {
-                        self.skip(key, "already downloaded once; device copy was removed", false);
+                        self.skip(key, PlanReason::AlreadyDownloaded, false);
                     } else if l.is_some() && local_side.is_changed() {
                         self.refresh(key, l, r, local_rel);
                     }
@@ -1015,23 +1028,23 @@ impl<'a> Ctx<'a> {
             SyncMode::DownloadMirror => match remote_side {
                 New(r_entry) | Changed(r_entry) => {
                     if !self.adopt_if_same(key, l, r, local_rel)? {
-                        self.download(key, r_entry, l, local_rel, "mirror: Drive version");
+                        self.download(key, r_entry, l, local_rel, PlanReason::MirrorDrive);
                     }
                 }
                 Unchanged(r_entry) => match local_side {
                     Changed(_) | New(_) => {
                         if !self.adopt_if_same(key, l, r, local_rel)? {
-                            self.download(key, r_entry, l, local_rel, "mirror: overwriting device change");
+                            self.download(key, r_entry, l, local_rel, PlanReason::MirrorDriveOverHere);
                         }
                     }
                     Deleted | Absent => {
-                        self.download(key, r_entry, l, local_rel, "mirror: missing on device")
+                        self.download(key, r_entry, l, local_rel, PlanReason::MirrorMissingHere)
                     }
                     Unchanged(_) => {}
                 },
                 Deleted | Absent => {
                     if l.is_some() {
-                        self.delete_local(key, local_rel, false, "mirror: not on Drive");
+                        self.delete_local(key, local_rel, false, PlanReason::MirrorNotOnDrive);
                     } else {
                         self.forget(key);
                     }
@@ -1056,16 +1069,18 @@ impl<'a> Ctx<'a> {
         }
         match self.cfg.conflict_policy {
             ConflictPolicy::KeepBoth => self.conflict_action(key, l, r, local_rel),
-            ConflictPolicy::LocalWins => self.upload(key, l, Some(r), "conflict: device wins"),
-            ConflictPolicy::RemoteWins => self.download(key, r, Some(l), local_rel, "conflict: Drive wins"),
+            ConflictPolicy::LocalWins => self.upload(key, l, Some(r), PlanReason::ConflictHereWins),
+            ConflictPolicy::RemoteWins => {
+                self.download(key, r, Some(l), local_rel, PlanReason::ConflictDriveWins)
+            }
             ConflictPolicy::NewerWins => {
                 if l.mtime >= r.mtime {
-                    self.upload(key, l, Some(r), "conflict: device copy is newer");
+                    self.upload(key, l, Some(r), PlanReason::ConflictHereNewer);
                 } else {
-                    self.download(key, r, Some(l), local_rel, "conflict: Drive copy is newer");
+                    self.download(key, r, Some(l), local_rel, PlanReason::ConflictDriveNewer);
                 }
             }
-            ConflictPolicy::Skip => self.skip(key, "modified on both sides", true),
+            ConflictPolicy::Skip => self.skip(key, PlanReason::ChangedOnBothSides, true),
         }
         Ok(())
     }
@@ -1162,7 +1177,8 @@ impl<'a> Ctx<'a> {
             skips: n.skips,
             local_files,
             remote_files,
-            warnings,
+            warnings: warnings.iter().map(|w| w.text.clone()).collect(),
+            warning_words: warnings.into_iter().map(|w| w.words).collect(),
             sample_deletes: delete_samples,
             unchanged,
             blocked_kind: block.as_ref().map(|b| b.kind),

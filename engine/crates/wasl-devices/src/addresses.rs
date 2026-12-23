@@ -117,6 +117,12 @@ impl AddressBook {
         parse(row.ok().flatten())
     }
 
+    /// Whether `addr` is one `id` is known to be at.
+    pub(crate) fn knows(&self, id: DeviceId, addr: SocketAddr) -> bool {
+        let (saved, addr) = (self.load(id), plain(addr));
+        saved.worked == Some(addr) || saved.shared.contains(&addr) || saved.typed.contains(&addr)
+    }
+
     /// Changes what is kept about `id`. The caller holds the group locked and saw `id` in it, so a
     /// removal cannot slip in between and leave the addresses behind.
     fn update(&self, id: DeviceId, change: impl FnOnce(&mut Saved)) {
@@ -248,6 +254,12 @@ impl AddressBook {
     /// A person wants the devices now: all that are not connected are dialed at once.
     pub(crate) fn ask(&self) {
         self.rounds().asked(Instant::now());
+        self.news.notify_one();
+    }
+
+    /// `id` is linked beyond the home network: its home addresses are dialed now.
+    pub(crate) fn look_nearer(&self, id: DeviceId) {
+        self.rounds().again(id);
         self.news.notify_one();
     }
 
@@ -393,6 +405,16 @@ mod tests {
         let [home, _, typed] = b.to_dial(id(), false, false);
         assert!(!home.contains(&near));
         assert_eq!(vec![near, a("192.168.8.8:3333")], typed);
+    }
+
+    #[test]
+    fn a_link_local_address_that_worked_is_not_kept() {
+        let b = book(false);
+        // It means nothing without its interface, which is not kept.
+        b.note_worked(id(), a("[fe80::2%3]:4000"));
+        assert_eq!(None, b.load(id()).worked);
+        b.note_worked(id(), a("[fd12::2]:4000"));
+        assert_eq!(Some(a("[fd12::2]:4000")), b.load(id()).worked);
     }
 
     #[test]

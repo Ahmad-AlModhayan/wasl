@@ -1,7 +1,7 @@
 //! Name identity: when two names are the same name (docs/adr/0004-name-identity.md).
 //!
 //! Windows, macOS and Android's shared storage fold case, and macOS also folds Unicode
-//! normalisation (an NFD `أحمد` from a Mac and an NFC one from Drive are one file there). Drive and
+//! normalisation (an NFD `أخبار` from a Mac and an NFC one from Drive are one file there). Drive and
 //! Linux fold neither. So one pair, on every device, treats two names as the same name when their
 //! [`name_key`]s are equal: NFC, then lower case. A pair holds at most one item per name key in a
 //! folder; the rest of the engine keeps comparing exact keys.

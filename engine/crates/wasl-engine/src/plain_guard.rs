@@ -16,22 +16,7 @@ pub const MAX_MANIFEST_BYTES: u64 = 64 << 10;
 /// What a `vault.json` that can't be read as a manifest says (it may be a damaged vault's).
 pub const DAMAGED_MANIFEST: &str =
     "vault.json is damaged or too large to read, so this folder may be an encrypted vault";
-/// What a plain pair says when its Drive folder holds a `vault.json` that can't be read.
-pub const PLAIN_ON_DAMAGED_VAULT: &str = "This pair's Drive folder has a vault.json that is damaged or too \
-     large to read, so it may be an encrypted vault: Wasl synced nothing, so no file went up \
-     unencrypted. Check the folder on Drive.";
-/// What a plain pair says when its Drive folder holds a vault.
-pub const PLAIN_ON_VAULT: &str = "This pair's Drive folder is an encrypted vault, but the pair isn't \
-     linked to it, so Wasl synced nothing: no file went up unencrypted. Remove the pair and add it \
-     again to sync through the vault.";
-/// What a plain pair says when a folder inside it holds a vault.
-pub fn plain_on_nested_vault(folder: &str) -> String {
-    format!(
-        "The folder {folder} inside this pair's Drive folder is an encrypted vault, so Wasl synced \
-         nothing: no file went up unencrypted. Exclude that folder from this pair (Excluded \
-         subfolders) and sync it as its own vault pair."
-    )
-}
+pub use wasl_proto::plan_words::{PLAIN_ON_DAMAGED_VAULT, PLAIN_ON_VAULT, plain_on_nested_vault};
 
 /// The format version of a Wasl `vault.json` (1 or 2); `None` only when the text is definitely not
 /// a Wasl vault's: a JSON object naming another `format`. Anything else that is not a usable Wasl
