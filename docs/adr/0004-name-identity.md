@@ -75,13 +75,16 @@ for now) never renames in place; the device keeps its spelling under Drive's key
   file, so the copy can be the file as it was before the edit. The device that made the rename
   waits for the other one to follow and reports no clash meanwhile. If something in the folder
   cannot be moved yet (it changed since the scan, or is open), the whole folder waits for the next
-  pull. A file the peer also moved out of the folder is copied to its new place and deleted from the
+  pull. Names already changed inside it are changed back. What a rename moves is noted down first, so
+  after a stop none of it is taken for a file made here. A file the peer also moved out of the folder is copied to its new place and deleted from the
   old one in the same pull. If that pull is cut off in between, or the new place is taken, the file
   stays at the old place too, on every device: when it is not certain that somebody deleted a text,
   a rename is a copy. A folder that cannot tell whether two spellings are one item reports the two names instead,
   and its files stay. A device on a version before this rule reports a clash on what was changed in
   the folder, and the device that renamed waits, until one of the names is changed or both are
-  updated. A name held twice (on this device, in what the peer sent, or one spelling on each side that
+  updated. A folder on one device and a file of
+  that name in another spelling on the other are no rename: if the folder still holds something of its own,
+  both names are reported. A name held twice (on this device, in what the peer sent, or one spelling on each side that
   is not such a rename) is a clash, and every key with that name, and everything under it, stays
   out of the pull and is named in the run's message until one is renamed.
 - Reversing this means a migration: baselines written under Drive's spelling with a different

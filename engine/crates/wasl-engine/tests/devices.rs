@@ -3012,11 +3012,11 @@ async fn a_text_a_stopped_rename_left_at_two_places_is_at_both_on_every_device()
     assert_eq!(["docs/a.txt", "docs/b.txt", "moved.txt"], names_of(&a)[..]);
 }
 
-/// The folder inside was renamed, the outer one is held by an open file. By the next pull the moved
-/// file is one like any other in the folder: it stays, beside its new copy, the same on both.
+/// The outer folder is held by an open file, so the one inside keeps its old name too. Once the file is
+/// closed both are renamed, and the moved file is at its new place only.
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_moved_file_is_at_both_places_when_only_the_folder_inside_could_be_renamed() {
+async fn a_moved_file_is_only_at_its_new_place_after_a_folder_rename_that_had_to_wait() {
     let (a, b) = (Device::new(1), Device::new(2));
     a.write("Docs/Sub/a.txt", b"moved");
     a.write("Docs/open.txt", b"open");
@@ -3030,7 +3030,7 @@ async fn a_moved_file_is_at_both_places_when_only_the_folder_inside_could_be_ren
     let r = b.pull_from(&a).await;
     assert!(r.deferred > 0, "{r:?}");
     assert!(
-        names_of(&b).contains(&"Docs/sub/a.txt".to_owned()),
+        names_of(&b).contains(&"Docs/Sub/a.txt".to_owned()),
         "{:?}",
         names_of(&b)
     );
@@ -3041,7 +3041,7 @@ async fn a_moved_file_is_at_both_places_when_only_the_folder_inside_could_be_ren
         a.pull_from(&b).await;
     }
     for d in [&a, &b] {
-        assert_eq!(["docs/open.txt", "docs/sub/a.txt", "moved.txt"], names_of(d)[..]);
+        assert_eq!(["docs/open.txt", "moved.txt"], names_of(d)[..]);
     }
 }
 
