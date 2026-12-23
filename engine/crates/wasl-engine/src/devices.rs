@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use wasl_chunk::{ChunkList, ChunkLocation, ChunkParams, ChunkSource, Hash, plan_fetch};
 use wasl_core::names::{NameRules, to_local_name_with};
-use wasl_core::nway::{ConflictMode, Index, Scanned, Step, Version, plan_with};
-use wasl_core::vv::ShortId;
+use wasl_core::nway::{ConflictMode, Index, Scanned, Step, Version, conflict_key, plan_with};
+use wasl_core::vv::{ShortId, VersionVector};
 use wasl_fs::LocalFs;
 use wasl_ignore::IgnoreRules;
 use wasl_net::{DeviceId, IndexPage, Offer, PeerError, PeerLink, PeerResult, PeerService, ShareId};
@@ -454,11 +454,18 @@ impl DeviceSync {
             })
             .collect();
         let mut index = self.load_index()?;
+        let read_at = index.seq;
         let steps = plan_with(&index, &remote, self.mode);
         let mut changed: Vec<String> = Vec::new();
+        // Every key not dealt with yet, and in the end the ones left for a later pull: a folder
+        // isn't judged while something in it still waits.
+        let mut waiting: BTreeSet<String> = steps.iter().map(|s| step_key(s).to_owned()).collect();
         let steps = self
             .same_names(&mut index, steps, &mut changed, &mut report)
             .await;
+        for done in &changed {
+            waiting.remove(done);
+        }
         // A rename in place that was stopped is the end of the run, not a step that failed: the
         // steps after it must not run on a disk the process has left.
         if self.killed() {
@@ -488,7 +495,10 @@ impl DeviceSync {
                     report.adopted += 1;
                     Ok(())
                 }
-                Step::Take { key, version } => self.take(link, &mut index, &key, &version, &mut report).await,
+                Step::Take { key, version } => {
+                    self.take(link, &mut index, &key, &version, &waiting, &mut report)
+                        .await
+                }
                 Step::Conflict {
                     key,
                     winner,
@@ -500,7 +510,8 @@ impl DeviceSync {
                     match r {
                         Ok(()) => {
                             report.conflicts += 1;
-                            self.take(link, &mut index, &key, &winner, &mut report).await
+                            self.take(link, &mut index, &key, &winner, &waiting, &mut report)
+                                .await
                         }
                         Err(e) => Err(e),
                     }
@@ -508,6 +519,9 @@ impl DeviceSync {
             };
             if self.killed() {
                 return Err(EngineError::Other("fault plan: the pull was stopped".into()));
+            }
+            if !matches!(outcome, Err(Deferred::Later)) {
+                waiting.remove(&key);
             }
             match outcome {
                 Ok(()) => changed.push(key),
@@ -523,6 +537,10 @@ impl DeviceSync {
         }
         report.refused.sort();
         report.refused.dedup();
+        // Folders brought back and copies made on the way are not the key of any step. What a step
+        // left half done is not saved: the next scan says what is there.
+        let on_the_way = index.changes_since(read_at).into_iter().map(|(k, _)| k);
+        changed.extend(on_the_way.filter(|k| !waiting.contains(k)));
         {
             let mut s = self.store.lock();
             s.save_index(&self.pair.id, &index, Some(&changed), &[])?;
@@ -775,6 +793,7 @@ impl DeviceSync {
         index: &mut Index,
         key: &str,
         v: &Version,
+        waiting: &BTreeSet<String>,
         report: &mut PullReport,
     ) -> Result<(), Deferred> {
         if v.deleted && index.get(key).is_none_or(|l| l.deleted) {
@@ -803,7 +822,7 @@ impl DeviceSync {
                 Some(d) if d.is_dir => {
                     // Only an empty folder goes; anything left in it keeps it.
                     if !apply.remove_empty_dir(&rel).await.map_err(later)? {
-                        return Err(Deferred::Later);
+                        return self.keep_folder(index, key, v, waiting, report);
                     }
                 }
                 Some(_) => {
@@ -832,6 +851,7 @@ impl DeviceSync {
             }
             apply.mkdir(&rel).await.map_err(later)?;
             apply.before_record().map_err(later)?;
+            bring_back_folders(index, key);
             record(index, key, v.clone(), 0, 0);
             report.taken += 1;
             return Ok(());
@@ -852,23 +872,26 @@ impl DeviceSync {
             report.taken += 1;
             return Ok(());
         }
+        if exists.as_ref().is_some_and(|d| d.is_dir) && Self::waits_inside(key, waiting) {
+            return Err(Deferred::Later);
+        }
         let list = self.chunk_list(link, key, blake3).await.ok_or(Deferred::Later)?;
         if list.size != v.size {
             return Err(Deferred::Never);
         }
-        let staged = self
-            .build(link, key, &list, report)
-            .await
-            .ok_or(Deferred::Later)?;
-        if let Some(parent) = parent_of(&rel)
-            && let Err(e) = apply.mkdir(parent).await
-        {
-            let _ = std::fs::remove_file(&staged);
-            return Err(later(e));
+        // The new file is put together next to its place, so its folder comes first. It may have
+        // been deleted here: an edit brings the folders it is in back, once it has arrived.
+        if let Some(parent) = parent_of(&rel) {
+            apply.mkdir(parent).await.map_err(later)?;
         }
-        if exists.as_ref().is_some_and(|d| d.is_dir) && !apply.remove_empty_dir(&rel).await.map_err(later)? {
-            let _ = std::fs::remove_file(&staged);
+        let Some(staged) = self.build(link, key, &list, report).await else {
+            self.remove_unused_folders(index, key);
             return Err(Deferred::Later);
+        };
+        if exists.as_ref().is_some_and(|d| d.is_dir) && !apply.remove_empty_dir(&rel).await.map_err(later)? {
+            return self
+                .keep_folder_and_file(index, key, v, &list, staged, waiting, report)
+                .await;
         }
         // The old copy, if any, goes to the bin from beside the swap, under the one bin policy.
         let Some(installed) = apply
@@ -881,10 +904,102 @@ impl DeviceSync {
         };
         apply.before_record().map_err(later)?;
         remember_chunks(&self.store, &self.pair.id, key, &list).map_err(later)?;
+        bring_back_folders(index, key);
         record(index, key, v.clone(), installed.size, installed.mtime_ms);
         report.taken += 1;
         report.received += 1;
         Ok(())
+    }
+
+    /// Whether something under `key` still waits to be dealt with.
+    fn waits_inside(key: &str, waiting: &BTreeSet<String>) -> bool {
+        let under = format!("{key}/");
+        waiting
+            .range(under.clone()..)
+            .next()
+            .is_some_and(|k| k.starts_with(&under))
+    }
+
+    /// Folders made for `key` that the index says are deleted go again: what they were for did not
+    /// arrive, and an empty folder would look new to the next scan.
+    fn remove_unused_folders(&self, index: &Index, key: &str) {
+        for (i, _) in key.rmatch_indices('/') {
+            if index.get(&key[..i]).is_none_or(|v| !v.deleted)
+                || !self.fs.remove_dir_if_empty(&self.lp(&key[..i])).unwrap_or(false)
+            {
+                return;
+            }
+        }
+    }
+
+    /// The peer deleted the folder `key` (`v`), or put a file in its place, and it still holds
+    /// something here that is newer than that or was never the peer's: the folder stays, as a
+    /// version made after both, so it comes back everywhere. While something in it waits, so does
+    /// the folder.
+    fn keep_folder(
+        &self,
+        index: &mut Index,
+        key: &str,
+        v: &Version,
+        waiting: &BTreeSet<String>,
+        report: &mut PullReport,
+    ) -> Result<(), Deferred> {
+        // The same folder under another spelling waits too: it was renamed, not deleted.
+        let same = wasl_core::identity::name_key(&self.lp(key));
+        let renamed = |k: &String| k != key && wasl_core::identity::name_key(&self.lp(k)) == same;
+        if Self::waits_inside(key, waiting) || waiting.iter().any(renamed) {
+            return Err(Deferred::Later);
+        }
+        // The folder was changed since the scan: the next one says what it is now.
+        let stat = self.fs.stat(&self.lp(key)).map_err(later)?;
+        if !stat.is_some_and(|d| d.is_dir) {
+            return Err(Deferred::Later);
+        }
+        report.adopted += 1;
+        let ours = index.get(key).map(|l| l.vv.clone()).unwrap_or_default();
+        let folder = live_folder(index.me, &ours.merged(&v.vv), v.mtime);
+        record(index, key, folder, 0, 0);
+        Ok(())
+    }
+
+    /// The peer has a file (`v`, staged) where a folder stays here: the folder keeps the name, and
+    /// the file is kept beside it as a conflict copy.
+    #[allow(clippy::too_many_arguments)]
+    async fn keep_folder_and_file(
+        &self,
+        index: &mut Index,
+        key: &str,
+        v: &Version,
+        list: &ChunkList,
+        staged: PathBuf,
+        waiting: &BTreeSet<String>,
+        report: &mut PullReport,
+    ) -> Result<(), Deferred> {
+        let kept = async {
+            let copy = conflict_key(key, v);
+            // Another device may have made the same copy already.
+            if index.get(&copy).is_none_or(|c| c.deleted || c.hash != v.hash) {
+                let copy = self.free_copy_name(index, &copy)?;
+                let installed = self
+                    .apply_for(index, &[&copy])
+                    .install(staged.clone(), &copy, &self.lp(&copy), Some(v.mtime), OVERWRITTEN)
+                    .await
+                    .map_err(|_| Deferred::Later)?
+                    .ok_or(Deferred::Later)?;
+                remember_chunks(&self.store, &self.pair.id, &copy, list).map_err(later)?;
+                let before = index.get(&copy).map(|old| old.vv.clone()).unwrap_or_default();
+                let version = Version {
+                    vv: before.ticked(index.me),
+                    author: index.me,
+                    ..v.clone()
+                };
+                record(index, &copy, version, installed.size, installed.mtime_ms);
+            }
+            self.keep_folder(index, key, v, waiting, report)
+        }
+        .await;
+        let _ = std::fs::remove_file(&staged);
+        kept
     }
 
     /// The chunk list for `blake3`: from a local file with that content, else from the peer.
@@ -1160,6 +1275,31 @@ fn record(index: &mut Index, key: &str, v: Version, local_size: u64, local_mtime
     if let Some(e) = index.entries.get_mut(key) {
         e.local_size = local_size;
         e.local_mtime = local_mtime;
+    }
+}
+
+/// A folder that is there, as `me` records it after everything in `seen`.
+fn live_folder(me: ShortId, seen: &VersionVector, mtime: i64) -> Version {
+    Version {
+        is_dir: true,
+        deleted: false,
+        hash: None,
+        size: 0,
+        mtime,
+        vv: seen.ticked(me),
+        author: me,
+    }
+}
+
+/// The folders above `key` that were deleted here are there again, because something came back
+/// into them. The next scan would say the same, but the peers read in between must not find
+/// them deleted.
+fn bring_back_folders(index: &mut Index, key: &str) {
+    for (i, _) in key.match_indices('/') {
+        if let Some(v) = index.get(&key[..i]).filter(|v| v.deleted) {
+            let folder = live_folder(index.me, &v.vv, v.mtime);
+            record(index, &key[..i], folder, 0, 0);
+        }
     }
 }
 

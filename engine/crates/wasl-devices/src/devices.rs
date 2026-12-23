@@ -1924,6 +1924,7 @@ impl Devices {
                 .collect()
         };
         let (mut taken, mut deferred, mut failures) = (0, 0, Vec::new());
+        let mut news = scan.changed > 0;
         let (mut synced_with, mut summary) = (0usize, PlanSummary::default());
         let mut clashes: Vec<String> = Vec::new();
         let mut changed_since_planned: Vec<String> = Vec::new();
@@ -1945,6 +1946,9 @@ impl Devices {
             match sync.pull(link).await {
                 Ok(r) => {
                     taken += r.taken + r.conflicts;
+                    // Also what only this device's index says anew, for the others to read again. Not
+                    // while something waits: that pull reads the same again, and says the same.
+                    news |= r.taken + r.conflicts > 0 || (r.adopted > 0 && r.deferred == 0);
                     deferred += r.deferred + usize::from(r.truncated);
                     summary.downloads += r.received as u32;
                     summary.download_bytes += r.bytes_fetched;
@@ -1956,7 +1960,7 @@ impl Devices {
                 Err(e) => failures.push(format!("{}: {e}", link.peer())),
             }
         }
-        if scan.changed > 0 || taken > 0 {
+        if news {
             // Tell the others to pull; a pull here is enough to learn our new sequence.
             let seq = self
                 .store

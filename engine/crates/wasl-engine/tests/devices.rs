@@ -2,6 +2,8 @@
 //! QUIC), chunked deltas, moves, deletions, conflicts and a local edit racing a pull.
 
 mod common;
+#[path = "random/settle.rs"]
+mod settle;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -1567,6 +1569,34 @@ async fn a_file_deleted_while_its_folder_was_renamed_does_not_come_back() {
     }
 }
 
+/// The same with a file B leaves out in the folder, so its old name can't simply go: the folder
+/// waits for its rename, it is not brought back under the old name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_renamed_with_a_deletion_and_a_left_out_file_in_it_is_renamed() {
+    for (old, new) in FOLDER_RENAMES {
+        let (a, b) = (Device::folding(1), Device::folding(2));
+        a.write(".waslignore", b"*.tmp\n");
+        a.write(&format!("{old}/a.txt"), b"a");
+        a.write(&format!("{old}/c.txt"), b"c");
+        a.sync.scan().await.unwrap();
+        b.pull_from(&a).await;
+        b.write(&format!("{old}/mine.tmp"), b"left out");
+        std::fs::remove_file(a.root.join(old).join("c.txt")).unwrap();
+        std::fs::rename(a.root.join(old), a.root.join(new)).unwrap();
+        a.sync.scan().await.unwrap();
+        for _ in 0..3 {
+            b.pull_from(&a).await;
+            a.pull_from(&b).await;
+        }
+        let at = format!("{old} -> {new}");
+        let here = [".waslignore".to_owned(), format!("{new}/a.txt")];
+        assert_eq!(here.to_vec(), names_of(&a), "{at}");
+        assert!(b.pull_from(&a).await.clashes.is_empty(), "{at}");
+        assert!(names_of(&b).contains(&here[1]), "{at}: {:?}", names_of(&b));
+        assert!(b.files().values().any(|t| t == b"left out"), "{at}");
+    }
+}
+
 /// Every folder under `d`'s folder, by relative path.
 fn dirs(d: &Device) -> Vec<String> {
     fn walk_dirs(root: &Path, dir: &Path, out: &mut Vec<String>) {
@@ -1920,4 +1950,123 @@ async fn a_name_the_disk_refuses_is_skipped_and_named_and_not_tried_again() {
     assert_eq!(vec!["fine.txt".to_owned()], names_of(&b));
     let again = pull_tampered(&b, &a, "REPORT_1.DOC", "REPORT~1.DOC").await;
     assert_eq!((0, 0), (again.deferred, again.received), "{again:?}");
+}
+
+/// A's text won over B's, then went before B had read it: B's is the one left, so A takes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_that_lost_is_read_again_when_the_one_that_won_is_deleted() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    b.write("x.txt", b"older on B");
+    b.sync.scan().await.unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    a.write("x.txt", b"newer on A");
+    a.pull_from(&b).await;
+    std::fs::remove_file(a.root.join("x.txt")).unwrap();
+    a.sync.scan().await.unwrap();
+    for _ in 0..3 {
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+    }
+    let left = BTreeMap::from([("x.txt".to_owned(), b"older on B".to_vec())]);
+    assert_eq!((&left, &left), (&a.files(), &b.files()));
+}
+
+/// A puts a file where a folder was while B edits a file in the folder: both texts stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_replaced_by_a_file_while_a_file_in_it_is_edited_keeps_both() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("d/f.txt", b"one");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    b.write("d/f.txt", b"edited on B");
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    a.write("d", b"a file now");
+    a.sync.scan().await.unwrap();
+    for _ in 0..3 {
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+    }
+    assert_eq!(a.pull_from(&b).await, PullReport::default());
+    assert_eq!(a.files(), b.files());
+    let texts: Vec<Vec<u8>> = a.files().into_values().collect();
+    assert_eq!(texts, [b"a file now".to_vec(), b"edited on B".to_vec()]);
+}
+
+/// A puts a file where a folder was and nobody else changed anything: that is what everyone gets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_replaced_by_a_file_is_replaced_everywhere() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("d/f.txt", b"one");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    a.write("d", b"a file now");
+    for _ in 0..2 {
+        a.sync.scan().await.unwrap();
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+    }
+    let left = BTreeMap::from([("d".to_owned(), b"a file now".to_vec())]);
+    assert_eq!((&left, &left), (&a.files(), &b.files()));
+}
+
+/// A folder deleted on A holds a file that B leaves out: the folder stays on B and comes
+/// back on A, without what was deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_folder_that_still_holds_a_left_out_file_settles() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("d/f.txt", b"one");
+    a.write("d/e/g.txt", b"two");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    b.write(".waslignore", b"*.tmp\n");
+    b.write("d/e/mine.tmp", b"left out");
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    a.sync.scan().await.unwrap();
+    for _ in 0..3 {
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+    }
+    assert_eq!(b.pull_from(&a).await, PullReport::default());
+    assert_eq!(a.pull_from(&b).await, PullReport::default());
+    assert!(
+        a.root.join("d/e").is_dir(),
+        "it stays on B, so it is back on A, empty"
+    );
+    assert!(!a.root.join("d/e/mine.tmp").exists() && !b.root.join("d/f.txt").exists());
+    assert_eq!(b.files()["d/e/mine.tmp"], b"left out");
+}
+
+/// A deletes a folder while B edits a file in it. The edit wins: the file and its folders come
+/// back on both, the rest of the folder stays deleted (in the bin on B).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_deleted_while_a_file_in_it_is_edited_settles() {
+    for a_first in [false, true] {
+        let (a, b) = (Device::new(1), Device::new(2));
+        a.write("d/e/f.txt", b"one");
+        a.write("d/e/other.txt", b"other");
+        a.write("d/g/h.txt", b"more");
+        a.sync.scan().await.unwrap();
+        b.pull_from(&a).await;
+        b.write("d/e/f.txt", b"edited on B");
+        std::fs::remove_dir_all(a.root.join("d")).unwrap();
+        a.sync.scan().await.unwrap();
+        b.sync.scan().await.unwrap();
+        if a_first {
+            a.pull_from(&b).await;
+        }
+        for _ in 0..3 {
+            b.pull_from(&a).await;
+            a.pull_from(&b).await;
+        }
+        for (x, y) in [(&a, &b), (&b, &a)] {
+            assert_eq!(x.pull_from(y).await, PullReport::default(), "A first: {a_first}");
+            assert_eq!(
+                x.files(),
+                BTreeMap::from([("d/e/f.txt".to_owned(), b"edited on B".to_vec())])
+            );
+            assert!(!x.root.join("d/g").exists(), "an untouched folder stays deleted");
+        }
+        assert_eq!(b.bin_count(), 2, "what was deleted is in the bin");
+    }
 }

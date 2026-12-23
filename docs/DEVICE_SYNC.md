@@ -145,6 +145,17 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
   same hash are one move; on a peer, a move whose content hash is already present locally is
   applied as a local rename (no transfer). On Drive the file id is stable across renames, so a
   rename on Drive is recognised by id (this fixes M3's "download the new name, bin the old one").
+- **The version that wins is announced again.** A device whose version wins changes nothing, but
+  gives its entry a new `seq`, so the device whose version lost reads it once more. It may have read
+  past it while its own version still won, and then replaced or deleted that version.
+- **Folders.** An edit wins over a deletion, so an edited file brings the folders it is in back on
+  every device; the rest of the folder stays deleted. A deleted folder that still holds
+  something on one device stays, as a version made after the deletion, and is judged only when
+  nothing in it waits. That goes for items the rules leave out too: the folder comes back on the
+  others, empty. A file put where a folder has to stay is kept beside it as a conflict copy.
+- **Limits.** A device on a release before this rule doesn't announce again, so with one in the
+  group two versions made at the same time can still stay different until one is edited. A deletion
+  of more items than one pull reads (200,000) can bring a deleted folder back, empty.
 - **Safety** stays where it is: guards (FR-S*) run on the plan, every overwrite and delete goes
   through the bin, mass-delete and first-merge holds apply.
 - The comparison is pure (no I/O) and property-tested: any interleaving of edits on 3 devices and
