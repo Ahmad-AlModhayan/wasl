@@ -908,6 +908,28 @@ async fn two_daemons_sync_a_pair_and_notify_each_other() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn each_device_says_what_it_is_and_the_others_keep_it() {
+    use wasl_proto::DeviceKind;
+    let a = node_with("Laptop", |c| c.kind = DeviceKind::Laptop);
+    let b = node_with("Desktop", |c| c.kind = DeviceKind::Phone);
+    join(&a, &b).await;
+    let seen = |n: &Node, id: wasl_net::DeviceId| {
+        let list = n.daemon.devices.as_ref().unwrap().device_infos();
+        list.into_iter().find(|d| d.id == id.to_string()).unwrap().kind
+    };
+    let (ia, ib) = (
+        a.daemon.devices.as_ref().unwrap().id(),
+        b.daemon.devices.as_ref().unwrap().id(),
+    );
+    assert_eq!(Some(DeviceKind::Laptop), seen(&a, ia), "itself");
+    eventually("A knows what B is", || seen(&a, ib) == Some(DeviceKind::Phone)).await;
+    eventually("B knows what A is", || seen(&b, ia) == Some(DeviceKind::Laptop)).await;
+    // Kept, for when the other is away.
+    let kinds = a.daemon.store.lock().device_kinds().unwrap();
+    assert!(kinds.contains(&(ib.to_string(), "phone".into())), "{kinds:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_key_and_the_group_survive_a_restart() {
     let (a, _b) = pair_up().await;
     let da = a.daemon.devices.clone().unwrap();
@@ -2841,6 +2863,156 @@ async fn a_reset_device_leaves_the_old_entry_marked_not_seen_and_pairs_as_new() 
     let new = statuses.iter().find(|s| s.id == db2.id().to_string()).unwrap();
     assert!(!new.this_device);
     assert_eq!("Desktop", new.name);
+}
+
+/// A device answers with a new key where a member was last reached: the refusal stands, and both
+/// sides are told that it was reset, with the entry to remove or pair again named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_device_is_named_on_both_sides_and_still_refused() {
+    use wasl_devices::ConnectError;
+    use wasl_proto::ResetSide;
+    let (a, b) = pair_up().await;
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    let (old_b, addr_a, addr_b) = (db.id(), da.local_addr().unwrap(), db.local_addr().unwrap());
+    db.close();
+    drop(db);
+    // B's key is gone from its keychain; its data and its port stay.
+    let mut cfg = config(
+        restart_copy(&b, "data-b-reset"),
+        Arc::new(MemorySecrets::default()),
+        "Desktop",
+    );
+    cfg.devices.as_mut().unwrap().listen = addr_b;
+    let b2 = Daemon::open(cfg).unwrap();
+    let db2 = b2.devices.clone().unwrap();
+    assert_eq!(addr_b, db2.local_addr().unwrap());
+    let group = da.group_ops();
+
+    let Err(ConnectError::WasReset(r)) = da.connect(addr_b).await else {
+        panic!("a new key where a member was reached is a reset device");
+    };
+    assert_eq!(
+        (ResetSide::Peer, old_b.to_string(), "Desktop"),
+        (r.side, r.device.clone(), r.name.as_str())
+    );
+    let Err(ConnectError::WasReset(r)) = db2.connect(addr_a).await else {
+        panic!("the reset device is told it was reset");
+    };
+    assert_eq!(
+        (ResetSide::This, da.id().to_string(), "Laptop"),
+        (r.side, r.device.clone(), r.name.as_str())
+    );
+    // Named, and nothing more: neither is let in, and neither group changed.
+    assert!(!da.connected().contains(&db2.id()), "{:?}", da.connected());
+    assert!(db2.connected().is_empty());
+    assert_eq!(group, da.group_ops());
+    assert_eq!(1, db2.members().len());
+
+    // The daemon's answer: typed beside the network failure an older client reads.
+    let err = a
+        .daemon
+        .handle(wasl_ipc::Request::ConnectDevice {
+            address: addr_b.to_string(),
+        })
+        .await
+        .unwrap_err()
+        .worded(None);
+    assert_eq!(wasl_ipc::ErrorKind::Network, err.kind);
+    assert_eq!("device.peer_was_reset", err.entry.unwrap().key);
+    assert_eq!(old_b.to_string(), err.was_reset.unwrap().device);
+
+    // Reset once more before it was paired again: it still knows its old devices.
+    db2.close();
+    drop(db2);
+    let b2 = Node {
+        daemon: b2,
+        root: b.root.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        data: b.data.with_file_name("data-b-reset"),
+        _dir: tempfile::tempdir().unwrap(),
+    };
+    let twice = restart_copy(&b2, "data-b-again");
+    let b3 = Daemon::open(config(twice, Arc::new(MemorySecrets::default()), "Desktop")).unwrap();
+    let db3 = b3.devices.clone().unwrap();
+    assert!(matches!(
+        db3.connect(addr_a).await,
+        Err(ConnectError::WasReset(_))
+    ));
+    // In a group with it again, that is over.
+    db3.add_member(da.public_key(), "Laptop", 3).unwrap();
+    assert_eq!(None, b3.store.lock().former_device(&da.id().to_string()).unwrap());
+
+    // The old entry removed, there is no device to call reset.
+    let key = wasl_net::DeviceKey::from_seed(&[87; 32]);
+    let other = loop {
+        match wasl_net::Endpoint::bind(addr_b, &key, Arc::new(|_: &[u8; 32]| true)) {
+            Ok(ep) => break ep,
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    };
+    other.serve(Arc::new(Nothing));
+    assert!(matches!(da.connect(addr_b).await, Err(ConnectError::WasReset(_))));
+    da.remove_member(old_b).unwrap();
+    assert!(matches!(da.connect(addr_b).await, Err(ConnectError::Failed(_))));
+}
+
+/// Another key is no sign of a reset on its own: a stranger at an address no member had, a
+/// stranger where a member that is connected now was reached, and a removed device stay refused
+/// with no such reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stranger_or_a_removed_device_is_not_called_reset() {
+    use wasl_devices::ConnectError;
+    let (a, b) = pair_up().await;
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    let failed = async |addr| matches!(da.connect(addr).await, Err(ConnectError::Failed(_)));
+    let stranger = node("Laptop 2");
+    let addr = stranger.daemon.devices.clone().unwrap().local_addr().unwrap();
+    assert!(failed(addr).await, "no member was ever there");
+    let known_at = |id: wasl_net::DeviceId, addr: std::net::SocketAddr| {
+        let row = format!(r#"{{"worked":"{addr}"}}"#);
+        let store = a.daemon.store.lock();
+        store.set_device_addresses(&id.to_string(), &row).unwrap();
+    };
+    known_at(db.id(), addr);
+    assert!(da.connected().contains(&db.id()));
+    assert!(failed(addr).await, "that member is connected");
+
+    let (id, addr) = (db.id(), db.local_addr().unwrap());
+    da.remove_member(id).unwrap();
+    let tablet = wasl_net::DeviceKey::from_seed(&[88; 32]);
+    da.add_member(tablet.public(), "Tablet", 2).unwrap();
+    known_at(tablet.id(), addr);
+    assert!(failed(addr).await, "a removed device is not a reset one");
+}
+
+/// A device removed from its group takes a new key too, and is not told that it was reset.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_was_removed_keeps_nothing_of_the_old_group() {
+    let (a, b) = pair_up().await;
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    let addr = da.local_addr().unwrap();
+    db.note_removed().unwrap();
+    db.close();
+    drop(db);
+    let b2 = Daemon::open(config(
+        restart_copy(&b, "data-b-removed"),
+        b.secrets.clone(),
+        "Desktop",
+    ))
+    .unwrap();
+    assert!(matches!(
+        b2.devices.clone().unwrap().connect(addr).await,
+        Err(wasl_devices::ConnectError::Failed(_))
+    ));
 }
 
 /// A member of A's group that speaks `range`, as a device from another release would.

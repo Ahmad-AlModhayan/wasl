@@ -24,7 +24,7 @@ use std::fmt;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -42,7 +42,7 @@ use crate::compress::{self, Packed};
 use crate::group::{GroupOp, MAX_OPS, OpId};
 use crate::identity::{DeviceId, DeviceKey, parse_public_key};
 use crate::peer::{
-    IndexPage, MAX_GROUP_HEADS, MAX_OFFERS, MAX_PAGE_ENTRIES, Offer, PairReply, PairRound, PeerError,
+    About, IndexPage, MAX_GROUP_HEADS, MAX_OFFERS, MAX_PAGE_ENTRIES, Offer, PairReply, PairRound, PeerError,
     PeerLink, PeerResult, PeerService, ShareId,
 };
 use crate::proto::{
@@ -122,6 +122,11 @@ pub enum QuicError {
     Tls(String),
     #[error("could not connect: {0}")]
     Connect(String),
+    /// The device that answered holds a key this device does not trust, so it was refused. `found`
+    /// is the key it showed; it was refused before it proved that it holds it, so `found` may pick
+    /// the words for a person and nothing else.
+    #[error("could not connect: {reason}")]
+    NotTrusted { found: DeviceId, reason: String },
     #[error("reached {found}, not {expected}")]
     WrongPeer { expected: DeviceId, found: DeviceId },
     /// The two devices share no protocol version; `behind` is the one that must update, and
@@ -349,13 +354,20 @@ impl Endpoint {
         // Its answers are let in, wherever it is: the person here, or a pair on the internet, asked
         // for it.
         let dialing = self.socket.dialing(addr);
-        let config = client_config(self.cert.clone(), self.key.clone_key(), Verifier::new(trust))?;
+        let verifier = Verifier::new(trust);
+        let config = client_config(self.cert.clone(), self.key.clone_key(), verifier.clone())?;
         let conn = self
             .endpoint
             .connect_with(config, addr, SERVER_NAME)
             .map_err(|e| QuicError::Connect(e.to_string()))?
             .await
-            .map_err(|e| QuicError::Connect(e.to_string()))?;
+            .map_err(|e| match verifier.refused.get() {
+                Some(pk) => QuicError::NotTrusted {
+                    found: DeviceId::from_public_key(pk),
+                    reason: e.to_string(),
+                },
+                None => QuicError::Connect(e.to_string()),
+            })?;
         let peer =
             peer_id(&conn).ok_or_else(|| QuicError::Connect("the peer sent no usable certificate".into()))?;
         if let Some(expected) = expected.filter(|e| *e != peer) {
@@ -558,6 +570,7 @@ fn unexpected(resp: &Response) -> PeerError {
         Response::Offers(_) => "Offers",
         Response::Name(_) => "Name",
         Response::Addresses(_) => "Addresses",
+        Response::About(_) => "About",
         Response::Error(_) => "Error",
     };
     PeerError::Protocol(format!("unexpected {name} response"))
@@ -678,6 +691,13 @@ impl PeerLink for QuicLink {
     async fn addresses(&self, ours: Vec<SocketAddr>) -> PeerResult<Vec<SocketAddr>> {
         match self.request(&Request::Addresses(ours)).await? {
             Response::Addresses(theirs) => Ok(theirs),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn about(&self) -> PeerResult<About> {
+        match self.request(&Request::About).await? {
+            Response::About(about) => Ok(about),
             other => Err(unexpected(&other)),
         }
     }
@@ -881,6 +901,7 @@ async fn answer(service: &dyn PeerService, peer: DeviceId, req: Request, squeeze
             ours.truncate(MAX_ADDRESSES);
             Ok(Response::Addresses(ours))
         }
+        Request::About => Ok(Response::About(service.about(peer).await)),
     };
     let response = result.unwrap_or_else(Response::Error);
     match response.check() {
@@ -994,6 +1015,9 @@ fn client_config(
 struct Verifier {
     trust: Trust,
     algorithms: WebPkiSupportedAlgorithms,
+    /// The first key [`Verifier::check`] refused, to name a failed dial by. Written after the
+    /// refusal is decided and never read by the check.
+    refused: OnceLock<[u8; 32]>,
 }
 
 impl Verifier {
@@ -1001,6 +1025,7 @@ impl Verifier {
         Arc::new(Self {
             trust,
             algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            refused: OnceLock::new(),
         })
     }
 
@@ -1016,6 +1041,7 @@ impl Verifier {
         let pk = certificate_key(end_entity).ok_or_else(bad)?;
         parse_public_key(&pk).map_err(|_| bad())?;
         if !(self.trust)(&pk) {
+            let _ = self.refused.set(pk);
             return Err(rustls::Error::InvalidCertificate(
                 CertificateError::ApplicationVerificationFailure,
             ));
@@ -1255,6 +1281,7 @@ mod tests {
         // The same for a device from before addresses were exchanged.
         let ours = vec!["192.168.1.4:29275".parse().unwrap()];
         assert!(matches!(link.addresses(ours).await, Err(PeerError::Protocol(_))));
+        assert!(matches!(link.about().await, Err(PeerError::Protocol(_))));
         assert_eq!(
             Ok(vec![ShareId([9; 16])]),
             link.shared().await,

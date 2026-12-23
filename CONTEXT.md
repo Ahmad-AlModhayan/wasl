@@ -24,7 +24,7 @@ to its vault. Checked when a pair is created or changed, in one place (ADR-0001)
 is a typed reason, worded by the error catalogue (ADR-0003); Wasl is English first.
 
 **Same name**: two names whose name keys (Unicode NFC, then lower case) are equal, on every device
-and remote (ADR-0004). `Foo.txt` and `foo.txt`, or `أحمد` in NFC and NFD, are one name. A pair holds
+and remote (ADR-0004). `Foo.txt` and `foo.txt`, or `أخبار` in NFC and NFD, are one name. A pair holds
 one item per name in a folder; a name held twice on one side is a **name clash**, left out of the
 sync and reported until one is renamed. _Avoid_: duplicate (that is Drive's word for two items with
 exactly the same name; the newest of them syncs, unless a file synced in that folder isn't in it).

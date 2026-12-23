@@ -76,8 +76,8 @@ pub fn fix_words(fix: Fix, lang: Lang) -> &'static str {
             "حرّر بعض المساحة من إعدادات التخزين في هذا الجهاز.",
         ),
         Fix::OpenDriveStorage => (
-            "Free some space in your Google Drive.",
-            "حرّر بعض المساحة في Google Drive.",
+            "Free some space in your Google Drive, then sync again.",
+            "حرّر بعض المساحة في Google Drive، ثم زامِن مجددًا.",
         ),
         Fix::OpenToRename => (
             "Rename the file, then sync again. Wasl never renames your files.",
@@ -147,6 +147,7 @@ mod tests {
             message: message.into(),
             detail: None,
             bytes: 0,
+            words: None,
         }
     }
 

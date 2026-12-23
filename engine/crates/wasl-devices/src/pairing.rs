@@ -265,10 +265,12 @@ impl Pairing {
         Ok(())
     }
 
-    /// An endpoint that only dials: it hears the devices it dials and nobody else.
+    /// An endpoint that only dials, from the addresses this device listens on: it hears the devices
+    /// it dials and nobody else.
     fn dialing_endpoint(&self, trust: Trust) -> Result<Endpoint, Stop> {
-        let any = SocketAddr::from(([0, 0, 0, 0], 0));
-        Endpoint::bind_admitting(any, self.devices.key(), trust, Some(Arc::new(|_| false)))
+        let listen = self.devices.local_addr();
+        let from = SocketAddr::new(listen.map_err(|_| Stop::Failed("pair.other"))?.ip(), 0);
+        Endpoint::bind_admitting(from, self.devices.key(), trust, Some(Arc::new(|_| false)))
             .map_err(|_| Stop::Failed("pair.other"))
     }
 

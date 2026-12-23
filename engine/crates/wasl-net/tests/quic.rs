@@ -303,7 +303,11 @@ async fn an_untrusted_server_is_refused() {
     let srv = server(&impostor, trusting(&[&b]), fake.clone());
     let client = Endpoint::bind(loopback(), &b, trusting(&[&key(1)])).unwrap();
     let result = client.connect(srv.local_addr().unwrap(), None).await;
-    assert!(matches!(result, Err(QuicError::Connect(_))), "{result:?}");
+    // The refusal names the key it was shown, and nothing was asked of that device.
+    match result {
+        Err(QuicError::NotTrusted { found, .. }) => assert_eq!(impostor.id(), found),
+        other => panic!("{other:?}"),
+    }
     assert!(fake.asked_by.lock().unwrap().is_empty());
 }
 
@@ -387,6 +391,7 @@ async fn a_closed_endpoint_gives_its_port_back() {
 async fn a_port_held_on_one_address_is_in_use() {
     let key = DeviceKey::generate().unwrap();
     let held = std::net::UdpSocket::bind(loopback()).unwrap();
+    // every address: refused before it opens, since the loopback port is held.
     let every = SocketAddr::from(([0, 0, 0, 0], held.local_addr().unwrap().port()));
     match Endpoint::bind(every, &key, trusting(&[])) {
         Err(wasl_net::QuicError::Bind(e)) => assert_eq!(std::io::ErrorKind::AddrInUse, e.kind()),

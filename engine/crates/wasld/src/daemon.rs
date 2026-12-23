@@ -74,6 +74,8 @@ pub struct Daemon {
     /// One lock per pair, held while it is read and saved again, so a patch keeps what another
     /// edit just wrote. Per pair: a folder move waits on Drive, and another pair's Pause must not.
     edits: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Room left on the pairs' drives, asked for off the status path.
+    free_space: crate::disk::FreeSpace,
     /// The agent accept waiting for the person's confirmation, if any (one at a time).
     confirming: Arc<Mutex<Option<Pending>>>,
     /// How long each changeset waits before its next confirmation (after a refusal).
@@ -88,10 +90,39 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// [`wasl_ipc::transport::MAX_LINE`] less room for the frame around it.
 const OPLOG_ANSWER_MAX: usize = wasl_ipc::transport::MAX_LINE - 1024;
 
+/// Notes a start that stops part way. Why goes to stderr only: it can name a path.
+struct StartFailed(Option<wasl_store::Log>);
+
+impl Drop for StartFailed {
+    fn drop(&mut self) {
+        if let Some(log) = &self.0 {
+            log.event("error.start", &[]);
+        }
+    }
+}
+
 impl Daemon {
+    /// A line in the log ([`wasl_store::Log`] takes only fixed words and numbers).
+    pub(crate) fn note(&self, what: &'static str) {
+        if let Some(log) = self.store.lock().log() {
+            log.event(what, &[]);
+        }
+    }
+
     pub fn open(cfg: DaemonConfig) -> Result<Arc<Daemon>, String> {
         std::fs::create_dir_all(&cfg.data_dir).map_err(|e| e.to_string())?;
-        let store = SharedStore::new(Store::open(cfg.data_dir.join("wasl.db")).map_err(|e| e.to_string())?);
+        // Opening the store first: only the daemon that holds the data folder writes its log.
+        let log = wasl_store::Log::in_dir(cfg.data_dir.join(crate::LOG_DIR));
+        let store = Store::open(cfg.data_dir.join("wasl.db")).map_err(|e| {
+            if !matches!(e, wasl_store::StoreError::AlreadyOpen { .. }) {
+                log.event("error.open_database", &[]);
+            }
+            e.to_string()
+        })?;
+        let store = SharedStore::new(store);
+        log.started("wasld");
+        store.lock().set_log(log.clone());
+        let mut failed = StartFailed(Some(log));
         let tokens = Arc::new(DesktopTokens::new(cfg.oauth, cfg.secrets.clone(), store.clone()));
         let client = Arc::new(match cfg.drive_endpoints {
             Some(endpoints) => DriveClient::with_http(
@@ -216,6 +247,9 @@ impl Daemon {
         // and revert read, are untouched by it.
         if let Err(e) = engine.copy_agent_changesets_to_oplog() {
             eprintln!("wasld: copying agent changes into the op-log: {e}");
+            if let Some(log) = store.lock().log() {
+                log.event("error.oplog_copy", &[]);
+            }
         }
         let own_dirs = Arc::new(Mutex::new(vec![cfg.data_dir.clone()]));
         let pairs = wasl_pairs::Pairs::new(
@@ -227,6 +261,7 @@ impl Daemon {
                 own_dirs: own_dirs.clone(),
             }),
         );
+        failed.0 = None;
         Ok(Arc::new(Daemon {
             engine,
             store,
@@ -247,6 +282,7 @@ impl Daemon {
             pairs,
             user_folders: cfg.user_folders.unwrap_or_else(crate::suggest::user_folders),
             edits: Mutex::new(HashMap::new()),
+            free_space: Default::default(),
             confirming: Arc::new(Mutex::new(None)),
             cooldowns: Mutex::new(Cooldowns::default()),
             unnamed_logged: Mutex::default(),
@@ -543,7 +579,7 @@ impl Daemon {
                 folder_bytes,
                 skipped,
                 peers: self.peers(&pair.id, &devices),
-                free_bytes: crate::disk::free_bytes(&pair.local_root),
+                free_bytes: self.free_space.get(&pair.local_root),
                 status: folders.iter().find(|f| f.pair_id == pair.id).cloned(),
                 pair,
             });
@@ -579,7 +615,7 @@ impl Daemon {
         let mut logged = self.unnamed_logged.lock().unwrap_or_else(|p| p.into_inner());
         let statuses = self
             .engine
-            .folder_statuses(lang, &|p| crate::disk::free_bytes(&p.local_root), &mut |line| {
+            .folder_statuses(lang, &|p| self.free_space.get(&p.local_root), &mut |line| {
                 if logged.insert(line.clone()) {
                     eprintln!("{line}");
                 }
@@ -798,14 +834,34 @@ impl Daemon {
                 ok(())
             }
             Request::Preview { id } => {
-                let mut preview = e.preview(&id).await.map_err(engine_err)?;
-                if let Some(lang) = wasl_ipc::server::request_lang() {
-                    let summary = &mut preview.plan.summary;
-                    summary.held = summary.held.take().map(|h| h.in_lang(lang));
-                }
-                ok(preview)
+                let preview = match e.preview(&id).await {
+                    Ok(preview) => preview,
+                    Err(err) => {
+                        let mut refused = engine_err(err);
+                        // A plain folder on a vault: the words name the folder.
+                        if let Some(entry) = &mut refused.entry
+                            && entry.key.starts_with("vault.plain_folder")
+                            && let Ok(Some(p)) = self.store.lock().get_pair(&id)
+                        {
+                            let mut named = (**entry).clone();
+                            named.values = named.values.folder(p.name);
+                            **entry = named.in_lang(Lang::En);
+                        }
+                        return Err(refused);
+                    }
+                };
+                ok(match wasl_ipc::server::request_lang() {
+                    Some(lang) => preview.in_lang(lang),
+                    None => preview,
+                })
             }
-            Request::Sync { id, trigger } => ok(self.run(&id, trigger).await),
+            Request::Sync { id, trigger } => {
+                let outcome = self.run(&id, trigger).await;
+                ok(match wasl_ipc::server::request_lang() {
+                    Some(lang) => outcome.in_lang(lang),
+                    None => outcome,
+                })
+            }
             Request::SyncAll { trigger } => {
                 let ids: Vec<String> = self
                     .pairs()?
@@ -815,7 +871,11 @@ impl Daemon {
                     .collect();
                 let mut out = Vec::new();
                 for id in ids {
-                    out.push(self.run(&id, trigger).await);
+                    let outcome = self.run(&id, trigger).await;
+                    out.push(match wasl_ipc::server::request_lang() {
+                        Some(lang) => outcome.in_lang(lang),
+                        None => outcome,
+                    });
                 }
                 ok(out)
             }
@@ -855,7 +915,15 @@ impl Daemon {
                 .lock()
                 .runs(pair_id.as_deref(), limit.min(1000))
                 .map_err(store_err)?),
-            Request::RunEvents { run_id } => ok(self.store.lock().run_events(&run_id).map_err(store_err)?),
+            Request::RunEvents { run_id } => {
+                let mut events = self.store.lock().run_events(&run_id).map_err(store_err)?;
+                if let Some(lang) = wasl_ipc::server::request_lang() {
+                    for e in &mut events {
+                        e.words = e.words.take().map(|w| w.in_lang(lang));
+                    }
+                }
+                ok(events)
+            }
             Request::RunItems { run_id, lang } => ok(e
                 .run_items(&run_id, lang.unwrap_or(Lang::En))
                 .map_err(engine_err)?),
@@ -1212,6 +1280,7 @@ impl Daemon {
                     .collect();
                 let mut last = format!("Can't find {address}");
                 let mut needs_update = None;
+                let mut was_reset = None;
                 for a in addrs {
                     match d.connect(a).await {
                         Ok(id) => {
@@ -1224,7 +1293,12 @@ impl Daemon {
                             last = n.words.text.clone();
                             needs_update = Some(n);
                         }
-                        Err(e) if needs_update.is_none() => last = e.to_string(),
+                        Err(e) if needs_update.is_some() => drop(e),
+                        Err(wasl_devices::ConnectError::WasReset(r)) => {
+                            last = r.words.text.clone();
+                            was_reset = Some(r);
+                        }
+                        Err(e) if was_reset.is_none() => last = e.to_string(),
                         Err(_) => {}
                     }
                 }
@@ -1239,6 +1313,9 @@ impl Daemon {
                     // The update's own words are the reason then.
                     err.entry = None;
                     err.needs_update = needs_update;
+                } else if was_reset.is_some() {
+                    err.entry = None;
+                    err.was_reset = was_reset;
                 }
                 Err(err)
             }
@@ -1464,6 +1541,7 @@ impl Daemon {
                 self.emit(Event::Changed);
                 ok(())
             }
+            Request::Diagnostics => ok(self.engine.diagnostics().map_err(engine_err)?),
             Request::Setting { key } => ok(self.store.lock().setting(&key).map_err(store_err)?),
             // The device name keeps its own rules, whichever way it is set.
             Request::SetSetting { key, value } if key == wasl_devices::NAME_SETTING => {
@@ -1576,6 +1654,10 @@ fn held_summary(json: &str) -> Option<serde_json::Value> {
         let lang = wasl_ipc::server::request_lang().unwrap_or(wasl_proto::words::Lang::En);
         summary["held"] = serde_json::to_value(held.in_lang(lang)).ok()?;
     }
+    if let (false, Some(lang)) = (s.warning_words.is_empty(), wasl_ipc::server::request_lang()) {
+        let words: Vec<_> = s.warning_words.iter().map(|w| w.in_lang(lang)).collect();
+        summary["warningWords"] = serde_json::to_value(words).ok()?;
+    }
     Some(summary)
 }
 
@@ -1615,6 +1697,7 @@ fn pair_err(e: wasl_pairs::PairError, lang: Lang) -> RemoteError {
             },
             message: p.to_string(),
             needs_update: None,
+            was_reset: None,
             pair_rule: Some(Box::new(p.words(lang))),
             entry: None,
         },
@@ -1669,6 +1752,12 @@ pub fn engine_err(e: EngineError) -> RemoteError {
 }
 
 fn drive_err_ref(d: &DriveError, message: String) -> RemoteError {
+    if let DriveError::Integrity(m) = d
+        && let Some(key) = wasl_proto::plan_words::plain_vault_key(m)
+    {
+        let values = wasl_proto::plan_words::failure_values(&Values::default(), Some(m));
+        return RemoteError::refused(ErrorKind::Other, key, values, message);
+    }
     let kind = match d {
         DriveError::Auth { .. } => ErrorKind::Auth,
         DriveError::Network(_) => ErrorKind::Network,
@@ -1679,6 +1768,7 @@ fn drive_err_ref(d: &DriveError, message: String) -> RemoteError {
         kind,
         message,
         needs_update: None,
+        was_reset: None,
         pair_rule: None,
         entry: None,
     }
@@ -2265,5 +2355,61 @@ mod confirm_tests {
             !shown.contains(&token) && shown.contains("claude-code"),
             "{shown}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokens::MemorySecrets;
+
+    /// #104: asking a hung network mount for its room blocked the whole status answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drive_that_does_not_answer_does_not_delay_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(DaemonConfig {
+            data_dir: dir.path().join("data"),
+            oauth: OAuthConfig {
+                client_id: "test".into(),
+                client_secret: "test".into(),
+                auth_url: "http://127.0.0.1:9/auth".into(),
+                token_url: "http://127.0.0.1:9/token".into(),
+                userinfo_url: "http://127.0.0.1:9/userinfo".into(),
+                scopes: vec![],
+            },
+            secrets: Arc::new(MemorySecrets::default()),
+            vault_keys: Arc::new(MemorySecrets::default()),
+            drive_endpoints: None,
+            open_browser: false,
+            device_name: "Test PC".into(),
+            sign_in_timeout: Duration::from_secs(10),
+            devices: None,
+            view_backend: None,
+            view_refresh: Duration::from_secs(300),
+            user_folders: Some(Vec::new()),
+        })
+        .unwrap();
+        let folder = dir.path().join("Sync");
+        daemon
+            .store
+            .lock()
+            .create_pair(&Pair::new("p1", "Sync", folder.to_str().unwrap()))
+            .unwrap();
+        let (_never, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        daemon.free_space.answer_with(move |_| {
+            let _ = wait.lock().unwrap().recv();
+            None
+        });
+        let status = daemon.clone();
+        let answered = tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::task::spawn_blocking(move || status.status(Lang::En)),
+        )
+        .await
+        .expect("status answered while the drive did not")
+        .unwrap()
+        .unwrap();
+        assert_eq!(None, answered.pairs[0].free_bytes);
     }
 }

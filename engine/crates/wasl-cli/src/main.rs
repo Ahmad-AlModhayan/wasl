@@ -36,6 +36,9 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Versions, folder states and the log, to copy into a report. Holds no file names, contents,
+    /// addresses or tokens, and sends nothing.
+    Diagnostics,
     /// Syncs one folder pair now, or all of them.
     ///
     /// Without --wait, returns once the run has started (or as soon as it ended, when that is

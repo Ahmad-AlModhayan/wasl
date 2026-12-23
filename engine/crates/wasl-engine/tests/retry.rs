@@ -208,3 +208,52 @@ async fn tries_used_by_a_lasting_failure_are_not_counted_against_a_passing_one()
     assert!(s.needs_you.is_empty());
     assert_eq!(Some(1), s.retry.map(|r| r.attempt));
 }
+
+/// Status reads the folder's size from what a run left stored, so the run has to store it.
+#[tokio::test]
+async fn a_run_leaves_the_folders_size_stored() {
+    let w = World::new();
+    w.write("a.txt", "abc");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    let stored = w.engine.store().lock().setting("folder_bytes:p1").unwrap();
+    assert_eq!(Some("3".to_owned()), stored);
+}
+
+/// "Copy diagnostics" is sent to other people: whatever a run touches, no name, content, address
+/// or token is in it or in the log.
+#[tokio::test]
+async fn diagnostics_and_the_log_hold_no_names_contents_addresses_or_tokens() {
+    let w = World::new();
+    let logs = w.dir.path().join("logs");
+    w.engine.store().lock().set_log(wasl_store::Log::in_dir(&logs));
+    let mut named = w.pair();
+    named.name = "planted-folder".into();
+    w.engine.store().lock().update_pair(&named).unwrap();
+    w.write("planted-file.txt", "planted-content");
+    w.write("planted-dir/planted-inner.txt", "planted-content");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    // A failure whose own words quote an address, a token and a file.
+    w.drive.fail_next(
+        Op::List,
+        DriveError::Auth {
+            message: "token ya29.planted-token for planted@example.com on planted-file.txt".into(),
+            user_action_required: true,
+        },
+    );
+    assert_eq!(RunStatus::Failed, w.sync().await.status);
+
+    let copied = w.engine.diagnostics().unwrap();
+    let mut written = String::new();
+    for file in std::fs::read_dir(&logs).unwrap() {
+        written.push_str(&std::fs::read_to_string(file.unwrap().path()).unwrap());
+    }
+    // It does say what happened.
+    assert!(copied.contains("run.end"), "{copied}");
+    assert!(copied.contains("status=FAILED error=AUTH"), "{copied}");
+    assert!(copied.contains("needs=[error.auth]"), "{copied}");
+    assert!(copied.ends_with(&written), "{copied}");
+    let pair = w.pair();
+    for planted in ["planted", "ya29", "example.com", pair.local_root.as_str()] {
+        assert!(!copied.contains(planted), "{planted} in {copied}");
+    }
+}

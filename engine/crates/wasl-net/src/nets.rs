@@ -55,14 +55,23 @@ pub type Interfaces = Arc<dyn Fn() -> std::io::Result<Vec<Interface>> + Send + S
 /// This device's own address the system would send from to reach another.
 pub type Route = Arc<dyn Fn(IpAddr) -> Option<IpAddr> + Send + Sync>;
 
+/// Where a socket that only talks to `to` is opened: a free port on every address, or on the
+/// loopback one when `to` is this computer.
+pub(crate) fn from_any_port(to: IpAddr) -> SocketAddr {
+    let ip: IpAddr = match (to, to.is_loopback()) {
+        (IpAddr::V4(_), true) => Ipv4Addr::LOCALHOST.into(),
+        (IpAddr::V6(_), true) => Ipv6Addr::LOCALHOST.into(),
+        // every address: the system picks the one that reaches `to`; tests ask for loopback.
+        (IpAddr::V4(_), false) => Ipv4Addr::UNSPECIFIED.into(),
+        (IpAddr::V6(_), false) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    SocketAddr::new(ip, 0)
+}
+
 /// Asks the system for its route to `ip`. Connecting a UDP socket only looks the route up;
 /// nothing is sent.
 fn system_route(ip: IpAddr) -> Option<IpAddr> {
-    let any: IpAddr = match ip {
-        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
-    };
-    let socket = UdpSocket::bind(SocketAddr::new(any, 0)).ok()?;
+    let socket = UdpSocket::bind(from_any_port(ip)).ok()?;
     socket.connect(SocketAddr::new(ip, 9)).ok()?;
     Some(socket.local_addr().ok()?.ip().to_canonical())
 }
@@ -798,6 +807,39 @@ mod tests {
     }
 
     #[test]
+    fn new_senders_do_not_take_the_place_of_one_let_in_before() {
+        let up = iface("Tailscale", "100.101.2.3", true);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (wait, looked_up) = (Mutex::new(wait), Arc::new(Mutex::new(Vec::new())));
+        let log = looked_up.clone();
+        let n = Nets::new(
+            Arc::new(move || Ok(vec![up.clone()])),
+            Arc::new(move |ip| {
+                log.lock().unwrap().push(ip);
+                // Each lookup waits until the test drops `go`, so what is asked stays waiting.
+                let _ = wait.lock().unwrap().recv();
+                Some("100.101.2.3".parse().unwrap())
+            }),
+        );
+        for i in 0..2 * u16::try_from(LOOKUPS_PER_SECOND).unwrap() {
+            let [a, b] = i.to_be_bytes();
+            n.kind_known(Ipv4Addr::new(100, 70, a, b).into());
+        }
+        let connected: IpAddr = "100.64.0.1".parse().unwrap();
+        let before = std::time::Instant::now() - FRESH;
+        n.known().kinds.insert(connected, (before, NetKind::Private));
+        assert_eq!(Some(NetKind::Private), n.kind_known(connected));
+        drop(go);
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while !n.known().is_idle() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // At most one new one was already being looked up.
+        let place = looked_up.lock().unwrap().iter().position(|ip| *ip == connected);
+        assert!(place.is_some_and(|p| p <= 1), "looked up in place {place:?}");
+    }
+
+    #[test]
     fn one_thread_looks_up_senders_that_come_one_by_one() {
         let up = iface("Tailscale", "100.101.2.3", true);
         let threads = Arc::new(Mutex::new(HashSet::new()));
@@ -849,6 +891,10 @@ mod tests {
     #[test]
     fn this_machine_can_be_asked() {
         assert_eq!(NetKind::Home, kind(&Nets::system(), "127.0.0.1"));
-        let _ = kind(&Nets::system(), "100.64.0.1");
+        // With Tailscale up, this looks its route up from a port on every address, and the
+        // Windows firewall may ask.
+        if !cfg!(windows) {
+            let _ = kind(&Nets::system(), "100.64.0.1");
+        }
     }
 }
