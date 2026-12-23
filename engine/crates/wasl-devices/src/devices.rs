@@ -2175,9 +2175,10 @@ impl Devices {
         let started = std::time::Instant::now();
         self.note("devices.start", &pair.id, &[]);
         let (mut result, mut ignored, mut left);
+        let mut untold = false;
         let mut now = self.as_saved(pair);
         loop {
-            (result, ignored, left) = self.sync_once(&now).await;
+            (result, ignored, left) = self.sync_once(&now, &mut untold).await;
             let more = self
                 .again
                 .lock()
@@ -2186,12 +2187,13 @@ impl Devices {
             if !more && !left {
                 break;
             }
-            now = self.as_saved(pair);
-            if !now.enabled || now.route == wasl_core::Route::Drive {
+            now = if left {
+                self.new_way(pair).await
+            } else {
+                self.as_saved(pair)
+            };
+            if !syncs(&now) {
                 break;
-            }
-            if left {
-                self.new_way(&now).await;
             }
         }
         // Also when no device answered: the scan alone may have changed what the folder holds.
@@ -2218,10 +2220,15 @@ impl Devices {
     }
 
     /// Waits a moment for a connection `pair` may use, after its person chose another way in the
-    /// middle of a run: it is looked for from the moment that was saved.
-    async fn new_way(&self, pair: &Pair) {
+    /// middle of a run: it is looked for from the moment that was saved. Returns the pair as it is
+    /// saved by then: the person may choose again, or take the choice back, meanwhile.
+    async fn new_way(&self, pair: &Pair) -> Pair {
         let until = tokio::time::Instant::now() + NEW_WAY_WAIT;
-        while self.links_for(pair).is_empty() && tokio::time::Instant::now() < until {
+        loop {
+            let now = self.as_saved(pair);
+            if !syncs(&now) || !self.links_for(&now).is_empty() || tokio::time::Instant::now() >= until {
+                return now;
+            }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
@@ -2394,13 +2401,36 @@ impl Devices {
             return Err(refused(NO_PEER));
         }
         sync.scan().await?;
-        let peers: Vec<&dyn PeerLink> = links.iter().map(|l| l as &dyn PeerLink).collect();
-        let previewed = sync.preview(&peers).await;
-        // The person chose another way meanwhile: nobody was heard in full.
-        if left.load(Ordering::Relaxed) {
-            return Err(refused(NO_PEER));
-        }
-        let (mut preview, silent) = previewed?;
+        let (mut preview, silent) = loop {
+            let peers: Vec<&dyn PeerLink> = links.iter().map(|l| l as &dyn PeerLink).collect();
+            let previewed = sync.preview(&peers).await;
+            // The person chose another way meanwhile: nobody was heard in full.
+            if left.load(Ordering::Relaxed) {
+                return Err(refused(NO_PEER));
+            }
+            let e = match previewed {
+                Ok(done) => break done,
+                Err(e) => e,
+            };
+            // One that no longer shares the pair cut it short: the others are compared with, as in
+            // a run.
+            let asked = links.len();
+            let mut still = Vec::with_capacity(asked);
+            for link in links {
+                if link.shared().await.is_ok_and(|s| !s.contains(&share)) {
+                    self.ask_other_way(&link, share, pair).await;
+                } else {
+                    still.push(link);
+                }
+            }
+            links = still;
+            if links.is_empty() {
+                return Err(refused(NO_PEER));
+            }
+            if links.len() == asked {
+                return Err(e);
+            }
+        };
         if preview.plan.summary.local_files > 0 {
             for m in self.members().iter().filter(|m| silent.contains(&m.id)) {
                 let note = format!(
@@ -2415,13 +2445,14 @@ impl Devices {
     }
 
     /// Also returns whether a connection was left because the person chose another way meanwhile.
-    async fn sync_once(&self, pair: &Pair) -> (RunOutcome, u32, bool) {
+    /// `untold`: something changed here that the round before couldn't tell every device.
+    async fn sync_once(&self, pair: &Pair, untold: &mut bool) -> (RunOutcome, u32, bool) {
         let left = AtomicBool::new(false);
-        let (outcome, ignored) = self.sync_over_links(pair, &left).await;
+        let (outcome, ignored) = self.sync_over_links(pair, &left, untold).await;
         (outcome, ignored, left.into_inner())
     }
 
-    async fn sync_over_links(&self, pair: &Pair, left: &AtomicBool) -> (RunOutcome, u32) {
+    async fn sync_over_links(&self, pair: &Pair, left: &AtomicBool, untold: &mut bool) -> (RunOutcome, u32) {
         let stored = self.store.lock().share_id(&pair.id);
         let share = match stored {
             Ok(Some(s)) => match ShareId::from_hex(&s) {
@@ -2457,6 +2488,7 @@ impl Devices {
             Ok(s) => s,
             Err(e) => return (failed(e), 0),
         };
+        *untold |= scan.changed > 0;
         let links = self.links_for(pair);
         let links: Vec<RunLink<'_>> = links
             .into_iter()
@@ -2521,7 +2553,8 @@ impl Devices {
                 Err(e) => failures.push(format!("{}: {e}", link.peer())),
             }
         }
-        if scan.changed > 0 || taken > 0 {
+        *untold |= taken > 0;
+        if *untold {
             // Tell the others to pull; a pull here is enough to learn our new sequence.
             let seq = self
                 .store
@@ -2535,6 +2568,8 @@ impl Devices {
                     let _ = link.notify(share, seq).await;
                 }
             }
+            // One left on the way here is told in the next round.
+            *untold = left.load(Ordering::Relaxed);
         }
         if synced_with == 0 && failures.is_empty() {
             // Nothing was synced: no device that has this folder is connected (#148).
@@ -2612,7 +2647,11 @@ impl Drop for Devices {
 /// Who answers pairing rounds while a code is open.
 type PairingHost = Arc<Mutex<Option<Arc<dyn PeerService>>>>;
 
-/// What the endpoint serves: sync requests for members only, pairing rounds while a code is open.
+/// Whether `pair` syncs with devices.
+fn syncs(pair: &Pair) -> bool {
+    pair.enabled && pair.route != wasl_core::Route::Drive
+}
+
 /// A connection as one round of a run uses it. It ends for that round once the person chooses a way
 /// ([`Pair::find_by`]) the connection doesn't go: what was asked for is dropped, and nothing more is
 /// asked for.
@@ -2647,9 +2686,11 @@ impl<'a> RunLink<'a> {
 
     /// Whether the choice was changed to one this connection doesn't fit.
     fn left(&self) -> bool {
-        let by = self.devices.as_saved(self.pair).find_by;
-        let internet = self.pair.reach != wasl_core::Reach::Lan;
-        let left = by != self.pair.find_by && !self.devices.takes(&self.link, self.path, &by, internet);
+        let now = self.devices.as_saved(self.pair);
+        // As saved together with the choice.
+        let internet = now.reach != wasl_core::Reach::Lan;
+        let left = now.find_by != self.pair.find_by
+            && !self.devices.takes(&self.link, self.path, &now.find_by, internet);
         if left {
             self.any_left.store(true, Ordering::Relaxed);
         }
@@ -2715,6 +2756,7 @@ impl PeerLink for RunLink<'_> {
     }
 }
 
+/// What the endpoint serves: sync requests for members only, pairing rounds while a code is open.
 struct Gate {
     inner: Arc<DeviceService>,
     addresses: Arc<AddressBook>,

@@ -639,7 +639,15 @@ impl QuicLink {
             .map_err(|e| PeerError::Connection(e.to_string()))?;
         proto::write_frame(&mut send, &proto::encode(req)).await?;
         send.finish().map_err(|e| PeerError::Connection(e.to_string()))?;
-        let body = proto::read_frame(&mut recv, MAX_FRAME_BYTES).await?;
+        let body = match proto::read_frame(&mut recv, MAX_FRAME_BYTES).await {
+            // An answer cut on its way ([`PeerService::way_left`]) is refused like one not begun.
+            Err(proto::ProtoError::Io(_))
+                if recv.received_reset().await.ok().flatten() == Some(VarInt::from_u32(CLOSE_UNTRUSTED)) =>
+            {
+                return Err(PeerError::NotShared);
+            }
+            read => read?,
+        };
         match proto::decode_response(&body)? {
             Response::Error(e) => Err(e),
             resp => Ok(resp),

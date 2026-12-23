@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use wasl_core::Route;
 use wasl_engine::fault::{FaultPlan, Point};
@@ -2626,4 +2627,20 @@ async fn whatever_happened_under_a_rule_no_text_is_lost_and_a_later_deletion_sta
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// An answer on its way ends once the folder is no longer served, not while the store can't be read.
+#[tokio::test]
+async fn an_answer_goes_on_while_the_store_is_busy_and_ends_with_a_no() {
+    let (a, b) = (Device::build(1, None, Disk::Stored), Device::new(2));
+    let db = rusqlite::Connection::open(a.root.parent().unwrap().join("wasl.db")).unwrap();
+    db.execute_batch("ALTER TABLE pairs RENAME TO away").unwrap();
+    assert!(a.service.chunk(b.key.id(), SHARE, [0; 32]).await.is_err());
+    let mut left = a.service.way_left(b.key.id(), SHARE);
+    let ended = tokio::time::timeout(Duration::from_millis(500), &mut left).await;
+    assert!(ended.is_err(), "a store that can't be read is no answer");
+    db.execute_batch("ALTER TABLE away RENAME TO pairs; UPDATE pairs SET enabled = 0")
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), left).await;
+    assert!(ended.is_ok(), "it is asked again");
 }

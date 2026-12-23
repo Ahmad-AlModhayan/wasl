@@ -1893,10 +1893,20 @@ impl DeviceService {
     /// [`DeviceService::pair`] whichever way the request came, for the list of folders offered:
     /// that is asked for over the usual connection only.
     fn pair_any_way(&self, share: ShareId, peer: DeviceId) -> PeerResult<Pair> {
-        // Asked before the store is locked: it may look at the network interfaces.
-        let beyond = self
-            .remote
-            .is_some_and(|a| self.nets.kind(a.ip()) == wasl_net::NetKind::Public);
+        let pair = self.pair_from_anywhere(share, peer)?;
+        if pair.reach == wasl_core::Reach::Lan
+            && self
+                .remote
+                .is_some_and(|a| self.nets.kind(a.ip()) == wasl_net::NetKind::Public)
+        {
+            return Err(PeerError::NotShared);
+        }
+        Ok(pair)
+    }
+
+    /// The pair shared as `share`, if it is on here and `peer` is one it is shared with. Nothing of
+    /// it is served on this alone.
+    fn pair_from_anywhere(&self, share: ShareId, peer: DeviceId) -> PeerResult<Pair> {
         let s = self.store.lock();
         let remote = |e: wasl_store::StoreError| PeerError::Remote(e.to_string());
         let id = s
@@ -1908,9 +1918,6 @@ impl DeviceService {
             return Err(PeerError::NotShared);
         }
         if !s.share_allows(&id, &peer.to_string()).map_err(remote)? {
-            return Err(PeerError::NotShared);
-        }
-        if pair.reach == wasl_core::Reach::Lan && beyond {
             return Err(PeerError::NotShared);
         }
         Ok(pair)
@@ -2050,7 +2057,7 @@ impl PeerService for DeviceService {
     }
 
     async fn other_way(&self, peer: DeviceId, pair: ShareId) -> bool {
-        let Ok(pair) = self.pair_any_way(pair, peer) else {
+        let Ok(pair) = self.pair_from_anywhere(pair, peer) else {
             return false;
         };
         let refused = self.came_another_way(&pair);
@@ -2065,11 +2072,17 @@ impl PeerService for DeviceService {
     async fn way_left(&self, peer: DeviceId, pair: ShareId) {
         let mut saved = self.saved.subscribe();
         // Asked before the first save too: one may have come since the request was let in.
-        while !self
-            .pair_any_way(pair, peer)
-            .is_ok_and(|p| self.came_another_way(&p))
-        {
-            if saved.changed().await.is_err() {
+        loop {
+            let next = saved.changed();
+            let gone = match self.pair(pair, peer) {
+                Err(PeerError::NotShared) => return,
+                // A store that can't be read now is no answer: asked again soon.
+                Err(_) => tokio::time::timeout(std::time::Duration::from_millis(200), next)
+                    .await
+                    .is_ok_and(|n| n.is_err()),
+                Ok(_) => next.await.is_err(),
+            };
+            if gone {
                 return std::future::pending().await;
             }
         }

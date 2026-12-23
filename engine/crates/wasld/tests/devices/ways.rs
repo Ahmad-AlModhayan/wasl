@@ -3,6 +3,7 @@
 //! loopback, with a relay in front of each that counts what goes through it and can be slow.
 
 use super::*;
+use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -129,6 +130,20 @@ fn two() -> (Node, Node) {
     (a, b)
 }
 
+/// Another folder on both that may use the internet, so a connection over it stays open.
+fn share_another(nodes: [&Node; 2]) {
+    for n in nodes {
+        let root = n.data.with_file_name("other");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut pair = Pair::new("other", "Other", root.to_str().unwrap());
+        pair.route = Route::Devices;
+        pair.reach = wasl_core::Reach::LanAndInternet;
+        let s = n.daemon.store.lock();
+        s.create_pair(&pair).unwrap();
+        s.set_share_id("other", &ShareId([9; 16]).to_hex()).unwrap();
+    }
+}
+
 /// Bytes that no compression makes fewer.
 fn noise(n: usize) -> Vec<u8> {
     let mut x = 0x9E37_79B9_7F4A_7C15_u64;
@@ -152,7 +167,7 @@ fn has_the_file(n: &Node) -> bool {
 /// What a choice in the middle of a transfer led to.
 struct Middle {
     a: Node,
-    _b: Node,
+    b: Node,
     old: Way,
     _new: Way,
     /// Bytes the old way carried in the two seconds after the choice, and the other in all.
@@ -160,10 +175,20 @@ struct Middle {
     new_after: u64,
 }
 
-/// A takes a big file from B over `old`, held to 5 MB a second. After 3 MB one of them chooses `by`.
+/// A takes a big file from B over `old`, held to 5 MB a second. After 3 MB one of them saves `change`.
 /// Two seconds later A finds B at `new` too, where a nearer connection may end the old one by itself.
-async fn choice_in_the_middle(old: &str, new: &str, by: &str, at_a: bool) -> Middle {
-    let (a, b) = two();
+async fn choice_in_the_middle(old: &str, new: &str, change: Value, at_a: bool) -> Middle {
+    change_in_the_middle(two(), old, new, change, at_a).await
+}
+
+async fn change_in_the_middle(
+    (a, b): (Node, Node),
+    old: &str,
+    new: &str,
+    change: Value,
+    at_a: bool,
+) -> Middle {
+    share_another([&a, &b]);
     let (old, new) = (Way::new(old, &b).await, Way::new(new, &b).await);
     old.meter.rate.store(5_000_000, SeqCst);
     devices(&a).connect(old.addr).await.unwrap();
@@ -174,7 +199,7 @@ async fn choice_in_the_middle(old: &str, new: &str, by: &str, at_a: bool) -> Mid
         while old.carried() < start + 3_000_000 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        find_by(if at_a { &a } else { &b }, by).await.unwrap();
+        save(if at_a { &a } else { &b }, change).await.unwrap();
         let then = old.carried();
         tokio::time::sleep(Duration::from_secs(2)).await;
         let more = old.carried() - then;
@@ -193,7 +218,7 @@ async fn choice_in_the_middle(old: &str, new: &str, by: &str, at_a: bool) -> Mid
     );
     Middle {
         a,
-        _b: b,
+        b,
         old,
         _new: new,
         old_after,
@@ -202,7 +227,7 @@ async fn choice_in_the_middle(old: &str, new: &str, by: &str, at_a: bool) -> Mid
 }
 
 async fn asking_side(old: &str, new: &str, by: &str) {
-    let m = choice_in_the_middle(old, new, by, true).await;
+    let m = choice_in_the_middle(old, new, json!({ "find_by": by }), true).await;
     assert!(
         m.old_after < REST,
         "{} bytes went on over the way left",
@@ -223,7 +248,7 @@ async fn a_running_sync_leaves_the_internet_when_tailscale_is_chosen_where_it_ru
 }
 
 async fn serving_side(old: &str, new: &str, by: &str) {
-    let m = choice_in_the_middle(old, new, by, false).await;
+    let m = choice_in_the_middle(old, new, json!({ "find_by": by }), false).await;
     assert!(
         m.old_after < REST,
         "{} bytes went on over the way left",
@@ -256,9 +281,170 @@ async fn what_is_served_over_the_internet_is_cut_when_tailscale_is_chosen_there(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_running_sync_goes_on_when_its_connection_fits_the_choice() {
-    let m = choice_in_the_middle(TAILSCALE, HOME, "tailscale", true).await;
+    let m = choice_in_the_middle(TAILSCALE, HOME, json!({ "find_by": "tailscale" }), true).await;
     assert!(has_the_file(&m.a));
     assert!(m.old_after > 5_000_000 && m.new_after < REST);
+}
+
+/// The way and the reach in one save, on the device that serves: all that was asked for before it
+/// stops, however much that is.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_served_is_cut_when_one_save_changes_the_way_and_the_reach() {
+    use wasl_net::PeerLink as _;
+    let (a, b) = two();
+    share_another([&a, &b]);
+    let way = Way::new(INTERNET, &b).await;
+    std::fs::write(b.root.join("big.bin"), noise(SIZE)).unwrap();
+    b.daemon.run("p", Trigger::Manual).await;
+    let key = devices(&b).public_key();
+    let trust = Arc::new(move |pk: &[u8; 32]| *pk == key);
+    let link = devices(&a)
+        .endpoint()
+        .connect_trusting(way.addr, trust)
+        .await
+        .unwrap();
+    let page = link.changes_since(SHARE, 0, 10).await.unwrap();
+    let file = page.entries.iter().find(|(name, _)| name == "big.bin").unwrap();
+    let hex = file.1.hash.clone().unwrap();
+    let hash = std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap());
+    let list = link.chunk_list(SHARE, "big.bin", hash).await.unwrap();
+    way.meter.rate.store(5_000_000, SeqCst);
+    let start = way.carried();
+    let mut asked = tokio::task::JoinSet::new();
+    for chunk in list.chunks {
+        let link = link.clone();
+        asked.spawn(async move { link.chunk(SHARE, chunk.hash).await });
+    }
+    while way.carried() < start + 3_000_000 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    save(&b, json!({ "find_by": "home_network", "reach": "lan" }))
+        .await
+        .unwrap();
+    let then = way.carried();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after = way.carried() - then;
+    assert!(after < REST, "{after} bytes went on over the way left");
+    let answers = asked.join_all().await;
+    assert!(answers.contains(&Err(wasl_net::PeerError::NotShared)));
+    assert!(link.is_open(), "the other folder may still use it");
+}
+
+/// The same save in the middle of a run: neither device shows a mistake, both say why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_cut_by_a_save_of_the_way_and_the_reach_says_why() {
+    let change = json!({ "find_by": "home_network", "reach": "lan" });
+    let m = choice_in_the_middle(INTERNET, INTERNET, change, false).await;
+    assert!(m.old_after < REST, "{} bytes went on", m.old_after);
+    assert_eq!(Some("folder.refused_way"), note(&m.a).as_deref());
+    // B says it of a device it is connected to.
+    let home_of_a = Way::new(HOME, &m.a).await;
+    devices(&m.b).connect(home_of_a.addr).await.unwrap();
+    assert_eq!(Some("folder.asked_another_way"), note(&m.b).as_deref());
+}
+
+/// And on the device that asks: automatic takes every connection, but not over the internet any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_sync_stops_when_one_save_changes_the_way_and_the_reach() {
+    let (a, b) = two();
+    // B's internet address, as `nets` has it.
+    find_by(&a, "203.0.113.9:9").await.unwrap();
+    let change = json!({ "find_by": "automatic", "reach": "lan" });
+    let m = change_in_the_middle((a, b), INTERNET, INTERNET, change, true).await;
+    assert!(m.old_after < REST, "{} bytes went on", m.old_after);
+    assert!(!has_the_file(&m.a));
+}
+
+/// The scan finds a new file, and another way is chosen before the other device is told of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_file_is_told_also_when_the_choice_changes_meanwhile() {
+    let (a, b) = two();
+    let (tailscale, home) = (Way::new(TAILSCALE, &b).await, Way::new(HOME, &b).await);
+    devices(&a).connect(tailscale.addr).await.unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    let mut told = b.daemon.take_notifications().unwrap();
+    std::fs::write(a.root.join("new"), b"new").unwrap();
+    // So slow that the run is still asking B what it shares.
+    tailscale.meter.rate.store(100, SeqCst);
+    let choose = async {
+        let found = || a.daemon.store.lock().index_totals("p").unwrap();
+        while found().is_none_or(|(files, _)| files == 0) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        while told.try_recv().is_ok() {}
+        find_by(&a, "home_network").await.unwrap();
+        devices(&a).connect(home.addr).await.unwrap();
+    };
+    tokio::join!(a.daemon.run("p", Trigger::Instant), choose);
+    let heard = tokio::time::timeout(Duration::from_secs(5), told.recv()).await;
+    assert_eq!(Ok(Some("p".to_owned())), heard);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_choice_taken_back_at_once_goes_on_over_the_connection_that_fits() {
+    let (a, b) = two();
+    let way = Way::new(TAILSCALE, &b).await;
+    way.meter.rate.store(5_000_000, SeqCst);
+    devices(&a).connect(way.addr).await.unwrap();
+    std::fs::write(b.root.join("big.bin"), noise(SIZE)).unwrap();
+    b.daemon.run("p", Trigger::Manual).await;
+    let start = way.carried();
+    let choose = async {
+        while way.carried() < start + 3_000_000 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        find_by(&a, "home_network").await.unwrap();
+        // The run waits for a connection at home by then.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        find_by(&a, "automatic").await.unwrap();
+        way.meter.rate.store(0, SeqCst);
+    };
+    let (outcome, ()) = tokio::join!(a.daemon.run("p", Trigger::Manual), choose);
+    assert_eq!(RunStatus::Success, outcome.status, "{outcome:?}");
+    assert!(has_the_file(&a));
+}
+
+/// A previews B's many files over a slow connection, and B chooses another way in the middle.
+async fn preview_cut_by_the_other(a: &Node, b: &Node) -> Result<String, String> {
+    let way = Way::new(TAILSCALE, b).await;
+    devices(a).connect(way.addr).await.unwrap();
+    for i in 0..2000 {
+        std::fs::write(b.root.join(format!("of B {i:0>64}")), b"b").unwrap();
+    }
+    b.daemon.run("p", Trigger::Manual).await;
+    way.meter.rate.store(100_000, SeqCst);
+    let start = way.carried();
+    let choose = async {
+        while way.carried() < start + 50_000 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        find_by(b, "home_network").await.unwrap();
+    };
+    let (preview, ()) = tokio::join!(preview_of(a), choose);
+    assert_eq!(Some("folder.refused_way"), note(a).as_deref());
+    preview.map(|p| format!("{p:?}")).map_err(|e| e.message)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_cut_by_the_other_device_says_what_a_run_says() {
+    let (a, b) = two();
+    let said = preview_cut_by_the_other(&a, &b).await;
+    assert_eq!(Err(wasl_devices::NO_PEER.to_owned()), said);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_cut_by_one_device_goes_on_with_the_others() {
+    let (a, b) = two();
+    let c = node_with("Tablet", |c| c.nets = nets());
+    let (da, dc) = (devices(&a), devices(&c));
+    da.add_member(dc.public_key(), "Tablet", 2).unwrap();
+    dc.join(&da.group_ops(), &da.public_key()).unwrap();
+    let home = Way::new(HOME, &c).await;
+    da.connect(home.addr).await.unwrap();
+    std::fs::write(c.root.join("from_c"), b"c").unwrap();
+    c.daemon.run("p", Trigger::Manual).await;
+    let seen = preview_cut_by_the_other(&a, &b).await.unwrap();
+    assert!(seen.contains("from_c") && !seen.contains("of B"), "{seen}");
 }
 
 /// The apps released so far save a whole folder without the choice, which they don't know.

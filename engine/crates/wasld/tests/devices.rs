@@ -3753,9 +3753,14 @@ async fn a_computer_with_no_name_has_one_name_everywhere() {
 
 /// Sets how the folder's devices find each other on `n`, as an app does.
 async fn find_by(n: &Node, by: &str) -> Result<(), String> {
+    save(n, serde_json::json!({ "find_by": by })).await
+}
+
+/// Saves these settings of the folder on `n` at once.
+async fn save(n: &Node, changes: serde_json::Value) -> Result<(), String> {
     let patch = wasl_ipc::Request::PatchPair {
         id: "p".into(),
-        changes: serde_json::json!({ "find_by": by }),
+        changes,
         lang: None,
     };
     let done = n.daemon.handle(patch).await;
