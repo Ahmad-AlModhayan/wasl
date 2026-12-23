@@ -9,6 +9,7 @@ uniffi::setup_scaffolding!();
 mod actions;
 mod agent;
 mod apply;
+mod beside_devices;
 mod devices;
 mod diagnostics;
 mod drive_remote;

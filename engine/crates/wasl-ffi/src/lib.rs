@@ -891,6 +891,9 @@ impl WaslEngine {
     /// as one result. Replaces `sync`, then `WaslDevices::sync_pair`, then merging the two.
     pub async fn run_pair(&self, id: String, trigger: Trigger) -> PairRun {
         let devices = self.devices();
+        if trigger == Trigger::Preview && self.pairs.start_waits(&self.engine, &id) {
+            self.touched();
+        }
         let run = self
             .pairs
             .run(&self.engine, devices.as_deref(), &id, trigger)

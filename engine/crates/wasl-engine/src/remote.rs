@@ -73,8 +73,17 @@ pub struct Revision {
 pub struct Named {
     pub info: RemoteInfo,
     pub is_dir: bool,
-    /// When the remote made it (ms). Two devices order the same items the same way by this and the ID.
+    /// When the remote made it (ms).
     pub created: i64,
+}
+
+impl Named {
+    /// Which of several items with one name in one folder counts: the one with the least of this,
+    /// made first (and of two made in one moment, by the ID). Every device picks the same one, and
+    /// one made later never takes its place.
+    pub fn made(&self) -> (i64, &str) {
+        (self.created, &self.info.id)
+    }
 }
 
 /// Bytes moved so far in one transfer.
@@ -160,7 +169,8 @@ pub trait Remote: Send + Sync {
         Ok(None)
     }
 
-    /// Whether the folder holds nothing now. The default can't tell, and says no.
+    /// Whether nothing is in the folder `id` now, not even in the bin: also asked of a folder that is
+    /// in the bin itself, about what was put in it meanwhile. The default can't tell, and says no.
     async fn is_empty_folder(&self, _id: &str, _drive_id: Option<&str>) -> Result<bool> {
         Ok(false)
     }

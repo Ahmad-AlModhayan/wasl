@@ -1,6 +1,7 @@
 //! Adding Google Drive to a pair that syncs with devices only (CONTEXT.md, "Also sync with Drive").
 
 use crate::{PairError, Pairs, Problem, check_in_store, has_drive, refused};
+use std::collections::HashMap;
 use wasl_core::Route;
 use wasl_drive::DriveError;
 use wasl_engine::{Clock, Engine, EngineError, SystemClock};
@@ -39,7 +40,9 @@ impl Pairs {
     ) -> Result<(), PairError> {
         let mut pair = self.can_add_drive(engine, id)?;
         side(&mut pair, parent);
-        self.check_drive_folder(engine, &pair, false).await.map(drop)
+        let place = self.drive_place(engine, &pair).await?;
+        self.drive_overlaps(engine, &pair, &place, &mut Places::new(), false)
+            .await
     }
 
     /// Adds Drive to a pair that syncs with devices only. The devices side stays as it is (its
@@ -57,64 +60,89 @@ impl Pairs {
         }
         self.check(&wanted)?;
         // My Drive itself is chosen by its alias; the pair keeps the ID Drive's listings name.
-        let folder_id = self.check_drive_folder(engine, &wanted, true).await?;
+        let place = self.drive_place(engine, &wanted).await?;
+        let folder_id = place.first().cloned().ok_or(Problem::DriveNoAccess)?;
+        let mut others = Places::new();
+        self.drive_overlaps(engine, &wanted, &place, &mut others, true)
+            .await?;
         wanted.drive_folder_id = Some(folder_id.clone());
         // The last remote call, as in `create`: a refusal before it leaves no vault linked.
         self.env.link_vault(&mut wanted).await.map_err(PairError::Vault)?;
 
-        // Every run of the pair holds this lock, with Drive or with devices: none reads the pair as
-        // it was and writes over it.
-        let lock = engine.pair_locks().try_acquire(id);
-        let s = self.store.lock();
-        // The pair as it is now: its options may have been changed meanwhile.
-        let mut pair = ready(&s, id, lock.is_some())?;
-        side(&mut pair, &to);
-        pair.drive_folder_id = Some(folder_id);
-        pair.vault_id = wanted.vault_id;
-        pair.updated_at = SystemClock.now_ms();
-        check_in_store(&s, &pair)?;
-        let same = |p: &Pair| p.drive_folder_id == pair.drive_folder_id;
-        if let Some(other) = with_drive(&s, id)?.into_iter().find(same) {
-            return Err(overlaps(&pair, other));
+        loop {
+            {
+                // Every run of the pair holds this lock, with Drive or with devices: none reads the
+                // pair as it was and writes over it.
+                let lock = engine.pair_locks().try_acquire(id);
+                let s = self.store.lock();
+                // Every other pair with Drive as it is now was looked at above. One that isn't was
+                // given its Drive folder meanwhile, and only Drive can say where that is.
+                if with_drive(&s, id)?.iter().all(|p| others.contains_key(&place_key(p))) {
+                    // The pair as it is now: its options may have been changed meanwhile.
+                    let mut pair = ready(&s, id, lock.is_some())?;
+                    side(&mut pair, &to);
+                    pair.drive_folder_id = Some(folder_id);
+                    pair.vault_id = wanted.vault_id;
+                    pair.updated_at = SystemClock.now_ms();
+                    check_in_store(&s, &pair)?;
+                    // A preview of the devices side alone no longer says what a start would do.
+                    engine.cancel_preview(id);
+                    s.add_drive(&pair)?;
+                    return Ok(s.get_pair(id)?.unwrap_or(pair));
+                }
+            }
+            self.drive_overlaps(engine, &wanted, &place, &mut others, true)
+                .await?;
         }
-        // A preview of the devices side alone no longer says what a start would do.
-        engine.cancel_preview(id);
-        s.add_drive(&pair)?;
-        Ok(s.get_pair(id)?.unwrap_or(pair))
     }
 
-    /// Asks Drive for the chosen folder and where it is: refused when the account can't open it, or
-    /// when another pair's Drive folder is the same, above it or (`below`) below it. Returns the
-    /// folder's own ID.
-    async fn check_drive_folder(
+    /// The pair's Drive folder and the folders above it, by their own IDs; refused when the account
+    /// can't open it.
+    async fn drive_place(&self, engine: &Engine, pair: &Pair) -> Result<Vec<String>, PairError> {
+        let above = engine.drive_folders_above(pair).await;
+        above.map_err(|e| no_folder(e, pair))
+    }
+
+    /// Refuses `pair`, whose Drive folder is at `place`, when another pair's Drive folder is the
+    /// same, above it or (`below`) below it. Asks Drive where each one that isn't in `known` is, and
+    /// adds it there.
+    async fn drive_overlaps(
         &self,
         engine: &Engine,
         pair: &Pair,
+        place: &[String],
+        known: &mut Places,
         below: bool,
-    ) -> Result<String, PairError> {
-        let above = engine
-            .drive_folders_above(pair)
-            .await
-            .map_err(|e| no_folder(e, pair))?;
+    ) -> Result<(), PairError> {
         let others = with_drive(&self.store.lock(), &pair.id)?;
         for other in others {
+            let key = place_key(&other);
+            if known.contains_key(&key) {
+                continue;
+            }
             // Where the other folder can't be asked for (another account, signed out, or the folder
             // is gone), its own ID still tells whether it is the chosen one or above it.
             let theirs = match engine.drive_folders_above(&other).await {
                 Ok(ids) => ids,
                 Err(_) => other.drive_folder_id.clone().into_iter().collect(),
             };
-            let inside = theirs.first().is_some_and(|id| above.contains(id));
-            let around = above.first().is_some_and(|id| theirs.contains(id));
+            let inside = theirs.first().is_some_and(|id| place.contains(id));
+            let around = place.first().is_some_and(|id| theirs.contains(id));
             if inside || (below && around) {
                 return Err(overlaps(pair, other));
             }
+            known.insert(key, theirs);
         }
-        above
-            .into_iter()
-            .next()
-            .ok_or_else(|| Problem::DriveNoAccess.into())
+        Ok(())
     }
+}
+
+/// Where other pairs' Drive folders are ([`place_key`]), as Drive said.
+type Places = HashMap<(String, Option<String>, Option<String>), Vec<String>>;
+
+/// A pair with the Drive folder it has now.
+fn place_key(p: &Pair) -> (String, Option<String>, Option<String>) {
+    (p.id.clone(), p.account_id.clone(), p.drive_folder_id.clone())
 }
 
 fn side(pair: &mut Pair, to: &DriveSide) {

@@ -666,3 +666,335 @@ async fn signing_in_or_out_changes_no_folder() {
         "a devices-only folder syncs without an account"
     );
 }
+
+/// B deletes a file. A starts Drive with that file still here, then hears of the deletion from B;
+/// then B adds the same Drive folder. After that nobody touches anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_between_two_starts_settles() {
+    let (a, b, drive) = two().await;
+    a.write("keep.txt", "keep");
+    a.write("gone.txt", "gone");
+    settle(&a, &b).await;
+    std::fs::remove_file(b.root.join("gone.txt")).unwrap();
+    b.ok(Trigger::Instant).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    b.add_drive(&drive).await.unwrap();
+    b.ok(Trigger::Preview).await;
+    let mut seen = Vec::new();
+    for _ in 0..12 {
+        a.ok(Trigger::Schedule).await;
+        b.ok(Trigger::Schedule).await;
+        let has = |m: BTreeMap<String, String>| m.contains_key("gone.txt");
+        seen.push([has(a.files()), has(b.files()), has(on_drive(&drive))]);
+    }
+    assert!(seen[6..].iter().all(|s| s == &seen[6]), "it comes and goes: {seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_google_document_is_not_doubled_by_the_second_device() {
+    let (a, b, drive) = two().await;
+    drive.put_google_doc("Photos/Budget", "application/vnd.google-apps.document");
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    b.add_drive(&drive).await.unwrap();
+    b.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    let names: Vec<_> = a.files().into_keys().collect();
+    assert_eq!(vec!["Budget.docx"], names, "on Drive: {:?}", on_drive(&drive).keys());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unsharing_while_drive_waits_leaves_no_mark() {
+    let (a, _b, drive) = two().await;
+    a.add_drive(&drive).await.unwrap();
+    let s = a.store.lock();
+    s.remove_share_id("p").unwrap();
+    s.set_pair_route("p", Route::Drive).unwrap();
+    for key in ["drive_waits:p", "drive_first:p"] {
+        assert_eq!(None, s.setting(key).unwrap(), "{key}");
+    }
+}
+
+/// The same, with the first device's Drive side long started: B deletes a file, A hears of it or
+/// not yet, and B adds the Drive folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_after_the_first_start_settles() {
+    for a_heard in [false, true] {
+        let (a, b, drive) = two().await;
+        a.write("keep.txt", "keep");
+        a.write("gone.txt", "gone");
+        settle(&a, &b).await;
+        a.add_drive(&drive).await.unwrap();
+        a.ok(Trigger::Preview).await;
+        std::fs::remove_file(b.root.join("gone.txt")).unwrap();
+        b.ok(Trigger::Instant).await;
+        if a_heard {
+            a.ok(Trigger::Schedule).await;
+            let there = on_drive(&drive).contains_key("gone.txt");
+            assert!(!there, "it leaves Drive in the run that heard of it");
+        }
+        b.add_drive(&drive).await.unwrap();
+        b.ok(Trigger::Preview).await;
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            a.ok(Trigger::Schedule).await;
+            b.ok(Trigger::Schedule).await;
+            seen.push([a.files(), b.files(), on_drive(&drive)]);
+        }
+        let end = &seen[3];
+        assert!(seen[3..].iter().all(|s| s == end), "it comes and goes: {seen:?}");
+        assert!(end.iter().all(|s| s == &end[0]), "{end:?}");
+    }
+}
+
+/// A file changed, or made again, after another device deleted it is the person's: it stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_changed_or_made_again_after_the_deletion_stays() {
+    for made_again in [false, true] {
+        let (a, b, drive) = two().await;
+        a.write("notes.txt", "old");
+        settle(&a, &b).await;
+        std::fs::remove_file(b.root.join("notes.txt")).unwrap();
+        b.ok(Trigger::Instant).await;
+        if made_again {
+            a.ok(Trigger::Instant).await;
+            assert!(a.files().is_empty());
+        }
+        a.write("notes.txt", "written after");
+        for n in [&a, &b] {
+            n.add_drive(&drive).await.unwrap();
+            n.ok(Trigger::Preview).await;
+        }
+        settle(&a, &b).await;
+        settle(&a, &b).await;
+        for files in [a.files(), b.files(), on_drive(&drive)] {
+            assert!(files.values().any(|t| t == "written after"), "{files:?}");
+        }
+    }
+}
+
+/// The deletions that reach Drive in the same run are guarded like any others, also in a run the
+/// person started from the preview.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_deletions_from_a_device_still_stop_and_ask() {
+    let (a, b, drive) = two().await;
+    for i in 0..60 {
+        a.write(&format!("f{i}.txt"), &format!("file {i}"));
+    }
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    for i in 0..50 {
+        std::fs::remove_file(b.root.join(format!("f{i}.txt"))).unwrap();
+    }
+    b.ok(Trigger::Instant).await;
+    let r = a.run(Trigger::Preview).await;
+    assert_eq!(RunStatus::Blocked, r.status, "{r:?}");
+    assert_eq!((10, 60), (a.files().len(), on_drive(&drive).len()));
+    assert!(a.pair().status.pending_approval);
+}
+
+/// Drive holds two folders with one name: every device uses the one made first, and one that synced
+/// the newer one before goes on with that.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_folders_with_one_name_the_one_made_first_counts() {
+    let (a, b, drive) = two().await;
+    drive.put_file("Photos/sub/in.txt", b"in the first");
+    drive.put_file("Photos/sub/deep/x.txt", b"deep");
+    let first = drive.id_of("Photos/sub").unwrap();
+    let photos = drive.id_of("Photos").unwrap();
+    let newer = drive.create_folder(&photos, "sub").await.unwrap().id;
+    std::fs::create_dir(a.root.join("sub")).unwrap();
+    a.write("sub/mine.txt", "mine");
+    settle(&a, &b).await;
+    for n in [&a, &b] {
+        n.add_drive(&drive).await.unwrap();
+        n.ok(Trigger::Preview).await;
+    }
+    settle(&a, &b).await;
+    for n in [&a, &b] {
+        assert_eq!(Some("in the first"), n.read("sub/in.txt").as_deref());
+        assert_eq!(Some("deep"), n.read("sub/deep/x.txt").as_deref());
+        assert_eq!(Some("mine"), n.read("sub/mine.txt").as_deref());
+    }
+    let inside = drive.list_subtree(&first, None).await.unwrap().entries;
+    assert!(inside.iter().any(|e| e.key == "mine.txt"), "{inside:?}");
+    let inside = drive.list_subtree(&newer, None).await.unwrap().entries;
+    assert!(inside.is_empty(), "{inside:?}");
+
+    let mut row = a.store.lock().load_baseline("p").unwrap()["sub"].clone();
+    row.remote_id = Some(newer);
+    a.store.lock().put_baseline("p", &row).unwrap();
+    a.run(Trigger::Manual).await;
+    assert_eq!(Some("mine"), a.read("sub/mine.txt").as_deref());
+}
+
+const DOCUMENT: &str = "application/vnd.google-apps.document";
+
+/// One Google document, exported once on each device and never sent back to Drive.
+fn one_document(a: &Node, b: &Node, drive: &MemoryRemote) {
+    for n in [a, b] {
+        assert_eq!(vec!["Budget.docx"], n.files().into_keys().collect::<Vec<_>>());
+    }
+    assert_eq!(vec!["Budget"], on_drive(drive).into_keys().collect::<Vec<_>>());
+}
+
+/// The document changed on Drive after the first device's export came over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_google_document_changed_between_two_starts_is_not_doubled() {
+    let (a, b, drive) = two().await;
+    drive.put_google_doc("Photos/Budget", DOCUMENT);
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    drive.put_file("Photos/Budget", b"changed");
+    b.add_drive(&drive).await.unwrap();
+    b.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    one_document(&a, &b, &drive);
+}
+
+/// Both devices sync with Drive already: one exports a new document, and the devices bring it over
+/// before the other looks at Drive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_google_document_is_not_doubled_in_a_folder_with_both() {
+    let (a, b, drive) = two().await;
+    settle(&a, &b).await;
+    for n in [&a, &b] {
+        n.add_drive(&drive).await.unwrap();
+        n.ok(Trigger::Preview).await;
+    }
+    drive.put_google_doc("Photos/Budget", DOCUMENT);
+    a.ok(Trigger::Manual).await;
+    b.devices.sync_pair(&b.pair(), Trigger::Manual).await;
+    assert!(b.read("Budget.docx").is_some(), "the devices brought it");
+    settle(&a, &b).await;
+    one_document(&a, &b, &drive);
+}
+
+/// A file of the person's own with the name an export would have is never taken for one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persons_own_file_is_not_taken_for_an_export() {
+    let (a, b, drive) = two().await;
+    b.write("Budget.docx", "written by hand");
+    settle(&a, &b).await;
+    drive.put_google_doc("Photos/Budget", DOCUMENT);
+    for n in [&a, &b] {
+        n.add_drive(&drive).await.unwrap();
+        n.ok(Trigger::Preview).await;
+    }
+    settle(&a, &b).await;
+    for n in [&a, &b] {
+        assert_eq!(Some("written by hand"), n.read("Budget.docx").as_deref());
+        assert!(n.read("Budget (Google Doc).docx").is_some());
+        assert_eq!(2, n.files().len(), "{:?}", n.files().keys());
+    }
+    assert_eq!("written by hand", on_drive(&drive)["Budget.docx"]);
+}
+
+/// Two folders here take a Drive folder and one inside it at the same moment: one is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_folders_cannot_take_nested_drive_folders_at_once() {
+    let (a, _b, drive) = two().await;
+    drive.mkdirs("Photos/2026");
+    let other = a.dir.path().join("Other");
+    std::fs::create_dir(&other).unwrap();
+    let mut q = Pair::new("q", "Other", other.to_str().unwrap());
+    q.route = Route::Devices;
+    a.store.lock().create_pair(&q).unwrap();
+    let inner = DriveSide {
+        folder_id: drive.id_of("Photos/2026").unwrap(),
+        remote_path: "My Drive/Photos/2026".into(),
+        ..photos(&drive)
+    };
+    // The second call lands while the first one links its vault: after its look at Drive, before
+    // it saves.
+    struct Meanwhile(Arc<Engine>, SharedStore, Mutex<Option<DriveSide>>);
+    #[async_trait::async_trait]
+    impl PairsEnv for Meanwhile {
+        fn own_dirs(&self) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        async fn link_vault(
+            &self,
+            _: &mut Pair,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            let inner = self.2.lock().unwrap().take().unwrap();
+            let pairs = Pairs::new(self.1.clone(), Arc::new(NoRules));
+            pairs.add_drive(&self.0, "q", inner).await.unwrap();
+            Ok(())
+        }
+    }
+    let env = Meanwhile(a.engine.clone(), a.store.clone(), Mutex::new(Some(inner)));
+    let pairs = Pairs::new(a.store.clone(), Arc::new(env));
+    let lost = pairs.add_drive(&a.engine, "p", photos(&drive)).await;
+    assert!(matches!(problem(lost), Problem::DriveOverlaps { .. }));
+    assert_eq!(Route::Devices, a.pair().route);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_only_again_while_drive_waits_is_as_before_drive() {
+    let (a, b, drive) = two().await;
+    a.write("here.txt", "here");
+    settle(&a, &b).await;
+    let before = a.pair().status;
+    a.add_drive(&drive).await.unwrap();
+    let with_drive = a.pair();
+    let mut p = with_drive.clone();
+    p.route = Route::Devices;
+    a.pairs.update(&a.engine, p).await.unwrap();
+    let now = a.pair();
+    assert_eq!((None, None, before), (now.account_id, now.drive_folder_id, now.status));
+    assert_eq!(Some(SHARE.to_hex()), a.store.lock().share_id("p").unwrap());
+    for key in ["drive_waits:p", "drive_first:p"] {
+        assert_eq!(None, a.store.lock().setting(key).unwrap(), "{key}");
+    }
+    a.write("more.txt", "more");
+    settle(&a, &b).await;
+    assert_eq!(Some("more"), b.read("more.txt").as_deref());
+    // Saved with Drive once more, by an app that still has it: nothing goes there unseen.
+    a.pairs.update(&a.engine, with_drive).await.unwrap();
+    assert_eq!(RunStatus::Skipped, a.run(Trigger::Schedule).await.status);
+    assert!(on_drive(&drive).is_empty());
+}
+
+/// A start behind a run with devices says so at once, and is not lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_waits_says_so_at_once_and_stands() {
+    let (a, b, drive) = two().await;
+    a.write("here.txt", "here");
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    let words = |n: &Node| {
+        let pair = n.pair();
+        let facts = wasl_proto::Facts {
+            pair: &pair,
+            running: true,
+            open_conflicts: 0,
+            signed_out: false,
+            sign_in_cause: None,
+            blocker: None,
+            free_bytes: None,
+            skipped: None,
+            runs: &[],
+        };
+        let s = wasl_proto::folder_status(&facts, Lang::En, &mut |_| {});
+        (s.words.key, s.needs_you.len())
+    };
+    assert_eq!(("folder.needs_you".to_owned(), 1), words(&a));
+    let run = a.engine.pair_locks().try_acquire("p").unwrap();
+    let started = std::time::Instant::now();
+    let (r, ()) = tokio::join!(a.run(Trigger::Preview), async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(("folder.drive_starts_next".to_owned(), 0), words(&a));
+    });
+    assert_eq!(Some(wasl_pairs::DRIVE_STARTS_NEXT), r.message.as_deref(), "{r:?}");
+    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    assert!(on_drive(&drive).is_empty());
+    drop(run);
+    a.ok(Trigger::Schedule).await;
+    assert_eq!(a.files(), on_drive(&drive));
+    assert!(!a.pair().status.hold_for_preview);
+}

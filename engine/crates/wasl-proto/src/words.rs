@@ -749,6 +749,18 @@ pub const ENTRIES: &[Entry] = &[
         "Google Drive was added to a folder that syncs with devices. The devices go on; only the Drive side waits for the person to start it from the first preview.",
     ),
     e(
+        "folder.drive_starts_next",
+        Forms::single(
+            "{folder} is starting with Google Drive. If your devices are syncing it now, Drive comes right after them.",
+        ),
+        Forms::single(
+            "يبدأ {folder} المزامنة مع Google Drive. إن كانت أجهزتك تزامنه الآن فسيأتي دور Drive بعدها مباشرة.",
+        ),
+        None,
+        &[Folder],
+        "The person started the Google Drive side of a folder that also syncs with devices. It begins now, or as soon as the run with the devices ends.",
+    ),
+    e(
         "folder.needs_approval",
         Forms::single("Wasl stopped {folder} to check with you before a large change."),
         Forms::single("أوقف وصل {folder} ليسألك قبل إجراء تغيير كبير."),

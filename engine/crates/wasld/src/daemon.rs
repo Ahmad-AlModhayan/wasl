@@ -318,6 +318,9 @@ impl Daemon {
 
     /// Runs one pair across its route (`Pairs::run`) and tells the clients.
     pub async fn run(&self, pair_id: &str, trigger: Trigger) -> wasl_engine::RunOutcome {
+        if trigger == Trigger::Preview && self.pairs.start_waits(&self.engine, pair_id) {
+            self.emit(Event::Changed);
+        }
         let outcome = self
             .pairs
             .run(&self.engine, self.devices.as_deref(), pair_id, trigger)
@@ -732,9 +735,24 @@ impl Daemon {
         };
         for part in &parts {
             let children = self.drive_folders(account, &current.id).await?;
-            let Some(child) = children.into_iter().find(|f| f.name == *part) else {
+            let mut named = children.into_iter().filter(|f| f.name == *part);
+            let Some(mut child) = named.next() else {
                 break;
             };
+            if named.next().is_some() {
+                // Of several with one name, the one made first, as in a sync
+                // (`wasl_engine::Named::made`): every device finds the same one.
+                let found = self.client.list_named(account, &current.id, part, None).await;
+                let found = found.map_err(drive_err)?;
+                let first = found.into_iter().filter(|f| f.is_folder());
+                if let Some(f) = first.min_by_key(|f| (f.created_ms(), f.id.clone())) {
+                    child = DriveFolder {
+                        id: f.id,
+                        name: f.name,
+                        drive_id: f.drive_id,
+                    };
+                }
+            }
             current = child;
             found += 1;
         }

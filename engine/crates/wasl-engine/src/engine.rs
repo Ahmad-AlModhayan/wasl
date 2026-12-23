@@ -3,6 +3,7 @@
 //! [`Environment`]; every decision is made here (FR-E3).
 
 use crate::apply::{Apply, count_setting};
+use crate::beside_devices;
 use crate::error::{EngineError, Result};
 use crate::executor::Executor;
 use crate::remote::Remote;
@@ -247,7 +248,7 @@ pub struct Engine {
     /// Previews in progress, apart from runs: a preview is not a sync, but its screen shows which
     /// step it is on and leaving the screen stops it.
     previews: Mutex<HashMap<String, Arc<Active>>>,
-    /// Starts that wait for another run of their pair to end ([`Engine::wait_turn`]).
+    /// Starts whose Drive run hasn't begun yet ([`Engine::unless_stopped`]).
     waiting: Mutex<Vec<(String, Weak<CancelToken>)>>,
     /// Each pair's file hashes, kept between runs: the sync started from a preview reuses the
     /// preview's hashes instead of reading every file again.
@@ -434,21 +435,21 @@ impl Engine {
             .map(|a| a.tracker.snapshot())
     }
 
-    /// Waits, at most `limit`, for the run of the pair that is on now. `false` when the person
-    /// stopped the pair meanwhile: the start that waits is stopped too.
-    pub async fn wait_turn(&self, pair_id: &str, limit: Duration) -> bool {
+    /// What a start of the pair does before its Drive run begins (waits for another run, or lets the
+    /// devices go first). `None` when the person stopped the pair meanwhile: `work` is dropped, and
+    /// the start ends there.
+    pub async fn unless_stopped<T>(&self, pair_id: &str, work: impl Future<Output = T>) -> Option<T> {
         let stop = Arc::new(CancelToken::default());
         {
             let mut waiting = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
             waiting.retain(|(_, w)| w.strong_count() > 0);
             waiting.push((pair_id.to_owned(), Arc::downgrade(&stop)));
         }
-        let locks = self.pair_locks();
         tokio::select! {
-            _ = stop.cancelled() => {}
-            _ = locks.acquire_within(pair_id, limit) => {}
+            biased;
+            () = stop.cancelled() => None,
+            done = work => Some(done),
         }
-        !stop.is_cancelled()
     }
 
     fn stop_waiting(&self, stops: impl Fn(&str) -> bool) {
@@ -462,6 +463,7 @@ impl Engine {
     /// Stops a pair's run, and a start of it that waits. Files done so far stay synced.
     pub fn cancel(&self, pair_id: &str) {
         self.stop_waiting(|id| id == pair_id);
+        let _ = self.store.lock().drop_waiting_start(pair_id);
         if let Some(a) = self.active.lock().unwrap_or_else(|p| p.into_inner()).get(pair_id) {
             a.cancel.cancel();
         }
@@ -1152,7 +1154,7 @@ impl Engine {
             Err(wasl_drive::DriveError::NotFound(m)) => return Err(gone(m)),
             other => other?,
         }
-        let listing = match remote.list_subtree(&root_id, pair.drive_id.as_deref()).await {
+        let mut listing = match remote.list_subtree(&root_id, pair.drive_id.as_deref()).await {
             Err(wasl_drive::DriveError::NotFound(_)) => {
                 return Err(EngineError::NotFound(format!(
                     "The Drive folder for this pair no longer exists ({}). Edit the pair and choose a folder.",
@@ -1161,6 +1163,18 @@ impl Engine {
             }
             other => other?,
         };
+        let with_devices = pair.route == wasl_core::Route::DriveAndDevices;
+        if with_devices && !listing.duplicates.is_empty() && remote.plaintext_hashes() {
+            let synced = self.store.lock().load_baseline(&pair.id)?;
+            beside_devices::list_the_folder_that_counts(
+                remote.as_ref(),
+                &root_id,
+                pair.drive_id.as_deref(),
+                &synced,
+                &mut listing,
+            )
+            .await?;
+        }
         // Same-named items (exactly) in one Drive folder: the newest syncs, the rest are reported.
         // Names that differ only in case or accents are clashes instead (docs/adr/0004).
         let listed_keys: std::collections::HashSet<&str> =
@@ -1281,6 +1295,32 @@ impl Engine {
             notes.push(Note::about("note.folders_unreadable", &scan.unreadable, text));
         }
 
+        let mut baseline = baseline;
+        // Exports another device brought: their key by their name here.
+        let mut brought: HashMap<String, String> = HashMap::new();
+        if with_devices {
+            let trees = PlanInput {
+                remote: remote_by_key.clone(),
+                ..base_input.clone()
+            };
+            let rows = beside_devices::exports_brought(
+                remote.as_ref(),
+                &trees,
+                &scan.entries,
+                &key_of,
+                pair.docs_format == wasl_core::DocsFormat::Pdf,
+                name_rules,
+            )
+            .await;
+            for row in rows {
+                if follow_renames {
+                    self.store.lock().put_baseline(&pair.id, &row)?;
+                }
+                local_rel_by_key.insert(row.key.clone(), row.local_rel.clone());
+                brought.insert(row.local_rel.clone(), row.key.clone());
+                baseline.insert(row.key.clone(), row);
+            }
+        }
         let mut local_by_key: BTreeMap<String, LocalEntry> = BTreeMap::new();
         let mut taken: std::collections::BTreeSet<String> = Default::default();
         let mut same_titles: Vec<String> = Vec::new();
@@ -1304,7 +1344,6 @@ impl Engine {
             let own = e.is_dir || key_by_local_rel.contains_key(&e.rel);
             (!own && e.rel != b.local_rel).then(|| b.clone())
         };
-        let mut baseline = baseline;
         let mut set_aside: Vec<(String, wasl_core::BaselineEntry)> = Vec::new();
         if !(pair.docs_export && pair.method.downloads()) {
             // No run removes an old export here once its Google file is gone. Its row then moves to the
@@ -1330,7 +1369,11 @@ impl Engine {
         }
         for e in scan.entries {
             let aside = set_aside.iter().find(|(_, row)| row.local_rel == e.rel);
-            let key = aside.map_or_else(|| key_of(&e.rel), |(_, row)| row.key.clone());
+            let key = match (aside, brought.get(&e.rel)) {
+                (Some((_, row)), _) => row.key.clone(),
+                (None, Some(key)) => key.clone(),
+                (None, None) => key_of(&e.rel),
+            };
             // An export stands under its Google file's key; a device file with that title is the same
             // name. The export keeps the key, or it would be left behind as a file of its own.
             if let Some(b) = named_like(&e, &exports_here) {

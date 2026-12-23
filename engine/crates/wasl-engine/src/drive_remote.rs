@@ -188,7 +188,7 @@ impl Remote for DriveRemote {
             .map(|f| Named {
                 info: info(f),
                 is_dir: f.is_folder(),
-                created: parse_rfc3339(f.created_time.as_deref()).unwrap_or(i64::MAX),
+                created: f.created_ms(),
             })
             .collect())
     }
@@ -205,8 +205,15 @@ impl Remote for DriveRemote {
     }
 
     async fn is_empty_folder(&self, id: &str, drive_id: Option<&str>) -> Result<bool> {
-        let children = self.client.list_children(&self.account, id, drive_id).await?;
-        Ok(children.is_empty())
+        // Without "trashed = false": all that is in a folder in the bin counts as in the bin too.
+        let q = format!("'{id}' in parents");
+        let page = wasl_drive::ListPage {
+            q: Some(&q),
+            drive_id,
+            ..wasl_drive::ListPage::default()
+        };
+        let found = self.client.list_page(&self.account, &page).await?;
+        Ok(found.files.is_empty() && found.next_page_token.is_none())
     }
 
     async fn create_folder(&self, parent_id: &str, name: &str) -> Result<RemoteInfo> {

@@ -481,10 +481,7 @@ impl Executor {
                     // Another device made it a moment earlier: that one is used by all. The one made
                     // here goes, unless a device put something in it already.
                     Some(first) if first.id != made.id => {
-                        let drive_id = self.pair.drive_id.as_deref();
-                        if self.remote.is_empty_folder(&made.id, drive_id).await? {
-                            self.remote.trash(&made.id).await?;
-                        }
+                        self.bin_if_empty(&made.id).await?;
                         first
                     }
                     _ => made,
@@ -796,8 +793,22 @@ impl Executor {
                 found.push(n);
             }
         }
-        found.sort_by(|a, b| (a.created, &a.info.id).cmp(&(b.created, &b.info.id)));
+        found.sort_by(|a, b| a.made().cmp(&b.made()));
         Ok(found)
+    }
+
+    /// Moves a folder made here to Drive's bin if nothing is in it. Drive has no "only if empty", so
+    /// it is looked at again afterwards: what another device put in it in that moment is not lost
+    /// with it.
+    async fn bin_if_empty(&self, id: &str) -> Result<()> {
+        let drive_id = self.pair.drive_id.as_deref();
+        if self.remote.is_empty_folder(id, drive_id).await? {
+            self.remote.trash(id).await?;
+            if !self.remote.is_empty_folder(id, drive_id).await? {
+                self.remote.untrash(id).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn first_named(
@@ -814,7 +825,7 @@ impl Executor {
     /// After a new file was uploaded: where another device uploaded the same content under the same
     /// name meanwhile, the copy made first stays and the others go to Drive's bin. Every device
     /// picks the same one, so the one that stays is never binned. Only a copy that still has this
-    /// content goes ([`Self::same_named`] has just read it).
+    /// content goes: each is read again, by its ID, right before.
     async fn keep_one_of(&self, parent: &str, name: &str, md5: &str, mine: RemoteInfo) -> Result<RemoteInfo> {
         let mut found = self
             .same_named(parent, name, Some(&mine.id), |n| {
@@ -827,6 +838,10 @@ impl Executor {
             return Ok(mine);
         };
         for extra in found {
+            match self.remote.take_in(parent, &extra.id).await? {
+                Some(now) if now.name == name && is_content(&now, md5) => {}
+                _ => continue,
+            }
             match self.remote.trash(&extra.id).await {
                 // The other device was quicker.
                 Ok(()) | Err(wasl_drive::DriveError::NotFound(_)) => {}

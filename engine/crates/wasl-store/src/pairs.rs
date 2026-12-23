@@ -45,6 +45,14 @@ fn first_drive_key(pair_id: &str) -> String {
     format!("drive_first:{pair_id}")
 }
 
+/// Drops what says that Drive was added to a pair beside its devices.
+pub(crate) fn forget_drive_marks(conn: &rusqlite::Connection, pair_id: &str) -> Result<()> {
+    for key in [drive_waits_key(pair_id), first_drive_key(pair_id)] {
+        conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+    }
+    Ok(())
+}
+
 /// What this device recorded about the Drive side of a pair: the baseline, the vault's version and
 /// orphan records, conflicts, and a stopped plan.
 const DRIVE_TABLES: [&str; 5] = [
@@ -232,6 +240,21 @@ impl Store {
         let moved = before.as_ref().is_some_and(|b| repointed(b, p));
         if !moved {
             save_options(&tx, p)?;
+            if p.route != Route::DriveAndDevices {
+                forget_drive_marks(&tx, &p.id)?;
+            }
+            let waited = |b: &Pair| b.status.hold_for_preview && b.status.drive_waits;
+            if p.route == Route::Devices && before.as_ref().is_some_and(waited) {
+                // Only the Drive side waited, and it goes before it began: the pair is again what it
+                // was before Drive was added. Drive chosen again later is new, and waits again.
+                tx.execute(
+                    "UPDATE pairs SET account_id = NULL, drive_folder_id = NULL, drive_id = NULL,
+                        remote_path = '', vault_id = NULL,
+                        hold_for_preview = 0, pending_approval = 0, approve_once = 0
+                     WHERE id = ?1",
+                    [&p.id],
+                )?;
+            }
             tx.commit()?;
             return Ok(false);
         }
@@ -263,9 +286,7 @@ impl Store {
                 "pair_share_devices",
             ],
         )?;
-        for key in [drive_waits_key(&p.id), first_drive_key(&p.id)] {
-            tx.execute("DELETE FROM settings WHERE key = ?1", [key])?;
-        }
+        forget_drive_marks(&tx, &p.id)?;
         tx.execute(
             "UPDATE pairs SET hold_for_preview = 1, pending_approval = 0, approve_once = 0 WHERE id = ?1",
             [&p.id],
@@ -465,9 +486,7 @@ impl Store {
             return Err(StoreError::AgentChangesPending);
         }
         self.remove_setting(&folder_bytes_key(pair_id))?;
-        self.remove_setting(&drive_waits_key(pair_id))?;
-        self.remove_setting(&first_drive_key(pair_id))?;
-        Ok(())
+        forget_drive_marks(&self.conn, pair_id)
     }
 
     /// Whether an agent's changeset on the pair is open or held.
@@ -492,6 +511,17 @@ impl Store {
     pub fn set_approve_once(&self, pair_id: &str) -> Result<()> {
         self.conn
             .execute("UPDATE pairs SET approve_once = 1 WHERE id = ?1", [pair_id])?;
+        Ok(())
+    }
+
+    /// Takes back the start of a Drive side that waits for its turn
+    /// ([`wasl_proto::PairStatus::drive_start_waits`]); it waits for its preview again.
+    pub fn drop_waiting_start(&self, pair_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pairs SET approve_once = 0 WHERE id = ?1 AND hold_for_preview = 1
+                AND EXISTS (SELECT 1 FROM settings WHERE key = ?2)",
+            [pair_id, &drive_waits_key(pair_id)],
+        )?;
         Ok(())
     }
 

@@ -1,7 +1,7 @@
 //! Running a pair across its route: Drive, this person's devices, or both, as one result.
 
 use crate::Pairs;
-use wasl_core::{Route, RunStatus};
+use wasl_core::{Route, RunStatus, SyncMode};
 use wasl_devices::Devices;
 use wasl_engine::{Engine, EngineError, HOLD_MESSAGE, Preview, RunOutcome, STOPPED, Trigger};
 use wasl_store::Pair;
@@ -9,7 +9,11 @@ use wasl_store::Pair;
 /// Why a Devices-only pair didn't run: this device takes no part in device sync now.
 pub const DEVICES_OFF: &str = "Device sync is off on this device.";
 
-/// How long the start of a Drive side waits for a run with devices to end.
+/// The start of a Drive side didn't come to its turn yet: a run with devices is still going. The
+/// start stands, and the pair's next run begins with it.
+pub const DRIVE_STARTS_NEXT: &str = "Google Drive starts when the sync with your devices ends";
+
+/// How long the start of a Drive side waits for a run with devices to end before it answers.
 const DEVICES_RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How a pair's run ended across its route.
@@ -46,8 +50,19 @@ impl PairRun {
 }
 
 impl Pairs {
+    /// Whether a start of the pair's Drive side has to wait for a run with devices that is on now. It
+    /// is saved as started then ([`wasl_store::PairStatus::drive_start_waits`]), so the folder's
+    /// status says so at once and the start isn't lost. [`Pairs::run`] asks this itself; a service
+    /// asks first, to tell its apps.
+    pub fn start_waits(&self, engine: &Engine, pair_id: &str) -> bool {
+        let s = self.store.lock();
+        let waits = matches!(s.get_pair(pair_id), Ok(Some(p)) if p.enabled && p.status.only_drive_waits());
+        waits && engine.pair_locks().is_held(pair_id) && s.set_approve_once(pair_id).is_ok()
+    }
+
     /// Runs the pair once by its route: through Drive, with the connected devices, or both, Drive
-    /// first. `devices` is this device in the group, `None` while it takes no part. A pair held for
+    /// first. Until the first sync with a Drive side added beside devices went through, the devices
+    /// go before it too: what they deleted is not sent to Drive. `devices` is this device in the group, `None` while it takes no part. A pair held for
     /// its preview runs only on [`Trigger::Preview`] (or an approval given before); while only its
     /// Drive side waits for it, the devices part runs alone.
     pub async fn run(
@@ -59,22 +74,41 @@ impl Pairs {
     ) -> PairRun {
         let pair = self.store.lock().get_pair(pair_id).ok().flatten();
         if let Some(pair) = pair {
-            let drive_waits = pair.status.only_drive_waits();
-            if pair.route == Route::Devices || (drive_waits && trigger != Trigger::Preview) {
+            let starts = trigger == Trigger::Preview && pair.status.hold_for_preview && pair.status.drive_waits;
+            if pair.route == Route::Devices || (pair.status.only_drive_waits() && !starts) {
                 return self.run_with_devices_only(devices, &pair, trigger).await;
             }
             // The devices sync all the while: a start pressed during one of their runs takes its
             // turn after it.
-            if drive_waits {
-                if !engine.wait_turn(pair_id, DEVICES_RUN_WAIT).await {
+            if starts {
+                self.start_waits(engine, pair_id);
+            }
+            let first = stopped(&pair, trigger).is_none()
+                && matches!(self.store.lock().first_drive_sync(pair_id), Ok(true));
+            let ready = engine.unless_stopped(pair_id, async {
+                let locks = engine.pair_locks();
+                if starts && locks.acquire_within(pair_id, DEVICES_RUN_WAIT).await.is_none() {
+                    return false;
+                }
+                if let (true, Some(devices)) = (first, devices) {
+                    devices.sync_pair(&pair, trigger).await;
+                }
+                true
+            });
+            match ready.await {
+                None => {
                     let mut stopped = skipped(STOPPED);
                     stopped.status = RunStatus::Cancelled;
                     return PairRun::drive(stopped);
                 }
+                Some(false) => return PairRun::drive(skipped(DRIVE_STARTS_NEXT)),
+                Some(true) => {}
+            }
+            if starts {
                 // The start was for what the person saw: not for a folder turned off, paused or
                 // given another Drive folder while it waited.
-                let now = self.store.lock().get_pair(pair_id).ok().flatten();
-                let same = now.is_some_and(|now| {
+                let s = self.store.lock();
+                let same = s.get_pair(pair_id).ok().flatten().is_some_and(|now| {
                     now.enabled
                         && (pair.paused || !now.paused)
                         && now.status.hold_for_preview
@@ -82,11 +116,12 @@ impl Pairs {
                         && !wasl_store::repointed(&pair, &now)
                 });
                 if !same {
+                    let _ = s.drop_waiting_start(pair_id);
                     return PairRun::drive(skipped(HOLD_MESSAGE));
                 }
             }
         }
-        let drive = engine.sync(pair_id, trigger).await;
+        let mut drive = engine.sync(pair_id, trigger).await;
         let Some(devices) = devices else {
             return PairRun::drive(drive);
         };
@@ -102,6 +137,22 @@ impl Pairs {
             return PairRun::drive(drive);
         };
         let with_devices = devices.sync_pair(&pair, trigger).await;
+        // What the devices deleted here leaves Drive in this same run. Left for the next one, it would
+        // be undone by a device that starts with this Drive folder meanwhile, and the two could go on
+        // deleting and sending the file by turns.
+        let deleted = with_devices.summary.as_ref().is_some_and(|s| s.delete_local > 0);
+        let follows = pair.propagate_deletions && matches!(pair.method, SyncMode::TwoWay | SyncMode::UploadMirror);
+        if deleted && follows && drive.status == RunStatus::Success {
+            // Not as a start from the preview: that would approve deletions nobody has seen.
+            let again = match trigger {
+                Trigger::Preview => Trigger::Manual,
+                other => other,
+            };
+            let then = engine.sync(pair_id, again).await;
+            if !matches!(then.status, RunStatus::Success | RunStatus::Skipped) {
+                drive = then;
+            }
+        }
         PairRun {
             drive_message: drive.message.clone(),
             devices_message: with_devices.message.clone(),

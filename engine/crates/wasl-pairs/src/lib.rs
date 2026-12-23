@@ -15,7 +15,7 @@ mod offers;
 mod run;
 
 pub use drive::DriveSide;
-pub use run::{DEVICES_OFF, PairRun};
+pub use run::{DEVICES_OFF, DRIVE_STARTS_NEXT, PairRun};
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;

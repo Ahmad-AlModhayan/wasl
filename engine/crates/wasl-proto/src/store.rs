@@ -56,6 +56,12 @@ impl PairStatus {
         self.hold_for_preview && self.drive_waits && !self.approve_once
     }
 
+    /// The person started the Drive side from its first preview, and it hasn't come to it yet: it
+    /// takes its turn after the devices.
+    pub fn drive_start_waits(&self) -> bool {
+        self.hold_for_preview && self.drive_waits && self.approve_once
+    }
+
     /// Nothing of the folder moves until the person has seen the first preview and started it.
     pub fn waits_for_preview(&self) -> bool {
         self.hold_for_preview && !self.drive_waits && !self.approve_once

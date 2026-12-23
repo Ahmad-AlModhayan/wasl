@@ -380,6 +380,17 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
     if facts.running {
         status.state = FolderState::Syncing;
         status.words = say("folder.syncing", &values, None);
+    }
+    if st.drive_start_waits() && !pair.paused {
+        // Said at once: the devices' run it waits for can be a long one.
+        if !facts.running {
+            status.state = FolderState::Waiting;
+            status.wait = Some(WaitReason::Schedule);
+        }
+        status.words = say("folder.drive_starts_next", &values, None);
+        return status;
+    }
+    if facts.running {
         return status;
     }
 

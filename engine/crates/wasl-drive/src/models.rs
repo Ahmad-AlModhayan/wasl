@@ -65,6 +65,10 @@ impl DriveFile {
     pub fn version_u64(&self) -> Option<u64> {
         self.version.as_deref().and_then(|s| s.parse().ok())
     }
+    /// When Drive made it (epoch milliseconds); last of all where that wasn't asked for.
+    pub fn created_ms(&self) -> i64 {
+        crate::parse_rfc3339(self.created_time.as_deref()).unwrap_or(i64::MAX)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
