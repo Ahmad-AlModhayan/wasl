@@ -446,16 +446,11 @@ impl LocalFs for StdFs {
             return Ok(None);
         }
         let ours = stamp(staged)?;
-        // The old file stays within reach, so that what is written into it up to the swap can be
-        // read after it: through its copy, a second name of the same file, or through a handle.
-        // Not a handle on Windows, where some disks refuse to replace a file that is open.
+        // The copy is a second name of the file being replaced: what is written into that file up
+        // to the swap can be read there after it.
         let linked = copy
             .as_deref()
             .filter(|c| same_file::is_same_file(c, &target).unwrap_or(false));
-        let mut open = match linked {
-            None if cfg!(unix) => fs::File::open(&target).ok(),
-            _ => None,
-        };
         moment!("before the swap");
         match offered().and_then(|()| exchange(staged, &target)) {
             // The two files changed places in one step, so what was replaced is there to look at.
@@ -478,31 +473,16 @@ impl LocalFs for StdFs {
         // that can't exchange two files.
         fs::rename(staged, &target)?;
         moment!("after the swap");
-        let held = held_name(&target);
-        if let Some(copy) = linked {
-            if !as_seen(copy).unwrap_or(true)
-                && stamp(&target).is_ok_and(|now| now == ours)
-                && fs::hard_link(copy, &held).is_ok()
-            {
-                if fs::rename(&held, &target).is_ok() {
-                    return Ok(None);
-                }
-                // What was saved is in the bin; the live file must not share its bytes.
-                let _ = fs::remove_file(&held);
-            }
-        } else if let Some(old) = &mut open
-            && let Ok(m) = old.metadata()
-            && !(m.len() == seen.size && self::mtime_ms(&m) == seen.mtime_ms)
+        if let Some(copy) = linked
+            && !as_seen(copy).unwrap_or(true)
+            && stamp(&target).is_ok_and(|now| now == ours)
         {
-            let read = fs::File::create_new(&held)
-                .and_then(|mut to| io::copy(old, &mut to))
-                .and_then(|_| filetime::set_file_mtime(&held, FileTime::from_last_modification_time(&m)));
-            let ours_there = stamp(&target).is_ok_and(|now| now == ours);
-            if read.is_ok() && ours_there && fs::rename(&held, &target).is_ok() {
+            let held = held_name(&target);
+            if fs::hard_link(copy, &held).is_ok() && fs::rename(&held, &target).is_ok() {
                 return Ok(None);
             }
-            // Saved once more since: that one has the name, and this one stays next to it.
-            let _ = move_new(&held, &beside(&target));
+            // What was saved is in the bin; the live file must not share its bytes.
+            let _ = fs::remove_file(&held);
         }
         Ok(Some(settled(&target, new)))
     }
@@ -735,14 +715,11 @@ mod tests {
         }
         /// Replaces `a.txt`, which holds "earlier" and is years old, with "arrived".
         fn replace(&self) -> io::Result<Option<FsEntry>> {
-            self.replace_with(true)
-        }
-        fn replace_with(&self, copy: bool) -> io::Result<Option<FsEntry>> {
             let a = self.root.join("a.txt");
             fs::write(&a, "earlier").unwrap();
             filetime::set_file_mtime(&a, FileTime::from_unix_time(1_700_000_000, 0)).unwrap();
             let seen = self.fs.stat("a.txt").unwrap().unwrap();
-            let copy = copy.then(|| self.fs.bin_copy("a.txt").unwrap().unwrap());
+            let copy = self.fs.bin_copy("a.txt").unwrap();
             let staged = self.staged("a.txt");
             self.fs
                 .install_over(&staged, "a.txt", Some(1_700_000_500_000), &seen, copy.as_deref())
@@ -867,21 +844,6 @@ mod tests {
                 assert_eq!(None, f.replace().unwrap(), "{plain} {point}");
                 assert_eq!("by hand!", f.read("a.txt"), "{plain} {point}");
             }
-        }
-    }
-
-    /// Without a second name in the bin (the bin is on another disk, or this one has no links).
-    #[cfg(unix)]
-    #[test]
-    fn a_save_into_the_old_file_is_found_without_a_linked_copy() {
-        for plain in [false, true] {
-            PLAIN_DISK.set(plain);
-            let f = Folder::new();
-            let a = f.root.join("a.txt");
-            at("before the swap", write_into(&a, "by hand!"));
-            assert_eq!(None, f.replace_with(false).unwrap());
-            assert_eq!("by hand!", f.read("a.txt"));
-            assert_eq!(vec!["a.txt"], f.names());
         }
     }
 
