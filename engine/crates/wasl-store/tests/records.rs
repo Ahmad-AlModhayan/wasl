@@ -237,6 +237,7 @@ fn runs_and_their_events_round_trip_in_order() {
         message: format!("m{n}"),
         detail: (n == 2).then(|| "md5 mismatch".into()),
         bytes: n * 10,
+        words: None,
     };
     s.append_events("r1", &[ev(1), ev(2)]).unwrap();
     s.append_events("r1", &[ev(3)]).unwrap();

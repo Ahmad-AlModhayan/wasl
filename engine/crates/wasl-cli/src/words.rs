@@ -109,7 +109,11 @@ pub fn run_cause(
         Some(kind) => words::classify(kind, raw),
         None => words::FALLBACK,
     };
-    say(key, &values, Some(raw))
+    say(
+        key,
+        &wasl_proto::plan_words::failure_values(&values, Some(raw)),
+        Some(raw),
+    )
 }
 
 /// The words of an entry that takes no values (a status label).

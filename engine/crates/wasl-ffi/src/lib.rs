@@ -18,6 +18,7 @@ pub use on_demand::{
     CacheUsage, DEFAULT_CACHE_LIMIT, OnDemandFile, OnDemandOrigin, OnDemandReader, OnDemandRemotes,
     VaultItem, VaultLocks,
 };
+pub use run_items::words_in;
 pub use saf::{SafBridge, SafEntry};
 pub use status::StatusSink;
 pub use vaults::{NewVault, vault_v2_create, vault_v2_unlock, vault_version};

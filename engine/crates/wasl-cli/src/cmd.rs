@@ -981,7 +981,12 @@ fn action_line(a: &Action, sizes: &HashMap<String, u64>) -> Option<(String, Stri
         Action::Conflict { key, .. } => (t!(ActConflict), key.clone(), String::new()),
         Action::MkdirLocal { key, .. } => (t!(ActMkdirLocal), key.clone(), String::new()),
         Action::MkdirRemote { key, .. } => (t!(ActMkdirRemote), key.clone(), String::new()),
-        Action::Skip { key, reason, .. } => (t!(ActSkip), key.clone(), reason.clone()),
+        Action::Skip { key, reason, why, .. } => {
+            let why = why
+                .filter(|w| *w != wasl_proto::PlanReason::Other)
+                .map(|w| words::text(&format!("reason.{}", w.code())));
+            (t!(ActSkip), key.clone(), why.unwrap_or_else(|| reason.clone()))
+        }
         Action::Adopt { .. } | Action::Forget { .. } | Action::RefreshState { .. } => return None,
     })
 }
@@ -993,6 +998,17 @@ async fn start_after_preview(reference: &str, start: bool) -> R<u8> {
     }
     println!();
     run_pairs(Some(reference.to_owned()), true, Trigger::Preview).await
+}
+
+/// The catalogue's words for `texts`, in the caller's language; the English itself from an older daemon.
+fn in_words(texts: &[String], entries: &[wasl_proto::Rendered]) -> Vec<String> {
+    if texts.len() != entries.len() {
+        return texts.to_vec();
+    }
+    entries
+        .iter()
+        .map(|w| i18n::clean(&words::say(&w.key, &w.values, None).text).to_string())
+        .collect()
 }
 
 async fn pair_preview(reference: &str, limit: usize, start: bool) -> R<u8> {
@@ -1058,10 +1074,10 @@ async fn pair_preview(reference: &str, limit: usize, start: bool) -> R<u8> {
             )
         );
     }
-    for w in &s.warnings {
+    for w in in_words(&s.warnings, &s.warning_words) {
         println!("{}", t!(Warning, w));
     }
-    for n in pv.notes.iter().chain(&pv.infos) {
+    for n in in_words(&pv.notes, &pv.note_words).iter().chain(&pv.infos) {
         println!("{}", t!(Note, n));
     }
     let lines: Vec<(String, String, String)> = pv
@@ -1931,12 +1947,21 @@ pub fn find_view<'a>(views: &'a [wasl_ipc::View], reference: &str) -> R<&'a wasl
     }
 }
 
+/// Why a view last failed, in the caller's language; the daemon's own sentence where the
+/// catalogue has only a general one, since that says less.
+fn view_error(s: &wasl_ipc::ViewState, english: &str) -> String {
+    match &s.last_error_words {
+        Some(w) if !w.key.starts_with("request.") => words::say(&w.key, &w.values, None).text,
+        _ => english.to_owned(),
+    }
+}
+
 fn view_state(s: &wasl_ipc::ViewState) -> String {
     let v = &s.view;
     if !v.enabled {
         out::styled(&t!(StateOff), Tone::Quiet)
     } else if let Some(e) = &v.last_error {
-        out::styled(&t!(ViewNotShowing, i18n::clean(e)), Tone::Bad)
+        out::styled(&t!(ViewNotShowing, i18n::clean(&view_error(s, e))), Tone::Bad)
     } else if s.mounted {
         let when = v.last_refresh_at.map_or_else(|| t!(Never), out::when);
         out::styled(&t!(ViewShowing, s.files, when), Tone::Good)
@@ -2317,7 +2342,9 @@ fn run_words(
             None => {
                 let kind = r.error_kind.unwrap_or(wasl_proto::ErrorKind::Other);
                 let key = wasl_proto::words::classify(kind, raw);
-                words::say_quiet(key, &Values::default().folder(folder), Some(raw))
+                let values = Values::default().folder(folder);
+                let values = wasl_proto::plan_words::failure_values(&values, Some(raw));
+                words::say_quiet(key, &values, Some(raw))
             }
         }),
         RunStatus::Partial => Some(words::run_cause(true, None, raw, folder)),

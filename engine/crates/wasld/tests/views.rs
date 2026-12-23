@@ -453,12 +453,15 @@ async fn a_failed_listing_is_recorded_and_tried_again() {
     assert!(!st.mounted);
     // Its kind travels with it, so the app can say it in the person's language.
     assert_eq!(Some(ErrorKind::Network), st.last_error_kind);
+    // And so do the catalogue's words for it.
+    assert_eq!("request.network", st.last_error_words.expect("words").key);
 
     s.views.tick().await;
     let st = s.state(&view.id);
     assert!(st.mounted);
     assert_eq!(None, st.view.last_error);
     assert_eq!(None, st.last_error_kind);
+    assert_eq!(None, st.last_error_words);
 }
 
 #[test]
@@ -594,6 +597,13 @@ async fn on_windows_a_locked_vaults_leftover_view_is_cleared_at_start() {
             .clone()
             .unwrap_or_default();
         assert!(said.contains("set aside unencrypted"), "{said}");
+        // The worded reason keeps that warning and names the folder.
+        let words = next.info().unwrap().views[0]
+            .last_error_words
+            .clone()
+            .expect("words");
+        assert_eq!("vault.locked_files_set_aside", words.key);
+        assert_eq!(Some(aside.display().to_string()), words.values.other);
         s.store.lock().set_view_vault(&view.id, None).unwrap();
         next.remove(&view.id, false).await.unwrap();
     }

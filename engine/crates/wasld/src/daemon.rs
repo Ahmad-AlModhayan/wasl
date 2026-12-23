@@ -834,14 +834,34 @@ impl Daemon {
                 ok(())
             }
             Request::Preview { id } => {
-                let mut preview = e.preview(&id).await.map_err(engine_err)?;
-                if let Some(lang) = wasl_ipc::server::request_lang() {
-                    let summary = &mut preview.plan.summary;
-                    summary.held = summary.held.take().map(|h| h.in_lang(lang));
-                }
-                ok(preview)
+                let preview = match e.preview(&id).await {
+                    Ok(preview) => preview,
+                    Err(err) => {
+                        let mut refused = engine_err(err);
+                        // A plain folder on a vault: the words name the folder.
+                        if let Some(entry) = &mut refused.entry
+                            && entry.key.starts_with("vault.plain_folder")
+                            && let Ok(Some(p)) = self.store.lock().get_pair(&id)
+                        {
+                            let mut named = (**entry).clone();
+                            named.values = named.values.folder(p.name);
+                            **entry = named.in_lang(Lang::En);
+                        }
+                        return Err(refused);
+                    }
+                };
+                ok(match wasl_ipc::server::request_lang() {
+                    Some(lang) => preview.in_lang(lang),
+                    None => preview,
+                })
             }
-            Request::Sync { id, trigger } => ok(self.run(&id, trigger).await),
+            Request::Sync { id, trigger } => {
+                let outcome = self.run(&id, trigger).await;
+                ok(match wasl_ipc::server::request_lang() {
+                    Some(lang) => outcome.in_lang(lang),
+                    None => outcome,
+                })
+            }
             Request::SyncAll { trigger } => {
                 let ids: Vec<String> = self
                     .pairs()?
@@ -851,7 +871,11 @@ impl Daemon {
                     .collect();
                 let mut out = Vec::new();
                 for id in ids {
-                    out.push(self.run(&id, trigger).await);
+                    let outcome = self.run(&id, trigger).await;
+                    out.push(match wasl_ipc::server::request_lang() {
+                        Some(lang) => outcome.in_lang(lang),
+                        None => outcome,
+                    });
                 }
                 ok(out)
             }
@@ -891,7 +915,15 @@ impl Daemon {
                 .lock()
                 .runs(pair_id.as_deref(), limit.min(1000))
                 .map_err(store_err)?),
-            Request::RunEvents { run_id } => ok(self.store.lock().run_events(&run_id).map_err(store_err)?),
+            Request::RunEvents { run_id } => {
+                let mut events = self.store.lock().run_events(&run_id).map_err(store_err)?;
+                if let Some(lang) = wasl_ipc::server::request_lang() {
+                    for e in &mut events {
+                        e.words = e.words.take().map(|w| w.in_lang(lang));
+                    }
+                }
+                ok(events)
+            }
             Request::RunItems { run_id, lang } => ok(e
                 .run_items(&run_id, lang.unwrap_or(Lang::En))
                 .map_err(engine_err)?),
@@ -1622,6 +1654,10 @@ fn held_summary(json: &str) -> Option<serde_json::Value> {
         let lang = wasl_ipc::server::request_lang().unwrap_or(wasl_proto::words::Lang::En);
         summary["held"] = serde_json::to_value(held.in_lang(lang)).ok()?;
     }
+    if let (false, Some(lang)) = (s.warning_words.is_empty(), wasl_ipc::server::request_lang()) {
+        let words: Vec<_> = s.warning_words.iter().map(|w| w.in_lang(lang)).collect();
+        summary["warningWords"] = serde_json::to_value(words).ok()?;
+    }
     Some(summary)
 }
 
@@ -1716,6 +1752,12 @@ pub fn engine_err(e: EngineError) -> RemoteError {
 }
 
 fn drive_err_ref(d: &DriveError, message: String) -> RemoteError {
+    if let DriveError::Integrity(m) = d
+        && let Some(key) = wasl_proto::plan_words::plain_vault_key(m)
+    {
+        let values = wasl_proto::plan_words::failure_values(&Values::default(), Some(m));
+        return RemoteError::refused(ErrorKind::Other, key, values, message);
+    }
     let kind = match d {
         DriveError::Auth { .. } => ErrorKind::Auth,
         DriveError::Network(_) => ErrorKind::Network,

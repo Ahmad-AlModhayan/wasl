@@ -262,7 +262,9 @@ impl Store {
                 message: r.get(4)?,
                 detail: r.get(5)?,
                 bytes: to_u64(r.get(6)?),
-            })
+                words: None,
+            }
+            .worded())
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
