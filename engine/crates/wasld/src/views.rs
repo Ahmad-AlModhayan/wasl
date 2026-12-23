@@ -182,7 +182,8 @@ pub struct Views {
     /// Views that failed to mount, and when: tried again after `every` or when asked.
     failed: Mutex<HashMap<String, Instant>>,
     /// The kind of each view's last error (the store keeps only its message).
-    error_kinds: Mutex<HashMap<String, ErrorKind>>,
+    /// Each failing view's last failure, as this run of the service saw it.
+    failures: Mutex<HashMap<String, RemoteError>>,
     /// One mount, unmount or removal at a time.
     changing: tokio::sync::Mutex<()>,
     /// Views of locked vaults whose folders were cleared in this run ([`Backend::scrub`]).
@@ -202,6 +203,16 @@ fn now_ms() -> i64 {
 
 fn err(kind: ErrorKind, message: impl Into<String>) -> RemoteError {
     RemoteError::new(kind, message)
+}
+
+/// Why a view last failed, in the request's language. A failure kept from before the service started
+/// has its text alone, so it gets the entry for a cause Wasl can't name, with the text as details.
+fn last_failure(message: &str, seen: Option<&RemoteError>) -> wasl_proto::Rendered {
+    let failed = seen
+        .cloned()
+        .unwrap_or_else(|| RemoteError::new(ErrorKind::Other, message));
+    let worded = failed.worded(wasl_ipc::server::request_lang());
+    *worded.entry.expect("`worded` always sets the entry")
 }
 
 fn change_kind(k: KeptKind) -> LocalChangeKind {
@@ -235,7 +246,7 @@ impl Views {
             every,
             active: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
-            error_kinds: Mutex::new(HashMap::new()),
+            failures: Mutex::new(HashMap::new()),
             changing: tokio::sync::Mutex::new(()),
             scrubbed: Mutex::new(std::collections::HashSet::new()),
             changed,
@@ -274,7 +285,12 @@ impl Views {
     pub fn info(&self) -> Result<ViewsInfo, RemoteError> {
         let views = self.records()?;
         let active = lock(&self.active).clone();
-        let kinds = lock(&self.error_kinds).clone();
+        let failures = lock(&self.failures).clone();
+        let failure = |view: &View| {
+            view.last_error
+                .as_deref()
+                .map(|e| last_failure(e, failures.get(&view.id)))
+        };
         let states = views
             .into_iter()
             .map(|view| match active.get(&view.id) {
@@ -287,7 +303,11 @@ impl Views {
                         .fold((0, 0), |(n, b), f| (n + 1, b + f.size()));
                     let (cache_used, pinned_bytes) = a.hydrator.cache().usage();
                     ViewState {
-                        last_error_kind: view.last_error.as_ref().and(kinds.get(&view.id).copied()),
+                        last_error_kind: view
+                            .last_error
+                            .as_ref()
+                            .and(failures.get(&view.id).map(|e| e.kind)),
+                        last_error_words: failure(&view),
                         view,
                         mounted: true,
                         files,
@@ -311,7 +331,11 @@ impl Views {
                     }
                 }
                 None => ViewState {
-                    last_error_kind: view.last_error.as_ref().and(kinds.get(&view.id).copied()),
+                    last_error_kind: view
+                        .last_error
+                        .as_ref()
+                        .and(failures.get(&view.id).map(|e| e.kind)),
+                    last_error_words: failure(&view),
                     view,
                     mounted: false,
                     files: 0,
@@ -472,11 +496,11 @@ impl Views {
         self.record(&view.id)
     }
 
-    fn note_kind(&self, id: &str, e: Option<&RemoteError>) {
-        let mut kinds = lock(&self.error_kinds);
+    fn note_failure(&self, id: &str, e: Option<&RemoteError>) {
+        let mut failures = lock(&self.failures);
         match e {
-            Some(e) => kinds.insert(id.to_owned(), e.kind),
-            None => kinds.remove(id),
+            Some(e) => failures.insert(id.to_owned(), e.clone()),
+            None => failures.remove(id),
         };
     }
 
@@ -484,7 +508,7 @@ impl Views {
     async fn start(&self, view: &View) -> Result<(), RemoteError> {
         let r = self.try_start(view).await;
         let error = r.as_ref().err().map(|e| e.message.clone());
-        self.note_kind(&view.id, r.as_ref().err());
+        self.note_failure(&view.id, r.as_ref().err());
         let _ = self
             .store
             .lock()
@@ -513,13 +537,8 @@ impl Views {
             Err(e) => {
                 if e.kind == ErrorKind::Locked {
                     self.scrub(&view).await;
-                    if let Some(said) = self.set_aside_note(&view.id) {
-                        return Err(RemoteError::refused(
-                            ErrorKind::Locked,
-                            "vault.locked",
-                            Values::default(),
-                            said,
-                        ));
+                    if self.set_aside_note(&view.id).is_some() {
+                        return Err(self.locked_failure(&view.id));
                     }
                 }
                 return Err(e);
@@ -615,6 +634,19 @@ impl Views {
         ))
     }
 
+    /// The failure of a view whose vault is locked, naming the files set aside when there are any.
+    fn locked_failure(&self, id: &str) -> RemoteError {
+        let (key, values, said) = match self.set_aside_note(id) {
+            Some(said) => (
+                "vault.locked_files_set_aside",
+                Values::default().other(self.aside_dir(id).display().to_string()),
+                said,
+            ),
+            None => ("vault.locked", Values::default(), VAULT_LOCKED.to_owned()),
+        };
+        RemoteError::refused(ErrorKind::Locked, key, values, said)
+    }
+
     fn scrubbed_mut(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
         lock(&self.scrubbed)
     }
@@ -649,6 +681,7 @@ impl Views {
             .await
             .is_ok();
         if let Some(said) = self.set_aside_note(&view.id) {
+            self.note_failure(&view.id, Some(&self.locked_failure(&view.id)));
             let _ = self
                 .store
                 .lock()
@@ -705,7 +738,7 @@ impl Views {
         .await;
         a.live().refreshed = Instant::now();
         let error = r.as_ref().err().map(|e: &RemoteError| e.message.clone());
-        self.note_kind(&a.view.id, r.as_ref().err());
+        self.note_failure(&a.view.id, r.as_ref().err());
         let _ = self
             .store
             .lock()
@@ -948,12 +981,9 @@ impl Views {
             let _ = a.mount.close(Close::Lock, &tree).await;
             a.hydrator.cache().forget_unpinned();
             closed.insert(a.view.id.clone());
-            let locked =
-                RemoteError::refused(ErrorKind::Locked, "vault.locked", Values::default(), VAULT_LOCKED);
-            self.note_kind(&a.view.id, Some(&locked));
-            let said = self
-                .set_aside_note(&a.view.id)
-                .unwrap_or_else(|| VAULT_LOCKED.to_owned());
+            let locked = self.locked_failure(&a.view.id);
+            self.note_failure(&a.view.id, Some(&locked));
+            let said = locked.message;
             let _ = self
                 .store
                 .lock()

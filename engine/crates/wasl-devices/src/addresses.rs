@@ -117,6 +117,12 @@ impl AddressBook {
         parse(row.ok().flatten())
     }
 
+    /// Whether `addr` is one `id` is known to be at.
+    pub(crate) fn knows(&self, id: DeviceId, addr: SocketAddr) -> bool {
+        let (saved, addr) = (self.load(id), plain(addr));
+        saved.worked == Some(addr) || saved.shared.contains(&addr) || saved.typed.contains(&addr)
+    }
+
     /// Changes what is kept about `id`. The caller holds the group locked and saw `id` in it, so a
     /// removal cannot slip in between and leave the addresses behind.
     /// Returns whether something else is kept now.
@@ -274,6 +280,12 @@ impl AddressBook {
     /// A person wants the devices now: all that are not connected are dialed at once.
     pub(crate) fn ask(&self) {
         self.rounds().asked(Instant::now());
+        self.news.notify_one();
+    }
+
+    /// `id` is linked beyond the home network: its home addresses are dialed now.
+    pub(crate) fn look_nearer(&self, id: DeviceId) {
+        self.rounds().again(id);
         self.news.notify_one();
     }
 
@@ -458,6 +470,20 @@ mod tests {
         assert!(!message_dials(&b, &[one, a("10.0.0.3:2222")]));
     }
 
+    /// The member goes on sending while a round is under way: what was new stays to be looked at.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_message_does_not_hide_a_new_address() {
+        let b = book(false);
+        assert!(message_dials(&b, &[a("192.168.1.2:2222")]));
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert!(b.hear(id()));
+            b.take_shared(id(), &[a("10.0.0.3:2222")]);
+        }
+        assert_eq!(vec![id()], b.take_heard());
+        assert!(b.take_heard().is_empty(), "once");
+    }
+
     #[test]
     fn home_comes_first_then_tailscale_then_typed() {
         let b = book(true);
@@ -488,6 +514,16 @@ mod tests {
         let [home, _, typed] = b.to_dial(id(), false, false);
         assert!(!home.contains(&near));
         assert_eq!(vec![near, a("192.168.8.8:3333")], typed);
+    }
+
+    #[test]
+    fn a_link_local_address_that_worked_is_not_kept() {
+        let b = book(false);
+        // It means nothing without its interface, which is not kept.
+        b.note_worked(id(), a("[fe80::2%3]:4000"));
+        assert_eq!(None, b.load(id()).worked);
+        b.note_worked(id(), a("[fd12::2]:4000"));
+        assert_eq!(Some(a("[fd12::2]:4000")), b.load(id()).worked);
     }
 
     #[test]

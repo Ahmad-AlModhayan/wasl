@@ -128,6 +128,7 @@ pub fn pcp_map_request(
     out[42..44].copy_from_slice(&suggested.to_be_bytes());
     // No preferred external address: the all-zero address of the client's family.
     let any = match client {
+        // every address: what a request says; nothing is opened.
         IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     };
@@ -233,6 +234,7 @@ pub fn decode_natpmp(bytes: &[u8]) -> Result<NatPmpResponse, PortmapError> {
                 return Ok(NatPmpResponse::External {
                     result,
                     epoch,
+                    // every address: what a request says; nothing is opened.
                     ip: Ipv4Addr::UNSPECIFIED,
                 });
             }
@@ -374,12 +376,7 @@ async fn request(
 }
 
 async fn connect(gateway: SocketAddr) -> Result<UdpSocket, PortmapError> {
-    let any: SocketAddr = if gateway.is_ipv4() {
-        (Ipv4Addr::UNSPECIFIED, 0).into()
-    } else {
-        (Ipv6Addr::UNSPECIFIED, 0).into()
-    };
-    let socket = UdpSocket::bind(any).await?;
+    let socket = UdpSocket::bind(crate::nets::from_any_port(gateway.ip())).await?;
     // Connected: the OS drops datagrams from any other address, and local_addr() is the address
     // the gateway sees.
     socket.connect(gateway).await?;

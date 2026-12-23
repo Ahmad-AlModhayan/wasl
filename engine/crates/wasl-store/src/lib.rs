@@ -22,6 +22,7 @@ mod devices;
 mod drive_cache;
 mod history;
 mod introductions;
+mod log;
 mod oplog;
 mod pairs;
 mod queries;
@@ -46,6 +47,7 @@ pub use bin::{BinEntry, BinSide, NewBinEntry, OVERWRITTEN};
 pub use devices::{ChunkRow, IndexRow, OLD_INDEX_LIMIT};
 pub use history::{ConflictRecord, EventLevel, RunEvent, RunRecord, RunStats};
 pub use introductions::{NewOffer, OfferState, ReceivedOffer};
+pub use log::{Log, Value as LogValue, stamp as log_stamp};
 pub use oplog::{
     Decision, ImportOp, NewChangeset, NewOp, OPLOG_HISTORY_MS, OpOutcome, OplogChangeset, OplogError,
     OplogFilter, OplogKey, OplogListed, OplogOp, OplogStatus, check_actor, check_entity_uri, file_uri,
@@ -72,6 +74,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0012_agent_undo.sql"),
     include_str!("../migrations/0013_device_seen.sql"),
     include_str!("../migrations/0014_run_error_kind.sql"),
+    include_str!("../migrations/0015_device_kind.sql"),
 ];
 
 /// Schema versions whose migration rebuilds a table other tables point at. SQLite's way: foreign
@@ -130,6 +133,8 @@ pub struct Store {
     /// agent changes are written to the op-log under it. `None` (no device key yet): only the
     /// agent tables are written, and the one-time copy brings those changesets in later.
     oplog_device: Option<String>,
+    /// Where runs are noted for diagnostics ([`Store::set_log`]).
+    log: Option<Log>,
     /// The operating system's lock on the data folder, held until the store is dropped (or the
     /// process dies: the system then releases it, so a crash leaves nothing stale). `None` for an
     /// in-memory store.
@@ -229,8 +234,27 @@ impl Store {
         Ok(Store {
             conn,
             oplog_device: None,
+            log: None,
             _lock: None,
         })
+    }
+
+    /// From now on each run's start and end are written to `log`.
+    pub fn set_log(&mut self, log: Log) {
+        self.log = Some(log);
+    }
+
+    pub fn log(&self) -> Option<&Log> {
+        self.log.as_ref()
+    }
+
+    /// Runs `f` with nothing written to the log: for history brought in from elsewhere, which
+    /// would read as if it had just happened.
+    pub fn unlogged<T>(&mut self, f: impl FnOnce(&mut Store) -> T) -> T {
+        let log = self.log.take();
+        let out = f(self);
+        self.log = log;
+        out
     }
 
     /// Sets the device id (`DeviceKey::id()`, as Wasl writes it) that agent changes are recorded

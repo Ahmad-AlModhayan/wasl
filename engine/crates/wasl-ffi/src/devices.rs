@@ -31,6 +31,11 @@ pub enum ConnectError {
     /// say which, in the language asked for, with a stable key and the device in the values.
     #[error("{}", update.words.text)]
     NeedsUpdate { update: wasl_proto::DeviceNeedsUpdate },
+    /// The device's key was refused, and one of the two was reset since they were paired. For the
+    /// other device, `reset.device` is the old entry: offer to remove it
+    /// ([`WaslDevices::remove_device`]) and to pair again, and ask first.
+    #[error("{}", reset.words.text)]
+    WasReset { reset: wasl_proto::DeviceWasReset },
     /// Anything else (not found, not reachable, not one of the group's devices), in English.
     #[error("{detail}")]
     Failed { detail: String },
@@ -127,10 +132,12 @@ impl WaslDevices {
         let cfg = DeviceConfig {
             listen: match &init.bind_address {
                 Some(ip) => SocketAddr::new(ip.parse().map_err(other)?, init.port),
+                // every address: the app's default. Tests set `bind_address`.
                 None => wasl_net::every_address(if init.port == 0 { DEFAULT_PORT } else { init.port }),
             },
             discover: init.discover,
             nets: wasl_net::Nets::system(),
+            kind: wasl_proto::DeviceKind::Phone,
         };
         // On a thread of its own: it may wait a moment for the port, and an app may open its
         // devices from its main thread.
@@ -314,7 +321,8 @@ impl WaslDevices {
     /// [`WaslDevices::connect`] with its reasons typed: a device that can't be connected because
     /// one of the two needs an update (the two share no protocol version) is
     /// [`ConnectError::NeedsUpdate`], with the device's ID and name, which side is behind, and
-    /// the words for a person in `lang` (the same words as the desktop's). Any other failure is
+    /// the words for a person in `lang` (the same words as the desktop's). One refused because it
+    /// or this device was reset is [`ConnectError::WasReset`]. Any other failure is
     /// [`ConnectError::Failed`]. Added beside `connect` so existing app code keeps working.
     // A uniffi error enum can't box a record, and the reason is returned once per tap.
     #[allow(clippy::result_large_err)]
@@ -333,6 +341,9 @@ impl WaslDevices {
             Some(Ok(id)) => Ok(id.to_string()),
             Some(Err(wasl_devices::ConnectError::NeedsUpdate(n))) => Err(ConnectError::NeedsUpdate {
                 update: n.in_lang(lang),
+            }),
+            Some(Err(wasl_devices::ConnectError::WasReset(r))) => Err(ConnectError::WasReset {
+                reset: r.in_lang(lang),
             }),
             Some(Err(e)) => Err(ConnectError::Failed {
                 detail: e.to_string(),

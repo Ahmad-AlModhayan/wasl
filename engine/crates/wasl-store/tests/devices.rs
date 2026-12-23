@@ -570,3 +570,40 @@ fn accepting_onto_a_pair_that_was_shared_before_starts_over() {
         "{st:?}"
     );
 }
+
+#[test]
+fn a_former_device_is_kept_through_a_reset_until_it_is_forgotten_by_name() {
+    let mut s = store();
+    s.keep_former_device("a", "Laptop").unwrap();
+    s.keep_former_device("b", "Phone").unwrap();
+    s.forget_device("a").unwrap();
+    assert_eq!(None, s.former_device("a").unwrap());
+    assert_eq!(Some("Phone".into()), s.former_device("b").unwrap());
+    s.keep_former_device("c", "Tablet").unwrap();
+    s.forget_all_devices().unwrap();
+    s.forget_former_devices(Some("c")).unwrap();
+    assert_eq!(None, s.former_device("c").unwrap());
+    assert_eq!(Some("Phone".into()), s.former_device("b").unwrap());
+    s.forget_former_devices(None).unwrap();
+    assert_eq!(None, s.former_device("b").unwrap());
+}
+
+#[test]
+fn a_devices_kind_is_kept_with_its_note_and_goes_with_it() {
+    let mut s = store();
+    assert!(
+        !s.set_device_kind("WASL-A", "phone").unwrap(),
+        "no note: not a member"
+    );
+    s.set_device_known("WASL-A", true).unwrap();
+    assert!(s.device_kinds().unwrap().is_empty(), "it hasn't said");
+    assert!(s.set_device_kind("WASL-A", "phone").unwrap());
+    assert!(!s.set_device_kind("WASL-A", "phone").unwrap(), "nothing new");
+    s.set_device_known("WASL-A", false).unwrap();
+    assert_eq!(
+        vec![("WASL-A".to_owned(), "phone".to_owned())],
+        s.device_kinds().unwrap()
+    );
+    s.forget_device("WASL-A").unwrap();
+    assert!(s.device_kinds().unwrap().is_empty());
+}
