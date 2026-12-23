@@ -27,7 +27,7 @@ use wasl_net::{
 };
 
 use crate::devices::{Devices, clean_name, one_after_another};
-use wasl_proto::{DeviceNeedsUpdate, Lang, UpdateSide};
+use wasl_proto::UpdateSide;
 
 /// How often the joiner asks the inviter for news.
 const POLL: Duration = Duration::from_millis(300);
@@ -48,9 +48,8 @@ enum Stop {
     Cancelled,
     /// Ended with the catalogue entry `key`.
     Failed(&'static str),
-    /// A device answered but one of the two is too old for the other (the same typed refusal a
-    /// connection gets, `device.this_needs_update` or `device.peer_needs_update`).
-    Update(Box<DeviceNeedsUpdate>),
+    /// A device answered but one of the two is too old for the other.
+    Update(UpdateSide),
 }
 
 fn now() -> u64 {
@@ -159,8 +158,9 @@ impl Pairing {
                     st.stage = PairingStage::Failed;
                     st.code = None;
                     st.short_code = None;
-                    st.failure = Some("pair.code_expired".into());
-                    st.message = Some(words_en("pair.code_expired"));
+                    let key = expired_key(true);
+                    st.failure = Some(key.into());
+                    st.message = Some(words_en(key));
                 }
                 drop(st);
                 change();
@@ -246,9 +246,7 @@ impl Pairing {
             match me.run_join(plan, epoch).await {
                 Ok(()) | Err(Stop::Cancelled) => {}
                 Err(Stop::Failed(key)) if me.current(epoch) => me.fail(key),
-                Err(Stop::Update(n)) if me.current(epoch) => {
-                    me.fail_with(n.behind.key(), n.words.text.clone())
-                }
+                Err(Stop::Update(behind)) if me.current(epoch) => me.fail(update_key(behind)),
                 Err(Stop::Failed(_) | Stop::Update(_)) => {}
             }
         });
@@ -305,7 +303,7 @@ impl Pairing {
         let mut seen: HashSet<SocketAddr> = HashSet::new();
         let mut answered: Option<&'static str> = None;
         // A device too old for this one (or the other way round): said if nothing else answers.
-        let mut outdated: Option<Box<DeviceNeedsUpdate>> = None;
+        let mut outdated: Option<UpdateSide> = None;
         let result = loop {
             if !self.busy() || !self.current(epoch) {
                 break Err(Stop::Cancelled);
@@ -376,23 +374,12 @@ impl Pairing {
                     link = Some(l);
                     break;
                 }
-                Err(wasl_net::QuicError::NeedsUpdate { behind, peer }) => {
+                Err(wasl_net::QuicError::NeedsUpdate { behind, .. }) => {
                     let behind = match behind {
                         wasl_net::proto::Behind::This => UpdateSide::This,
                         wasl_net::proto::Behind::Peer => UpdateSide::Peer,
                     };
-                    let name = self
-                        .devices
-                        .members()
-                        .into_iter()
-                        .find(|m| m.id == peer)
-                        .map(|m| m.name);
-                    update = Some(Box::new(DeviceNeedsUpdate::new(
-                        behind,
-                        peer.to_string(),
-                        name,
-                        Lang::En,
-                    )));
+                    update = Some(behind);
                 }
                 Err(_) => {}
             }
@@ -501,7 +488,7 @@ impl Pairing {
                     if !msgs.is_empty() {
                         let _ = link.pair(PairRound { msgs, name: None }).await;
                     }
-                    return Err(Stop::Failed(abort_key(reason)));
+                    return Err(Stop::Failed(abort_key(reason, false)));
                 }
                 _ => {}
             }
@@ -581,7 +568,7 @@ impl Pairing {
 
 /// Why a typed code found nobody: a device that answered wrongly says why, else one that is too
 /// old or too new, else that nobody was there.
-fn none_fit(answered: Option<&'static str>, outdated: Option<Box<DeviceNeedsUpdate>>) -> Stop {
+fn none_fit(answered: Option<&'static str>, outdated: Option<UpdateSide>) -> Stop {
     match (answered, outdated) {
         (Some(key), _) => Stop::Failed(key),
         (None, Some(n)) => Stop::Update(n),
@@ -627,7 +614,7 @@ fn show(status: &Mutex<PairingStatus>, s: &Session) {
     match s.state() {
         State::AwaitingConfirm { .. } => st.stage = PairingStage::Confirm,
         State::Aborted(reason) => {
-            let key = abort_key(reason);
+            let key = abort_key(reason, st.inviting);
             st.stage = PairingStage::Failed;
             st.message = Some(words_en(key));
             st.failure = Some(key.to_owned());
@@ -636,10 +623,28 @@ fn show(status: &Mutex<PairingStatus>, s: &Session) {
     }
 }
 
-fn abort_key(reason: wasl_net::pairing::AbortReason) -> &'static str {
+/// The entry for a code that ran out: the device that showed it makes the new one.
+fn expired_key(inviting: bool) -> &'static str {
+    if inviting {
+        "pair.your_code_expired"
+    } else {
+        "pair.code_expired"
+    }
+}
+
+/// The entry for a device too old to pair with the other. It names no device: the version is
+/// checked before either has said its name.
+fn update_key(behind: UpdateSide) -> &'static str {
+    match behind {
+        UpdateSide::This => "pair.this_needs_update",
+        UpdateSide::Peer => "pair.other_needs_update",
+    }
+}
+
+fn abort_key(reason: wasl_net::pairing::AbortReason, inviting: bool) -> &'static str {
     use wasl_net::pairing::AbortReason::*;
     match reason {
-        Expired => "pair.code_expired",
+        Expired => expired_key(inviting),
         ProofFailed | WrongDevice => "pair.wrong_code",
         Rejected | PeerAborted => "pair.cancelled",
         Timeout => "pair.timed_out",
@@ -809,6 +814,9 @@ mod tests {
             "pair.bad_code",
             "pair.wrong_code",
             "pair.code_expired",
+            "pair.your_code_expired",
+            "pair.this_needs_update",
+            "pair.other_needs_update",
             "pair.code_used",
             "pair.not_found",
             "pair.device_removed",
@@ -839,9 +847,10 @@ mod tests {
         );
         assert_eq!("pair.code_used", remote("this pairing belongs to another device"));
         assert_eq!("pair.other", remote("disk on fire"));
-        assert_eq!("pair.wrong_code", abort_key(AbortReason::ProofFailed));
-        assert_eq!("pair.code_expired", abort_key(AbortReason::Expired));
-        assert_eq!("pair.cancelled", abort_key(AbortReason::PeerAborted));
-        assert_eq!("pair.timed_out", abort_key(AbortReason::Timeout));
+        assert_eq!("pair.wrong_code", abort_key(AbortReason::ProofFailed, false));
+        assert_eq!("pair.code_expired", abort_key(AbortReason::Expired, false));
+        assert_eq!("pair.your_code_expired", abort_key(AbortReason::Expired, true));
+        assert_eq!("pair.cancelled", abort_key(AbortReason::PeerAborted, false));
+        assert_eq!("pair.timed_out", abort_key(AbortReason::Timeout, false));
     }
 }
