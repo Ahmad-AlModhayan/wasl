@@ -194,6 +194,10 @@ impl Remote for PlainGuard {
         self.inner.current(id).await
     }
 
+    async fn real_id(&self, folder_id: &str) -> DriveResult<String> {
+        self.inner.real_id(folder_id).await
+    }
+
     async fn whereabouts(&self, id: &str) -> DriveResult<crate::Whereabouts> {
         self.inner.whereabouts(id).await
     }

@@ -12,6 +12,8 @@ use wasl_core::RemoteEntry;
 use wasl_drive::{DriveError, Result};
 
 pub const ROOT_ID: &str = "root";
+/// The top folder's own ID. As on Drive, an item is said to be in this one, not in the alias.
+const REAL_ROOT_ID: &str = "0AROOT";
 
 #[derive(Debug, Clone)]
 struct Node {
@@ -531,9 +533,19 @@ impl Remote for MemoryRemote {
         }
     }
 
+    async fn real_id(&self, folder_id: &str) -> Result<String> {
+        Ok(if folder_id == ROOT_ID {
+            REAL_ROOT_ID
+        } else {
+            folder_id
+        }
+        .to_owned())
+    }
+
     async fn whereabouts(&self, id: &str) -> Result<Whereabouts> {
         self.enter(Op::Whereabouts, None)?;
         let s = self.st();
+        let id = if id == REAL_ROOT_ID { ROOT_ID } else { id };
         // As on Drive, what is in a folder in the bin is in the bin too.
         let mut at = Some(id);
         while let Some(i) = at {
@@ -542,7 +554,10 @@ impl Remote for MemoryRemote {
                 _ => return Ok(Whereabouts::Gone),
             }
         }
-        Ok(Whereabouts::In(s.nodes.get(id).and_then(|n| n.parent.clone())))
+        let parent = s.nodes.get(id).and_then(|n| n.parent.clone());
+        Ok(Whereabouts::In(
+            parent.map(|p| if p == ROOT_ID { REAL_ROOT_ID.to_owned() } else { p }),
+        ))
     }
 
     async fn upload_with_properties(

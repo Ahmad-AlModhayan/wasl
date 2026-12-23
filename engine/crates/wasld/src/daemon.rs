@@ -734,7 +734,7 @@ impl Daemon {
         let parts: Vec<&str> = rest.split('/').filter(|p: &&str| !p.is_empty()).collect();
         let mut found = 0;
         let mut current = DriveFolder {
-            id: "root".into(),
+            id: wasl_drive::MY_DRIVE.into(),
             name: "My Drive".into(),
             drive_id: None,
         };

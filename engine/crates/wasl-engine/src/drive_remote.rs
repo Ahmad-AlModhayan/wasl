@@ -181,10 +181,11 @@ impl Remote for DriveRemote {
             .client
             .list_named(&self.account, parent_id, name, drive_id)
             .await?;
+        let parent = self.real_id(parent_id).await?;
         Ok(found
             .iter()
             // A search can lag behind too.
-            .filter(|f| is_in(f, parent_id))
+            .filter(|f| is_in(f, &parent))
             .map(|f| Named {
                 info: info(f),
                 is_dir: f.is_folder(),
@@ -194,8 +195,9 @@ impl Remote for DriveRemote {
     }
 
     async fn take_in(&self, parent_id: &str, id: &str) -> Result<Option<RemoteInfo>> {
+        let parent = self.real_id(parent_id).await?;
         match self.client.get_file(&self.account, id).await {
-            Ok(f) if is_in(&f, parent_id) => {
+            Ok(f) if is_in(&f, &parent) => {
                 self.cache.remember(&self.account, &f).await?;
                 Ok(Some(info(&f)))
             }
@@ -214,6 +216,13 @@ impl Remote for DriveRemote {
         };
         let found = self.client.list_page(&self.account, &page).await?;
         Ok(found.files.is_empty() && found.next_page_token.is_none())
+    }
+
+    async fn real_id(&self, folder_id: &str) -> Result<String> {
+        if folder_id == wasl_drive::MY_DRIVE {
+            return self.client.root_id(&self.account).await;
+        }
+        Ok(folder_id.to_owned())
     }
 
     async fn whereabouts(&self, id: &str) -> Result<Whereabouts> {
