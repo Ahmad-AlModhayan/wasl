@@ -1201,7 +1201,10 @@ async fn pair_preview(reference: &str, limit: usize, start: bool) -> R<u8> {
         .collect();
     println!();
     if lines.is_empty() {
-        println!("{}", t!(NothingToDo));
+        // Not so while files wait to be compared: the note above says it.
+        if s.not_compared == 0 {
+            println!("{}", t!(NothingToDo));
+        }
         return start_after_preview(reference, start).await;
     }
     println!("{}", t!(FirstChanges, lines.len().min(limit), lines.len()));

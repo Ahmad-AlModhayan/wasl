@@ -19,9 +19,12 @@ fn oplog_list_max() -> u32 {
     OPLOG_LIST_MAX
 }
 
-/// The newest protocol version this build speaks. Bumped when a message changes meaning; a client
-/// and a daemon talk at the highest version both support (see [`VersionRange`]).
-pub const PROTOCOL_VERSION: u32 = 1;
+/// The newest protocol version this build speaks. Bumped when a message changes meaning, or a
+/// request is added that a client must not send to an older daemon; a client and a daemon talk at
+/// the highest version both support (see [`VersionRange`]).
+///
+/// 2: [`Request::PreviewProgress`] and [`Request::CancelPreview`].
+pub const PROTOCOL_VERSION: u32 = 2;
 /// The oldest protocol version this build still speaks.
 pub const MIN_PROTOCOL_VERSION: u32 = 1;
 
@@ -186,6 +189,15 @@ pub enum Request {
         reason: Option<String>,
     },
     Preview {
+        id: String,
+    },
+    /// The step of the pair's preview while it is made, and the files read so far: a [`Progress`],
+    /// or null when none is being made. It is not a run.
+    PreviewProgress {
+        id: String,
+    },
+    /// Stops the pair's preview; its [`Request::Preview`] then fails as cancelled.
+    CancelPreview {
         id: String,
     },
     Sync {
