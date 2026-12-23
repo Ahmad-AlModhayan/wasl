@@ -285,7 +285,7 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   presses Sync now or Connect, when an app says that it was opened (`LookForDevices`), when this device's own
   addresses change, which is noticed within a minute, and when its network becomes metered or stops being so. On a
   metered network home addresses are left out: a home Wi-Fi marked as metered counts as mobile data, so only discovery
-  finds devices at home there; Tailscale and typed addresses are still dialed. Without any network nothing is dialed. A member that is back, or that sends new addresses, is
+  finds devices at home there; Tailscale addresses, and typed ones outside the home network, are still dialed. Without any network nothing is dialed. A member that is back, or that sends new addresses, is
   dialed at once, at up to 4 of them and at most 4 times a minute (SECURITY.md S2-5).
 - **One connection to each device:** when a handshake shows that a device is connected already, the
   new connection is closed and the old one stays, since a transfer may be running on it. The old one gives way
