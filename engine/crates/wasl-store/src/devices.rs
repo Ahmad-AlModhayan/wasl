@@ -357,13 +357,14 @@ impl Store {
     }
 
     /// The sequence number of the item at `key`, if it is there with the content `hash` (nothing
-    /// for a folder).
+    /// for a folder) and other devices are told of it.
     pub fn live_index_seq(&self, pair_id: &str, key: &str, hash: &str) -> Result<Option<u64>> {
         Ok(self
             .conn
             .query_row(
                 "SELECT seq FROM device_index
-                 WHERE pair_id = ?1 AND key = ?2 AND deleted = 0 AND COALESCE(hash, '') = ?3",
+                 WHERE pair_id = ?1 AND key = ?2 AND deleted = 0 AND seq > 0
+                   AND COALESCE(hash, '') = ?3",
                 [pair_id, key, hash],
                 |r| r.get(0).map(to_u64),
             )

@@ -1915,6 +1915,9 @@ async fn a_waiting_deletion_does_not_touch_a_file_left_out_since() {
     b.pair.ordered_rules = Some(vec!["a.txt".into()]);
     b.restart(None);
     b.sync.scan().await.unwrap();
+    // Nor does it send A back to the start of the index at every pull.
+    let page = a.link_to(&b).changes_since(SHARE, 0, 1000).await.unwrap();
+    assert!(page.next_since > 0);
     b.pull_from(&a).await;
     assert_eq!((1, 0), (b.files().len(), b.bin_count()));
 }
