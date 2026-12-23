@@ -85,23 +85,60 @@ struct Active {
     tracker: Arc<Tracker>,
 }
 
+/// One preview as others see it: the step it is on and the files read so far, and its stop.
+#[derive(Clone)]
+pub struct PreviewWatch(Arc<Active>);
+
+impl PreviewWatch {
+    /// A watch nothing else knows of; [`Engine::watch_preview`] gives one the apps can see.
+    pub fn new(pair_id: &str, cancel: Arc<CancelToken>, listener: Option<ProgressListener>) -> PreviewWatch {
+        PreviewWatch(Arc::new(Active {
+            cancel,
+            tracker: Arc::new(Tracker::new(pair_id, "", listener)),
+        }))
+    }
+
+    pub fn progress(&self) -> Progress {
+        self.0.tracker.snapshot()
+    }
+
+    pub fn cancel_token(&self) -> &Arc<CancelToken> {
+        &self.0.cancel
+    }
+
+    pub(crate) fn update(&self, f: impl FnOnce(&mut Progress)) {
+        self.0.tracker.update(f);
+    }
+
+    /// The step the preview is on.
+    pub fn enter(&self, phase: Phase) {
+        self.update(|p| p.phase = phase);
+    }
+}
+
 /// Stops a preview and forgets it when it ends, also when its caller drops it: the app drops the
 /// call when the preview screen is left, and the files still being read must stop with it.
-struct PreviewGuard<'a> {
+pub struct PreviewGuard<'a> {
     engine: &'a Engine,
-    pair_id: &'a str,
-    previewing: Arc<Active>,
+    pair_id: String,
+    watch: PreviewWatch,
+}
+
+impl PreviewGuard<'_> {
+    pub fn watch(&self) -> &PreviewWatch {
+        &self.watch
+    }
 }
 
 impl Drop for PreviewGuard<'_> {
     fn drop(&mut self) {
-        self.previewing.cancel.cancel();
+        self.watch.0.cancel.cancel();
         let mut map = self.engine.previews.lock().unwrap_or_else(|p| p.into_inner());
         if map
-            .get(self.pair_id)
-            .is_some_and(|a| Arc::ptr_eq(a, &self.previewing))
+            .get(&self.pair_id)
+            .is_some_and(|a| Arc::ptr_eq(a, &self.watch.0))
         {
-            map.remove(self.pair_id);
+            map.remove(&self.pair_id);
         }
     }
 }
@@ -517,29 +554,32 @@ impl Engine {
             .ok_or_else(|| EngineError::NotFound(format!("pair {pair_id}")))
     }
 
-    /// Plans without changing anything. Guards are evaluated as a scheduled run would. While it
-    /// runs, [`Engine::preview_progress`] reports its step; dropping it stops its work.
-    pub async fn preview(&self, pair_id: &str) -> Result<Preview> {
+    /// Lists a preview of the pair while it is made: [`Engine::preview_progress`] reports its step
+    /// and [`Engine::cancel_preview`] stops it. It is forgotten, and stopped, when dropped.
+    pub fn watch_preview(&self, pair_id: &str) -> PreviewGuard<'_> {
         // No listener: a preview's progress must not read as a running sync.
-        let previewing = Arc::new(Active {
-            cancel: Arc::new(CancelToken::default()),
-            tracker: Arc::new(Tracker::new(pair_id, "", None)),
-        });
+        let watch = PreviewWatch::new(pair_id, Arc::new(CancelToken::default()), None);
         // A newer preview of the pair is the one reported; an earlier one still running (another
         // window, the CLI) carries on unreported.
         self.previews
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(pair_id.to_owned(), previewing.clone());
-        let _guard = PreviewGuard {
+            .insert(pair_id.to_owned(), watch.0.clone());
+        PreviewGuard {
             engine: self,
-            pair_id,
-            previewing: previewing.clone(),
-        };
+            pair_id: pair_id.to_owned(),
+            watch,
+        }
+    }
+
+    /// Plans without changing anything. Guards are evaluated as a scheduled run would. While it
+    /// runs, [`Engine::preview_progress`] reports its step; dropping it stops its work.
+    pub async fn preview(&self, pair_id: &str) -> Result<Preview> {
+        let guard = self.watch_preview(pair_id);
         // Read after the preview is listed: a folder change saved from here on cancels it
         // (`update_pair`), and one saved before is what it reads.
         let pair = self.pair(pair_id)?;
-        let (tracker, cancel) = (&previewing.tracker, &previewing.cancel);
+        let (tracker, cancel) = (&guard.watch().0.tracker, &guard.watch().0.cancel);
         // Like a run's Stop: ends the preview whatever step it is in (a Drive listing never looks
         // at the flag).
         let p = tokio::select! {

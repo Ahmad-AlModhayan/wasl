@@ -1852,6 +1852,74 @@ falling back to English.
 - Arabic (many): تغيّر {count} ملفًا على هذا الجهاز أثناء تحضير المزامنة، فتأجل ذلك إلى المزامنة التالية: {file}
 - Arabic (other): تغيّر {count} ملف على هذا الجهاز أثناء تحضير المزامنة، فتأجل ذلك إلى المزامنة التالية: {file}
 
+## `note.cant_hold_names`
+
+- Note: A line under a preview between devices. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): This device can't hold this name, so it is left out: {file}
+- English (other): This device can't hold these names, so they are left out: {file}
+- Arabic (zero): لا يوجد اسم لا يستطيع هذا الجهاز حفظه: {file}
+- Arabic (one): لا يستطيع هذا الجهاز حفظ هذا الاسم، لذلك يُترك خارج المزامنة: {file}
+- Arabic (two): لا يستطيع هذا الجهاز حفظ هذين الاسمين، لذلك يُتركان خارج المزامنة: {file}
+- Arabic (few): لا يستطيع هذا الجهاز حفظ هذه الأسماء، لذلك تُترك خارج المزامنة: {file}
+- Arabic (many): لا يستطيع هذا الجهاز حفظ هذه الأسماء، لذلك تُترك خارج المزامنة: {file}
+- Arabic (other): لا يستطيع هذا الجهاز حفظ هذه الأسماء، لذلك تُترك خارج المزامنة: {file}
+
+## `note.other_device_partly_compared`
+
+- Note: A line under a preview between devices that holds more items than one preview reads. {other} is how many were compared; {count} is how many here are not counted.
+- Values: count, other
+- Fix: none
+- English (one): Only the first {other} items on the other device were compared. {count} more item here isn't counted.
+- English (other): Only the first {other} items on the other device were compared. {count} more items here aren't counted.
+- Arabic (zero): قورنت أول {other} من العناصر على الجهاز الآخر فقط. لا عناصر أخرى هنا خارج العدّ.
+- Arabic (one): قورنت أول {other} من العناصر على الجهاز الآخر فقط. عنصر واحد آخر هنا غير محسوب.
+- Arabic (two): قورنت أول {other} من العناصر على الجهاز الآخر فقط. عنصران آخران هنا غير محسوبين.
+- Arabic (few): قورنت أول {other} من العناصر على الجهاز الآخر فقط. {count} عناصر أخرى هنا غير محسوبة.
+- Arabic (many): قورنت أول {other} من العناصر على الجهاز الآخر فقط. {count} عنصرًا آخر هنا غير محسوب.
+- Arabic (other): قورنت أول {other} من العناصر على الجهاز الآخر فقط. {count} عنصر آخر هنا غير محسوب.
+
+## `wait.start_there_first`
+
+- Note: A line under a preview between devices: wait for the other device, then look again. {device} is its name.
+- Values: device
+- Fix: `retry`
+- English: {device} reports no files in this folder yet. If the folder waits for its preview there, start it there first, then look here again.
+- Arabic: لا يذكر {device} أي ملفات في هذا المجلد بعد. إن كان المجلد ينتظر معاينته هناك، فابدأه هناك أولًا، ثم انظر هنا من جديد.
+
+## `wait.device_not_connected`
+
+- Note: No preview yet, wait: the devices that sync the folder are not connected. {device} is their names, separated by commas.
+- Values: device
+- Fix: `retry`
+- English: Not connected: {device}. Open Wasl there, then look again.
+- Arabic: غير متصل: {device}. افتح وصل هناك، ثم انظر من جديد.
+
+## `wait.folder_not_accepted`
+
+- Note: No preview yet, wait: a connected device has not accepted the folder. {device} is the names of the devices, separated by commas.
+- Values: device
+- Fix: `retry`
+- English: Waiting for this folder to be accepted on {device}. Accept it there, then look again.
+- Arabic: بانتظار قبول هذا المجلد على {device}. اقبله هناك، ثم انظر من جديد.
+
+## `wait.already_syncing`
+
+- Note: No preview yet, wait: the folder is syncing or saving.
+- Values: folder
+- Fix: `retry`
+- English: {folder} is syncing right now. Look again when it finishes.
+- Arabic: {folder} قيد المزامنة الآن. انظر من جديد عند انتهائها.
+
+## `refused.no_device_for_folder`
+
+- Note: No preview, and none will come until the person adds or picks a device.
+- Values: none
+- Fix: none
+- English: This folder isn't offered to any device. Add a device, or offer it to one.
+- Arabic: هذا المجلد غير معروض على أي جهاز. أضف جهازًا، أو اعرضه على أحدها.
+
 ## `note.names_read_the_same`
 
 - Note: A line under a run between devices. {file} is up to five names, separated by commas; {count} is how many there are.
@@ -2281,6 +2349,46 @@ falling back to English.
 - Fix: none
 - English: Changed on this device while Wasl was getting ready. The next sync picks it up
 - Arabic: عُدّل على هذا الجهاز أثناء تحضير المزامنة. ستشمله المزامنة التالية
+
+## `reason.deleted_on_other_device`
+
+- Note: Beside a file or folder in the first preview of a folder that syncs between devices.
+- Values: none
+- Fix: none
+- English: Deleted on the other device
+- Arabic: حُذف من الجهاز الآخر
+
+## `reason.changed_on_other_device`
+
+- Note: Beside a file in the preview of a folder that syncs between devices.
+- Values: none
+- Fix: none
+- English: Changed on the other device
+- Arabic: عُدّل على الجهاز الآخر
+
+## `reason.new_on_other_device`
+
+- Note: Beside a file in the preview of a folder that syncs between devices.
+- Values: none
+- Fix: none
+- English: New on the other device
+- Arabic: جديد على الجهاز الآخر
+
+## `reason.deleted_here_changed_there`
+
+- Note: Beside a file in the preview of a folder that syncs between devices.
+- Values: none
+- Fix: none
+- English: Deleted here and changed on the other device, so it comes back
+- Arabic: حُذف من هنا وعُدّل على الجهاز الآخر، فيعود
+
+## `reason.same_name_two_spellings`
+
+- Note: Beside a skipped item in the preview of a folder that syncs between devices.
+- Values: none
+- Fix: none
+- English: The same name is spelled in two ways, so it doesn't sync until one is renamed
+- Arabic: الاسم نفسه مكتوب بطريقتين، فلا يُزامَن حتى يُعاد تسمية أحدهما
 
 ## `reason.other`
 

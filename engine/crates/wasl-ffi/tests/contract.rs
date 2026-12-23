@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 use wasl_core::conditions::{Conditions, DeviceState};
 use wasl_core::{RunStatus, SyncMode};
 use wasl_engine::Trigger;
-use wasl_mobile::{DeviceNameError, EngineInit, Platform, SafBridge, TokenSource, WaslEngine, WaslError};
+use wasl_mobile::{
+    DeviceNameError, EngineInit, Platform, PreviewError, SafBridge, TokenSource, WaslEngine, WaslError,
+};
 use wasl_proto::Lang;
 use wasl_store::{Pair, StorageMode};
 use wiremock::matchers::{method, path, query_param};
@@ -317,6 +319,12 @@ async fn a_syncthing_folder_says_what_its_rules_become() {
     );
     let e = engine.preview("p".into()).await.unwrap_err();
     assert!(e.to_string().contains("Device sync is off"), "{e}");
+    let e = engine.preview_typed("p".into(), Lang::Ar).await.unwrap_err();
+    let PreviewError::Refused { words } = e else {
+        panic!("{e}");
+    };
+    assert_eq!("refused.devices_off", words.key);
+    assert!(words.text.contains("متوقفة"), "{}", words.text);
 
     std::fs::create_dir_all(dir.path().join("Plain")).unwrap();
     let plain = dir.path().join("Plain").to_str().unwrap().to_owned();
