@@ -138,6 +138,9 @@ pub struct Store {
     oplog_device: Option<String>,
     /// Where runs are noted for diagnostics ([`Store::set_log`]).
     log: Option<Log>,
+    /// The speed limits, as the settings have them: handed to whatever moves file bytes.
+    up: wasl_drive::BandwidthLimiter,
+    down: wasl_drive::BandwidthLimiter,
     /// The operating system's lock on the data folder, held until the store is dropped (or the
     /// process dies: the system then releases it, so a crash leaves nothing stale). `None` for an
     /// in-memory store.
@@ -151,7 +154,9 @@ impl Store {
     /// fails, the copy is put back and the open fails with [`StoreError::MigrationFailed`]. The
     /// copy is deleted once the new schema is in place.
     pub fn open(path: impl AsRef<Path>) -> Result<Store> {
-        Self::open_with(path.as_ref(), MIGRATIONS)
+        let store = Self::open_with(path.as_ref(), MIGRATIONS)?;
+        store.load_speed_limits()?;
+        Ok(store)
     }
 
     fn open_with(path: &Path, migrations: &[&str]) -> Result<Store> {
@@ -223,7 +228,9 @@ impl Store {
     }
 
     pub fn open_in_memory() -> Result<Store> {
-        Self::init(Connection::open_in_memory()?)
+        let store = Self::init(Connection::open_in_memory()?)?;
+        store.load_speed_limits()?;
+        Ok(store)
     }
 
     fn init(conn: Connection) -> Result<Store> {
@@ -238,6 +245,8 @@ impl Store {
             conn,
             oplog_device: None,
             log: None,
+            up: Default::default(),
+            down: Default::default(),
             _lock: None,
         })
     }

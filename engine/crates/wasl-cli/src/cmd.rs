@@ -1504,8 +1504,9 @@ async fn named_devices(c: &Client, with: &[String]) -> R<Vec<(String, String)>> 
 /// Devices by ID and name.
 type Named = Vec<(String, String)>;
 
-/// The devices `--all-devices` offers the folder to: every other one kept here. A folder is
-/// offered only to devices listed by name, so they are listed. Second, the ones not kept yet.
+/// The devices `--all-devices` offers the folder to now: every other one kept here. They are also
+/// named on the folder, for a background service from before it offered such a folder by itself.
+/// Second, the ones not kept yet.
 async fn other_devices(c: &Client) -> R<(Named, Named)> {
     let info = c.devices().await?;
     let named = |d: &wasl_ipc::DeviceInfo| (d.id.clone(), i18n::clean(&d.name));

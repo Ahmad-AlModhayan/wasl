@@ -67,8 +67,12 @@ impl Store {
     }
 
     /// Stops sharing a pair with devices; its device index stays (sharing again resumes it). Its
-    /// device list goes with the share: sharing again starts from "all my devices".
+    /// device list goes with the share: sharing again starts from "all my devices". Other devices'
+    /// offers of the same folder count as declined.
     pub fn remove_share_id(&self, pair_id: &str) -> Result<()> {
+        if let Some(share) = self.share_id(pair_id)? {
+            self.decline_offers_of(&share)?;
+        }
         self.conn
             .execute("DELETE FROM pair_shares WHERE pair_id = ?1", [pair_id])?;
         self.conn
@@ -225,6 +229,15 @@ impl Store {
             "INSERT INTO peer_progress (pair_id, peer, since) VALUES (?1, ?2, ?3)
              ON CONFLICT (pair_id, peer) DO UPDATE SET since = excluded.since",
             params![pair_id, peer, to_i64(since)],
+        )?;
+        Ok(())
+    }
+
+    /// Forgets how far `peer`'s index of the pair was read: it is read from its start again.
+    pub fn forget_progress_of(&self, pair_id: &str, peer: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM peer_progress WHERE pair_id = ?1 AND peer = ?2",
+            params![pair_id, peer],
         )?;
         Ok(())
     }

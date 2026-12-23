@@ -86,6 +86,10 @@ fn peer_progress_is_per_pair_and_peer() {
     s.set_peer_since("q", "WASL-X", 7).unwrap();
     assert_eq!(42, s.peer_since("p", "WASL-X").unwrap());
     assert_eq!(0, s.peer_since("p", "WASL-Y").unwrap());
+    s.set_peer_since("p", "WASL-Y", 5).unwrap();
+    s.forget_progress_of("p", "WASL-X").unwrap();
+    let kept = [("p", "WASL-X"), ("q", "WASL-X"), ("p", "WASL-Y")].map(|(p, d)| s.peer_since(p, d).unwrap());
+    assert_eq!([0, 7, 5], kept);
 }
 
 #[test]
@@ -332,6 +336,88 @@ fn received_offers_follow_what_the_sender_offers_now() {
 }
 
 #[test]
+fn a_share_for_all_devices_is_offered_to_the_ones_known_here() {
+    let mut s = store();
+    s.set_share_id("p", "aa").unwrap();
+    s.set_share_id("q", "bb").unwrap();
+    s.set_share_scope("q", false, &["WASL-A".into()]).unwrap();
+    s.set_device_known("WASL-KEPT", true).unwrap();
+    s.set_device_known("WASL-NEW", false).unwrap();
+    let offered = |s: &Store, device: &str| -> Vec<String> {
+        let rows = s.shares_offered_to(device).unwrap();
+        rows.into_iter().map(|(pair, _)| pair).collect()
+    };
+    assert_eq!(vec!["p"], offered(&s, "WASL-KEPT"), "not one for chosen devices");
+    assert!(offered(&s, "WASL-NEW").is_empty(), "not kept yet");
+    assert!(offered(&s, "WASL-NOBODY").is_empty());
+    // Named on it as well: offered once.
+    s.set_share_scope("p", true, &["WASL-KEPT".into(), "WASL-NEW".into()])
+        .unwrap();
+    assert_eq!(vec!["p"], offered(&s, "WASL-KEPT"));
+    assert_eq!(vec!["p"], offered(&s, "WASL-NEW"), "named, so also while new");
+    // The ones that name the device come first: an answer is cut to a number of folders.
+    s.set_share_scope("p", true, &[]).unwrap();
+    s.set_share_scope("q", false, &["WASL-KEPT".into()]).unwrap();
+    assert_eq!(vec!["q", "p"], offered(&s, "WASL-KEPT"));
+    s.forget_device("WASL-KEPT").unwrap();
+    assert!(offered(&s, "WASL-KEPT").is_empty(), "removed from the group");
+}
+
+#[test]
+fn removing_a_folder_answers_the_offers_of_it() {
+    for unshare in [true, false] {
+        let mut s = store();
+        s.set_share_id("p", "s1").unwrap();
+        s.put_received_offers("WASL-A", &[offer("s1", "Projects"), offer("s2", "Photos")], 1)
+            .unwrap();
+        s.put_received_offers("WASL-B", &[offer("s1", "Projects")], 1)
+            .unwrap();
+        s.set_offer_state("s1", "WASL-B", OfferState::Accepted).unwrap();
+        if unshare {
+            s.remove_share_id("p").unwrap();
+        } else {
+            s.delete_pair("p").unwrap();
+        }
+        let state = |share, from| s.received_offer(share, from).unwrap().unwrap().state;
+        assert_eq!(OfferState::Declined, state("s1", "WASL-A"));
+        assert_eq!(OfferState::Declined, state("s1", "WASL-B"));
+        assert_eq!(OfferState::New, state("s2", "WASL-A"), "another folder");
+    }
+}
+
+#[test]
+fn a_folder_declined_once_is_not_asked_about_by_the_next_device() {
+    let mut s = store();
+    let projects = [offer("s1", "Projects")];
+    s.set_device_known("WASL-A", true).unwrap();
+    s.put_received_offers("WASL-A", &projects, 1).unwrap();
+    s.put_received_offers("WASL-B", &projects, 1).unwrap();
+    s.set_offer_state("s1", "WASL-A", OfferState::Declined).unwrap();
+    s.put_received_offers("WASL-C", &[offer("s1", "Projects"), offer("s2", "Photos")], 2)
+        .unwrap();
+    let state = |s: &Store, share, from| s.received_offer(share, from).unwrap().unwrap().state;
+    assert_eq!(OfferState::Declined, state(&s, "s1", "WASL-C"));
+    assert_eq!(OfferState::New, state(&s, "s2", "WASL-C"));
+    assert_eq!(
+        OfferState::New,
+        state(&s, "s1", "WASL-B"),
+        "on screen already: it stays"
+    );
+}
+
+#[test]
+fn a_declined_offer_outlasts_an_answer_that_may_leave_folders_out() {
+    let mut s = store();
+    s.put_received_offers("WASL-A", &[offer("s1", "Projects"), offer("s2", "Photos")], 1)
+        .unwrap();
+    s.set_offer_state("s1", "WASL-A", OfferState::Declined).unwrap();
+    s.put_some_received_offers("WASL-A", &[], 2).unwrap();
+    assert_eq!(vec![("s1".to_string(), "WASL-A".to_string())], shares(&s));
+    s.put_received_offers("WASL-A", &[], 3).unwrap();
+    assert!(shares(&s).is_empty(), "withdrawn");
+}
+
+#[test]
 fn a_device_offering_anothers_share_never_takes_its_place() {
     // Security review 2026-10: a rogue member offers the share ID B offers, first, under another
     // name. Both offers are kept, each with its own sender; B's stays B's.
@@ -376,14 +462,23 @@ fn received_offers_are_bounded_per_device_then_in_all() {
     s.put_received_offers("WASL-B", &[offer("b0", "y"), offer("b1", "y")], 10)
         .unwrap();
     s.trim_received_offers(4, 5).unwrap();
-    // 1. A over its 4: its declined a5 goes, then its oldest new a1 (a0 is accepted).
-    // 2. Then 6 in all over 5: taken from A, which holds the most, never from B.
+    // Answered ones are not counted: a0 and a5 stay.
+    // 1. A has 4 waiting, a1 to a4: none goes.
+    // 2. Then 6 in all over 5: the latest from A, which has the most waiting, never from B.
     let left = shares(&s);
-    assert_eq!(5, left.len());
+    assert_eq!(7, left.len());
     assert!(left.contains(&("b0".into(), "WASL-B".into())));
     assert!(left.contains(&("b1".into(), "WASL-B".into())));
     assert!(left.contains(&("a0".into(), "WASL-A".into())), "accepted stays");
-    assert!(!left.iter().any(|(s, _)| s == "a5" || s == "a1" || s == "a2"));
+    assert!(left.contains(&("a5".into(), "WASL-A".into())), "declined stays");
+    assert!(!left.iter().any(|(s, _)| s == "a4"));
+    s.trim_received_offers(1, 5).unwrap();
+    let waiting = s.received_offers().unwrap().into_iter();
+    let waiting: Vec<_> = waiting
+        .filter(|o| o.state == OfferState::New)
+        .map(|o| o.share)
+        .collect();
+    assert_eq!(vec!["a1", "b0"], waiting, "the first of each");
 }
 
 #[test]
@@ -624,4 +719,198 @@ fn a_devices_kind_is_kept_with_its_note_and_goes_with_it() {
     );
     s.forget_device("WASL-A").unwrap();
     assert!(s.device_kinds().unwrap().is_empty());
+}
+
+fn state(s: &Store, share: &str, from: &str) -> OfferState {
+    s.received_offer(share, from).unwrap().unwrap().state
+}
+
+#[test]
+fn a_no_to_a_device_still_new_here_hides_no_other_offer() {
+    let mut s = store();
+    s.note_device("WASL-NEW", false).unwrap();
+    s.set_device_known("WASL-B", true).unwrap();
+    let family = [offer("s1", "Family")];
+    s.put_received_offers("WASL-NEW", &family, 1).unwrap();
+    s.set_offer_state("s1", "WASL-NEW", OfferState::Declined).unwrap();
+    s.put_received_offers("WASL-B", &family, 2).unwrap();
+    assert_eq!(OfferState::New, state(&s, "s1", "WASL-B"));
+}
+
+#[test]
+fn a_no_to_a_folder_under_another_name_hides_no_other_offer() {
+    let mut s = store();
+    s.set_device_known("WASL-A", true).unwrap();
+    s.put_received_offers("WASL-A", &[offer("s1", "junk")], 1)
+        .unwrap();
+    s.set_offer_state("s1", "WASL-A", OfferState::Declined).unwrap();
+    s.put_received_offers("WASL-B", &[offer("s1", "Family")], 2)
+        .unwrap();
+    assert_eq!(OfferState::New, state(&s, "s1", "WASL-B"), "never heard of it");
+}
+
+#[test]
+fn a_no_ends_with_the_device_it_was_said_to() {
+    let mut s = store();
+    for d in ["WASL-A", "WASL-B", "WASL-C"] {
+        s.set_device_known(d, true).unwrap();
+    }
+    let family = [offer("s1", "Family")];
+    s.put_received_offers("WASL-A", &family, 1).unwrap();
+    s.put_received_offers("WASL-B", &family, 1).unwrap();
+    s.set_offer_state("s1", "WASL-A", OfferState::Declined).unwrap();
+    s.set_offer_state("s1", "WASL-B", OfferState::Declined).unwrap();
+    s.put_received_offers("WASL-C", &family, 2).unwrap();
+    assert_eq!(OfferState::Declined, state(&s, "s1", "WASL-C"));
+    s.forget_device("WASL-A").unwrap();
+    assert_eq!(
+        OfferState::Declined,
+        state(&s, "s1", "WASL-C"),
+        "the no to the other one stands"
+    );
+    s.forget_device("WASL-B").unwrap();
+    assert_eq!(
+        OfferState::New,
+        state(&s, "s1", "WASL-C"),
+        "nobody left who was told no"
+    );
+}
+
+#[test]
+fn a_no_said_to_the_device_itself_outlasts_the_others() {
+    let mut s = store();
+    for d in ["WASL-A", "WASL-B", "WASL-C"] {
+        s.set_device_known(d, true).unwrap();
+    }
+    let family = [offer("s1", "Family")];
+    s.put_received_offers("WASL-A", &family, 1).unwrap();
+    s.set_offer_state("s1", "WASL-A", OfferState::Declined).unwrap();
+    s.put_received_offers("WASL-B", &family, 2).unwrap();
+    s.put_received_offers("WASL-C", &family, 2).unwrap();
+    // Said to B itself, on the list of declined offers.
+    s.set_offer_state("s1", "WASL-B", OfferState::Declined).unwrap();
+    // A withdraws its offer: a no is not taken back by that.
+    s.put_received_offers("WASL-A", &[], 3).unwrap();
+    assert_eq!(OfferState::Declined, state(&s, "s1", "WASL-C"));
+    s.forget_device("WASL-A").unwrap();
+    assert_eq!(OfferState::Declined, state(&s, "s1", "WASL-B"));
+    assert_eq!(
+        OfferState::Declined,
+        state(&s, "s1", "WASL-C"),
+        "B's stands for it"
+    );
+}
+
+#[test]
+fn declined_offers_are_never_asked_again_however_many_there_are() {
+    let mut s = store();
+    let folders =
+        |d: usize| -> Vec<NewOffer> { (0..64).map(|i| offer(&format!("d{d}f{i:02}"), "x")).collect() };
+    let devices = ["WASL-A", "WASL-B", "WASL-C", "WASL-D", "WASL-E"];
+    let mut answered = 0;
+    for now in 0..6 {
+        for (d, from) in devices.iter().enumerate() {
+            s.put_received_offers(from, &folders(d), now).unwrap();
+            s.trim_received_offers(64, 256).unwrap();
+        }
+        let new: Vec<_> = s.received_offers().unwrap();
+        let new: Vec<_> = new.iter().filter(|o| o.state == OfferState::New).collect();
+        assert!(new.len() <= 256, "{}", new.len());
+        for o in new {
+            s.set_offer_state(&o.share, &o.from_device, OfferState::Declined)
+                .unwrap();
+            answered += 1;
+        }
+    }
+    assert_eq!(5 * 64, answered, "each folder asked about once");
+}
+
+#[test]
+fn offers_of_folders_synced_here_take_no_space() {
+    let mut s = store();
+    s.set_share_id("p", "s1").unwrap();
+    s.set_share_id("q", "s2").unwrap();
+    s.put_received_offers(
+        "WASL-A",
+        &[
+            offer("s1", "x"),
+            offer("s2", "x"),
+            offer("s3", "x"),
+            offer("s4", "x"),
+        ],
+        1,
+    )
+    .unwrap();
+    s.set_offer_state("s2", "WASL-A", OfferState::Accepted).unwrap();
+    s.trim_received_offers(2, 2).unwrap();
+    assert_eq!(4, shares(&s).len());
+    s.trim_received_offers(1, 2).unwrap();
+    assert!(
+        !shares(&s).contains(&("s4".into(), "WASL-A".into())),
+        "the last one waits"
+    );
+    assert_eq!(3, shares(&s).len());
+}
+
+#[test]
+fn an_offer_without_a_name_to_show_changes_nothing_here() {
+    let mut s = store();
+    s.put_received_offers("WASL-A", &[offer("s1", "Projects")], 1)
+        .unwrap();
+    s.set_offer_state("s1", "WASL-A", OfferState::Declined).unwrap();
+    let changed = s
+        .put_received_offers("WASL-A", &[offer("s1", ""), offer("s2", "")], 2)
+        .unwrap();
+    assert!(!changed);
+    assert_eq!(vec![("s1".to_string(), "WASL-A".to_string())], shares(&s));
+    assert_eq!(
+        "Projects",
+        s.received_offer("s1", "WASL-A").unwrap().unwrap().name
+    );
+    assert_eq!(OfferState::Declined, state(&s, "s1", "WASL-A"));
+}
+
+#[test]
+fn a_no_is_to_the_name_the_person_saw() {
+    let mut s = store();
+    for d in ["WASL-A", "WASL-B", "WASL-C"] {
+        s.set_device_known(d, true).unwrap();
+    }
+    let called = |name| [offer("s1", name)];
+    s.put_received_offers("WASL-A", &called("Old stuff"), 1).unwrap();
+    s.set_offer_state("s1", "WASL-A", OfferState::Declined).unwrap();
+    s.put_received_offers("WASL-B", &called("Old stuff"), 2).unwrap();
+    // A calls it something else now. The no to A stands, for the name it was said to.
+    s.put_received_offers("WASL-A", &called("Family"), 3).unwrap();
+    assert_eq!(OfferState::Declined, state(&s, "s1", "WASL-A"));
+    s.put_received_offers("WASL-C", &called("Family"), 4).unwrap();
+    assert_eq!(OfferState::New, state(&s, "s1", "WASL-C"), "never heard of it");
+    // B was told nothing itself: under a new name it asks.
+    assert_eq!(OfferState::Declined, state(&s, "s1", "WASL-B"));
+    s.put_received_offers("WASL-B", &called("Photos"), 5).unwrap();
+    assert_eq!(OfferState::New, state(&s, "s1", "WASL-B"));
+    s.put_received_offers("WASL-B", &called("Old stuff"), 6).unwrap();
+    assert_eq!(OfferState::New, state(&s, "s1", "WASL-B"), "on screen: it stays");
+    // Said again to A, under its new name.
+    s.set_offer_state("s1", "WASL-A", OfferState::Declined).unwrap();
+    s.put_received_offers("WASL-C", &[], 7).unwrap();
+    s.put_received_offers("WASL-C", &called("Family"), 8).unwrap();
+    assert_eq!(OfferState::Declined, state(&s, "s1", "WASL-C"));
+}
+
+#[test]
+fn an_accepted_offer_outlasts_the_device_that_was_told_no() {
+    let mut s = store();
+    for d in ["WASL-A", "WASL-B"] {
+        s.set_device_known(d, true).unwrap();
+    }
+    let family = [offer("s1", "Family")];
+    s.put_received_offers("WASL-A", &family, 1).unwrap();
+    s.set_offer_state("s1", "WASL-A", OfferState::Declined).unwrap();
+    s.put_received_offers("WASL-B", &family, 2).unwrap();
+    assert_eq!(OfferState::Declined, state(&s, "s1", "WASL-B"));
+    // Taken from B after all, from the declined ones.
+    s.accept_received_share("p", "s1", "WASL-B", None).unwrap();
+    s.forget_device("WASL-A").unwrap();
+    assert_eq!(OfferState::Accepted, state(&s, "s1", "WASL-B"));
 }

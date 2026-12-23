@@ -233,7 +233,7 @@ fn free(to: &Path) -> io::Result<()> {
             io::ErrorKind::AlreadyExists,
             format!("{} exists", to.display()),
         )),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) if nothing_there(&e) => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -366,7 +366,7 @@ fn not_offered(e: &io::Error) -> bool {
 fn is_as_seen(p: &Path, seen: &FsEntry) -> io::Result<bool> {
     match fs::symlink_metadata(p) {
         Ok(m) => Ok(m.is_file() && m.len() == seen.size && mtime_ms(&m) == seen.mtime_ms),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) if nothing_there(&e) => Ok(false),
         Err(e) => Err(e),
     }
 }

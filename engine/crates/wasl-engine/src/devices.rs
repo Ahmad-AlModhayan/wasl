@@ -1700,6 +1700,7 @@ impl DeviceSync {
         // Fetch what is not here, checked as it arrives; then assemble without the network. A
         // local chunk that turns out stale is fetched and the assembly runs again.
         let mut wanted: Vec<Hash> = plan.to_fetch().iter().map(|c| c.hash).collect();
+        let lens: HashMap<Hash, usize> = list.chunks.iter().map(|c| (c.hash, c.len as usize)).collect();
         let mut result = None;
         // Several chunks in flight hide the round trip of each request (most of the time on an
         // internet path); fewer for large chunks, so memory stays bounded.
@@ -1715,8 +1716,16 @@ impl DeviceSync {
                 .into_iter()
                 .filter(|h| !spool.join(wasl_chunk::to_hex(h)).exists())
                 .collect();
+            // Waited for before asking: the other device answers each request within its time.
+            let limit = self.store.lock().download_limiter();
             let mut fetches = futures_util::stream::iter(todo)
-                .map(|h| async move { (h, link.chunk(self.share, h).await) })
+                .map(|h| {
+                    let (limit, len) = (limit.clone(), lens.get(&h).copied().unwrap_or(0));
+                    async move {
+                        limit.acquire(len).await;
+                        (h, link.chunk(self.share, h).await)
+                    }
+                })
                 .buffer_unordered(in_flight);
             while let Some((h, got)) = fetches.next().await {
                 let Ok(bytes) = got else {
@@ -2584,17 +2593,17 @@ impl PeerService for DeviceService {
             .collect()
     }
 
-    /// The pairs that list `peer` by name and would be served to it now (§3.3): their name, and
+    /// The pairs shared with `peer` that would be served to it now (§3.3): their name, and
     /// files and bytes on this device ([`DeviceService::totals`]).
     async fn offers(&self, peer: DeviceId) -> Vec<Offer> {
-        let listed = self
+        let shared = self
             .store
             .lock()
             .shares_offered_to(&peer.to_string())
             .unwrap_or_default();
         let mut out = Vec::new();
         let until = tokio::time::Instant::now() + COUNT_WAIT;
-        for (_, share) in listed {
+        for (_, share) in shared {
             let Some(share) = ShareId::from_hex(&share) else {
                 continue;
             };
@@ -2673,7 +2682,7 @@ impl PeerService for DeviceService {
             .lock()
             .locate_chunks(&pair.id, &hash)
             .map_err(|e| PeerError::Remote(e.to_string()))?;
-        tokio::task::spawn_blocking(move || {
+        let found = tokio::task::spawn_blocking(move || {
             for r in rows {
                 let at = ChunkLocation {
                     file: r.key,
@@ -2690,7 +2699,10 @@ impl PeerService for DeviceService {
             Err(PeerError::Gone)
         })
         .await
-        .map_err(|e| PeerError::Remote(e.to_string()))?
+        .map_err(|e| PeerError::Remote(e.to_string()))??;
+        let limit = self.store.lock().upload_limiter();
+        limit.acquire(found.len()).await;
+        Ok(found)
     }
 
     async fn other_way(&self, peer: DeviceId, pair: ShareId) -> bool {
