@@ -9,11 +9,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use wasl_core::Route;
+use wasl_core::{Action, Route};
 use wasl_engine::fault::{FaultPlan, Point};
-use wasl_engine::{Clock, DeviceService, DeviceSync, MAX_LOCAL_VERSIONS, PullReport};
+use wasl_engine::{
+    CancelToken, Clock, DeviceService, DeviceSync, EngineError, MAX_LOCAL_VERSIONS, Phase, Preview,
+    PreviewWatch, Progress, PullReport,
+};
 use wasl_fs::{LocalFs, StdFs};
 use wasl_net::{DeviceId, DeviceKey, Endpoint, LocalLink, PeerLink, PeerService, ShareId, Trust};
+use wasl_proto::{Lang, PlanReason};
 use wasl_store::{Pair, SharedStore, Store};
 
 const SHARE: ShareId = ShareId([7; 16]);
@@ -2622,4 +2626,228 @@ async fn whatever_happened_under_a_rule_no_text_is_lost_and_a_later_deletion_sta
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// B deleted the file and A took that. Then a new file of that name is made on B.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_file_there_is_not_called_deleted_here() {
+    let (a, b) = in_step().await;
+    std::fs::remove_file(b.root.join("x.tmp")).unwrap();
+    settle(&[&a, &b]).await;
+    b.write("x.tmp", b"a new file");
+    b.sync.scan().await.unwrap();
+    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    assert_eq!(vec![(PlanReason::NewThere, "x.tmp")], reasons(&p.plan.actions));
+}
+
+fn reasons(actions: &[Action]) -> Vec<(PlanReason, &str)> {
+    actions.iter().filter_map(|a| Some((a.why()?, a.key()))).collect()
+}
+
+/// Every note and every reason of a preview between devices is a catalogue entry with words in
+/// both languages, in the order the older English notes have.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_between_devices_is_said_in_both_languages() {
+    let (a, b) = in_step().await;
+    a.write("x.tmp", b"changed on A");
+    a.write("new here.txt", b"1");
+    std::fs::remove_file(a.root.join("z.txt")).unwrap();
+    std::fs::remove_file(a.root.join("d/y.tmp")).unwrap();
+    a.write("Twice.txt", b"A");
+    b.write("d/y.tmp", b"changed on B after A deleted it");
+    b.write("new there.txt", b"2");
+    b.write("twice.txt", b"B");
+    a.sync.scan().await.unwrap();
+    b.sync.scan().await.unwrap();
+    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let said: BTreeMap<&str, PlanReason> = reasons(&p.plan.actions)
+        .into_iter()
+        .map(|(r, k)| (k, r))
+        .collect();
+    assert_eq!(Some(&PlanReason::ChangedHere), said.get("x.tmp"), "{said:?}");
+    assert_eq!(Some(&PlanReason::NewHere), said.get("new here.txt"), "{said:?}");
+    assert_eq!(Some(&PlanReason::DeletedHere), said.get("z.txt"), "{said:?}");
+    assert_eq!(
+        Some(&PlanReason::DeletedHereChangedThere),
+        said.get("d/y.tmp"),
+        "{said:?}"
+    );
+    assert_eq!(Some(&PlanReason::NewThere), said.get("new there.txt"), "{said:?}");
+    assert_eq!(
+        Some(&PlanReason::SameNameTwoSpellings),
+        said.get("twice.txt"),
+        "{said:?}"
+    );
+    assert_both_languages(&p);
+    // Every reason an item gives has its words, once.
+    let listed: BTreeSet<&str> = p.reason_words.iter().map(|r| r.reason.code()).collect();
+    let given: BTreeSet<&str> = said.values().map(|r| r.code()).collect();
+    assert_eq!(given, listed);
+    assert_eq!(listed.len(), p.reason_words.len());
+    assert!(
+        p.note_words.iter().any(|w| w.key == "note.names_read_the_same"),
+        "{:?}",
+        p.note_words
+    );
+
+    // B deleted it, or changed it.
+    let (a, b) = in_step().await;
+    std::fs::remove_file(b.root.join("x.tmp")).unwrap();
+    b.write("z.txt", b"changed on B");
+    b.sync.scan().await.unwrap();
+    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let said: BTreeMap<&str, PlanReason> = reasons(&p.plan.actions)
+        .into_iter()
+        .map(|(r, k)| (k, r))
+        .collect();
+    assert_eq!(Some(&PlanReason::DeletedThere), said.get("x.tmp"), "{said:?}");
+    assert_eq!(Some(&PlanReason::ChangedThere), said.get("z.txt"), "{said:?}");
+    assert_both_languages(&p);
+}
+
+fn assert_both_languages(p: &Preview) {
+    assert_eq!(p.notes.len(), p.note_words.len(), "{:?}", p.notes);
+    assert_eq!(p.plan.summary.warnings.len(), p.plan.summary.warning_words.len());
+    let ar = p.clone().in_lang(Lang::Ar);
+    for (en, ar) in p.note_words.iter().zip(&ar.note_words) {
+        assert!(
+            en.key.starts_with("note.") || en.key.starts_with("wait."),
+            "{en:?}"
+        );
+        assert_ne!(en.text, ar.text, "{en:?}");
+    }
+    for (en, ar) in p.reason_words.iter().zip(&ar.reason_words) {
+        assert_ne!(en.words.text, ar.words.text, "{en:?}");
+    }
+    for a in &p.plan.actions {
+        let has_reason = !matches!(
+            a,
+            Action::Conflict { .. } | Action::MkdirLocal { .. } | Action::MkdirRemote { .. }
+        );
+        assert_eq!(has_reason, a.why().is_some(), "{a:?}");
+    }
+}
+
+/// A folder deleted on one side stays on the other while something in it is edited or left out
+/// there, so the preview doesn't list it as deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_will_stay_is_not_listed_as_deleted() {
+    let folder_deleted = |p: &Preview| {
+        p.plan
+            .actions
+            .iter()
+            .any(|a| a.key() == "d" && matches!(a, Action::DeleteLocal { .. } | Action::DeleteRemote { .. }))
+    };
+    // Nothing keeps it: listed, both ways.
+    let (a, b) = in_step().await;
+    std::fs::remove_dir_all(b.root.join("d")).unwrap();
+    b.sync.scan().await.unwrap();
+    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    assert!(folder_deleted(&p), "{:?}", p.plan.actions);
+    let (p, _) = b.sync.preview(&[&b.link_to(&a)]).await.unwrap();
+    assert!(folder_deleted(&p), "{:?}", p.plan.actions);
+
+    // Edited in it here.
+    a.write("d/y.tmp", b"edited on A");
+    a.sync.scan().await.unwrap();
+    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    assert!(!folder_deleted(&p), "{:?}", p.plan.actions);
+    // And seen from the side that deleted it: the other one keeps it.
+    let (p, _) = b.sync.preview(&[&b.link_to(&a)]).await.unwrap();
+    assert!(!folder_deleted(&p), "{:?}", p.plan.actions);
+
+    // Left out by a rule here.
+    let (mut a, b) = in_step().await;
+    set_rules(&mut a, &["*.log"]);
+    a.write("d/kept.log", b"only here");
+    a.sync.scan().await.unwrap();
+    std::fs::remove_dir_all(b.root.join("d")).unwrap();
+    b.sync.scan().await.unwrap();
+    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    assert!(!folder_deleted(&p), "{:?}", p.plan.actions);
+    assert!(
+        p.plan.actions.iter().any(|x| x.key() == "d/y.tmp"),
+        "the file in it still goes: {:?}",
+        p.plan.actions
+    );
+}
+
+/// A first scan reads every file: it counts them as it goes and stops when asked, recording
+/// nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_scan_counts_files_and_stops_when_cancelled() {
+    let a = Device::new(1);
+    for i in 0..20 {
+        a.write(&format!("f{i:02}.bin"), &noise(4096, i));
+    }
+    let cancel = Arc::new(CancelToken::default());
+    let (stop, counts) = (cancel.clone(), Arc::new(Mutex::new(Vec::new())));
+    let seen = counts.clone();
+    let watch = PreviewWatch::new(
+        "p",
+        cancel,
+        Some(Arc::new(move |p: &Progress| {
+            seen.lock().unwrap().push((p.phase, p.checked));
+            if p.checked >= 3 {
+                stop.cancel();
+            }
+        })),
+    );
+    let e = a.sync.scan_watched(&watch, ()).await.unwrap_err();
+    assert!(matches!(e, EngineError::Cancelled), "{e:?}");
+    assert_eq!(3, watch.progress().checked);
+    assert_eq!(Phase::ScanningLocal, watch.progress().phase);
+
+    let watch = PreviewWatch::new("p", Arc::new(CancelToken::default()), None);
+    let r = a.sync.scan_watched(&watch, ()).await.unwrap();
+    assert_eq!(20, r.hashed, "the stopped scan recorded nothing");
+    assert_eq!(20, watch.progress().checked);
+}
+
+/// Edited here after it was deleted there: it stays and is sent, and isn't called new.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_edited_here_and_deleted_there_is_not_called_new() {
+    let (a, b) = in_step().await;
+    std::fs::remove_file(b.root.join("x.tmp")).unwrap();
+    b.sync.scan().await.unwrap();
+    a.write("x.tmp", b"edited on A");
+    a.sync.scan().await.unwrap();
+    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    assert_eq!(vec![(PlanReason::ChangedHere, "x.tmp")], reasons(&p.plan.actions));
+}
+
+/// A caller that drops the preview does not free the pair while the files are still being read:
+/// what the scan was given to hold is kept until it ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_preview_scan_holds_the_pair_until_it_stops_reading() {
+    let a = Arc::new(Device::new(1));
+    a.write("f.bin", &noise(4096, 1));
+    let (reading, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let watch = PreviewWatch::new(
+        "p",
+        Arc::default(),
+        Some(Arc::new(move |p: &Progress| {
+            if p.checked == 1 {
+                reading.send(()).unwrap();
+                wait.lock().unwrap().recv().unwrap();
+            }
+        })),
+    );
+    let lock = Arc::new(());
+    let (d, held) = (a.clone(), lock.clone());
+    let scan = tokio::spawn(async move { d.sync.scan_watched(&watch, held).await });
+    started.recv().await.unwrap();
+    scan.abort();
+    assert!(scan.await.unwrap_err().is_cancelled());
+    assert_eq!(2, Arc::strong_count(&lock), "freed while still reading");
+    go_on.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while Arc::strong_count(&lock) > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("still held after the scan ended");
 }

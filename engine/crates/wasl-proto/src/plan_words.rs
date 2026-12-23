@@ -66,6 +66,11 @@ reasons! {
     DeletedHereBroughtBack => "deleted_here_brought_back", "restoring: deleted on device but deletions are not propagated";
     ChangedOnDriveAfterDelete => "changed_on_drive_after_delete", "changed on Drive after local delete";
     NewOrChangedHere => "new_or_changed_here", "new or changed on device";
+    DeletedThere => "deleted_on_other_device", "deleted on the other device";
+    ChangedThere => "changed_on_other_device", "changed on the other device";
+    NewThere => "new_on_other_device", "new on the other device";
+    DeletedHereChangedThere => "deleted_here_changed_there", "deleted here, still on the other device";
+    SameNameTwoSpellings => "same_name_two_spellings", "the same name is spelled in two ways";
     AlreadyUploaded => "already_uploaded", "already uploaded once; not re-uploading after Drive deletion";
     MirrorHere => "mirror_here", "mirror: device version";
     MirrorHereOverDrive => "mirror_here_over_drive", "mirror: overwriting Drive change";

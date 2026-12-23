@@ -31,7 +31,7 @@ const EXIT_CODES: &str = "Exit codes:
 #[command(
     name = "wasl",
     version,
-    about = "Wasl: sync folders on this computer with Google Drive",
+    about = "Wasl: sync folders between your devices and with Google Drive",
     long_about = None,
     after_help = EXIT_CODES,
 )]
@@ -100,7 +100,8 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// What needs you: conflicts, failed or stopped pairs, accounts to sign in again.
+    /// What needs you: conflicts, failed or stopped pairs, accounts to sign in again, new devices to
+    /// keep.
     Problems {
         #[arg(long)]
         json: bool,
@@ -250,7 +251,7 @@ pub enum OplogCmd {
         #[arg(long)]
         pair: Option<String>,
         /// How many to show, the newest (at most 1000).
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
         limit: u32,
         /// The read format of ADR-0002, with a version field.
         #[arg(long)]

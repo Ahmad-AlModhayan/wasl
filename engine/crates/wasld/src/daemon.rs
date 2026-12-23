@@ -1747,6 +1747,7 @@ pub fn engine_err(e: EngineError) -> RemoteError {
     };
     let message = e.to_string();
     match &e {
+        EngineError::Said { key, values } => RemoteError::refused(kind, key, (**values).clone(), message),
         EngineError::Other(m) | EngineError::Store(wasl_store::StoreError::Refused(m)) => {
             typed(kind, m, message)
         }

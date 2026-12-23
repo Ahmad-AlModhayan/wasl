@@ -26,12 +26,14 @@ use wasl_core::{Action, LocalEntry, PlanSummary, RemoteEntry, SyncPlan};
 use wasl_fs::LocalFs;
 use wasl_ignore::{FileKind, IgnoreRules};
 use wasl_net::{DeviceId, IndexPage, Offer, PeerError, PeerLink, PeerResult, PeerService, ShareId};
+use wasl_proto::words::{Lang, Values};
+use wasl_proto::{Note, PlanReason, ReasonWords};
 use wasl_store::{OLD_INDEX_LIMIT, OVERWRITTEN, Pair, SharedStore, Store};
 
 use crate::apply::Apply;
-use crate::engine::Preview;
+use crate::engine::{Preview, PreviewWatch};
 use crate::error::{EngineError, Result};
-use crate::support::{Clock, new_id};
+use crate::support::{CancelToken, Clock, Phase, new_id};
 use futures_util::StreamExt;
 
 /// The chunking scheme a pair's stored chunk lists follow (`wasl_chunk::ChunkParams::for_size`);
@@ -270,6 +272,17 @@ impl DeviceSync {
 
     /// Records what changed on disk since the last scan.
     pub async fn scan(&self) -> Result<ScanReport> {
+        self.scan_with(None, ()).await
+    }
+
+    /// [`DeviceSync::scan`] for a preview: `watch` counts the files read, and its stop ends the
+    /// scan with [`EngineError::Cancelled`], leaving the index as it was. `hold` is kept until
+    /// the reading ends, also when the caller drops this call before: the pair's lock goes here.
+    pub async fn scan_watched(&self, watch: &PreviewWatch, hold: impl Send + 'static) -> Result<ScanReport> {
+        self.scan_with(Some(watch.clone()), hold).await
+    }
+
+    async fn scan_with(&self, watch: Option<PreviewWatch>, hold: impl Send + 'static) -> Result<ScanReport> {
         let (store, fs, pair_id, now) = (
             self.store.clone(),
             self.fs.clone(),
@@ -295,8 +308,18 @@ impl DeviceSync {
             }
         }
         let (report, rules) = tokio::task::spawn_blocking(move || {
+            let _hold = hold;
             let key_of = |rel: &str| reverse.get(rel).cloned().unwrap_or_else(|| rel.to_owned());
-            let scan = wasl_fs::scan(fs.as_ref(), builder, &key_of, || false)?;
+            let stop = watch.as_ref().map(|w| w.cancel_token().clone());
+            let stopped = || stop.as_ref().is_some_and(|c| c.is_cancelled());
+            if let Some(w) = &watch {
+                w.enter(Phase::ScanningLocal);
+            }
+            let scan = wasl_fs::scan(fs.as_ref(), builder, &key_of, stopped);
+            if stopped() {
+                return Err(EngineError::Cancelled);
+            }
+            let scan = scan?;
             if !scan.unreadable.is_empty() {
                 // A folder that could not be read would look deleted: record nothing this time.
                 return Err(EngineError::Io(format!(
@@ -336,6 +359,9 @@ impl DeviceSync {
             let recut = store.lock().setting(&tier_key)?.as_deref() != Some(CHUNK_TIER);
             let medium = u64::from(ChunkParams::MEDIUM.max())..=wasl_chunk::TIER_LIMIT;
             for e in scan.entries {
+                if stopped() {
+                    return Err(EngineError::Cancelled);
+                }
                 if wasl_fs::is_internal_name(name_of(&e.rel)) || held.contains(&e.rel) {
                     continue;
                 }
@@ -345,7 +371,13 @@ impl DeviceSync {
                     None
                 } else {
                     let params = ChunkParams::for_size(e.size);
-                    let list = wasl_chunk::chunk_reader(fs.open_read(&e.rel)?, &params)?;
+                    let file = fs.open_read(&e.rel)?;
+                    let list = wasl_chunk::chunk_reader(Stoppable(file, stop.as_deref()), &params);
+                    // A big file takes long to read: the stop ends it between two reads.
+                    if stopped() {
+                        return Err(EngineError::Cancelled);
+                    }
+                    let list = list?;
                     remember_chunks(&store, &pair_id, &key, &list)?;
                     report.hashed += 1;
                     touched.push(key.clone());
@@ -358,6 +390,9 @@ impl DeviceSync {
                     mtime: e.mtime,
                     hash,
                 });
+                if let Some(w) = watch.as_ref().filter(|_| !e.is_dir) {
+                    w.update(|p| p.checked += 1);
+                }
             }
             // Not left out any more, and still here. With the content its entry names (no hash: size
             // and time are as they were) its history goes on; with another it starts over below as a
@@ -396,6 +431,9 @@ impl DeviceSync {
                 store.lock().forget_chunks(&pair_id, k)?;
             }
             fresh.extend(forgotten.iter().cloned());
+            if stopped() {
+                return Err(EngineError::Cancelled);
+            }
             let back = !(same.is_empty() && fresh.is_empty());
             if !fresh.is_empty() {
                 let (me, _) = new_participant(&store.lock(), device, now)?;
@@ -576,13 +614,14 @@ impl DeviceSync {
         let mut out: BTreeMap<String, Action> = BTreeMap::new();
         let mut same: BTreeSet<String> = BTreeSet::new();
         let mut theirs: BTreeSet<String> = BTreeSet::new();
-        let (mut clashes, mut silent, mut notes) = (BTreeSet::new(), Vec::new(), Vec::new());
+        let (mut clashes, mut silent) = (BTreeSet::new(), Vec::new());
+        let mut notes: Vec<Note> = Vec::new();
         for link in links {
             let (remote, _, truncated) = self.collect(*link, 0).await?;
             let mut report = PullReport::default();
             // Deleted here after the last change there: its next pull deletes it too, also when a rule
             // leaves it out here by now.
-            let gone: Vec<(String, bool)> = index
+            let mut gone: Vec<(String, bool)> = index
                 .entries
                 .iter()
                 .filter(|(_, e)| e.version.deleted && e.seq > 0)
@@ -591,11 +630,21 @@ impl DeviceSync {
                     (e.version.vv.compare(&v.vv) == Causality::Dominates).then(|| (k.clone(), v.is_dir))
                 })
                 .collect();
+            let there: BTreeSet<String> = if gone.is_empty() {
+                BTreeSet::new()
+            } else {
+                let live = remote.iter().filter(|(_, v)| !v.deleted);
+                live.map(|(k, _)| k.clone()).collect()
+            };
             let remote = self.allowed(remote, &mut report)?;
             if !report.refused.is_empty() {
-                notes.push(format!(
-                    "This device can't hold these names, so they are left out: {}",
-                    report.refused.join(", ")
+                notes.push(Note::about(
+                    "note.cant_hold_names",
+                    &report.refused,
+                    format!(
+                        "This device can't hold these names, so they are left out: {}",
+                        report.refused.join(", ")
+                    ),
                 ));
             }
             if !remote.iter().any(|(_, v)| file(v)) {
@@ -619,16 +668,17 @@ impl DeviceSync {
                     same.insert(k.clone());
                 }
             }
+            // A held name stays there, and so does the folder it is in.
+            gone.retain(|(k, _)| !self.held(&clashing, k));
+            keeps_no_folder_there(&mut gone, &there);
             for (key, is_dir) in gone {
-                if !self.held(&clashing, &key) {
-                    out.entry(key.clone()).or_insert_with(|| Action::DeleteRemote {
-                        key,
-                        remote_id: String::new(),
-                        is_dir,
-                        reason: "deleted here".into(),
-                        why: None,
-                    });
-                }
+                out.entry(key.clone()).or_insert_with(|| Action::DeleteRemote {
+                    key,
+                    remote_id: String::new(),
+                    is_dir,
+                    reason: "deleted here".into(),
+                    why: Some(PlanReason::DeletedHere),
+                });
             }
             let mut not_read = 0;
             for (k, e) in &index.entries {
@@ -641,7 +691,9 @@ impl DeviceSync {
                     Some(v) if !v.deleted => {
                         if !e.version.same_content(v) {
                             let action = match e.version.vv.compare(&v.vv) {
-                                Causality::Dominates => sent(k, here, "changed here"),
+                                Causality::Dominates => {
+                                    sent(k, here, "changed here", PlanReason::ChangedHere)
+                                }
                                 Causality::DominatedBy => continue,
                                 _ => Action::Conflict {
                                     key: k.clone(),
@@ -657,15 +709,27 @@ impl DeviceSync {
                     Some(v) if e.version.vv.compare(&v.vv) == Causality::DominatedBy => {}
                     // It may well have this one: its list wasn't read to the end.
                     None if truncated => not_read += 1,
-                    _ => {
-                        out.entry(k.clone()).or_insert_with(|| sent(k, here, "new here"));
+                    there => {
+                        // Deleted there, and not seen as deleted here: ours was edited since.
+                        let edited =
+                            there.is_some_and(|v| e.version.vv.compare(&v.vv) == Causality::Concurrent);
+                        let (reason, why) = if edited {
+                            ("changed here", PlanReason::ChangedHere)
+                        } else {
+                            ("new here", PlanReason::NewHere)
+                        };
+                        out.entry(k.clone()).or_insert_with(|| sent(k, here, reason, why));
                     }
                 }
             }
             if truncated {
-                notes.push(format!(
-                    "Only the first {} items on the other device were compared. {not_read} more items here aren't counted.",
-                    remote.len()
+                notes.push(Note::new(
+                    "note.other_device_partly_compared",
+                    Values::default().count(not_read).other(remote.len().to_string()),
+                    format!(
+                        "Only the first {} items on the other device were compared. {not_read} more items here aren't counted.",
+                        remote.len()
+                    ),
                 ));
             }
             for step in steps {
@@ -673,6 +737,8 @@ impl DeviceSync {
                 if self.held(&clashing, &key) {
                     continue;
                 }
+                // Both changed it, and it is deleted here: what the other has comes back.
+                let back = matches!(step, Step::Conflict { .. });
                 let version = match step {
                     // The same content: only its history is taken over.
                     Step::Take { version, .. }
@@ -693,7 +759,7 @@ impl DeviceSync {
                         local_rel,
                         is_dir: e.version.is_dir,
                         reason: "deleted on the other device".into(),
-                        why: None,
+                        why: Some(PlanReason::DeletedThere),
                     }
                 } else if version.is_dir {
                     Action::MkdirLocal {
@@ -702,19 +768,22 @@ impl DeviceSync {
                     }
                 } else {
                     let overwrites = mine(&key).is_some();
+                    let (reason, why) = if overwrites {
+                        ("changed on the other device", PlanReason::ChangedThere)
+                    } else if back && index.entries.contains_key(&key) {
+                        (
+                            "deleted here, still on the other device",
+                            PlanReason::DeletedHereChangedThere,
+                        )
+                    } else {
+                        ("new on the other device", PlanReason::NewThere)
+                    };
                     Action::Download {
                         remote: peer_entry(&key, &version),
                         local_rel,
                         overwrites,
-                        reason: if overwrites {
-                            "changed on the other device"
-                        } else if index.entries.contains_key(&key) {
-                            "deleted here, still on the other device"
-                        } else {
-                            "new on the other device"
-                        }
-                        .into(),
-                        why: None,
+                        reason: reason.into(),
+                        why: Some(why),
                         key: key.clone(),
                     }
                 };
@@ -727,14 +796,20 @@ impl DeviceSync {
                 Action::Skip {
                     key: key.clone(),
                     reason: "the same name is spelled in two ways".into(),
-                    why: None,
+                    why: Some(PlanReason::SameNameTwoSpellings),
                     warn: true,
                 },
             );
         }
         if !clashes.is_empty() {
-            notes.push(same_names_note(&clashes));
+            let names: Vec<&String> = clashes.iter().collect();
+            notes.push(Note::about(
+                "note.names_read_the_same",
+                &names,
+                same_names_note(&clashes),
+            ));
         }
+        self.keep_folders_here(&mut out);
         let mut s = PlanSummary {
             local_files: index
                 .entries
@@ -743,7 +818,8 @@ impl DeviceSync {
                 .count() as u32,
             remote_files: theirs.len() as u32,
             unchanged: same.iter().filter(|k| !out.contains_key(*k)).count() as u32,
-            warnings: notes.clone(),
+            warnings: notes.iter().map(|n| n.text.clone()).collect(),
+            warning_words: notes.iter().map(|n| n.words.clone()).collect(),
             ..PlanSummary::default()
         };
         let mut sizes = HashMap::new();
@@ -773,21 +849,67 @@ impl DeviceSync {
                 _ => {}
             }
         }
+        let mut reason_words: Vec<ReasonWords> = Vec::new();
+        for reason in out.values().filter_map(Action::why) {
+            if reason_words.iter().all(|r| r.reason != reason) {
+                reason_words.push(ReasonWords {
+                    reason,
+                    words: reason.words(Lang::En),
+                });
+            }
+        }
+        let (notes, note_words) = notes.into_iter().map(|n| (n.text, n.words)).unzip();
         let plan = SyncPlan {
             actions: out.into_values().collect(),
             summary: s,
             blocked: false,
         };
-        // The catalogue has no words yet for what another device does: the English stands alone.
         let preview = Preview {
             plan,
-            note_words: Vec::new(),
-            reason_words: Vec::new(),
+            note_words,
+            reason_words,
             notes,
             infos: Vec::new(),
             sizes,
         };
         Ok((preview, silent))
+    }
+
+    /// Takes out of a preview the folders that would be deleted here and will stay: a folder is
+    /// only removed once it is empty, and something in it may be edited or left out by a rule.
+    fn keep_folders_here(&self, out: &mut BTreeMap<String, Action>) {
+        let mut going: HashSet<String> = out
+            .values()
+            .filter_map(|a| match a {
+                Action::DeleteLocal { local_rel, .. } => Some(local_rel.clone()),
+                _ => None,
+            })
+            .collect();
+        // Deepest first, so a folder that stays keeps the ones above it.
+        let folders: Vec<(String, String)> = out
+            .values()
+            .rev()
+            .filter_map(|a| match a {
+                Action::DeleteLocal {
+                    key,
+                    local_rel,
+                    is_dir: true,
+                    ..
+                } => Some((key.clone(), local_rel.clone())),
+                _ => None,
+            })
+            .collect();
+        for (key, rel) in folders {
+            let stays = self.fs.list(&rel).is_ok_and(|children| {
+                children.iter().any(|c| {
+                    !wasl_fs::is_internal_name(&c.name) && !going.contains(&format!("{rel}/{}", c.name))
+                })
+            });
+            if stays {
+                going.remove(&rel);
+                out.remove(&key);
+            }
+        }
     }
 
     /// Applies what `link`'s device changed since the last pull from it.
@@ -1480,8 +1602,38 @@ fn peer_entry(key: &str, v: &Version) -> RemoteEntry {
     }
 }
 
+/// Takes out of `gone` (deleted here, still there) the folders that will stay there: one that
+/// holds something the deletion doesn't reach, such as a file edited there.
+fn keeps_no_folder_there(gone: &mut Vec<(String, bool)>, there: &BTreeSet<String>) {
+    let mut going: HashSet<String> = gone.iter().map(|(k, _)| k.clone()).collect();
+    // Deepest first, so a folder that stays keeps the ones above it.
+    for (key, _) in gone.iter().rev().filter(|(_, is_dir)| *is_dir) {
+        let under = format!("{key}/");
+        let stays = there
+            .range(under.clone()..)
+            .take_while(|k| k.starts_with(&under))
+            .any(|k| !going.contains(k));
+        if stays {
+            going.remove(key);
+        }
+    }
+    gone.retain(|(k, _)| going.contains(k));
+}
+
+/// A file being read for a preview that can be stopped.
+struct Stoppable<'a, R>(R, Option<&'a CancelToken>);
+
+impl<R: Read> Read for Stoppable<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.1.is_some_and(CancelToken::is_cancelled) {
+            return Err(io::Error::other("stopped"));
+        }
+        self.0.read(buf)
+    }
+}
+
 /// What another device takes from here on its next pull.
-fn sent(key: &str, local: LocalEntry, reason: &str) -> Action {
+fn sent(key: &str, local: LocalEntry, reason: &str, why: PlanReason) -> Action {
     let (parent_key, name) = (
         parent_of(key).unwrap_or("").to_owned(),
         key.rsplit('/').next().unwrap_or(key).to_owned(),
@@ -1500,7 +1652,7 @@ fn sent(key: &str, local: LocalEntry, reason: &str) -> Action {
         parent_key,
         name,
         reason: reason.to_owned(),
-        why: None,
+        why: Some(why),
     }
 }
 

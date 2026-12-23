@@ -43,6 +43,12 @@ struct Fake {
     oplog_asked: Mutex<Vec<serde_json::Value>>,
     /// When set, the device list can't be read.
     devices_fail: std::sync::atomic::AtomicBool,
+    /// Every device is kept here (else `WASL-CCCC` waits).
+    all_kept: std::sync::atomic::AtomicBool,
+    /// No other device is kept here yet (`WASL-BBBB` waits too).
+    none_kept: std::sync::atomic::AtomicBool,
+    /// The device waiting started the group, so no device added it.
+    waiting_started_the_group: std::sync::atomic::AtomicBool,
     /// When set, both Status and Accounts report no signed-in accounts.
     accounts_empty: std::sync::atomic::AtomicBool,
     /// When set, Photos' last run ended like this (status, kind, message): `wasl status` shows it and
@@ -405,6 +411,7 @@ impl Handler for Fake {
                     &["acc1"],
                 ))
             }
+            Request::Preview { .. } => ok(device_preview()),
             Request::Devices if self.request_error.lock().unwrap().is_some() => Err(RemoteError {
                 kind: self.request_error.lock().unwrap().unwrap(),
                 message: self
@@ -459,7 +466,7 @@ impl Handler for Fake {
                         path: Some(wasl_ipc::LinkPath::Lan),
                         added_at: 2,
                         added_by: Some("WASL-AAAA".into()),
-                        known: true,
+                        known: !self.none_kept.load(std::sync::atomic::Ordering::SeqCst),
                         kind: Some(wasl_ipc::DeviceKind::Phone),
                     },
                     wasl_ipc::DeviceInfo {
@@ -469,8 +476,11 @@ impl Handler for Fake {
                         connected: false,
                         path: None,
                         added_at: 3,
-                        added_by: Some("WASL-BBBB".into()),
-                        known: false,
+                        added_by: (!self
+                            .waiting_started_the_group
+                            .load(std::sync::atomic::Ordering::SeqCst))
+                        .then(|| "WASL-BBBB".into()),
+                        known: self.all_kept.load(std::sync::atomic::Ordering::SeqCst),
                         kind: None,
                     },
                 ],
@@ -1360,6 +1370,7 @@ async fn the_accounts_and_folders_the_daemon_reports_are_hidden_from_a_cause() {
 #[tokio::test(flavor = "multi_thread")]
 async fn problems_leaves_out_a_failure_the_engine_is_retrying() {
     let d = start();
+    d.fake.all_kept.store(true, std::sync::atomic::Ordering::SeqCst);
     d.fake
         .with_status
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2754,6 +2765,88 @@ async fn a_device_that_needs_an_update_or_was_reset_is_worded_in_both_languages(
     }
 }
 
+/// What the daemon says a first sync between devices would do.
+fn device_preview() -> wasl_proto::Preview {
+    use wasl_proto::{Action, LocalEntry, PlanReason, RemoteEntry};
+    let local = |rel: &str| LocalEntry {
+        rel: rel.into(),
+        is_dir: false,
+        size: 10,
+        mtime: 0,
+    };
+    let why = |r: PlanReason| (r.text().to_owned(), Some(r));
+    let (up, del, skip) = (
+        why(PlanReason::NewHere),
+        why(PlanReason::DeletedHere),
+        why(PlanReason::SameNameTwoSpellings),
+    );
+    let actions = vec![
+        Action::Upload {
+            key: "mine.jpg".into(),
+            local: local("mine.jpg"),
+            existing_remote_id: None,
+            parent_key: String::new(),
+            name: "mine.jpg".into(),
+            reason: up.0,
+            why: up.1,
+        },
+        Action::Download {
+            key: "theirs.jpg".into(),
+            remote: RemoteEntry {
+                key: "theirs.jpg".into(),
+                id: String::new(),
+                name: "theirs.jpg".into(),
+                is_dir: false,
+                size: Some(20),
+                md5: None,
+                mtime: 0,
+                version: None,
+                google_mime: None,
+                parent_id: None,
+            },
+            local_rel: "theirs.jpg".into(),
+            overwrites: false,
+            reason: "new on the other device".into(),
+            why: Some(PlanReason::NewThere),
+        },
+        Action::DeleteRemote {
+            key: "gone.jpg".into(),
+            remote_id: String::new(),
+            is_dir: false,
+            reason: del.0,
+            why: del.1,
+        },
+        Action::Skip {
+            key: "Twice.jpg".into(),
+            reason: skip.0,
+            why: skip.1,
+            warn: true,
+        },
+    ];
+    wasl_proto::Preview {
+        plan: wasl_proto::SyncPlan {
+            actions,
+            summary: PlanSummary {
+                uploads: 1,
+                upload_bytes: 10,
+                downloads: 1,
+                download_bytes: 20,
+                delete_remote: 1,
+                skips: 1,
+                // The daemon gives a warning among the notes too.
+                warnings: vec!["held back".into()],
+                ..PlanSummary::default()
+            },
+            blocked: false,
+        },
+        notes: vec!["held back".into()],
+        infos: Vec::new(),
+        sizes: Default::default(),
+        note_words: Vec::new(),
+        reason_words: Vec::new(),
+    }
+}
+
 /// A folder to add, in its own temporary folder.
 fn camera() -> (tempfile::TempDir, String) {
     let local = tempfile::tempdir().unwrap();
@@ -2761,6 +2854,47 @@ fn camera() -> (tempfile::TempDir, String) {
     std::fs::create_dir(&folder).unwrap();
     let folder = folder.display().to_string();
     (local, folder)
+}
+
+/// What happens on another device is never said to happen on Drive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_between_devices_names_the_other_devices_not_drive() {
+    let d = start();
+    d.fake
+        .accounts_empty
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_local, folder) = camera();
+    let r = wasl(
+        d.dir.path(),
+        "en",
+        &["pair", "add", &folder, "--with", "Work laptop"],
+    )
+    .await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    for (lang, sent, gone, skipped, drive) in [
+        (
+            "en",
+            "Send to your other devices",
+            "delete there",
+            "The same name is spelled in two ways",
+            "Drive",
+        ),
+        (
+            "ar",
+            "إرسال إلى أجهزتك الأخرى",
+            "حذف من هناك",
+            "الاسم نفسه مكتوب بطريقتين",
+            "Drive",
+        ),
+    ] {
+        let r = wasl(d.dir.path(), lang, &["pair", "preview", "Camera"]).await;
+        assert_eq!(0, r.code, "{}", r.stderr);
+        for want in [sent, gone, skipped, "mine.jpg", "theirs.jpg", "gone.jpg"] {
+            assert!(r.stdout.contains(want), "{lang} {want}: {}", r.stdout);
+        }
+        assert!(!r.stdout.contains(drive), "{lang}: {}", r.stdout);
+        assert_eq!(1, r.stdout.matches("held back").count(), "{}", r.stdout);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3029,6 +3163,7 @@ async fn a_closed_pipe_ends_quietly_and_keeps_the_exit_code() {
 #[tokio::test(flavor = "multi_thread")]
 async fn problems_exits_6_when_something_needs_you() {
     let d = start();
+    d.fake.all_kept.store(true, std::sync::atomic::Ordering::SeqCst);
     for args in [&["problems"][..], &["problems", "--json"]] {
         let r = wasl(d.dir.path(), "en", args).await;
         assert_eq!(0, r.code, "{args:?}: {}{}", r.stdout, r.stderr);
@@ -3107,4 +3242,89 @@ async fn the_bin_list_can_be_cut_short_and_a_long_path_widens_no_other_row() {
     assert_eq!(1, v.as_array().unwrap().len(), "{v}");
     let r = wasl(d.dir.path(), "en", &["bin", "list", "--limit", "0"]).await;
     assert_eq!(2, r.code, "{}", r.stdout);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn problems_lists_a_new_device_waiting_to_be_kept() {
+    let d = start();
+    let r = wasl(d.dir.path(), "en", &["problems"]).await;
+    assert_eq!(6, r.code, "{}{}", r.stdout, r.stderr);
+    assert!(
+        r.stdout.contains("هاتفي added Work laptop to your devices.")
+            && r.stdout.contains("wasl device keep"),
+        "{}",
+        r.stdout
+    );
+    assert!(!r.stdout.contains("Nothing needs"), "{}", r.stdout);
+    let r = wasl(d.dir.path(), "en", &["problems", "--json"]).await;
+    assert_eq!(6, r.code, "{}", r.stderr);
+    let found: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(1, found["new_devices"].as_array().unwrap().len(), "{found}");
+    assert_eq!("WASL-CCCC", found["new_devices"][0]["id"]);
+
+    // The device that started the group was added by none: nobody is said to have added it.
+    d.fake
+        .waiting_started_the_group
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for args in [&["problems"][..], &["device", "list"]] {
+        let r = wasl(d.dir.path(), "en", args).await;
+        assert!(
+            r.stdout.contains("Work laptop is one of your devices") && !r.stdout.contains("? added"),
+            "{args:?}: {}",
+            r.stdout
+        );
+    }
+
+    d.fake.all_kept.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = wasl(d.dir.path(), "en", &["problems", "--json"]).await;
+    assert_eq!(0, r.code, "{}{}", r.stdout, r.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn all_devices_points_to_keeping_a_device_not_yet_kept_here() {
+    let d = start();
+    let (_local, folder) = camera();
+    let r = wasl(d.dir.path(), "en", &["pair", "add", &folder, "--all-devices"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("Work laptop") && r.stdout.contains("wasl device keep"),
+        "{}",
+        r.stdout
+    );
+    d.fake.all_kept.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = wasl(d.dir.path(), "en", &["pair", "add", &folder, "--all-devices"]).await;
+    assert!(!r.stdout.contains("wasl device keep"), "{}", r.stdout);
+
+    d.fake.all_kept.store(false, std::sync::atomic::Ordering::SeqCst);
+    d.fake.none_kept.store(true, std::sync::atomic::Ordering::SeqCst);
+    *d.fake.created.lock().unwrap() = None;
+    let r = wasl(d.dir.path(), "en", &["pair", "add", &folder, "--all-devices"]).await;
+    assert_eq!(4, r.code, "{}{}", r.stdout, r.stderr);
+    assert!(
+        r.stderr.contains("هاتفي, Work laptop") && r.stderr.contains("wasl device keep"),
+        "{}",
+        r.stderr
+    );
+    assert!(!r.stderr.contains("wasl device add"), "{}", r.stderr);
+    assert!(d.fake.created.lock().unwrap().is_none(), "nothing is made");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oplog_list_refuses_a_limit_of_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = wasl(dir.path(), "en", &["oplog", "list", "--limit", "0"]).await;
+    assert_eq!(2, r.code, "{}{}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("--limit"), "{}", r.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn help_says_folders_sync_between_devices_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = wasl(dir.path(), "en", &["--help"]).await;
+    assert!(
+        r.stdout
+            .contains("sync folders between your devices and with Google Drive"),
+        "{}",
+        r.stdout
+    );
 }
