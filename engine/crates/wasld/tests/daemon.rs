@@ -2681,3 +2681,31 @@ async fn drive_is_added_to_a_folder_that_syncs_with_devices() {
     assert_eq!(vec!["mine.txt"], *g.uploads.lock().unwrap());
     c.shutdown().await.unwrap();
 }
+
+/// The speed limit holds an upload to Drive too, and the daemon answers while it waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_speed_limit_holds_an_upload_to_drive() {
+    let g = google().await;
+    let d = start(&g, true).await;
+    // 1.5 MiB at 256 KiB/s is about 6 seconds.
+    std::fs::write(d.root.join("big.txt"), "a".repeat(3 << 19)).unwrap();
+    let c = Client::connect(&d.paths).await.unwrap();
+    c.set_setting("speed_limit_up", "262144").await.unwrap();
+    assert_eq!(262_144, c.speed_limits().await.unwrap().up);
+    c.create_pair(pair(&d.root)).await.unwrap();
+    let other = Client::connect(&d.paths).await.unwrap();
+    let started = std::time::Instant::now();
+    let run = tokio::spawn(async move { c.sync("p1", Trigger::Preview).await });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let asked = std::time::Instant::now();
+    other.status().await.unwrap();
+    assert!(asked.elapsed() < Duration::from_secs(2), "{:?}", asked.elapsed());
+    assert_eq!(RunStatus::Success, run.await.unwrap().unwrap().status);
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(4), "uploaded after {took:?}");
+    // The typed call: a very low limit is raised, and 0 is none.
+    let mut limits = wasl_proto::engine::SpeedLimits { up: 1, down: 0 };
+    assert_eq!(131_072, other.set_speed_limits(limits).await.unwrap().up);
+    limits.up = 0;
+    assert_eq!(limits, other.set_speed_limits(limits).await.unwrap());
+}

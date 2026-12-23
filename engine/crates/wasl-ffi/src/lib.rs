@@ -38,6 +38,7 @@ use wasl_engine::{
 };
 use wasl_fs::{LocalFs, StdFs};
 use wasl_proto::devices::{DeviceName, typed_name};
+use wasl_proto::engine::SpeedLimits;
 use wasl_proto::syncthing::SyncthingFolder;
 use wasl_store::{
     BinEntry, BinSide, ConflictRecord, NewBinEntry, Pair, PairEvent, PairTotals, RunEvent, RunRecord,
@@ -468,7 +469,7 @@ impl WaslEngine {
             base: init.drive_base_url.clone().unwrap_or(defaults.base),
             upload: init.drive_upload_url.clone().unwrap_or(defaults.upload),
         };
-        let client = Arc::new(if init.drive_base_url.is_some() {
+        let client = if init.drive_base_url.is_some() {
             DriveClient::with_http(
                 DriveClient::http_client_builder().build().map_err(other)?,
                 Arc::new(TokenBridge(tokens)),
@@ -479,7 +480,12 @@ impl WaslEngine {
             )
         } else {
             DriveClient::new(Arc::new(TokenBridge(tokens))).map_err(other)?
-        });
+        };
+        let limits = {
+            let s = store.lock();
+            (s.upload_limiter(), s.download_limiter())
+        };
+        let client = Arc::new(client.with_limiters(limits.0, limits.1));
         let cache = Arc::new(DriveNodeCache::new(client.clone(), Arc::new(store.clone())));
         let env = Arc::new(Env {
             store: store.clone(),
@@ -1227,6 +1233,19 @@ impl WaslEngine {
             });
         }
         Ok(self.engine.store().lock().set_setting(&key, &value)?)
+    }
+
+    /// The speed limits, in bytes a second; 0 for none.
+    pub fn speed_limits(&self) -> SpeedLimits {
+        self.engine.store().lock().speed_limits()
+    }
+
+    /// Sets both, for transfers already running too, and answers what now holds: a limit below the
+    /// lowest there is is raised to it.
+    pub fn set_speed_limits(&self, limits: SpeedLimits) -> Result<SpeedLimits, WaslError> {
+        let store = self.engine.store().lock();
+        store.set_speed_limits(limits)?;
+        Ok(store.speed_limits())
     }
 
     // ---------------------------------------------------------------- this phone's name

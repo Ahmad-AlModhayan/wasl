@@ -249,6 +249,11 @@ async fn the_binding_surface_runs_a_pair_end_to_end() {
         got.status.hold_for_preview,
         "the first run after the move is a preview"
     );
+    // The speed limits: what is set is what holds, and a very low one is raised.
+    let limits = wasl_proto::engine::SpeedLimits { up: 1, down: 500_000 };
+    let held = engine.set_speed_limits(limits).unwrap();
+    assert_eq!((131_072, 500_000), (held.up, held.down));
+    assert_eq!(held, engine.speed_limits());
     // This phone's own name, with device sync off.
     let named = engine.device_name().unwrap();
     assert_eq!(("Pixel", false), (named.name.as_str(), named.chosen));

@@ -30,6 +30,19 @@ struct Fake {
     notified: Mutex<Vec<(DeviceId, ShareId, u64)>>,
     /// Whether the pair's way was left ([`PeerService::way_left`]).
     left: tokio::sync::watch::Sender<bool>,
+    /// Whether the request for [`HELD`] was dropped unanswered.
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// A chunk the fake never answers.
+const HELD: Hash = [0xee; 32];
+
+struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 fn version(n: u64) -> Version {
@@ -75,6 +88,7 @@ impl Fake {
             asked_by: Mutex::new(Vec::new()),
             notified: Mutex::new(Vec::new()),
             left: tokio::sync::watch::Sender::new(false),
+            dropped: Arc::default(),
         }
     }
 
@@ -133,6 +147,10 @@ impl PeerService for Fake {
 
     async fn chunk(&self, peer: DeviceId, pair: ShareId, hash: Hash) -> PeerResult<Vec<u8>> {
         self.check(peer, pair)?;
+        if hash == HELD {
+            let _held = SetOnDrop(self.dropped.clone());
+            std::future::pending::<()>().await;
+        }
         self.chunks.get(&hash).cloned().ok_or(PeerError::Gone)
     }
 
@@ -460,4 +478,27 @@ async fn a_port_held_on_one_address_is_in_use() {
         Err(wasl_net::QuicError::Bind(e)) => assert_eq!(std::io::ErrorKind::AddrInUse, e.kind()),
         other => panic!("opened: {other:?}"),
     }
+}
+
+/// A request held back (a speed limit) stops being answered once the asker gives it up, so it no
+/// longer takes its turn at the limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_request_the_asker_gave_up_is_dropped() {
+    let (a, b) = (key(1), key(2));
+    let fake = Arc::new(Fake::new(&[b.id()]));
+    let srv = server(&a, trusting(&[&b]), fake.clone());
+    let client = Endpoint::bind(loopback(), &b, trusting(&[&a])).unwrap();
+    let link = client
+        .connect(srv.local_addr().unwrap(), Some(a.id()))
+        .await
+        .unwrap();
+    let asked = tokio::time::timeout(std::time::Duration::from_millis(500), link.chunk(PAIR, HELD));
+    assert!(asked.await.is_err(), "held back");
+    for _ in 0..100 {
+        if fake.dropped.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the request is still being answered");
 }

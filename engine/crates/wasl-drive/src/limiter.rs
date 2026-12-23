@@ -1,15 +1,21 @@
 //! Token-bucket bandwidth limiter shared by the client's streaming loops (port of
 //! `BandwidthLimiter.kt`). A rate of 0 means unlimited.
 //!
-//! Unlike the Kotlin `object`, a limiter is a cheap, cloneable handle: the client uses
-//! [`BandwidthLimiter::global`] unless configured otherwise, and tests use their own instance.
+//! Unlike the Kotlin `object`, a limiter is a cheap, cloneable handle: whoever holds a clone shares
+//! the bucket, and a change of rate reaches those already waiting.
 //! The bucket runs on tokio's clock, so it follows paused time in tests.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::time::Instant;
+
+/// The most [`BandwidthLimiter::acquire`] takes in one turn: waiters take turns, so a large request
+/// neither holds the others back nor is passed over by many small ones.
+const SLICE: usize = 64 * 1024;
+/// The longest sleep before looking at the rate again.
+const LOOK_AGAIN_MS: u64 = 100;
 
 #[derive(Clone, Debug, Default)]
 pub struct BandwidthLimiter {
@@ -20,6 +26,8 @@ pub struct BandwidthLimiter {
 struct Inner {
     bytes_per_second: AtomicU64,
     state: Mutex<State>,
+    /// Who takes next, first come first served.
+    turn: tokio::sync::Mutex<()>,
 }
 
 #[derive(Debug, Default)]
@@ -35,12 +43,6 @@ impl BandwidthLimiter {
         Self::default()
     }
 
-    /// The process-wide limiter (the Kotlin `object BandwidthLimiter`).
-    pub fn global() -> &'static BandwidthLimiter {
-        static GLOBAL: OnceLock<BandwidthLimiter> = OnceLock::new();
-        GLOBAL.get_or_init(BandwidthLimiter::new)
-    }
-
     pub fn bytes_per_second(&self) -> u64 {
         self.inner.bytes_per_second.load(Ordering::Relaxed)
     }
@@ -52,12 +54,18 @@ impl BandwidthLimiter {
 
     /// Waits as long as needed so that `bytes` fit the configured rate.
     pub async fn acquire(&self, bytes: usize) {
-        loop {
-            let wait = self.take(bytes, Instant::now());
-            if wait == 0 {
-                return;
+        let mut left = bytes;
+        while left > 0 && self.bytes_per_second() > 0 {
+            let slice = left.min(SLICE);
+            let _turn = self.inner.turn.lock().await;
+            loop {
+                let wait = self.take(slice, Instant::now());
+                if wait == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(wait.min(LOOK_AGAIN_MS))).await;
             }
-            tokio::time::sleep(Duration::from_millis(wait)).await;
+            left -= slice;
         }
     }
 
@@ -68,7 +76,7 @@ impl BandwidthLimiter {
             if wait == 0 {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(wait));
+            std::thread::sleep(Duration::from_millis(wait.min(LOOK_AGAIN_MS)));
         }
     }
 

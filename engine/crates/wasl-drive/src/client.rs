@@ -60,7 +60,10 @@ pub struct DriveClientConfig {
     /// the sync's stall watchdog covers them). `None` disables it, which tests on paused tokio time
     /// need: a pending timer would be auto-advanced while they wait on real socket I/O.
     pub call_timeout: Option<Duration>,
-    pub limiter: BandwidthLimiter,
+    /// Holds what is sent to Drive.
+    pub upload_limiter: BandwidthLimiter,
+    /// Holds what is received from Drive.
+    pub download_limiter: BandwidthLimiter,
 }
 
 impl Default for DriveClientConfig {
@@ -68,7 +71,8 @@ impl Default for DriveClientConfig {
         DriveClientConfig {
             endpoints: DriveEndpoints::default(),
             call_timeout: Some(DriveClient::CALL_TIMEOUT),
-            limiter: BandwidthLimiter::global().clone(),
+            upload_limiter: BandwidthLimiter::new(),
+            download_limiter: BandwidthLimiter::new(),
         }
     }
 }
@@ -317,6 +321,13 @@ impl DriveClient {
     /// A client on a caller-built `reqwest::Client` (build it from [`Self::http_client_builder`]).
     pub fn with_http(http: reqwest::Client, tokens: Arc<dyn TokenProvider>, cfg: DriveClientConfig) -> Self {
         DriveClient { http, tokens, cfg }
+    }
+
+    /// The same client holding its transfers to these limits.
+    pub fn with_limiters(mut self, upload: BandwidthLimiter, download: BandwidthLimiter) -> Self {
+        self.cfg.upload_limiter = upload;
+        self.cfg.download_limiter = download;
+        self
     }
 
     pub fn config(&self) -> &DriveClientConfig {
