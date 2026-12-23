@@ -576,3 +576,40 @@ fn a_forgotten_device_leaves_no_name_behind() {
     assert_eq!(None, s.setting("peer_name:WASL-BBBB").unwrap());
     assert_eq!(Some("Mine".into()), s.setting("device_name").unwrap());
 }
+
+/// Status reads the folder's size from what was stored at the end of the last run, not by adding
+/// up every file each time.
+#[test]
+fn a_folders_size_is_stored_at_the_end_of_a_run_and_read_from_there() {
+    let mut s = store_with(&["p"]);
+    assert_eq!(None, s.folder_bytes("p").unwrap());
+    s.put_baseline("p", &entry("a.txt")).unwrap();
+    assert_eq!(Some(1), s.store_folder_bytes("p").unwrap());
+    s.put_baseline("p", &entry("b.txt")).unwrap();
+    assert_eq!(
+        Some(1),
+        s.folder_bytes("p").unwrap(),
+        "the stored size, not a new sum"
+    );
+    assert_eq!(Some(2), s.store_folder_bytes("p").unwrap());
+    assert_eq!(Some(2), s.folder_bytes("p").unwrap());
+    // Nothing stored (a pair synced by an older build): added up, and reading it writes nothing,
+    // so a size read in the middle of a run is never the one kept.
+    s.remove_setting("folder_bytes:p").unwrap();
+    assert_eq!(Some(2), s.folder_bytes("p").unwrap());
+    assert_eq!(None, s.setting("folder_bytes:p").unwrap());
+    // Whatever ends a run stores the size: a restore as much as a sync.
+    s.start_run("r1", "p", "manual", 1).unwrap();
+    s.finish_run("r1", RunStatus::Success, &Default::default(), None, 2)
+        .unwrap();
+    assert_eq!(Some("2".into()), s.setting("folder_bytes:p").unwrap());
+    // A run cut off by a crash leaves no size to trust.
+    s.start_run("r2", "p", "manual", 3).unwrap();
+    s.put_baseline("p", &entry("c.txt")).unwrap();
+    s.close_stale_runs("interrupted", 4).unwrap();
+    assert_eq!(None, s.setting("folder_bytes:p").unwrap());
+    assert_eq!(Some(3), s.folder_bytes("p").unwrap());
+    s.store_folder_bytes("p").unwrap();
+    s.delete_pair("p").unwrap();
+    assert_eq!(None, s.setting("folder_bytes:p").unwrap(), "gone with the pair");
+}

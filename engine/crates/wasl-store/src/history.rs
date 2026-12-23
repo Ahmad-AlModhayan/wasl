@@ -80,6 +80,19 @@ impl Store {
                 error_kind.map(ErrorKind::as_str)
             ],
         )?;
+        // What the status line shows as the folder's size, whatever kind of run this was. Only
+        // something to show: the run is recorded even when this can't be.
+        let pair = self
+            .conn
+            .query_row("SELECT pair_id FROM runs WHERE id = ?1", [id], |r| {
+                r.get::<_, String>(0)
+            });
+        if let Ok(pair) = pair
+            && self.store_folder_bytes(&pair).is_err()
+        {
+            // Better added up again at the next status than left old.
+            let _ = self.remove_setting(&crate::pairs::folder_bytes_key(&pair));
+        }
         Ok(())
     }
 
@@ -106,6 +119,13 @@ impl Store {
 
     /// Closes runs left `RUNNING` by a process that died (SRS FR-B4).
     pub fn close_stale_runs(&self, message: &str, ended_at: i64) -> Result<usize> {
+        // A run cut off part way moved files without storing the size: add it up again.
+        let mut stale = self
+            .conn
+            .prepare("SELECT pair_id FROM runs WHERE status = 'RUNNING'")?;
+        for pair in stale.query_map([], |r| r.get::<_, String>(0))? {
+            self.remove_setting(&crate::pairs::folder_bytes_key(&pair?))?;
+        }
         Ok(self.conn.execute(
             "UPDATE runs SET status = 'CANCELLED', message = ?1, ended_at = ?2 WHERE status = 'RUNNING'",
             params![message, ended_at],
