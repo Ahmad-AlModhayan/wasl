@@ -647,7 +647,7 @@ impl QuicLink {
         match self.conn.close_reason() {
             Some(quinn::ConnectionError::ApplicationClosed(end)) => {
                 end.error_code == VarInt::from_u32(CLOSE_OTHER_WAY)
-                    && end.reason.chunks_exact(16).any(|s| s == share.0)
+                    && end.reason.as_chunks::<16>().0.contains(&share.0)
             }
             _ => false,
         }
