@@ -1,6 +1,6 @@
 //! Three devices, any order of edits, deletions of files and of whole folders, scans and pulls,
 //! then quiet: every device ends with the same files and folders, nothing waits, and no text goes
-//! that nobody replaced or deleted. `SEEDS` and `FROM` choose the runs.
+//! that nobody replaced or deleted. Then one deletes a folder, and it is gone everywhere. `SEEDS` and `FROM` choose the runs.
 
 use super::*;
 use std::collections::BTreeSet;
@@ -24,20 +24,31 @@ enum With {
     Folders,
     /// A folder deleted and a file made under its name, and the other way round.
     Swaps,
+    /// Swaps, and pulls that are stopped anywhere, as when the process dies.
+    Stops,
+    /// Swaps, and rules that leave files out here for a while.
+    Rules,
 }
 
-fn texts(d: &Device) -> BTreeSet<String> {
+/// The files, without what a stopped transfer left.
+fn files(d: &Device) -> BTreeMap<String, String> {
     d.files()
-        .into_values()
-        .map(|t| String::from_utf8(t).unwrap())
+        .into_iter()
+        .filter(|(k, _)| !k.contains(".wasl-part"))
+        .map(|(k, t)| (k, String::from_utf8(t).unwrap()))
         .collect()
 }
 
+fn texts(d: &Device) -> BTreeSet<String> {
+    files(d).into_values().collect()
+}
+
 /// Every file with its text and every folder.
-fn everything(d: &Device) -> BTreeMap<String, String> {
+pub(super) fn everything(d: &Device) -> BTreeMap<String, String> {
     fn dirs(root: &Path, at: &Path, out: &mut BTreeMap<String, String>) {
         for e in std::fs::read_dir(at).unwrap().flatten() {
-            if e.path().is_dir() && !e.file_name().to_string_lossy().starts_with(".wasl") {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.path().is_dir() && !name.starts_with(".wasl") && !name.ends_with(".wasl-part") {
                 let rel = e
                     .path()
                     .strip_prefix(root)
@@ -49,11 +60,7 @@ fn everything(d: &Device) -> BTreeMap<String, String> {
             }
         }
     }
-    let mut out: BTreeMap<String, String> = d
-        .files()
-        .into_iter()
-        .map(|(k, t)| (k, String::from_utf8(t).unwrap()))
-        .collect();
+    let mut out = files(d);
     dirs(&d.root, &d.root, &mut out);
     out
 }
@@ -64,18 +71,38 @@ struct Run {
     dead: BTreeSet<String>,
     written: BTreeSet<String>,
     log: Vec<String>,
+    /// The pull that runs may be stopped.
+    stopping: bool,
 }
 
 impl Run {
     async fn pull(&mut self, i: usize, j: usize) -> Result<PullReport, String> {
         self.d[j].sync.scan().await.unwrap();
         let before = texts(&self.d[i]);
-        let rep = self.d[i].pull_from(&self.d[j]).await;
+        self.d[i].sync.scan().await.unwrap();
+        let link = self.d[i].link_to(&self.d[j]);
+        let mut stopped = false;
+        let rep = match self.d[i].sync.pull(&link).await {
+            Ok(rep) => rep,
+            Err(e) if self.stopping => {
+                self.log.push(format!("{i} pulls {j}: {e}"));
+                stopped = true;
+                PullReport::default()
+            }
+            Err(e) => return Err(format!("{i} pulls {j}: {e}")),
+        };
         self.log.push(format!(
             "{i} pulls {j}: taken {} deleted {} conflicts {} deferred {}",
             rep.taken, rep.deleted, rep.conflicts, rep.deferred
         ));
-        let after = texts(&self.d[i]);
+        let mut after = texts(&self.d[i]);
+        if stopped {
+            // A stop can come between a text's old place and the copy that keeps it: until the next
+            // pull it is in the bin. That it comes back is checked at the end.
+            let bin = std::fs::read_dir(self.d[i].root.with_file_name("bin")).unwrap();
+            let bin = bin.flatten().filter(|e| e.path().is_file());
+            after.extend(bin.map(|e| std::fs::read_to_string(e.path()).unwrap()));
+        }
         match before
             .iter()
             .find(|t| !after.contains(*t) && !self.dead.contains(*t))
@@ -85,13 +112,27 @@ impl Run {
         }
     }
 
+    /// A pull that is stopped at its `at`th point, if it gets there; a real stop in the middle of a
+    /// transfer also leaves its folder of chunks.
+    async fn stopped_pull(&mut self, i: usize, j: usize, at: usize, chunks: bool) -> Result<(), String> {
+        self.d[i].restart(Some(FaultPlan::stop_at(at)));
+        self.stopping = true;
+        let pulled = self.pull(i, j).await;
+        self.stopping = false;
+        self.d[i].restart(None);
+        if chunks && self.d[i].root.join("d/e").is_dir() {
+            self.d[i].write("d/e/f.txt.wasl-part.1.wasl-part/00", b"a chunk");
+            self.log.push(format!("{i} has chunks left in d/e"));
+        }
+        pulled.map(drop)
+    }
+
     fn remove(&mut self, i: usize, rel: &str) {
         let under = format!("{rel}/");
-        let gone = self.d[i]
-            .files()
+        let gone = files(&self.d[i])
             .into_iter()
             .filter(|(k, _)| k == rel || k.starts_with(&under));
-        self.dead.extend(gone.map(|(_, t)| String::from_utf8(t).unwrap()));
+        self.dead.extend(gone.map(|(_, t)| t));
         let p = self.d[i].root.join(rel);
         if p.is_dir() {
             std::fs::remove_dir_all(p).unwrap();
@@ -133,7 +174,7 @@ impl Run {
                 }
                 4 | 5 => self.remove(i, rel),
                 6 if with != With::Deletions => self.remove(i, ["d", "d/e"][r.below(2)]),
-                7 if with == With::Swaps => {
+                7 if !matches!(with, With::Deletions | With::Folders) => {
                     let rel = ["d", "d/e"][r.below(2)];
                     if self.d[i].root.join(rel).is_file() == (r.below(2) == 0) {
                         self.remove(i, rel);
@@ -145,12 +186,46 @@ impl Run {
                     self.d[i].sync.scan().await.unwrap();
                     self.log.push(format!("{i} scans"));
                 }
-                _ => {
+                10 if with == With::Rules => {
+                    let rules: &[&str] = [&["b.txt"][..], &["f.txt"], &[]][r.below(3)];
+                    set_rules(&mut self.d[i], rules);
+                    self.log.push(format!("{i} leaves out {rules:?}"));
+                }
+                n => {
                     let j = (i + 1 + r.below(2)) % 3;
-                    self.pull(i, j).await?;
+                    if with == With::Stops && n < 13 {
+                        let (at, chunks) = (r.below(12), r.below(3) == 0);
+                        self.stopped_pull(i, j, at, chunks).await?;
+                    } else {
+                        self.pull(i, j).await?;
+                    }
                 }
             }
         }
+        if with == With::Rules {
+            for d in &mut self.d {
+                set_rules(d, &[]);
+            }
+        }
+        self.quiet().await?;
+        let kept = texts(&self.d[0]);
+        if let Some(t) = self
+            .written
+            .iter()
+            .find(|t| !kept.contains(*t) && !self.dead.contains(*t))
+        {
+            return Err(format!("lost {t}"));
+        }
+        self.remove(r.below(3), "d");
+        self.quiet().await?;
+        match self.d[0].root.join("d").exists() {
+            true => Err("the deleted folder is back".into()),
+            false => Ok(()),
+        }
+    }
+
+    /// Everyone pulls from everyone until there is nothing to do: all have the same then.
+    async fn quiet(&mut self) -> Result<(), String> {
         self.log.push("quiet from here".into());
         for round in 1.. {
             let mut busy = false;
@@ -169,15 +244,7 @@ impl Run {
         if all[0] != all[1] || all[1] != all[2] {
             return Err(format!("disagree: {all:?}"));
         }
-        let kept = texts(&self.d[0]);
-        match self
-            .written
-            .iter()
-            .find(|t| !kept.contains(*t) && !self.dead.contains(*t))
-        {
-            Some(t) => Err(format!("lost {t}")),
-            None => Ok(()),
-        }
+        Ok(())
     }
 }
 
@@ -197,6 +264,7 @@ async fn random_runs(with: With) {
             dead: BTreeSet::new(),
             written: BTreeSet::new(),
             log: Vec::new(),
+            stopping: false,
         };
         if let Err(e) = run.go(&mut r, with).await {
             run.log.truncate(60);
@@ -222,4 +290,14 @@ async fn random_runs_with_folder_deletions_settle() {
 #[tokio::test(flavor = "multi_thread")]
 async fn random_runs_with_files_and_folders_swapped_settle() {
     random_runs(With::Swaps).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn random_runs_with_stopped_pulls_settle() {
+    random_runs(With::Stops).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn random_runs_with_changing_rules_settle() {
+    random_runs(With::Rules).await;
 }

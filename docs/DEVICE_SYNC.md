@@ -154,6 +154,10 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
   something on one device stays, as a version made after the deletion, and is judged only when
   nothing in it waits. That goes for items the rules leave out too: the folder comes back on the
   others, empty. A file put where a folder has to stay is kept beside it as a conflict copy.
+- **A pull that is stopped.** Before a pull puts anything where something was deleted here, it notes
+  down what (a setting, `arriving:<pair>`), and drops the note once the index is saved. A scan that
+  finds the note records the files that had arrived as the versions they are, and removes the folders
+  made for what had not. Otherwise both would look new here, and undo a deletion made elsewhere since.
 - **Limits.** A device on a release before this rule doesn't announce again, so with one in the
   group two versions made at the same time can still stay different until one is edited. A deletion
   of more items than one pull reads (200,000) can bring a deleted folder back, empty.

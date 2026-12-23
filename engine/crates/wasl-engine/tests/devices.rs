@@ -2833,3 +2833,190 @@ async fn whatever_happened_under_a_rule_no_text_is_lost_and_a_later_deletion_sta
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A transfer that was stopped leaves Wasl's own part folder. The folder it is in can still be deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_with_what_a_stopped_transfer_left_can_be_deleted() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("d/one.txt", b"one");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    b.write("d/two.txt.wasl-part.1.wasl-part/00", b"a chunk");
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    for _ in 0..3 {
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+    }
+    assert_eq!(0, b.pull_from(&a).await.deferred);
+    assert!(!b.root.join("d").exists());
+}
+
+/// A conflict that only waits (the file that is to take a folder's place can't be read on B now) is
+/// not counted as one that was resolved: it would be news for the others at every pull.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conflict_that_waits_is_no_news() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("d/x.txt", b"one");
+    a.sync.scan().await.unwrap();
+    b.write_at("d", b"a file", 1_000);
+    b.sync.scan().await.unwrap();
+    std::fs::remove_file(b.root.join("d")).unwrap();
+    for _ in 0..3 {
+        let r = a.pull_from(&b).await;
+        assert_eq!((1, 0, 0), (r.deferred, r.conflicts, r.taken), "{r:?}");
+    }
+    b.write_at("d", b"a file", 1_000);
+    let r = a.pull_from(&b).await;
+    assert_eq!((0, 1), (r.deferred, r.conflicts), "{r:?}");
+    settle(&[&a, &b]).await;
+    assert_eq!(texts(&a), ["one".into(), "a file".into()].into());
+}
+
+/// A deleted the folder, B edited a file in it, A stopped before that file was in place, B then deleted
+/// the folder too: it stays deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_deleted_on_both_stays_deleted_after_a_stop() {
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("d/x.txt", b"one");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    a.sync.scan().await.unwrap();
+    b.write("d/x.txt", b"edited on B");
+    b.sync.scan().await.unwrap();
+    a.restart(Some(FaultPlan::stop_at(0)));
+    a.sync.scan().await.unwrap();
+    assert!(a.sync.pull(&a.link_to(&b)).await.is_err());
+    a.restart(None);
+    std::fs::remove_dir_all(b.root.join("d")).unwrap();
+    for _ in 0..3 {
+        a.pull_from(&b).await;
+        b.pull_from(&a).await;
+    }
+    assert_eq!(
+        (false, false),
+        (a.root.join("d").exists(), b.root.join("d").exists())
+    );
+}
+
+/// A and C deleted a folder, B edited files in it and made a new folder there (`file`: or put a file
+/// under the name of one). A, then C, then B are stopped anywhere while they pull that. What a person
+/// does next holds everywhere: no edit is gone, and a folder deleted then stays deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_anywhere_while_a_folder_is_made_again_changes_nothing() {
+    /// The device pulls and is stopped at its `at`th point. Whether it was.
+    async fn stop(d: &mut Device, from: &Device, at: Option<usize>) -> bool {
+        let Some(at) = at else { return true };
+        d.restart(Some(FaultPlan::stop_at(at)));
+        d.sync.scan().await.unwrap();
+        let stopped = d.sync.pull(&d.link_to(from)).await.is_err();
+        d.restart(None);
+        stopped
+    }
+    /// A pull of this passes at most so many points.
+    const STOPS: usize = 21;
+    #[derive(Clone, Copy, Debug)]
+    struct Case {
+        stops: [Option<usize>; 3],
+        file: bool,
+        then: &'static str,
+    }
+    /// Whether every stop asked for was there to stop at.
+    async fn run(case: Case) -> bool {
+        let (mut a, mut b, mut c) = (Device::new(1), Device::new(2), Device::new(3));
+        a.write("keep.txt", b"kept");
+        a.write("d/x.txt", b"one");
+        a.write("d/e/y.txt", b"two");
+        a.write("d/f/old.txt", b"old");
+        for _ in 0..2 {
+            for (x, y) in [(&b, &a), (&c, &a), (&a, &b), (&a, &c)] {
+                x.pull_from(y).await;
+            }
+        }
+        std::fs::remove_dir_all(a.root.join("d")).unwrap();
+        a.sync.scan().await.unwrap();
+        c.pull_from(&a).await;
+        b.write("d/x.txt", b"edited on B");
+        b.write("d/e/y.txt", b"edited on B too");
+        b.write("d/new/z.txt", b"made on B");
+        if case.file {
+            std::fs::remove_dir_all(b.root.join("d/f")).unwrap();
+            b.write("d/f", b"a file now");
+        }
+        b.sync.scan().await.unwrap();
+        let mut all = stop(&mut a, &b, case.stops[0]).await;
+        all &= stop(&mut c, &b, case.stops[1]).await;
+        all &= stop(&mut b, &a, case.stops[2]).await;
+        // wasl#126, with or without a stop: B deletes a file before it hears that A or C, who had
+        // deleted what was there, have it now.
+        let edited = ["d/x.txt", "d/e/y.txt", "d/f"];
+        let there = |d: &Device, f: &&str| d.root.join(f).is_file();
+        let known: Vec<&str> = edited
+            .into_iter()
+            .filter(|f| there(&a, f) || there(&c, f))
+            .collect();
+        let mut edits = ["edited on B", "edited on B too", "made on B"];
+        match case.then {
+            "deleted" => std::fs::remove_dir_all(b.root.join("d")).unwrap(),
+            "edited" if a.root.join("d/x.txt").exists() => {
+                a.write("d/x.txt", b"edited on A after the stop");
+                edits[0] = "edited on A after the stop";
+            }
+            _ => {}
+        }
+        settle(&[&a, &b, &c]).await;
+        let end = settle::everything(&a);
+        for d in [&b, &c] {
+            assert_eq!(end, settle::everything(d), "{case:?}");
+        }
+        if case.then == "deleted" {
+            for back in end.keys().filter(|k| *k != "keep.txt") {
+                assert!(
+                    known.iter().any(|f| f.starts_with(back)),
+                    "{case:?}: {back} of {end:?}"
+                );
+            }
+        } else {
+            let texts = texts(&a);
+            assert!(edits.iter().all(|t| texts.contains(*t)), "{case:?}: {end:?}");
+        }
+        all
+    }
+    let mut cases = Vec::new();
+    for file in [false, true] {
+        for then in ["", "deleted", "edited"] {
+            for i in 0..STOPS {
+                let some = [
+                    [Some(i), None, None],
+                    [Some(i), Some(i), None],
+                    [Some(i), Some(i / 2), Some(i % 5)],
+                ];
+                cases.extend(some.map(|stops| Case { stops, file, then }));
+            }
+        }
+    }
+    let mut cases = cases.into_iter();
+    let (mut running, mut stopped, mut wrong) = (tokio::task::JoinSet::new(), 0, Vec::new());
+    loop {
+        while running.len() < 8
+            && let Some(case) = cases.next()
+        {
+            running.spawn(run(case));
+        }
+        match running.join_next().await {
+            Some(Ok(all)) => stopped += usize::from(all),
+            Some(Err(e)) => wrong.push(e.to_string()),
+            None => break,
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(6)].join("\n")
+    );
+    assert!(
+        stopped > 150,
+        "only {stopped} runs were stopped where they should be"
+    );
+}

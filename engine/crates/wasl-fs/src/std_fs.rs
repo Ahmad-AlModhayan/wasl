@@ -244,7 +244,13 @@ impl LocalFs for StdFs {
             return Ok(false);
         }
         for e in &entries {
-            let _ = fs::remove_file(e.path());
+            // A transfer that was stopped leaves its chunks in a folder of Wasl's own.
+            let chunks = e.file_name().to_string_lossy().ends_with(crate::PART_SUFFIX)
+                && e.file_type().is_ok_and(|t| t.is_dir());
+            let _ = match chunks {
+                true => fs::remove_dir_all(e.path()),
+                false => fs::remove_file(e.path()),
+            };
         }
         fs::remove_dir(&p)?;
         Ok(true)
