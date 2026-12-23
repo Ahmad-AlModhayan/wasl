@@ -1203,33 +1203,35 @@ async fn only_a_run_that_went_through_looks_at_drive_again() {
 }
 
 /// What failed in the first look at Drive can go through in the second: the run then ends well, as
-/// the folder's status says.
+/// the folder's status says. Its counts are what both did, and a file tried twice counts once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_look_that_went_through_is_the_result() {
-    let (a, b, drive) = two().await;
-    a.write("gone.txt", "gone");
-    settle(&a, &b).await;
-    a.add_drive(&drive).await.unwrap();
-    a.ok(Trigger::Preview).await;
-    std::fs::remove_file(b.root.join("gone.txt")).unwrap();
-    b.devices.sync_pair(&b.pair(), Trigger::Manual).await;
-    a.write("late.txt", "late");
-    drive.fail_next(
-        wasl_engine::Op::Upload,
-        DriveError::Http {
-            code: 400,
-            reason: None,
-            message: "once".into(),
-        },
-    );
-    let r = a.ok(Trigger::Schedule).await;
-    assert_eq!(
-        Some(1),
-        r.summary.map(|s| s.uploads),
-        "what the first look did counts"
-    );
-    assert_eq!(Some(RunStatus::Success), a.pair().status.last_status);
-    assert_eq!(a.files(), on_drive(&drive));
+    for fails in [false, true] {
+        let (a, b, drive) = two().await;
+        a.write("keep.txt", "keep");
+        a.write("gone.txt", "gone");
+        settle(&a, &b).await;
+        a.add_drive(&drive).await.unwrap();
+        a.ok(Trigger::Preview).await;
+        std::fs::remove_file(b.root.join("gone.txt")).unwrap();
+        b.devices.sync_pair(&b.pair(), Trigger::Manual).await;
+        a.write("one.txt", "one");
+        a.write("two.txt", "two");
+        if fails {
+            drive.fail_next(
+                wasl_engine::Op::Upload,
+                DriveError::Http {
+                    code: 400,
+                    reason: None,
+                    message: "once".into(),
+                },
+            );
+        }
+        let done = a.ok(Trigger::Schedule).await.summary.unwrap();
+        assert_eq!((2, 1), (done.uploads, done.delete_remote), "{fails}");
+        assert_eq!(Some(RunStatus::Success), a.pair().status.last_status);
+        assert_eq!(a.files(), on_drive(&drive));
+    }
 }
 
 /// Stop, or a pause, while the devices sync also holds back the second look at Drive, in a run the

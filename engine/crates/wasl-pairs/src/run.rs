@@ -139,6 +139,7 @@ impl Pairs {
         else {
             return PairRun::drive(drive);
         };
+        let stop = engine.stop_pressed(pair_id);
         // A run that went through but for some items (a file a program holds open, one Drive refuses)
         // leaves those as they are, run after run: only what the devices change now counts below.
         let left = if drive.status == RunStatus::Partial {
@@ -146,7 +147,6 @@ impl Pairs {
         } else {
             HashMap::new()
         };
-        let stop = engine.stop_pressed(pair_id);
         let with_devices = devices.sync_pair(&pair, trigger).await;
         // What the devices deleted or replaced here reaches Drive in this same run. Left for the next
         // one, it would be undone by a device that starts with this Drive folder meanwhile, and the two
@@ -305,15 +305,29 @@ fn skipped(message: &str) -> RunOutcome {
     }
 }
 
-/// The outcome of a run's two passes with Drive: how things stand after the second, with what the
-/// first one did. A second pass that didn't run changes nothing.
+/// The outcome of a run's two passes with Drive: how things stand after the second, with what both
+/// did. A second pass that didn't run changes nothing.
 fn then(first: RunOutcome, second: RunOutcome) -> RunOutcome {
-    match (first.status, second.status) {
-        (_, RunStatus::Skipped) | (RunStatus::Success, RunStatus::Success) => first,
-        (_, RunStatus::Success | RunStatus::Partial) => RunOutcome {
-            summary: first.summary,
-            ..second
-        },
+    match second.status {
+        RunStatus::Skipped => first,
+        RunStatus::Success | RunStatus::Partial => {
+            // What failed in the first pass is in the second one's counts again: not added twice.
+            let retried = first.status == RunStatus::Partial;
+            let both = |a: u64, b: u64| if retried { a.max(b) } else { a + b };
+            let few = |a: u32, b: u32| both(a.into(), b.into()).try_into().unwrap_or(u32::MAX);
+            let mut summary = first.summary.clone();
+            if let (Some(all), Some(more)) = (&mut summary, &second.summary) {
+                all.uploads = few(all.uploads, more.uploads);
+                all.upload_bytes = both(all.upload_bytes, more.upload_bytes);
+                all.delete_remote = few(all.delete_remote, more.delete_remote);
+            }
+            let last = if first.status == second.status && !retried {
+                first
+            } else {
+                second
+            };
+            RunOutcome { summary, ..last }
+        }
         _ => second,
     }
 }
