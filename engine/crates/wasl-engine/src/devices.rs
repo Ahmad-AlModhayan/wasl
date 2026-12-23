@@ -1602,7 +1602,6 @@ fn peer_entry(key: &str, v: &Version) -> RemoteEntry {
     }
 }
 
-/// What another device takes from here on its next pull.
 /// Takes out of `gone` (deleted here, still there) the folders that will stay there: one that
 /// holds something the deletion doesn't reach, such as a file edited there.
 fn keeps_no_folder_there(gone: &mut Vec<(String, bool)>, there: &BTreeSet<String>) {
@@ -1633,6 +1632,7 @@ impl<R: Read> Read for Stoppable<'_, R> {
     }
 }
 
+/// What another device takes from here on its next pull.
 fn sent(key: &str, local: LocalEntry, reason: &str, why: PlanReason) -> Action {
     let (parent_key, name) = (
         parent_of(key).unwrap_or("").to_owned(),
