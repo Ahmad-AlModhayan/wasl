@@ -604,7 +604,7 @@ fn outcome_code(o: &RunOutcome) -> u8 {
 fn outcome_line(name: &str, o: &RunOutcome) -> (String, Option<String>) {
     let (msg, details) = match &o.message {
         // A successful run's message counts what moved between devices; nothing went wrong.
-        Some(_) if o.status == RunStatus::Success => (String::new(), None),
+        Some(raw) if o.status == RunStatus::Success => (String::new(), Some(words::plain(raw))),
         Some(raw) => {
             let r = words::run_cause(o.status == RunStatus::Partial, o.error_kind, raw, name);
             (r.text, r.details)
@@ -924,7 +924,12 @@ async fn pair_add(
         return Err(Fail::new(NOT_FOUND, t!(NoSuchFolder, folder.display())));
     }
     // Before anything is made, so that a wrong name leaves nothing behind.
-    let devices = named_devices(&c, &to.with).await?;
+    let shared = to.all_devices || !to.with.is_empty();
+    let devices = if to.all_devices {
+        other_devices(&c).await?
+    } else {
+        named_devices(&c, &to.with).await?
+    };
     let name = name.unwrap_or_else(|| {
         folder
             .file_name()
@@ -953,7 +958,6 @@ async fn pair_add(
     pair.created_at = now;
     pair.updated_at = now;
     c.create_pair(pair.clone()).await?;
-    let shared = to.all_devices || !devices.is_empty();
     if shared && let Err(e) = share(&c, &pair.id, to.all_devices, &devices).await {
         // A folder that reaches no device is not what was asked for: taken back.
         if c.delete_pair(&pair.id).await.is_err() {
@@ -966,7 +970,7 @@ async fn pair_add(
         t!(PairAdded, pair.name, folders(&pair), method_label(method))
     );
     if to.all_devices {
-        println!("{}", t!(PairForAll, pair.name));
+        println!("{}", t!(PairForAll, pair.name, names_of(&devices)));
     } else if shared {
         println!("{}", t!(PairOffered, pair.name, names_of(&devices)));
     }
@@ -1429,8 +1433,30 @@ async fn named_devices(c: &Client, with: &[String]) -> R<Vec<(String, String)>> 
     }
     let info = c.devices().await?;
     with.iter()
-        .map(|w| find_device(&info, w).map(|d| (d.id.clone(), i18n::clean(&d.name))))
+        .map(|w| {
+            let d = find_device(&info, w)?;
+            if d.this_device {
+                return Err(Fail::new(USAGE, t!(PickOtherDevice)));
+            }
+            Ok((d.id.clone(), i18n::clean(&d.name)))
+        })
         .collect()
+}
+
+/// The devices `--all-devices` offers the folder to: every other one kept here. A folder is
+/// offered only to devices listed by name, so they are listed.
+async fn other_devices(c: &Client) -> R<Vec<(String, String)>> {
+    let info = c.devices().await?;
+    let others: Vec<(String, String)> = info
+        .devices
+        .iter()
+        .filter(|d| !d.this_device && d.known)
+        .map(|d| (d.id.clone(), i18n::clean(&d.name)))
+        .collect();
+    if others.is_empty() {
+        return Err(Fail::new(NOT_FOUND, t!(OnlyThisDevice)));
+    }
+    Ok(others)
 }
 
 fn ids_of(devices: &[(String, String)]) -> Vec<String> {

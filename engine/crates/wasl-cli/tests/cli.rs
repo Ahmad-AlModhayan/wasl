@@ -31,6 +31,8 @@ struct Fake {
     /// When set, every other run that succeeds says this about itself, as a run between devices
     /// does.
     success_note: Mutex<Option<String>>,
+    /// When set, this computer is the only device.
+    alone: std::sync::atomic::AtomicBool,
     /// When set, sharing with devices is refused.
     share_refused: std::sync::atomic::AtomicBool,
     /// When set, removing a pair is refused.
@@ -421,6 +423,13 @@ impl Handler for Fake {
                     was_reset: None,
                     pair_rule: None,
                     entry: None,
+                })
+            }
+            Request::Devices if self.alone.load(std::sync::atomic::Ordering::SeqCst) => {
+                ok(wasl_ipc::DevicesInfo {
+                    enabled: true,
+                    listen: None,
+                    devices: Vec::new(),
                 })
             }
             Request::Devices => ok(wasl_ipc::DevicesInfo {
@@ -2807,9 +2816,13 @@ async fn pair_add_shares_with_all_devices_and_with_a_drive_folder_too() {
     assert_eq!(0, r.code, "{}", r.stderr);
     let p = d.fake.created.lock().unwrap().clone().unwrap();
     assert_eq!(wasl_proto::Route::Devices, p.route);
-    assert!(r.stdout.contains("all your devices"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("all your devices and offered to: هاتفي."),
+        "{}",
+        r.stdout
+    );
     assert_eq!(
-        format!("with {} true ", p.id),
+        format!("with {} true WASL-BBBB", p.id),
         d.fake.introductions.lock().unwrap()[1]
     );
     let r = wasl(d.dir.path(), "ar", &["pair", "add", &folder, "--all-devices"]).await;
@@ -2859,6 +2872,35 @@ async fn pair_add_that_cannot_share_leaves_no_folder_behind() {
     let r = wasl(d.dir.path(), "en", &["pair", "add", &folder, "--all-devices"]).await;
     assert_eq!(2, r.code, "{}{}", r.stdout, r.stderr);
     assert!(r.stderr.contains("wasl pair remove \"Camera\""), "{}", r.stderr);
+    // What was and was not shared by then is not guessed at.
+    assert!(!r.stderr.contains("no device"), "{}", r.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pair_add_refuses_this_computer_and_an_empty_group_before_anything_is_made() {
+    let d = start();
+    let (_local, folder) = camera();
+    let args = [
+        "pair",
+        "add",
+        &folder,
+        "Backups/Camera",
+        "--create-drive-folder",
+        "--with",
+        "WASL-AAAA",
+    ];
+    let r = wasl(d.dir.path(), "en", &args).await;
+    assert_eq!(2, r.code, "{}{}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("another device"), "{}", r.stderr);
+    d.fake.alone.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = wasl(d.dir.path(), "en", &["pair", "add", &folder, "--all-devices"]).await;
+    assert_eq!(4, r.code, "{}{}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("wasl device add"), "{}", r.stderr);
+    assert!(d.fake.created.lock().unwrap().is_none());
+    assert!(
+        d.fake.resolved.lock().unwrap().is_empty(),
+        "no Drive folder either"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2892,4 +2934,8 @@ async fn a_successful_runs_note_is_not_read_as_an_error() {
     assert_eq!(0, r.code, "{}", r.stderr);
     assert!(r.stdout.contains("Work: synced"), "{}", r.stdout);
     assert_eq!("", r.stderr);
+    // Asked for, it is still there to read.
+    let r = wasl(d.dir.path(), "en", &["--details", "sync", "Work"]).await;
+    assert!(r.stderr.contains("received from 1 device"), "{}", r.stderr);
+    assert!(!r.stderr.contains("catalogue"), "{}", r.stderr);
 }

@@ -156,7 +156,7 @@ pub enum PairCmd {
         /// A device to share the folder with and offer it to (ID or name); repeat for more.
         #[arg(long = "with", value_name = "DEVICE", conflicts_with = "all_devices")]
         with: Vec<String>,
-        /// Share with all your devices, also the ones you add later, and offer it to them.
+        /// Share with all your devices, and offer it to the ones you have now.
         #[arg(long)]
         all_devices: bool,
         /// The Google account (email). Needed only when more than one is signed in.
