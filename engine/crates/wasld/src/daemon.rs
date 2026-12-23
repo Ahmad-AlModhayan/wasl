@@ -1423,6 +1423,25 @@ impl Daemon {
                 self.emit(Event::Changed);
                 ok(())
             }
+            Request::SharePairWith { id, all, devices } => {
+                let _edit = self.editing(&id).await;
+                let d = self.devices_or_off()?;
+                let ids = devices
+                    .iter()
+                    .map(|s| device_id(s))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if self.store.lock().get_pair(&id).map_err(store_err)?.is_none() {
+                    return Err(RemoteError::refused(
+                        ErrorKind::NotFound,
+                        "refused.no_pair",
+                        Values::default(),
+                        format!("No pair {id}"),
+                    ));
+                }
+                let share = d.share_pair_with(&id, all, &ids).map_err(refusal)?;
+                self.emit(Event::Changed);
+                ok(share)
+            }
             Request::Offers => ok(self.devices.as_ref().map(|d| d.offers()).unwrap_or_default()),
             Request::DeclineOffer { share, from } => {
                 let d = self.devices_or_off()?;

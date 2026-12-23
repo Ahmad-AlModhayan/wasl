@@ -466,6 +466,31 @@ impl WaslDevices {
             .map_err(other)
     }
 
+    /// Shares a pair and says with whom, like `share_pair` and then `share_with` but in one step:
+    /// a device that isn't chosen never sees it, and the connected devices are told at once. A pair
+    /// shared already keeps its code and only its devices change. With `all_devices` false and no
+    /// `devices` it is shared, with no device yet. Returns the code.
+    pub fn share_pair_with(
+        &self,
+        pair_id: String,
+        all_devices: bool,
+        devices: Vec<String>,
+    ) -> Result<String, WaslError> {
+        let _rt = self.rt.enter();
+        let ids = devices
+            .iter()
+            .map(|d| wasl_net::DeviceId::parse(d).map_err(other))
+            .collect::<Result<Vec<_>, _>>()?;
+        if self.engine.engine.store().lock().get_pair(&pair_id)?.is_none() {
+            return Err(WaslError::NotFound {
+                detail: format!("No pair {pair_id}"),
+            });
+        }
+        self.devices
+            .share_pair_with(&pair_id, all_devices, &ids)
+            .map_err(other)
+    }
+
     /// The folders the group's devices offer this phone (§3.3), each sender apart.
     pub fn offers(&self) -> Vec<OfferInfo> {
         let _rt = self.rt.enter();

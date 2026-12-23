@@ -112,17 +112,38 @@ impl Store {
                 "This folder isn't shared yet. Share it first, then choose its devices.".into(),
             ));
         }
-        tx.execute("DELETE FROM pair_share_devices WHERE pair_id = ?1", [pair_id])?;
-        {
-            let mut put = tx.prepare_cached(
-                "INSERT OR IGNORE INTO pair_share_devices (pair_id, device_id) VALUES (?1, ?2)",
-            )?;
-            for d in devices {
-                put.execute(params![pair_id, d])?;
-            }
-        }
+        put_share_devices(&tx, pair_id, devices)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Shares a pair and sets who it is served to, in one transaction: no device can see it shared
+    /// with anyone else in between. A pair shared already keeps its share ID, another one gets
+    /// `new_share`. A pair that syncs only with Drive syncs with devices too from now on. Returns
+    /// the share ID.
+    pub fn share_pair_with(
+        &mut self,
+        pair_id: &str,
+        new_share: &str,
+        all: bool,
+        devices: &[String],
+    ) -> Result<String> {
+        let tx = self.conn.transaction()?;
+        let share = tx.query_row(
+            "INSERT INTO pair_shares (pair_id, share_id, all_devices) VALUES (?1, ?2, ?3)
+             ON CONFLICT (pair_id) DO UPDATE SET all_devices = excluded.all_devices
+             RETURNING share_id",
+            params![pair_id, new_share, all],
+            |r| r.get(0),
+        )?;
+        put_share_devices(&tx, pair_id, devices)?;
+        tx.execute(
+            "UPDATE pairs SET route = CASE WHEN drive_folder_id IS NULL THEN 'devices' ELSE 'drive_and_devices' END
+             WHERE id = ?1 AND route = 'drive'",
+            [pair_id],
+        )?;
+        tx.commit()?;
+        Ok(share)
     }
 
     /// Whether the shared pair `pair_id` may be synced with `device`, either way
@@ -648,6 +669,17 @@ impl Store {
             params![share, from, state.as_str()],
         )? > 0)
     }
+}
+
+/// Replaces the devices a pair is shared with by name.
+fn put_share_devices(tx: &rusqlite::Transaction<'_>, pair_id: &str, devices: &[String]) -> Result<()> {
+    tx.execute("DELETE FROM pair_share_devices WHERE pair_id = ?1", [pair_id])?;
+    let mut put =
+        tx.prepare_cached("INSERT OR IGNORE INTO pair_share_devices (pair_id, device_id) VALUES (?1, ?2)")?;
+    for d in devices {
+        put.execute(params![pair_id, d])?;
+    }
+    Ok(())
 }
 
 /// The setting that says whose no declined `from`'s offer of `share`, when it was not said to

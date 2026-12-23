@@ -3987,7 +3987,8 @@ async fn a_computer_with_no_name_has_one_name_everywhere() {
     assert_eq!(devices.name(), named["name"].as_str().unwrap());
 }
 
-/// Two of one person's devices, connected at home, with nothing shared yet.
+/// Two of one person's devices, connected at home, with only the folder p, which
+/// both have.
 async fn two_at_home() -> (Node, Node) {
     let (a, b) = (node("Laptop"), node("Desktop"));
     let (da, db) = (
@@ -4457,3 +4458,64 @@ async fn a_code_leads_to_this_device_the_way_that_was_chosen() {
 #[cfg(not(target_os = "macos"))]
 #[path = "devices/ways.rs"]
 mod ways;
+
+/// Shared with one device in one call: the other one, which asks all the time, never hears of it,
+/// and the chosen one is told at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_shared_with_chosen_devices_in_one_call_is_seen_by_no_other() {
+    use wasl_ipc::{PairSharing, Request};
+    use wasl_net::PeerLink;
+    let (a, b) = two_at_home().await;
+    let c = node("Tablet");
+    let (da, dc) = (
+        a.daemon.devices.clone().unwrap(),
+        c.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(dc.public_key(), "Tablet", 2).unwrap();
+    dc.join(&da.group_ops(), &da.public_key()).unwrap();
+    // Each looks for the others by itself, which is off in these tests: A tells B over its own.
+    let to_b = b.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    da.connect(to_b).await.unwrap();
+    let ask = dc.endpoint().connect(da.local_addr().unwrap(), Some(da.id()));
+    let ask = ask.await.unwrap();
+    let asking = tokio::spawn(async move {
+        let mut seen = 0;
+        for _ in 0..200 {
+            let offered = ask.offers().await.unwrap().into_iter().map(|o| o.share);
+            let shared = ask.shared().await.unwrap();
+            // Every device of these tests has the folder p.
+            seen += offered.chain(shared).filter(|s| *s != SHARE).count();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        seen
+    });
+    let folder = a.root.parent().unwrap().join("Projects");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut pair = Pair::new("Projects", "Projects", folder.to_str().unwrap());
+    pair.route = Route::Devices;
+    a.daemon.store.lock().create_pair(&pair).unwrap();
+    let share_with = |id: &str, devices: Vec<String>| Request::SharePairWith {
+        id: id.into(),
+        all: false,
+        devices,
+    };
+    // Refused: nothing is shared.
+    for devices in [vec![id(&a)], vec!["junk".into()]] {
+        assert!(a.daemon.handle(share_with("Projects", devices)).await.is_err());
+    }
+    assert!(a.daemon.handle(share_with("nope", vec![id(&b)])).await.is_err());
+    assert_eq!(None, da.sharing("Projects").unwrap());
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let share = a.daemon.handle(share_with("Projects", vec![id(&b)])).await;
+    let share: String = serde_json::from_value(share.unwrap()).unwrap();
+    let got = offers_until(&b, "B is told at once", |o| !o.is_empty()).await;
+    assert_eq!(share, got[0].share);
+    let sharing = PairSharing {
+        share,
+        all_devices: false,
+        devices: vec![id(&b)],
+    };
+    assert_eq!(Some(sharing), da.sharing("Projects").unwrap());
+    assert_eq!(0, asking.await.unwrap(), "C was never shown it");
+}

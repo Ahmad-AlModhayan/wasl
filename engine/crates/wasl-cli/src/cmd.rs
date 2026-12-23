@@ -960,7 +960,11 @@ async fn pair_add(
     pair.created_at = now;
     pair.updated_at = now;
     c.create_pair(pair.clone()).await?;
-    if shared && let Err(e) = share(&c, &pair.id, to.all_devices, &devices).await {
+    if shared
+        && let Err(e) = c
+            .share_pair_with(&pair.id, to.all_devices, ids_of(&devices))
+            .await
+    {
         // A folder that reaches no device is not what was asked for: taken back.
         if c.delete_pair(&pair.id).await.is_err() {
             eprintln!("{}", t!(PairStays, pair.name));
@@ -1534,12 +1538,6 @@ fn names_of(devices: &[(String, String)]) -> String {
     names.join(", ")
 }
 
-/// Shares a new folder with all your devices, or with the ones named.
-async fn share(c: &Client, pair: &str, all: bool, devices: &[(String, String)]) -> Result<(), ClientError> {
-    c.share_pair(pair, None).await?;
-    c.share_with(pair, all, ids_of(devices)).await
-}
-
 async fn device_keep(reference: &str) -> R<u8> {
     let c = connect().await?;
     let info = c.devices().await?;
@@ -1799,12 +1797,20 @@ async fn pair_share(reference: &str, code: Option<&str>, with: &[String]) -> R<u
     let c = connect().await?;
     let p = resolve(&c, reference).await?;
     let devices = named_devices(&c, with).await?;
-    let share = c.share_pair(&p.id, code).await?;
     if !devices.is_empty() {
-        c.share_with(&p.id, false, ids_of(&devices)).await?;
+        if code.is_some() {
+            // Another device made the share: its code first, then with whom it goes on.
+            c.share_pair(&p.id, code).await?;
+        }
+        c.share_pair_with(&p.id, false, ids_of(&devices)).await?;
         println!("{}", t!(PairOffered, p.name, names_of(&devices)));
         return Ok(OK);
     }
+    let share = if code.is_none() && c.sharing(&p.id).await?.is_none() {
+        c.share_pair_with(&p.id, true, Vec::new()).await?
+    } else {
+        c.share_pair(&p.id, code).await?
+    };
     if code.is_some() {
         println!("{}", t!(PairJoinedShare, p.name));
     } else {

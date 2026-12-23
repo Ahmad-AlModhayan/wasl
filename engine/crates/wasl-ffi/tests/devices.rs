@@ -259,11 +259,14 @@ async fn a_folder_is_offered_and_accepted_through_the_binding() {
         .unwrap()
         .id;
     std::fs::write(a.root.join("photo.jpg"), b"pixels").unwrap();
-    let share = a.devices.share_pair("p".into(), None).unwrap();
+    let with_b = || {
+        a.devices
+            .share_pair_with("p".into(), false, vec![b_id.clone()])
+            .unwrap()
+    };
+    let share = with_b();
     a.devices.sync_pair("p".into()).await.unwrap(); // indexes it
-    a.devices
-        .share_with("p".into(), false, vec![b_id.clone()])
-        .unwrap();
+    assert_eq!(share, with_b(), "shared already: it keeps its code");
     let sharing = a.devices.sharing("p".into()).unwrap().unwrap();
     assert_eq!((false, vec![b_id]), (sharing.all_devices, sharing.devices));
 

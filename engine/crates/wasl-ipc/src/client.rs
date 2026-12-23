@@ -599,6 +599,20 @@ impl Client {
         })
         .await
     }
+    /// Shares a pair and says with whom, in one step. Returns the share code.
+    pub async fn share_pair_with(
+        &self,
+        id: &str,
+        all: bool,
+        devices: Vec<String>,
+    ) -> Result<String, ClientError> {
+        self.call(Request::SharePairWith {
+            id: id.into(),
+            all,
+            devices,
+        })
+        .await
+    }
     pub async fn offers(&self) -> Result<Vec<OfferInfo>, ClientError> {
         self.call(Request::Offers).await
     }

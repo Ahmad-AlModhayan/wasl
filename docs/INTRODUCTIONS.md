@@ -67,7 +67,9 @@ A shared pair now has a scope, stored with its share (`pair_shares.all_devices`,
 - **Chosen devices (new shares).** The pair is served only to the devices on its list.
 - **All my devices (shares made before this design).** The pair is served and offered to every member that is known on this device (§3.1), also one added later. The UI shows this as "All my devices" and offers to switch to chosen devices.
 
-The two combine: a pair served to all known devices may also list devices, which are then offered it and served it even while new here. A device that is both known and listed is offered it once, so an app that names each device on such a pair does no harm. In the store a share starts as "all my devices" (`all_devices` defaults to 1), so a share made by code, by `wasl pair share` without `--with`, or by a client from before this design keeps today's meaning; choosing devices is a second step (`ShareWith`), which the screens take at once when they share with chosen devices. As built (2026-10).
+The two combine: a pair served to all known devices may also list devices, which are then offered it and served it even while new here. A device that is both known and listed is offered it once, so an app that names each device on such a pair does no harm. In the store a share starts as "all my devices" (`all_devices` defaults to 1), so a share made by code, by `wasl pair share` without `--with`, or by a client from before this design keeps today's meaning; choosing devices is a second step (`ShareWith`).
+
+**In one step** (2026-12). Between those two calls the pair is shared with all devices, so a device that wasn't chosen could be served it and offered it. `SharePairWith{id, all, devices}` (phone: `share_pair_with`) shares the pair and sets its devices in one transaction, then tells the connected devices to ask for their offers. On a pair shared already it keeps the share code and replaces the devices. With `all` false and no devices the pair is shared with no device yet. Screens use this call, after the person has chosen; the two older calls stay for apps that make them.
 
 `DeviceService` checks the asking device on every request:
 - `shared`, `changes_since`, `chunk_list`, `chunk` and `notify`: the peer must be allowed for that pair, besides the existing reach and route checks;
@@ -204,12 +206,12 @@ Share codes stay available under "More" for devices that can't ask for offers (0
 - `wasl-store`: the tables above.
 - `wasl-net`: `Request::Offers`, `Response::Offers`, `Offer`, `PeerService::offers`, `PeerLink::offers`.
 - `wasl-engine` `DeviceService`: per-peer checks and offers.
-- `wasl-devices`: fetching offers, notes on arrival, `offers()`, `decline_offer`, `share_with`, `keep_device`.
+- `wasl-devices`: fetching offers, notes on arrival, `offers()`, `decline_offer`, `share_pair_with`, `share_with`, `keep_device`.
 
 **Daemon and CLI.**
-- IPC: `Offers`, `DeclineOffer{share, from}`, `AcceptOffer{share, from, local_root, name}`, `ShareWith{id, all, devices}`, `Sharing{id}`, `KeepDevice{id}`; `DeviceInfo` gains `added_by` and `known` (`added_at` was there), both read with defaults from an older daemon. Offers name their sender because one share can be offered by several devices (§3.3).
+- IPC: `Offers`, `DeclineOffer{share, from}`, `AcceptOffer{share, from, local_root, name}`, `SharePairWith{id, all, devices}`, `ShareWith{id, all, devices}`, `Sharing{id}`, `KeepDevice{id}`; `DeviceInfo` gains `added_by` and `known` (`added_at` was there), both read with defaults from an older daemon. Offers name their sender because one share can be offered by several devices (§3.3).
 - CLI: `wasl device offers`, `wasl device accept`, `wasl device decline`, `wasl device keep`, `wasl pair share --with <device>`; `wasl device list` shows what each device is, new devices and who added them.
-- Phone binding (`WaslDevices`): `offers`, `decline_offer`, `accept_offer_as` (and the older `accept_offer`), `keep_device`, `share_with`, `sharing`; `info` carries `added_by`, `known` and `kind`.
+- Phone binding (`WaslDevices`): `offers`, `decline_offer`, `accept_offer_as` (and the older `accept_offer`), `keep_device`, `share_pair_with`, `share_with`, `sharing`; `info` carries `added_by`, `known` and `kind`.
 
 **Native UI clients** (separate repositories communicating across `wasl-ipc` / `wasl-ffi`).
 - **Devices:**

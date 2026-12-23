@@ -1169,6 +1169,43 @@ impl Devices {
     /// refused at its next request. Members tell each other their groups changed, so the devices
     /// listed ask for their offers now.
     pub fn share_with(&self, pair_id: &str, all_devices: bool, devices: &[DeviceId]) -> Result<(), String> {
+        let ids = self.other_members(devices)?;
+        {
+            let mut s = self.store.lock();
+            if s.share_id(pair_id).map_err(|e| e.to_string())?.is_none() {
+                return Err("Share this pair with your devices first.".into());
+            }
+            s.set_share_scope(pair_id, all_devices, &ids)
+                .map_err(|e| e.to_string())?;
+        }
+        self.announce_group(None);
+        Ok(())
+    }
+
+    /// Shares the pair `pair_id` and says with whom ([`Devices::share_with`]) in one step, saved
+    /// together: a device that isn't chosen never sees it shared. A pair shared already keeps its
+    /// share code. The connected devices ask for their offers now. Returns the share code.
+    pub fn share_pair_with(
+        &self,
+        pair_id: &str,
+        all_devices: bool,
+        devices: &[DeviceId],
+    ) -> Result<String, String> {
+        let ids = self.other_members(devices)?;
+        let share = {
+            let mut s = self.store.lock();
+            if s.get_pair(pair_id).map_err(|e| e.to_string())?.is_none() {
+                return Err(format!("No pair {pair_id}"));
+            }
+            s.share_pair_with(pair_id, &ShareId::random().to_hex(), all_devices, &ids)
+                .map_err(|e| e.to_string())?
+        };
+        self.announce_group(None);
+        Ok(share)
+    }
+
+    /// The IDs of `devices`, each once, all of them other members of the group.
+    fn other_members(&self, devices: &[DeviceId]) -> Result<Vec<String>, String> {
         let members: HashSet<DeviceId> = self.members().iter().map(|m| m.id).collect();
         for d in devices {
             if *d == self.key.id() {
@@ -1180,19 +1217,10 @@ impl Devices {
                 ));
             }
         }
-        {
-            let mut s = self.store.lock();
-            if s.share_id(pair_id).map_err(|e| e.to_string())?.is_none() {
-                return Err("Share this pair with your devices first.".into());
-            }
-            let mut ids: Vec<String> = devices.iter().map(ToString::to_string).collect();
-            ids.sort();
-            ids.dedup();
-            s.set_share_scope(pair_id, all_devices, &ids)
-                .map_err(|e| e.to_string())?;
-        }
-        self.announce_group(None);
-        Ok(())
+        let mut ids: Vec<String> = devices.iter().map(ToString::to_string).collect();
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
     }
 
     /// Who the pair `pair_id` is shared with, if it is shared; devices no longer in the group are
