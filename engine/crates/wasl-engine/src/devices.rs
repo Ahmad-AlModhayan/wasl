@@ -1561,10 +1561,10 @@ impl DeviceSync {
     /// them for files made here, and a folder that was deleted meanwhile would come back.
     fn undo_renames<S: AsRef<str>>(&self, pairs: &[(S, S)]) {
         let there = |rel: &str| self.spelled_so(rel, &mut HashMap::new());
-        let Some(((_, new), inside)) = pairs.split_last() else {
+        let Some(((old, new), inside)) = pairs.split_last() else {
             return;
         };
-        if there(new.as_ref()) {
+        if there(new.as_ref()) && !there(old.as_ref()) {
             return;
         }
         for (from, to) in inside.iter().rev().map(|(f, t)| (f.as_ref(), t.as_ref())) {
