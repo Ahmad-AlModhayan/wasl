@@ -2479,6 +2479,7 @@ async fn a_folder_that_comes_back_is_synced_at_once_and_watched_again() {
     };
     let d = start_timed(&g, true, None, None, None, timing).await;
     let c = Client::connect(&d.paths).await.unwrap();
+    std::fs::write(d.root.join("notes.txt"), "one").unwrap();
     let mut p = pair(&d.root);
     p.instant_sync = true;
     c.create_pair(p).await.unwrap();
@@ -2488,6 +2489,8 @@ async fn a_folder_that_comes_back_is_synced_at_once_and_watched_again() {
     );
     tokio::time::sleep(Duration::from_millis(1500)).await;
 
+    // An edit is still waiting to be synced when the folder goes, so the next run finds it gone.
+    std::fs::write(d.root.join("notes.txt"), "one and two").unwrap();
     let away = d.root.with_file_name("unplugged");
     std::fs::rename(&d.root, &away).unwrap();
     let missing = async {

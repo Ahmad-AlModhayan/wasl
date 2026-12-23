@@ -2704,7 +2704,7 @@ async fn a_device_that_needs_an_update_or_was_reset_is_worded_in_both_languages(
             "يحتاج هاتفي إلى تحديث للمزامنة مع هذا الجهاز. حدّث وصل على هاتفي.",
         ),
         ("en", "reset:1", "Error: هاتفي was reset. Add it again."),
-        ("ar", "reset:1", "أعيد ضبط هاتفي. اقرنه من جديد."),
+        ("ar", "reset:1", "أُعيد ضبط هاتفي. أضِفه من جديد."),
     ] {
         let r = wasl(d.dir.path(), lang, &["device", "connect", address]).await;
         assert_ne!(0, r.code);
