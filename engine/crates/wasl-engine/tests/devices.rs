@@ -41,6 +41,8 @@ enum Disk {
     Refusing,
     /// Any name, and the store is a file another connection can open.
     Stored,
+    /// Somebody saves files here while a pull puts others in place.
+    Saved(Arc<common::SlowOpens>),
 }
 
 struct Device {
@@ -86,7 +88,7 @@ impl Device {
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
-        let store = SharedStore::new(match disk {
+        let store = SharedStore::new(match &disk {
             Disk::Stored => Store::open(dir.path().join("wasl.db")).unwrap(),
             _ => Store::open_in_memory().unwrap(),
         });
@@ -104,6 +106,7 @@ impl Device {
             None => match disk {
                 Disk::Windows => common::windows_names_fs(Arc::new(StdFs::new(&root, &bin))),
                 Disk::Refusing => common::refusing_windows_names_fs(Arc::new(StdFs::new(&root, &bin))),
+                Disk::Saved(saves) => common::slow_opens_fs(Arc::new(StdFs::new(&root, &bin)), saves),
                 Disk::Plain | Disk::Stored => Arc::new(StdFs::new(&root, &bin)),
             },
         };
@@ -292,6 +295,84 @@ async fn a_moved_file_costs_no_transfer_and_a_deletion_goes_to_the_bin() {
         b.bin_count(),
         "the deleted file and the moved file's old place"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_saved_in_the_moment_another_arrives_under_its_name_is_never_lost() {
+    // The two texts have one size, so only the time can tell them apart.
+    let (sent, saved) = ("sent from A", "saved on B.");
+    for (had_it, before) in [(false, true), (true, true), (false, false), (true, false)] {
+        let what = format!("had it: {had_it}, before the swap: {before}");
+        let saves = Arc::new(common::SlowOpens::default());
+        let a = Device::new(1);
+        let b = Device::build(2, None, Disk::Saved(saves.clone()));
+        if had_it {
+            a.write("n.txt", b"the first");
+            a.sync.scan().await.unwrap();
+            b.pull_from(&a).await;
+        }
+        a.write("n.txt", sent.as_bytes());
+        let time = filetime::FileTime::from_last_modification_time(
+            &std::fs::metadata(a.root.join("n.txt")).unwrap(),
+        );
+        a.sync.scan().await.unwrap();
+        b.sync.scan().await.unwrap();
+        let place = b.root.join("n.txt");
+        let save = Box::new(move || {
+            std::fs::write(&place, saved).unwrap();
+            if !before {
+                // A coarse clock: the new text has the time of the file that just arrived.
+                let ms = time.unix_seconds() * 1000 + i64::from(time.nanoseconds() / 1_000_000);
+                let same = filetime::FileTime::from_unix_time(ms / 1000, (ms % 1000 * 1_000_000) as u32);
+                filetime::set_file_mtime(&place, same).unwrap();
+            }
+        });
+        let moment = if before {
+            &saves.before_swap
+        } else {
+            &saves.after_swap
+        };
+        *moment.lock().unwrap() = Some(save);
+        let r = b.sync.pull(&b.link_to(&a)).await.unwrap();
+        assert!(moment.lock().unwrap().is_none(), "{what}");
+        assert_eq!(usize::from(before), r.deferred, "{what}");
+        assert_eq!(saved.as_bytes(), b.files()["n.txt"], "{what}");
+
+        for _ in 0..2 {
+            b.pull_from(&a).await;
+            a.pull_from(&b).await;
+        }
+        assert_eq!(a.files(), b.files(), "{what}");
+        let texts: Vec<_> = b.files().into_values().collect();
+        assert!(texts.contains(&saved.as_bytes().to_vec()), "{what}: {texts:?}");
+        assert!(
+            !before || texts.contains(&sent.as_bytes().to_vec()),
+            "{what}: {texts:?}"
+        );
+        assert_eq!(0, b.pull_from(&a).await.deferred, "{what}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_saved_in_the_moment_its_deletion_arrives_stays() {
+    let saves = Arc::new(common::SlowOpens::default());
+    let a = Device::new(1);
+    let b = Device::build(2, None, Disk::Saved(saves.clone()));
+    a.write("n.txt", b"the first");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    std::fs::remove_file(a.root.join("n.txt")).unwrap();
+    a.sync.scan().await.unwrap();
+    b.sync.scan().await.unwrap();
+    let place = b.root.join("n.txt");
+    *saves.before_swap.lock().unwrap() = Some(Box::new(move || std::fs::write(place, "saved on B").unwrap()));
+    let r = b.sync.pull(&b.link_to(&a)).await.unwrap();
+    assert!(saves.before_swap.lock().unwrap().is_none());
+    assert_eq!((1, 0), (r.deferred, b.bin_count()));
+    b.pull_from(&a).await;
+    a.pull_from(&b).await;
+    assert_eq!(b"saved on B".to_vec(), b.files()["n.txt"]);
+    assert_eq!(a.files(), b.files());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3493,4 +3574,84 @@ async fn a_folder_that_stays_open_after_a_stop_is_given_up_after_a_day() {
     a.clock.0.fetch_add(3 * minute, Ordering::Relaxed);
     assert_eq!(2, a.sync.scan().await.unwrap().changed, "d and d/e");
     assert_eq!(0, a.sync.scan().await.unwrap().changed);
+}
+
+/// A stopped pull left the empty folder `d`, and a program has it open. B makes `d` again and deletes it
+/// before A has the file in it: `d` stays deleted.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_noted_folder_made_and_deleted_again_elsewhere_stays_deleted() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("d/x.txt", b"one");
+    settle(&[&a, &b]).await;
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    b.write("d/x.txt", b"edited on B");
+    b.sync.scan().await.unwrap();
+    a.restart(Some(FaultPlan::stop_at(0)));
+    a.sync.scan().await.unwrap();
+    assert!(a.sync.pull(&a.link_to(&b)).await.is_err());
+    a.restart(None);
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .custom_flags(0x0200_0000)
+        .open(a.root.join("d"))
+        .unwrap();
+    std::fs::remove_dir_all(b.root.join("d")).unwrap();
+    settle(&[&a, &b]).await;
+    b.write("d/e/x.txt", b"made again");
+    b.sync.scan().await.unwrap();
+    // Gone before A asks for it, and before B's next scan.
+    std::fs::remove_dir_all(b.root.join("d")).unwrap();
+    a.pull_from(&b).await;
+    for _ in 0..3 {
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+    }
+    assert!(!b.root.join("d").exists());
+    drop(open);
+    settle(&[&a, &b]).await;
+    assert_eq!(
+        (false, false),
+        (a.root.join("d").exists(), b.root.join("d").exists())
+    );
+}
+
+/// The same folder, and B keeps what it made: everything arrives while the program still has `d` open, and
+/// `d` is B's folder then, not one made here. Also when both had deleted `d` without knowing of each other.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_made_again_elsewhere_arrives_where_a_stopped_pull_left_an_empty_one() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for apart in [false, true] {
+        let (mut a, b) = (Device::new(1), Device::new(2));
+        a.write("d/x.txt", b"one");
+        settle(&[&a, &b]).await;
+        std::fs::remove_dir_all(a.root.join("d")).unwrap();
+        b.write("d/x.txt", b"edited on B");
+        b.sync.scan().await.unwrap();
+        a.restart(Some(FaultPlan::stop_at(0)));
+        a.sync.scan().await.unwrap();
+        assert!(a.sync.pull(&a.link_to(&b)).await.is_err());
+        a.restart(None);
+        let _open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .custom_flags(0x0200_0000)
+            .open(a.root.join("d"))
+            .unwrap();
+        std::fs::remove_dir_all(b.root.join("d")).unwrap();
+        b.sync.scan().await.unwrap();
+        if !apart {
+            settle(&[&a, &b]).await;
+        }
+        b.write("d/e/x.txt", b"made again");
+        b.sync.scan().await.unwrap();
+        assert_eq!(0, a.pull_from(&b).await.deferred, "apart: {apart}");
+        assert_eq!(b.files(), a.files());
+        assert_eq!(0, a.sync.scan().await.unwrap().changed, "apart: {apart}");
+        settle(&[&a, &b]).await;
+        assert_eq!(vec!["d/e/x.txt"], a.files().into_keys().collect::<Vec<_>>());
+    }
 }

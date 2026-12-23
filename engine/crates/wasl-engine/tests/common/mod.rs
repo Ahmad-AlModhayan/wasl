@@ -548,6 +548,18 @@ pub struct SlowOpens {
     pub gone: Mutex<Vec<String>>,
     /// Listings of the pair's root that still work; after that the root is gone (a card taken out).
     pub root_listings_left: Mutex<Option<usize>>,
+    /// Somebody saving a file right before the next one is put in place, or right after it.
+    pub before_swap: Mutex<Option<Save>>,
+    pub after_swap: Mutex<Option<Save>>,
+}
+
+pub type Save = Box<dyn FnOnce() + Send>;
+
+fn run(save: &Mutex<Option<Save>>) {
+    let save = save.lock().unwrap().take();
+    if let Some(save) = save {
+        save();
+    }
 }
 
 impl SlowOpens {
@@ -612,6 +624,37 @@ impl LocalFs for SlowOpenFs {
     }
     fn install(&self, staged: &Path, rel: &str, mtime_ms: Option<i64>) -> std::io::Result<wasl_fs::FsEntry> {
         self.inner.install(staged, rel, mtime_ms)
+    }
+    fn install_new(
+        &self,
+        staged: &Path,
+        rel: &str,
+        mtime_ms: Option<i64>,
+    ) -> std::io::Result<wasl_fs::FsEntry> {
+        run(&self.slow.before_swap);
+        let r = self.inner.install_new(staged, rel, mtime_ms);
+        run(&self.slow.after_swap);
+        r
+    }
+    fn install_over(
+        &self,
+        staged: &Path,
+        rel: &str,
+        mtime_ms: Option<i64>,
+        seen: &wasl_fs::FsEntry,
+        copy: Option<&str>,
+    ) -> std::io::Result<Option<wasl_fs::FsEntry>> {
+        run(&self.slow.before_swap);
+        let r = self.inner.install_over(staged, rel, mtime_ms, seen, copy);
+        run(&self.slow.after_swap);
+        r
+    }
+    fn bin_unless_saved(&self, rel: &str, seen: &wasl_fs::FsEntry) -> std::io::Result<Option<String>> {
+        run(&self.slow.before_swap);
+        self.inner.bin_unless_saved(rel, seen)
+    }
+    fn bin_copy(&self, rel: &str) -> std::io::Result<Option<String>> {
+        self.inner.bin_copy(rel)
     }
     fn mkdir(&self, rel: &str) -> std::io::Result<()> {
         self.inner.mkdir(rel)

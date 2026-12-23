@@ -7,10 +7,7 @@ use wasl_core::BaselineEntry;
 
 const NS_PER_MS: i64 = 1_000_000;
 
-/// How near a file's modification time may be to the moment it was recorded (or to the pair's last
-/// run) before that time stops telling a later edit apart: the coarsest file clock Wasl meets
-/// (FAT's 2 s).
-pub const RACY_MS: i64 = 2_000;
+pub use wasl_core::nway::RACY_MS;
 
 impl Store {
     /// The baseline of a pair, by key.
