@@ -744,6 +744,7 @@ mod tests {
             name: name.into(),
             files: 1_240,
             bytes: 2_100_000_000,
+            with_drive: i == 1,
         };
         let answer = Response::Offers(vec![offer(1, "Projects"), offer(2, "صور العائلة")]);
         assert_eq!(decode_response(body(&encode(&answer))).unwrap(), answer);
@@ -764,6 +765,39 @@ mod tests {
             decode_response(body(&encode(&long_name))),
             Err(ProtoError::Limit(_))
         ));
+    }
+
+    /// Versions before `with_drive` send offers without it and are sent offers with it.
+    #[test]
+    fn an_offer_is_read_with_and_without_what_it_says_about_drive() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Before {
+            share: ShareId,
+            name: String,
+            files: u64,
+            bytes: u64,
+        }
+        fn read<T: serde::de::DeserializeOwned>(sent: &impl Serialize) -> T {
+            let mut bytes = Vec::new();
+            ciborium::into_writer(sent, &mut bytes).unwrap();
+            ciborium::from_reader(bytes.as_slice()).unwrap()
+        }
+        let before = || Before {
+            share: ShareId([1; 16]),
+            name: "Projects".into(),
+            files: 2,
+            bytes: 15,
+        };
+        let now = |with_drive| Offer {
+            share: ShareId([1; 16]),
+            name: "Projects".into(),
+            files: 2,
+            bytes: 15,
+            with_drive,
+        };
+        assert_eq!(now(false), read::<Offer>(&before()));
+        assert_eq!(before(), read::<Before>(&now(true)));
+        assert_eq!(now(true), read::<Offer>(&now(true)));
     }
 
     #[test]

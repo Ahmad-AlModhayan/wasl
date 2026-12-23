@@ -270,6 +270,15 @@ fn offer(share: &str, name: &str) -> NewOffer {
         name: name.into(),
         files: 3,
         bytes: 300,
+        with_drive: false,
+    }
+}
+
+/// [`offer`] from a device that also syncs the folder with Drive.
+fn drive_offer(share: &str, name: &str) -> NewOffer {
+    NewOffer {
+        with_drive: true,
+        ..offer(share, name)
     }
 }
 
@@ -318,6 +327,70 @@ fn received_offers_follow_what_the_sender_offers_now() {
     assert!(s.put_received_offers("WASL-A", &[], 6).unwrap());
     assert_eq!(vec![("s2".to_string(), "WASL-A".to_string())], shares(&s));
     assert!(!s.set_offer_state("gone", "WASL-A", OfferState::Declined).unwrap());
+}
+
+#[test]
+fn an_offer_keeps_what_the_sender_says_about_drive() {
+    let mut s = store();
+    let with_drive = |s: &Store, share: &str, from: &str| {
+        let offer = s.received_offer(share, from).unwrap();
+        let listed = s.received_offers().unwrap().into_iter();
+        let listed = listed.filter(|o| o.share == share && o.from_device == from);
+        assert_eq!(
+            offer.clone().into_iter().collect::<Vec<_>>(),
+            listed.collect::<Vec<_>>()
+        );
+        offer.map(|o| o.with_drive)
+    };
+    let kept = |s: &Store| -> i64 {
+        let sql = "SELECT COUNT(*) FROM settings WHERE key GLOB 'offer_with_drive:*'";
+        s.connection().query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    let said = [drive_offer("s1", "Projects"), offer("s2", "Photos")];
+    assert!(s.put_received_offers("WASL-A", &said, 1).unwrap());
+    assert!(!s.put_received_offers("WASL-A", &said, 2).unwrap(), "nothing new");
+    // Each sender speaks for itself.
+    s.put_received_offers("WASL-B", &[offer("s1", "Projects")], 2)
+        .unwrap();
+    assert_eq!(Some(true), with_drive(&s, "s1", "WASL-A"));
+    assert_eq!(Some(false), with_drive(&s, "s2", "WASL-A"));
+    assert_eq!(Some(false), with_drive(&s, "s1", "WASL-B"));
+
+    // Whatever the answer to it.
+    for state in [OfferState::Declined, OfferState::New, OfferState::Accepted] {
+        s.set_offer_state("s1", "WASL-A", state).unwrap();
+        assert_eq!(Some(true), with_drive(&s, "s1", "WASL-A"), "{state:?}");
+    }
+
+    // The latest word counts, and it alone is news. With no name to show, nothing is taken over.
+    let now = [offer("s1", "Projects"), drive_offer("s2", "Photos")];
+    s.put_received_offers("WASL-A", &[offer("s1", ""), offer("s2", "")], 3)
+        .unwrap();
+    assert_eq!(Some(true), with_drive(&s, "s1", "WASL-A"));
+    assert!(s.put_received_offers("WASL-A", &now, 4).unwrap());
+    assert_eq!(Some(false), with_drive(&s, "s1", "WASL-A"));
+    assert_eq!(Some(true), with_drive(&s, "s2", "WASL-A"));
+
+    // Accepted and not offered any more: the row stays, what it said doesn't. An answer that may
+    // leave folders out says nothing about the ones it leaves out.
+    s.put_received_offers("WASL-A", &said, 5).unwrap();
+    s.put_some_received_offers("WASL-A", &[], 6).unwrap();
+    assert_eq!(Some(true), with_drive(&s, "s1", "WASL-A"));
+    assert!(s.put_received_offers("WASL-A", &[], 7).unwrap());
+    assert_eq!(Some(false), with_drive(&s, "s1", "WASL-A"));
+    assert_eq!(0, kept(&s));
+
+    // Nothing is kept about an offer that is gone.
+    let many = [drive_offer("s3", "x"), drive_offer("s4", "x")];
+    s.put_received_offers("WASL-B", &many, 8).unwrap();
+    assert_eq!(2, kept(&s));
+    s.trim_received_offers(1, 9).unwrap();
+    assert_eq!(1, kept(&s), "cut for room");
+    s.put_received_offers("WASL-C", &many, 9).unwrap();
+    s.forget_device("WASL-B").unwrap();
+    assert_eq!(2, kept(&s), "WASL-C's");
+    s.forget_all_devices().unwrap();
+    assert_eq!(0, kept(&s));
 }
 
 #[test]
@@ -549,6 +622,7 @@ fn accepting_never_re_keys_a_shared_pair_and_sets_share_route_and_offer_together
             name: "Projects".into(),
             files: 1,
             bytes: 1,
+            with_drive: false,
         }],
         1,
     )

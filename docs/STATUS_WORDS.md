@@ -196,6 +196,22 @@ falling back to English.
 - English: {device} shares {folder} only the way chosen there, so its files don't reach this device. Choose the same way on both devices.
 - Arabic: يشارك {device} المجلد {folder} بالطريقة المختارة عليه فقط، لذلك لا تصل ملفاته إلى هذا الجهاز. اختر الطريقة نفسها على الجهازين.
 
+## `folder.drive_kept_by`
+
+- Note: A line that says how a folder syncs, on a device where it syncs only with the person's other devices. {device} is the name of the one that also syncs it with Google Drive.
+- Values: device
+- Fix: none
+- English: Syncs with your devices; Drive copy is kept by {device}
+- Arabic: يتزامن مع أجهزتك، ويتولى {device} النسخة المحفوظة على Drive
+
+## `offer.also_with_drive`
+
+- Note: Beside a folder another device offers, before the person accepts it, on a device with no Google account. {device} is the name of the device that offers it.
+- Values: device
+- Fix: none
+- English: {device} also syncs this folder with Google Drive. You don't need a Google account here: it can sync with your devices only.
+- Arabic: يزامن {device} هذا المجلد مع Google Drive أيضًا. لا تحتاج إلى حساب Google هنا، إذ يمكن أن يتزامن المجلد مع أجهزتك فقط.
+
 ## `device.online`
 
 - Note: Status of a device in the list of the person's devices: connected now and not syncing.

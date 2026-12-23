@@ -49,6 +49,8 @@ pub struct NewOffer {
     pub name: String,
     pub files: u64,
     pub bytes: u64,
+    /// Whether the sender also syncs it with Google Drive.
+    pub with_drive: bool,
 }
 
 /// A folder another device offered this one (§3.3), one row per (share, sender).
@@ -64,6 +66,8 @@ pub struct ReceivedOffer {
     /// Unix ms, by this device's clock.
     pub first_seen: i64,
     pub state: OfferState,
+    /// Whether the sender also syncs it with Google Drive, as it said last.
+    pub with_drive: bool,
 }
 
 impl Store {
@@ -510,7 +514,9 @@ impl Store {
     /// Every offer received, oldest first.
     pub fn received_offers(&self) -> Result<Vec<ReceivedOffer>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT share, from_device, name, files, bytes, first_seen, state FROM received_offers
+            "SELECT share, from_device, name, files, bytes, first_seen, state,
+                    EXISTS (SELECT 1 FROM settings WHERE key = 'offer_with_drive:' || from_device || ':' || share)
+             FROM received_offers
              ORDER BY first_seen, share, from_device",
         )?;
         let mut rows = stmt.query([])?;
@@ -524,7 +530,9 @@ impl Store {
     /// The offer of `share` from `from`.
     pub fn received_offer(&self, share: &str, from: &str) -> Result<Option<ReceivedOffer>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT share, from_device, name, files, bytes, first_seen, state FROM received_offers
+            "SELECT share, from_device, name, files, bytes, first_seen, state,
+                    EXISTS (SELECT 1 FROM settings WHERE key = 'offer_with_drive:' || from_device || ':' || share)
+             FROM received_offers
              WHERE share = ?1 AND from_device = ?2",
         )?;
         let mut rows = stmt.query(params![share, from])?;
@@ -586,6 +594,7 @@ impl Store {
                     to_i64(o.bytes),
                     now
                 ])?;
+                changed += note_with_drive(&tx, from, &o.share, o.with_drive)?;
                 match before {
                     None => answer_by_others_no(&tx, &o.share, from)?,
                     // Another device's no was to the name it had: ask, unless one is to this name.
@@ -614,6 +623,19 @@ impl Store {
                 tx.prepare_cached("DELETE FROM received_offers WHERE share = ?1 AND from_device = ?2")?;
             for share in held.iter().filter(|s| !keep.contains(s.as_str())) {
                 changed += del.execute(params![share, from])?;
+            }
+            // One accepted from it that it doesn't offer any more: whether it still syncs the
+            // folder with Drive isn't known.
+            if also_kept == OfferState::Accepted.as_str() {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT share FROM received_offers WHERE from_device = ?1 AND state = 'accepted'",
+                )?;
+                let accepted: Vec<String> = stmt
+                    .query_map([from], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for share in accepted.iter().filter(|s| !keep.contains(s.as_str())) {
+                    changed += note_with_drive(&tx, from, share, false)?;
+                }
             }
         }
         drop_notes_of_gone_offers(&tx)?;
@@ -678,6 +700,7 @@ impl Store {
                 all -= 1;
             }
         }
+        drop_notes_of_gone_offers(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -729,6 +752,27 @@ fn answered_key(from: &str, share: &str) -> String {
 /// the sender calls it something else.
 fn refused_key(from: &str, share: &str) -> String {
     format!("offer_refused:{from}:{share}")
+}
+
+/// The setting that is there while `from` says it also syncs the folder it offers as `share` with
+/// Google Drive. It outlives the answer to the offer: an accepted folder says who keeps the copy.
+fn with_drive_key(from: &str, share: &str) -> String {
+    format!("offer_with_drive:{from}:{share}")
+}
+
+/// Keeps whether `from` also syncs `share` with Google Drive. 1 if that is new here, else 0.
+fn note_with_drive(
+    tx: &rusqlite::Transaction<'_>,
+    from: &str,
+    share: &str,
+    with_drive: bool,
+) -> Result<usize> {
+    let sql = if with_drive {
+        "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, '1')"
+    } else {
+        "DELETE FROM settings WHERE key = ?1"
+    };
+    Ok(tx.execute(sql, [with_drive_key(from, share)])?)
 }
 
 /// Makes `from`'s offer of `share`, declined by a no to another device, new again, unless another
@@ -783,7 +827,8 @@ fn answer_by_others_no(tx: &rusqlite::Transaction<'_>, share: &str, from: &str) 
 /// with many devices.
 fn drop_notes_of_gone_offers(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     tx.execute(
-        "DELETE FROM settings WHERE (key GLOB 'offer_answered:*' OR key GLOB 'offer_refused:*')
+        "DELETE FROM settings
+         WHERE (key GLOB 'offer_answered:*' OR key GLOB 'offer_refused:*' OR key GLOB 'offer_with_drive:*')
          AND NOT EXISTS (SELECT 1 FROM received_offers
                          WHERE from_device = substr(key, instr(key, ':') + 1,
                                                     instr(substr(key, instr(key, ':') + 1), ':') - 1)
@@ -805,5 +850,6 @@ fn offer_row(r: &rusqlite::Row<'_>) -> Result<ReceivedOffer> {
         first_seen: r.get(5)?,
         state: OfferState::parse(&state)
             .ok_or_else(|| StoreError::Corrupt(format!("offer state {state}")))?,
+        with_drive: r.get(7)?,
     })
 }
