@@ -93,6 +93,23 @@ impl From<WaslError> for DeviceNameError {
     }
 }
 
+/// Why [`WaslEngine::preview_typed`] gave no preview.
+// A uniffi error enum can't box a record, and the refusal is returned once per tap.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum PreviewError {
+    /// The catalogue's entry in the language asked for. A `wait.*` key is something to wait for
+    /// (look again later); a `refused.*` key stays until the person changes something.
+    #[error("{}", words.text)]
+    Refused { words: wasl_proto::Rendered },
+    /// [`WaslEngine::cancel_preview`] stopped it.
+    #[error("cancelled")]
+    Cancelled,
+    /// Anything else, in English.
+    #[error("{detail}")]
+    Failed { detail: String },
+}
+
 /// Why [`WaslEngine::create_pair_typed`], [`WaslEngine::update_pair_typed`] or
 /// [`WaslEngine::delete_pair_typed`] didn't happen: the same refusals as `create_pair`,
 /// `update_pair` and `delete_pair`, with a pair rule's words typed (wasl#61).
@@ -800,6 +817,23 @@ impl WaslEngine {
         let preview = self.pairs.preview(&self.engine, devices.as_deref(), &id).await;
         self.touched();
         Ok(preview?)
+    }
+
+    /// [`WaslEngine::preview`] in `lang`, saying why there is no preview as a catalogue entry.
+    #[allow(clippy::result_large_err)]
+    pub async fn preview_typed(&self, id: String, lang: wasl_proto::Lang) -> Result<Preview, PreviewError> {
+        let devices = self.devices();
+        let preview = self.pairs.preview(&self.engine, devices.as_deref(), &id).await;
+        self.touched();
+        preview.map(|p| p.in_lang(lang)).map_err(|e| match e {
+            EngineError::Said { key, values } => PreviewError::Refused {
+                words: wasl_proto::words::render(key, &values, lang, None, &[], &mut |_| {}),
+            },
+            EngineError::Cancelled => PreviewError::Cancelled,
+            e => PreviewError::Failed {
+                detail: e.to_string(),
+            },
+        })
     }
 
     /// Live progress of a pair's preview: its step and the files checked so far. Not a run, so

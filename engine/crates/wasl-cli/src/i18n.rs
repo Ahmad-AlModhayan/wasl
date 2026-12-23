@@ -293,6 +293,9 @@ messages! {
     SumDownloads => "Download from Drive", "تنزيل من Drive";
     SumDeleteLocal => "Delete on this computer", "حذف من هذا الحاسوب";
     SumDeleteRemote => "Delete on Drive", "حذف من Drive";
+    SumSendDevices => "Send to your other devices", "إرسال إلى أجهزتك الأخرى";
+    SumFromDevices => "Download from your other devices", "تنزيل من أجهزتك الأخرى";
+    SumDeleteThere => "Delete on your other devices", "حذف من أجهزتك الأخرى";
     SumMovedOffHere => "Then to this computer's bin", "ثم إلى سلة هذا الحاسوب";
     SumMovedOffDrive => "Then to Drive's bin", "ثم إلى سلة Drive";
     SumConflicts => "Conflicts", "تعارضات";
@@ -312,6 +315,9 @@ messages! {
     ActMkdirLocal => "new folder here", "مجلد جديد هنا";
     ActMkdirRemote => "new folder on Drive", "مجلد جديد في Drive";
     ActSkip => "skip", "تخطٍّ";
+    ActSend => "send", "إرسال";
+    ActDeleteThere => "delete there", "حذف من هناك";
+    ActMkdirThere => "new folder there", "مجلد جديد هناك";
 
     IgnoreNeedsExplain => "Use: wasl ignore --explain <pair> <path>",
         "الاستخدام: wasl ignore --explain <الربط> <المسار>";

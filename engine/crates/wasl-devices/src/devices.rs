@@ -36,7 +36,9 @@ use futures_util::stream::{self, FuturesUnordered};
 use tokio::sync::mpsc;
 use wasl_chunk::{ChunkList, Hash};
 use wasl_core::{FindBy, PlanSummary, RunStatus};
-use wasl_engine::{DeviceService, DeviceSync, EngineError, Preview, RunOutcome, SystemClock, Trigger};
+use wasl_engine::{
+    DeviceService, DeviceSync, EngineError, Phase, Preview, PreviewWatch, RunOutcome, SystemClock, Trigger,
+};
 use wasl_fs::LocalFs;
 use wasl_net::compress;
 use wasl_net::discover::{Lan, Token};
@@ -46,6 +48,7 @@ use wasl_net::{
     PairReply, PairRound, PeerError, PeerLink, PeerResult, PeerService, QuicError, QuicLink, ShareId, Trust,
 };
 use wasl_proto::Note;
+use wasl_proto::words::Values;
 use wasl_proto::{
     DeviceFacts, DeviceKind, DeviceNeedsUpdate, DeviceStatus, DeviceWasReset, FolderPeer, FolderStatus, Lang,
     OtherWay, ResetSide, UpdateSide, device_status,
@@ -2336,9 +2339,9 @@ impl Devices {
     }
 
     /// The member at the other end of `link` leaves the folder out of what it shares: asks whether
-    /// that is only for the way this device asked, and keeps the answer for the folder's status. A
-    /// member on an earlier version doesn't know the question, and nothing is said.
-    async fn ask_other_way(&self, link: &RunLink<'_>, share: ShareId, pair: &Pair) {
+    /// that is only for the way this device asked, keeps the answer for the folder's status and
+    /// returns it. A member on an earlier version doesn't know the question, and nothing is said.
+    async fn ask_other_way(&self, link: &RunLink<'_>, share: ShareId, pair: &Pair) -> bool {
         let refused = link.link.other_way(share).await.unwrap_or(false);
         let key = (pair.id.clone(), link.peer());
         let new = if refused {
@@ -2349,6 +2352,7 @@ impl Devices {
         if new {
             self.changed();
         }
+        refused
     }
 
     /// The connected devices this pair syncs with.
@@ -2369,18 +2373,34 @@ impl Devices {
 
     /// What the pair's next sync with the connected devices would do: this folder is scanned and
     /// compared with what each device that shares the pair reports. No file is moved, changed or
-    /// asked for. Refused, in the words a run uses, when there is no device to compare with.
+    /// asked for. Refused with [`EngineError::Said`] when there is no device to compare with yet
+    /// (`wait.*`) or there won't be until something is changed (`refused.*`, or `folder.refused_way`
+    /// as the folder says it when the other device shares it only another way).
     pub async fn preview(&self, pair: &Pair) -> wasl_engine::Result<Preview> {
-        let refused = |why: &str| EngineError::Other(why.to_owned());
+        let watch = PreviewWatch::new(&pair.id, Arc::default(), None);
+        self.preview_watched(pair, &watch).await
+    }
+
+    /// [`Devices::preview`] with its step and files read told to `watch`, whose stop ends it.
+    pub async fn preview_watched(&self, pair: &Pair, watch: &PreviewWatch) -> wasl_engine::Result<Preview> {
+        let refused = |key| EngineError::said(key, Values::default());
         let share = self
             .store
             .lock()
             .share_id(&pair.id)?
-            .ok_or_else(|| refused(NOT_SHARED))?;
-        let share =
-            ShareId::from_hex(&share).ok_or_else(|| refused("This pair's device share is damaged."))?;
-        let Some(_pair_lock) = self.pair_locks().acquire_within(&pair.id, LOCK_WAIT).await else {
-            return Err(refused("Already syncing"));
+            .ok_or_else(|| refused("refused.not_shared"))?;
+        let share = ShareId::from_hex(&share).ok_or_else(|| refused("refused.share_code_damaged"))?;
+        let stop = watch.cancel_token().clone();
+        let locks = self.pair_locks();
+        let lock = tokio::select! {
+            l = locks.acquire_within(&pair.id, LOCK_WAIT) => l,
+            () = stop.cancelled() => return Err(EngineError::Cancelled),
+        };
+        let Some(pair_lock) = lock else {
+            return Err(EngineError::said(
+                "wait.already_syncing",
+                Values::default().folder(&pair.name),
+            ));
         };
         let sync = DeviceSync::new(
             self.store.clone(),
@@ -2390,58 +2410,118 @@ impl Devices {
             self.key.id(),
             Arc::new(SystemClock),
         );
-        let (mut links, left) = (Vec::new(), AtomicBool::new(false));
-        for link in self.links_for(pair) {
-            let link = RunLink::new(self, link, pair, &left);
-            if link.shared().await.is_ok_and(|s| s.contains(&share)) {
-                links.push(link);
-            }
-        }
-        if links.is_empty() {
-            return Err(refused(NO_PEER));
-        }
-        sync.scan().await?;
+        // The scan keeps the lock too: a caller that drops this preview doesn't free the pair while
+        // its files are still being read.
+        let pair_lock = Arc::new(pair_lock);
+        let mut scanned = false;
         let (mut preview, silent) = loop {
-            let peers: Vec<&dyn PeerLink> = links.iter().map(|l| l as &dyn PeerLink).collect();
-            let previewed = sync.preview(&peers).await;
-            // The person chose another way meanwhile: nobody was heard in full.
-            if left.load(Ordering::Relaxed) {
-                return Err(refused(NO_PEER));
-            }
-            let e = match previewed {
-                Ok(done) => break done,
-                Err(e) => e,
+            // As in a run: the way chosen by now, and the devices that share the pair for it.
+            let (now, left) = (self.as_saved(pair), AtomicBool::new(false));
+            let links = tokio::select! {
+                l = self.links_sharing(&now, share, &left) => l?,
+                () = stop.cancelled() => return Err(EngineError::Cancelled),
             };
-            // One that no longer shares the pair cut it short: the others are compared with, as in
-            // a run.
-            let asked = links.len();
-            let mut still = Vec::with_capacity(asked);
-            for link in links {
-                if link.shared().await.is_ok_and(|s| !s.contains(&share)) {
-                    self.ask_other_way(&link, share, pair).await;
-                } else {
-                    still.push(link);
+            if !scanned {
+                sync.scan_watched(watch, pair_lock.clone()).await?;
+                watch.enter(Phase::ListingRemote);
+                scanned = true;
+            }
+            let peers: Vec<&dyn PeerLink> = links.iter().map(|l| l as &dyn PeerLink).collect();
+            let heard = async {
+                let e = match sync.preview(&peers).await {
+                    Ok(done) => return Ok(Some(done)),
+                    Err(e) => e,
+                };
+                // Cut short by a choice on either side: once more, with those that share it now.
+                for link in &links {
+                    if link.left() || link.shared().await.is_ok_and(|s| !s.contains(&share)) {
+                        return Ok(None);
+                    }
                 }
-            }
-            links = still;
-            if links.is_empty() {
-                return Err(refused(NO_PEER));
-            }
-            if links.len() == asked {
-                return Err(e);
+                // Left, and the choice taken back since.
+                if left.load(Ordering::Relaxed) {
+                    Ok(None)
+                } else {
+                    Err(e)
+                }
+            };
+            let heard = tokio::select! {
+                h = heard => h?,
+                () = stop.cancelled() => return Err(EngineError::Cancelled),
+            };
+            if let Some(done) = heard {
+                break done;
             }
         };
         if preview.plan.summary.local_files > 0 {
             for m in self.members().iter().filter(|m| silent.contains(&m.id)) {
-                let note = format!(
-                    "{} reports no files in this folder yet. If the folder waits for its preview there, start it there first, then look here again.",
-                    m.name
+                let note = Note::new(
+                    "wait.start_there_first",
+                    Values::default().device(&m.name),
+                    format!(
+                        "{} reports no files in this folder yet. If the folder waits for its preview there, start it there first, then look here again.",
+                        m.name
+                    ),
                 );
-                preview.plan.summary.warnings.push(note.clone());
-                preview.notes.push(note);
+                preview.plan.summary.warnings.push(note.text.clone());
+                preview.plan.summary.warning_words.push(note.words.clone());
+                preview.notes.push(note.text);
+                preview.note_words.push(note.words);
             }
         }
         Ok(preview)
+    }
+
+    /// The connected devices that have the pair's folder, or why there are none.
+    async fn links_sharing<'a>(
+        &'a self,
+        pair: &'a Pair,
+        share: ShareId,
+        left: &'a AtomicBool,
+    ) -> wasl_engine::Result<Vec<RunLink<'a>>> {
+        let names = |of: &[DeviceId]| {
+            let members = self.members();
+            let named = members.iter().filter(|m| of.contains(&m.id));
+            Values::default().device(named.map(|m| m.name.as_str()).collect::<Vec<_>>().join(", "))
+        };
+        // The devices the pair is shared with here, connected or not.
+        let offered: Vec<DeviceId> = {
+            let members = self.members();
+            let me = self.key.id();
+            let s = self.store.lock();
+            members
+                .iter()
+                .filter(|m| m.id != me && s.share_allows(&pair.id, &m.id.to_string()).unwrap_or(false))
+                .map(|m| m.id)
+                .collect()
+        };
+        if offered.is_empty() {
+            return Err(EngineError::said(
+                "refused.no_device_for_folder",
+                Values::default(),
+            ));
+        }
+        let (mut links, mut without, mut another_way) = (Vec::new(), Vec::new(), Vec::new());
+        for link in self.links_for(pair) {
+            let link = RunLink::new(self, link, pair, left);
+            match link.shared().await {
+                Ok(s) if s.contains(&share) => links.push(link),
+                Ok(_) if self.ask_other_way(&link, share, pair).await => another_way.push(link.peer()),
+                Ok(_) => without.push(link.peer()),
+                // A connection that no longer answers is no connection.
+                Err(_) => {}
+            }
+        }
+        if !links.is_empty() {
+            return Ok(links);
+        }
+        Err(if !another_way.is_empty() {
+            EngineError::said("folder.refused_way", names(&another_way).folder(&pair.name))
+        } else if without.is_empty() {
+            EngineError::said("wait.device_not_connected", names(&offered))
+        } else {
+            EngineError::said("wait.folder_not_accepted", names(&without))
+        })
     }
 
     /// Also returns whether a connection was left because the person chose another way meanwhile.

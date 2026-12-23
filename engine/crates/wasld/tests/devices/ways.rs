@@ -405,7 +405,7 @@ async fn a_choice_taken_back_at_once_goes_on_over_the_connection_that_fits() {
 }
 
 /// A previews B's many files over a slow connection, and B chooses another way in the middle.
-async fn preview_cut_by_the_other(a: &Node, b: &Node) -> Result<String, String> {
+async fn preview_cut_by_the_other(a: &Node, b: &Node) -> Result<wasl_engine::Preview, wasl_ipc::RemoteError> {
     let way = Way::new(TAILSCALE, b).await;
     devices(a).connect(way.addr).await.unwrap();
     for i in 0..2000 {
@@ -422,14 +422,16 @@ async fn preview_cut_by_the_other(a: &Node, b: &Node) -> Result<String, String> 
     };
     let (preview, ()) = tokio::join!(preview_of(a), choose);
     assert_eq!(Some("folder.refused_way"), note(a).as_deref());
-    preview.map(|p| format!("{p:?}")).map_err(|e| e.message)
+    preview
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_preview_cut_by_the_other_device_says_what_a_run_says() {
     let (a, b) = two();
-    let said = preview_cut_by_the_other(&a, &b).await;
-    assert_eq!(Err(wasl_devices::NO_PEER.to_owned()), said);
+    let refused = preview_cut_by_the_other(&a, &b).await.unwrap_err();
+    let entry = refused.entry.expect("words of the catalogue");
+    assert_eq!("folder.refused_way", entry.key);
+    assert_eq!(Some("Desktop"), entry.values.device.as_deref());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -443,7 +445,7 @@ async fn a_preview_cut_by_one_device_goes_on_with_the_others() {
     da.connect(home.addr).await.unwrap();
     std::fs::write(c.root.join("from_c"), b"c").unwrap();
     c.daemon.run("p", Trigger::Manual).await;
-    let seen = preview_cut_by_the_other(&a, &b).await.unwrap();
+    let seen = format!("{:?}", preview_cut_by_the_other(&a, &b).await.unwrap());
     assert!(seen.contains("from_c") && !seen.contains("of B"), "{seen}");
 }
 
@@ -496,6 +498,8 @@ async fn both_devices_say_that_only_one_of_them_chose() {
         ("folder.asked_another_way", "folder.refused_way"),
         (&*says(&a), &*says(&b))
     );
+    // A preview says the same.
+    refused_as(&b, "folder.refused_way", Some("Laptop")).await;
 
     // And it goes when the folder syncs again.
     find_by(&a, "automatic").await.unwrap();

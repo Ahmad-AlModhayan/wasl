@@ -92,8 +92,11 @@ impl Pairs {
         let pair = self.store.lock().get_pair(pair_id)?;
         match pair.filter(|p| p.route == Route::Devices) {
             Some(pair) => match devices {
-                Some(d) => d.preview(&pair).await,
-                None => Err(EngineError::Other(DEVICES_OFF.to_owned())),
+                Some(d) => {
+                    let listed = engine.watch_preview(pair_id);
+                    d.preview_watched(&pair, listed.watch()).await
+                }
+                None => Err(EngineError::said("refused.devices_off", Default::default())),
             },
             None => engine.preview(pair_id).await,
         }
