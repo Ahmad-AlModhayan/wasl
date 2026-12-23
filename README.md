@@ -168,6 +168,7 @@ wasl pair preview Documents --start
 
 # 4. Share a folder directly with another device over P2P QUIC
 wasl pair share Documents          # prints a share code / sends an offer
+wasl pair add-drive Notes "My Drive/Notes" --create-drive-folder   # a folder that syncs with devices only can also sync with Drive
 wasl status                        # shows folder states and peer reachability
 
 # 5. Hold AI agent edits off-sync until reviewed

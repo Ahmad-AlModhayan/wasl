@@ -825,6 +825,39 @@ impl WaslEngine {
         Ok(preview?)
     }
 
+    /// Adds Google Drive to a pair that syncs with devices only: `drive` names the account and a
+    /// folder on its Drive that exists (one the app has just made, for a new one). The pair's share,
+    /// devices, options and what it knows of the other devices' files stay, and it goes on syncing
+    /// with them; the Drive side waits for the usual first preview ([`PairStatus::drive_waits`]),
+    /// which `run_pair` with [`Trigger::Preview`] starts. Returns the pair as saved. A refusal
+    /// changes nothing and is worded as in [`WaslEngine::create_pair_typed`].
+    // A uniffi error enum can't box a record, and the refusal is returned once per tap.
+    #[allow(clippy::result_large_err)]
+    pub async fn add_drive(
+        &self,
+        id: String,
+        drive: DriveSide,
+        lang: wasl_proto::Lang,
+    ) -> Result<Pair, PairRuleError> {
+        let added = self
+            .pairs
+            .add_drive(&self.engine, &id, drive.into())
+            .await
+            .map_err(|e| pair_rule_err(e, lang));
+        self.touched();
+        added
+    }
+
+    /// Whether Drive can be added to the pair now, whatever folder is chosen: asked before making a
+    /// new Drive folder for it, so a refusal leaves none behind.
+    #[allow(clippy::result_large_err)]
+    pub fn can_add_drive(&self, id: String, lang: wasl_proto::Lang) -> Result<(), PairRuleError> {
+        self.pairs
+            .can_add_drive(&self.engine, &id)
+            .map(|_| ())
+            .map_err(|e| pair_rule_err(e, lang))
+    }
+
     /// [`WaslEngine::preview`] in `lang`, saying why there is no preview as a catalogue entry.
     #[allow(clippy::result_large_err)]
     pub async fn preview_typed(&self, id: String, lang: wasl_proto::Lang) -> Result<Preview, PreviewError> {
@@ -864,6 +897,9 @@ impl WaslEngine {
     /// as one result. Replaces `sync`, then `WaslDevices::sync_pair`, then merging the two.
     pub async fn run_pair(&self, id: String, trigger: Trigger) -> PairRun {
         let devices = self.devices();
+        if trigger == Trigger::Preview && self.pairs.start_waits(&self.engine, &id) {
+            self.touched();
+        }
         let run = self
             .pairs
             .run(&self.engine, devices.as_deref(), &id, trigger)
@@ -1298,6 +1334,31 @@ struct PhonePairs {
 impl wasl_pairs::PairsEnv for PhonePairs {
     fn own_dirs(&self) -> Vec<PathBuf> {
         self.own.clone()
+    }
+}
+
+/// The Drive side to give a pair ([`WaslEngine::add_drive`]).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DriveSide {
+    pub account_id: String,
+    pub folder_id: String,
+    /// The shared drive the folder is in, if any.
+    pub drive_id: Option<String>,
+    /// The folder's path on Drive, e.g. `My Drive/Photos`.
+    pub remote_path: String,
+    /// The vault the folder is, when it is one, as in a new pair.
+    pub vault_id: Option<String>,
+}
+
+impl From<DriveSide> for wasl_pairs::DriveSide {
+    fn from(d: DriveSide) -> Self {
+        wasl_pairs::DriveSide {
+            account_id: d.account_id,
+            folder_id: d.folder_id,
+            drive_id: d.drive_id,
+            remote_path: d.remote_path,
+            vault_id: d.vault_id,
+        }
     }
 }
 

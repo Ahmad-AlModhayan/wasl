@@ -1413,6 +1413,36 @@ async fn device_pull_and_drive_share_one_bin_policy_and_its_version_cap() {
     assert_eq!(MAX_LOCAL_VERSIONS as usize, on_disk);
 }
 
+/// A file put together from one here that turns out to have changed is asked for from the other device.
+/// When that one has it no more either, nothing of the try stays in the folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_cannot_be_put_together_leaves_no_part_file() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("doc.txt", &noise(50_000, 1));
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    a.write("copy.txt", &noise(50_000, 1));
+    a.sync.scan().await.unwrap();
+    b.write("doc.txt", &noise(50_000, 2));
+    let gone = a.root.clone();
+    let link = HookLink {
+        inner: b.link_to(&a),
+        hook: Mutex::new(Some(Box::new(move || {
+            for name in ["doc.txt", "copy.txt"] {
+                std::fs::remove_file(gone.join(name)).unwrap();
+            }
+        }))),
+    };
+    let r = b.sync.pull(&link).await.unwrap();
+    assert!(link.hook.lock().unwrap().is_none(), "the other device was asked");
+    assert_eq!((0, 1), (r.received, r.deferred), "{r:?}");
+    assert_eq!(
+        ["doc.txt"],
+        b.files().keys().collect::<Vec<_>>()[..],
+        "no part file"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_edited_here_after_the_pull_was_planned_is_left_alone_and_reported() {
     let (a, b) = (Device::new(1), Device::new(2));

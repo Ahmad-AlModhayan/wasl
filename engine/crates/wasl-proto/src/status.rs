@@ -340,8 +340,18 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
             raw.filter(|_| kind == ErrorKind::Auth),
         ));
     }
-    if st.hold_for_preview && !st.approve_once {
+    if st.waits_for_preview() {
         needs.push(say("folder.first_preview", &values, None));
+    }
+    if st.only_drive_waits() {
+        needs.push(say("folder.drive_first_preview", &values, None));
+        // The devices side runs meanwhile: what stopped it is the person's to see too.
+        if ran == Some(RunStatus::Failed) && !kind.transient() {
+            let key = failed_key.unwrap_or(words::FALLBACK);
+            needs.push(say(key, &failure_values(&values, raw), raw));
+        } else if ran == Some(RunStatus::Partial) {
+            needs.push(partial_words(&mut say, &values, partial_count, raw));
+        }
     }
     if st.pending_approval {
         needs.push(say("folder.needs_approval", &values, None));
@@ -370,6 +380,17 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
     if facts.running {
         status.state = FolderState::Syncing;
         status.words = say("folder.syncing", &values, None);
+    }
+    if st.drive_start_waits() && !pair.paused {
+        // Said at once: the devices' run it waits for can be a long one.
+        if !facts.running {
+            status.state = FolderState::Waiting;
+            status.wait = Some(WaitReason::Schedule);
+        }
+        status.words = say("folder.drive_starts_next", &values, None);
+        return status;
+    }
+    if facts.running {
         return status;
     }
 

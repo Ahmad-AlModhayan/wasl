@@ -467,8 +467,34 @@ impl DriveClient {
     }
 
     pub async fn list_page(&self, account: &str, page: &ListPage<'_>) -> Result<FileList> {
+        self.list_page_fields(account, page, FILE_FIELDS).await
+    }
+
+    /// The items called exactly `name` directly in `parent_id`, with when Drive made them.
+    pub async fn list_named(
+        &self,
+        account: &str,
+        parent_id: &str,
+        name: &str,
+        drive_id: Option<&str>,
+    ) -> Result<Vec<DriveFile>> {
+        let quoted = name.replace('\\', "\\\\").replace('\'', "\\'");
+        let q = format!("'{parent_id}' in parents and name = '{quoted}' and trashed = false");
+        let page = ListPage {
+            q: Some(&q),
+            drive_id,
+            ..ListPage::default()
+        };
+        let fields = format!("{FILE_FIELDS},createdTime");
+        let mut found = self.list_page_fields(account, &page, &fields).await?.files;
+        // Drive compares names without regard to case.
+        found.retain(|f| f.name == name);
+        Ok(found)
+    }
+
+    async fn list_page_fields(&self, account: &str, page: &ListPage<'_>, fields: &str) -> Result<FileList> {
         let page_size = page.page_size.to_string();
-        let fields = format!("nextPageToken,incompleteSearch,files({FILE_FIELDS})");
+        let fields = format!("nextPageToken,incompleteSearch,files({fields})");
         let shared = page.drive_id.is_some();
         self.get_json(
             account,

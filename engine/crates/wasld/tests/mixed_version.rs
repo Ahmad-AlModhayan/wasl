@@ -24,8 +24,11 @@ use support::{
     CURRENT, Device, PAIR_ID, eventually, expect_file, expect_file_with, id_of, pair, share_folder,
 };
 use wasl_core::{Reach, Route};
-use wasl_ipc::{Behind, ClientError};
+use wasl_ipc::{Behind, ClientError, Request};
+use wasl_proto::{FindBy, Lang};
 use wasl_store::Pair;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const PREVIOUS_WASLD: &str = "WASL_PREVIOUS_WASLD";
 const PREVIOUS_WASL: &str = "WASL_PREVIOUS_WASL";
@@ -170,6 +173,82 @@ async fn this_release_gets_the_files_of_a_share_the_previous_one_accepts_again()
     accept_the_same_share_again(&new, &old).await;
 }
 
+/// Drive is added on this tree's device to a folder it shares with the previous release: the other
+/// device keeps syncing with it, before and after, while the Drive side waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_previous_release_keeps_syncing_a_folder_drive_is_added_to() {
+    const ME: &str = "me@example.com";
+    let json = |body: &str| ResponseTemplate::new(200).set_body_raw(body.to_owned(), "application/json");
+    let google = MockServer::start().await;
+    for (verb, at, body) in [
+        ("POST", "/token", r#"{"access_token":"t","expires_in":3600}"#),
+        (
+            "GET",
+            "/drive/v3/files/A",
+            r#"{"id":"A","name":"Sync","mimeType":"application/vnd.google-apps.folder"}"#,
+        ),
+        ("GET", "/drive/v3/files", r#"{"files":[]}"#),
+    ] {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(json(body))
+            .mount(&google)
+            .await;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let data = wasl_ipc::Paths::at(root.path().join("New/home")).data;
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("miqyas-secrets.json"),
+        format!(r#"{{"{ME}":"refresh"}}"#),
+    )
+    .unwrap();
+    let old = Device::start(&previous(PREVIOUS_WASLD), root.path(), "Old").await;
+    let new = Device::start_with_drive(CURRENT, root.path(), "New", Some(google.uri())).await;
+
+    pair(&new, &old).await;
+    share_folder(&new, &old).await;
+    std::fs::write(new.path("before.txt"), "before").unwrap();
+    expect_file(&old, &[&new, &old], "before.txt", Some("before")).await;
+    let added = eventually("Drive to be added between two syncs", &[&new, &old], || async {
+        let request = wasl_ipc::Request::AddDrive {
+            id: PAIR_ID.into(),
+            account: ME.into(),
+            folder_id: Some("A".into()),
+            drive_id: None,
+            remote_path: "My Drive/Sync".into(),
+            create: false,
+            lang: None,
+        };
+        match new.client().await.call::<Pair>(request).await {
+            Ok(p) => Some(p),
+            Err(e) if e.to_string().contains("syncing") => None,
+            Err(e) => panic!("{e:?}"),
+        }
+    })
+    .await;
+    assert_eq!(Route::DriveAndDevices, added.route);
+
+    std::fs::write(new.path("from-new.txt"), "new").unwrap();
+    std::fs::write(old.path("from-old.txt"), "old").unwrap();
+    expect_file(&old, &[&new, &old], "from-new.txt", Some("new")).await;
+    expect_file(&new, &[&new, &old], "from-old.txt", Some("old")).await;
+    let p = new.client().await.status().await.unwrap().pairs.remove(0).pair;
+    assert!(
+        p.status.hold_for_preview && p.status.drive_waits,
+        "{:?}",
+        p.status
+    );
+    let sent = google.received_requests().await.unwrap();
+    // (The devices' own news may go to the account by now; that is no file of the folder.)
+    let names = ["before.txt", "from-new.txt", "from-old.txt"];
+    assert!(
+        sent.iter()
+            .all(|r| !names.iter().any(|n| String::from_utf8_lossy(&r.body).contains(n))),
+        "no file goes to Drive before its preview"
+    );
+}
+
 /// `a` shares a folder with all its devices, then `b` is added: how many times `b` is offered it.
 /// With `name`, `a`'s app also names `b` on the folder, as apps do for a daemon that doesn't offer
 /// such a folder by itself.
@@ -277,25 +356,72 @@ async fn the_previous_releases_daemon_is_not_asked_what_it_cannot_read() {
     let client = old.client().await;
     client.create_pair(p).await.unwrap();
 
+    let id = || "watched".to_owned();
+    let lang = Lang::En;
+    let mut chosen = Pair::new("chosen", "Chosen", &old.folder.display().to_string());
+    chosen.route = Route::Devices;
+    chosen.reach = Reach::Lan;
+    chosen.find_by = FindBy::HomeNetwork;
+    // Every request the release before can't read, and those it would do without what was asked.
     let asked = [
-        client.preview_progress("watched").await.map(|_| ()),
-        client.cancel_preview("watched").await,
-        client.speed_limits().await.map(|_| ()),
-        client.set_speed_limits(Default::default()).await.map(drop),
+        Request::PatchPair {
+            id: id(),
+            changes: serde_json::json!({"name": "Renamed"}),
+            lang: None,
+        },
+        Request::PreviewProgress { id: id() },
+        Request::CancelPreview { id: id() },
+        Request::EmptyBinExpecting { expected: 0 },
+        Request::SuggestedFolders,
+        Request::SyncthingFolder {
+            folder: old.folder.display().to_string(),
+            lang: None,
+        },
+        Request::SpeedLimits,
+        Request::SetSpeedLimits {
+            limits: Default::default(),
+        },
+        Request::DeviceName,
+        Request::SetDeviceName { name: "Old".into() },
+        Request::DevicePort { lang },
+        Request::SetDevicePort { port: None, lang },
+        Request::LookForDevices,
+        Request::SharePairWith {
+            id: id(),
+            share: None,
+            all: true,
+            devices: Vec::new(),
+        },
+        Request::Diagnostics,
+        Request::UpdatePair {
+            pair: Pair { id: id(), ..chosen }.into(),
+            lang: None,
+        },
+        Request::InviteDevice {
+            find_by: FindBy::HomeNetwork,
+        },
+        Request::SetSetting {
+            key: "bin_retention_days".into(),
+            value: "365".into(),
+        },
     ];
-    for answer in asked {
-        match answer {
-            Ok(()) => assert!(client.protocol >= 2, "protocol {}", client.protocol),
-            Err(ClientError::NeedsUpdate { behind: Behind::Peer }) => assert!(client.protocol < 2),
-            Err(e) => panic!("{e:?}\n{}", old.logs()),
+    let mut wrong = Vec::new();
+    for request in asked {
+        let what = format!("{request:?}");
+        let answer = client.call::<serde_json::Value>(request);
+        match tokio::time::timeout(Duration::from_secs(20), answer).await {
+            Ok(Ok(_)) if client.protocol >= 2 => {}
+            Ok(Err(ClientError::NeedsUpdate { behind: Behind::Peer })) if client.protocol < 2 => {}
+            other => wrong.push(format!("{what}: {other:?}")),
         }
     }
-    // Nor is it asked to share a folder and say with whom in one step.
-    match client.share_pair_with("watched", None, true, Vec::new()).await {
-        Ok(_) => assert!(client.protocol >= 2, "protocol {}", client.protocol),
-        Err(ClientError::NeedsUpdate { behind: Behind::Peer }) => assert!(client.protocol < 2),
-        Err(e) => panic!("{e:?}\n{}", old.logs()),
-    }
+    assert!(
+        wrong.is_empty(),
+        "protocol {}:\n{}\n{}",
+        client.protocol,
+        wrong.join("\n"),
+        old.logs()
+    );
     // Whatever it answers, it is the daemon's answer, not a lost connection.
     let preview = client.preview("watched").await;
     assert!(

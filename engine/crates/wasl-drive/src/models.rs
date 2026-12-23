@@ -31,6 +31,9 @@ pub struct DriveFile {
     pub md5_checksum: Option<String>,
     #[serde(default)]
     pub modified_time: Option<String>,
+    /// Only where it is asked for ([`crate::DriveClient::list_named`]).
+    #[serde(default)]
+    pub created_time: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
     #[serde(default)]
@@ -64,6 +67,10 @@ impl DriveFile {
     }
     pub fn version_u64(&self) -> Option<u64> {
         self.version.as_deref().and_then(|s| s.parse().ok())
+    }
+    /// When Drive made it (epoch milliseconds); last of all where that wasn't asked for.
+    pub fn created_ms(&self) -> i64 {
+        crate::parse_rfc3339(self.created_time.as_deref()).unwrap_or(i64::MAX)
     }
 }
 

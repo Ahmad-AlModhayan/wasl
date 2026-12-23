@@ -69,8 +69,7 @@ impl Devices {
                 continue;
             };
             // Nothing of a folder is given before it is started: told now, the other would read nothing.
-            let waits = pair.status.hold_for_preview && !pair.status.approve_once;
-            if !syncs(&pair) || waits {
+            if !syncs(&pair) || pair.status.waits_for_preview() {
                 continue;
             }
             let Some(link) = self.link_for(id, &pair) else {

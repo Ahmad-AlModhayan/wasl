@@ -10,10 +10,12 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+mod drive;
 mod offers;
 mod run;
 
-pub use run::{DEVICES_OFF, PairRun};
+pub use drive::DriveSide;
+pub use run::{DEVICES_OFF, DRIVE_STARTS_NEXT, PairRun};
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -67,6 +69,19 @@ pub enum Problem {
     OfferShared { pair: String },
     /// The pair on the chosen folder syncs right now.
     OfferSyncing { pair: String },
+    /// Drive can't be added: the pair syncs with it already.
+    HasDrive { pair: String },
+    /// Drive can't be added while the pair syncs.
+    DriveSyncing { pair: String },
+    /// Drive can't be added while an agent's changes on the pair wait for review.
+    DriveAgentChanges { pair: String },
+    /// Drive can't be added: the chosen account isn't signed in.
+    DriveSignedOut { pair: String },
+    /// Drive can't be added: the account can't open the chosen Drive folder.
+    DriveNoAccess,
+    /// The chosen Drive folder is another pair's, or in or around it. `folder` is its path on Drive,
+    /// `pair` the other pair's name.
+    DriveOverlaps { folder: String, pair: String },
 }
 
 impl Problem {
@@ -90,6 +105,12 @@ impl Problem {
             Problem::OfferSynced { .. } => "pair.offer_synced",
             Problem::OfferShared { .. } => "refused.already_shared",
             Problem::OfferSyncing { .. } => "pair.offer_syncing",
+            Problem::HasDrive { .. } => "pair.has_drive",
+            Problem::DriveSyncing { .. } => "pair.drive_syncing",
+            Problem::DriveAgentChanges { .. } => "pair.drive_agent_changes",
+            Problem::DriveSignedOut { .. } => "pair.drive_signed_out",
+            Problem::DriveNoAccess => "pair.drive_no_access",
+            Problem::DriveOverlaps { .. } => "pair.drive_overlaps",
         }
     }
 
@@ -102,17 +123,24 @@ impl Problem {
             | Problem::NoDriveFolder
             | Problem::AgentChanges
             | Problem::OfferGone
+            | Problem::DriveNoAccess
             | Problem::OfferShared { .. } => Values::default(),
             Problem::BadAddress { address } => Values::default().device(address),
             Problem::AddressNeedsInternet { pair, address } => Values::default().folder(pair).device(address),
             Problem::CantUseFolder { folder, .. } => Values::default().folder(folder),
             Problem::OwnData { folder, .. } => Values::default().folder(folder),
             Problem::AroundView { folder, view } => Values::default().folder(folder).other(view),
-            Problem::Overlaps { folder, pair } => Values::default().folder(folder).other(pair),
-            Problem::BadRule { rule } => Values::default().other(rule),
-            Problem::Syncing { pair } | Problem::OfferSynced { pair } | Problem::OfferSyncing { pair } => {
-                Values::default().folder(pair)
+            Problem::Overlaps { folder, pair } | Problem::DriveOverlaps { folder, pair } => {
+                Values::default().folder(folder).other(pair)
             }
+            Problem::BadRule { rule } => Values::default().other(rule),
+            Problem::Syncing { pair }
+            | Problem::OfferSynced { pair }
+            | Problem::OfferSyncing { pair }
+            | Problem::HasDrive { pair }
+            | Problem::DriveSyncing { pair }
+            | Problem::DriveAgentChanges { pair }
+            | Problem::DriveSignedOut { pair } => Values::default().folder(pair),
         }
     }
 

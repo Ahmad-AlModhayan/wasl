@@ -17,10 +17,12 @@ wasl-ignore.workspace = true
 wasl-store.workspace = true
 wasl-engine.workspace = true
 wasl-devices.workspace = true
+wasl-drive.workspace = true
 wasl-net.workspace = true
 wasl-proto.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 tempfile.workspace = true

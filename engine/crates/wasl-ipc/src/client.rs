@@ -2,12 +2,12 @@
 
 use crate::auth::{self, ClientProof, DaemonProof, Hello, Opening, Token, Welcome};
 use crate::paths::Paths;
-use crate::proto::VersionRange;
 use crate::proto::{
     AcceptConfirmation, Account, Behind, DaemonStatus, DevicePort, DevicesInfo, DriveFolder, ErrorKind,
     Event, Frame, IgnoreExplanation, NewVault, NewView, OfferInfo, PairSharing, PairingStatus, Passphrase,
     RemoteError, Request, SuggestedFolder, VaultFolder, VaultInfo, VaultUpgrade, View, ViewsInfo,
 };
+use crate::proto::{DAEMON_BEHIND, VersionRange};
 use crate::transport::{self, LineWriter};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
@@ -154,8 +154,12 @@ impl Client {
         })
     }
 
-    /// Any request, with its result decoded as `T`.
+    /// Any request, with its result decoded as `T`. One the daemon is too old for is not sent
+    /// ([`Request::since`]): [`ClientError::NeedsUpdate`].
     pub async fn call<T: DeserializeOwned>(&self, request: Request) -> Result<T, ClientError> {
+        if self.protocol < request.since() {
+            return Err(ClientError::NeedsUpdate { behind: Behind::Peer });
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
@@ -170,7 +174,13 @@ impl Client {
             .await?;
         let value = rx
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "wasld closed the connection"))??;
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "wasld closed the connection"))?
+            .map_err(|e| match &e.entry {
+                Some(entry) if entry.key == DAEMON_BEHIND => {
+                    ClientError::NeedsUpdate { behind: Behind::Peer }
+                }
+                _ => ClientError::Remote(e),
+            })?;
         serde_json::from_value(value)
             .map_err(|e| ClientError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))
     }
@@ -265,6 +275,27 @@ impl Client {
         })
         .await
     }
+    /// Adds Google Drive, the folder at `path`, to a pair that syncs with devices only
+    /// ([`Request::AddDrive`]). An older daemon can't be asked: [`ClientError::NeedsUpdate`].
+    pub async fn add_drive(
+        &self,
+        id: &str,
+        account: &str,
+        path: &str,
+        create: bool,
+        lang: Lang,
+    ) -> Result<Pair, ClientError> {
+        self.call(Request::AddDrive {
+            id: id.into(),
+            account: account.into(),
+            folder_id: None,
+            drive_id: None,
+            remote_path: path.into(),
+            create,
+            lang: Some(lang),
+        })
+        .await
+    }
     pub async fn delete_pair(&self, id: &str) -> Result<(), ClientError> {
         self.call(Request::DeletePair {
             id: id.into(),
@@ -296,27 +327,15 @@ impl Client {
     pub async fn preview(&self, id: &str) -> Result<Preview, ClientError> {
         self.call(Request::Preview { id: id.into() }).await
     }
-    /// A daemon stops reading its connection at a request it can't read: that request and every later
-    /// one are never answered. So one added in protocol `version` is only sent to a daemon that speaks
-    /// it.
-    fn since(&self, version: u32) -> Result<(), ClientError> {
-        if self.protocol < version {
-            return Err(ClientError::NeedsUpdate { behind: Behind::Peer });
-        }
-        Ok(())
-    }
-
     /// The progress of the preview [`Client::preview`] is making, on this connection or another;
     /// None when none is being made. Of two made at once of one pair, only the newer is reported and
     /// stopped. An older daemon can't be asked: [`ClientError::NeedsUpdate`].
     pub async fn preview_progress(&self, id: &str) -> Result<Option<Progress>, ClientError> {
-        self.since(2)?;
         self.call(Request::PreviewProgress { id: id.into() }).await
     }
     /// Stops the pair's preview; [`Client::preview`] then fails as cancelled. An older daemon can't
     /// be asked: [`ClientError::NeedsUpdate`].
     pub async fn cancel_preview(&self, id: &str) -> Result<(), ClientError> {
-        self.since(2)?;
         self.call(Request::CancelPreview { id: id.into() }).await
     }
     pub async fn sync(&self, id: &str, trigger: Trigger) -> Result<RunOutcome, ClientError> {
@@ -572,14 +591,12 @@ impl Client {
     /// The name this computer goes by, with device sync on or off.
     /// An older daemon can't be asked: [`ClientError::NeedsUpdate`].
     pub async fn speed_limits(&self) -> Result<SpeedLimits, ClientError> {
-        self.since(2)?;
         self.call(Request::SpeedLimits).await
     }
 
     /// Sets both limits and answers what now holds. An older daemon can't be asked:
     /// [`ClientError::NeedsUpdate`].
     pub async fn set_speed_limits(&self, limits: SpeedLimits) -> Result<SpeedLimits, ClientError> {
-        self.since(2)?;
         self.call(Request::SetSpeedLimits { limits }).await
     }
 
@@ -646,7 +663,6 @@ impl Client {
         all: bool,
         devices: Vec<String>,
     ) -> Result<String, ClientError> {
-        self.since(2)?;
         self.call(Request::SharePairWith {
             id: id.into(),
             share: share.map(Into::into),

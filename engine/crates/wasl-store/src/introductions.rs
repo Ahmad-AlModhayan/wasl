@@ -226,6 +226,11 @@ impl Store {
             [pair_id],
         )?;
         tx.execute("DELETE FROM blocked_plans WHERE pair_id = ?1", [pair_id])?;
+        // The devices side is what is new here, so it waits too.
+        tx.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            [crate::pairs::drive_waits_key(pair_id)],
+        )?;
         if current.is_none() {
             // How far the devices were read under an earlier share says nothing about this one.
             tx.execute("DELETE FROM peer_progress WHERE pair_id = ?1", [pair_id])?;

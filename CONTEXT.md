@@ -14,6 +14,10 @@ pair's route keeps the pair; it doesn't make a new one.
 this person's devices, with no Drive folder and no Google account needed. Any device can make one
 or accept an offer as one. _Avoid_: local pair, offline pair.
 
+**Adding Drive**: giving a Devices-only pair a Drive folder ("Also sync with Drive"). The pair stays
+the same pair: its devices go on syncing, and only its Drive side waits for a first preview.
+_Avoid_: moving, converting.
+
 **Preview hold**: every new pair waits for its first preview. Nothing moves (scheduled, on a folder
 change, or "sync now") until the person has seen the first plan and started it from the preview.
 Whichever app or device created the pair, the hold is the same.
