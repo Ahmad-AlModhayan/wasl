@@ -908,6 +908,28 @@ async fn two_daemons_sync_a_pair_and_notify_each_other() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn each_device_says_what_it_is_and_the_others_keep_it() {
+    use wasl_proto::DeviceKind;
+    let a = node_with("Laptop", |c| c.kind = DeviceKind::Laptop);
+    let b = node_with("Desktop", |c| c.kind = DeviceKind::Phone);
+    join(&a, &b).await;
+    let seen = |n: &Node, id: wasl_net::DeviceId| {
+        let list = n.daemon.devices.as_ref().unwrap().device_infos();
+        list.into_iter().find(|d| d.id == id.to_string()).unwrap().kind
+    };
+    let (ia, ib) = (
+        a.daemon.devices.as_ref().unwrap().id(),
+        b.daemon.devices.as_ref().unwrap().id(),
+    );
+    assert_eq!(Some(DeviceKind::Laptop), seen(&a, ia), "itself");
+    eventually("A knows what B is", || seen(&a, ib) == Some(DeviceKind::Phone)).await;
+    eventually("B knows what A is", || seen(&b, ia) == Some(DeviceKind::Laptop)).await;
+    // Kept, for when the other is away.
+    let kinds = a.daemon.store.lock().device_kinds().unwrap();
+    assert!(kinds.contains(&(ib.to_string(), "phone".into())), "{kinds:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_key_and_the_group_survive_a_restart() {
     let (a, _b) = pair_up().await;
     let da = a.daemon.devices.clone().unwrap();

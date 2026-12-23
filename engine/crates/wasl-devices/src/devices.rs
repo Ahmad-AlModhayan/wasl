@@ -46,8 +46,8 @@ use wasl_net::{
     PairReply, PairRound, PeerError, PeerLink, PeerResult, PeerService, QuicError, QuicLink, ShareId, Trust,
 };
 use wasl_proto::{
-    DeviceFacts, DeviceNeedsUpdate, DeviceStatus, DeviceWasReset, FolderPeer, FolderStatus, Lang, ResetSide,
-    UpdateSide, device_status,
+    DeviceFacts, DeviceKind, DeviceNeedsUpdate, DeviceStatus, DeviceWasReset, FolderPeer, FolderStatus, Lang,
+    ResetSide, UpdateSide, device_status,
     devices::{UNNAMED_DEVICE, fit_name},
 };
 use wasl_store::{NewOffer, OfferState, Pair, RunStats, SharedStore};
@@ -221,6 +221,8 @@ pub struct DeviceConfig {
     pub discover: bool,
     /// The networks this device is on.
     pub nets: Nets,
+    /// What this device is; it tells the others of its group.
+    pub kind: DeviceKind,
 }
 
 impl Default for DeviceConfig {
@@ -229,6 +231,7 @@ impl Default for DeviceConfig {
             listen: SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)),
             discover: true,
             nets: Nets::system(),
+            kind: DeviceKind::Desktop,
         }
     }
 }
@@ -325,6 +328,7 @@ pub struct Devices {
     nets: Nets,
     /// Where the other devices are.
     addresses: Arc<AddressBook>,
+    kind: DeviceKind,
     /// The port asked for in [`DeviceConfig::listen`], the one this start tried, and whether that
     /// one was in use.
     port: StartPort,
@@ -459,6 +463,7 @@ impl Devices {
         endpoint.serve(Arc::new(Gate {
             inner: Arc::new(service),
             addresses: addresses.clone(),
+            kind: cfg.kind,
             group: group.clone(),
             pairing: pairing.clone(),
             group_changed: group_tx,
@@ -478,6 +483,7 @@ impl Devices {
             endpoint,
             nets: cfg.nets.clone(),
             addresses,
+            kind: cfg.kind,
             port,
             links: Mutex::new(HashMap::new()),
             paths: Mutex::new(HashMap::new()),
@@ -773,13 +779,13 @@ impl Devices {
     /// known here.
     pub fn device_infos(&self) -> Vec<DeviceInfo> {
         let (me, connected) = (self.key.id(), self.connected());
-        let notes: HashMap<String, bool> = self
-            .store
-            .lock()
-            .device_notes()
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+        let (notes, kinds): (HashMap<String, bool>, HashMap<String, String>) = {
+            let s = self.store.lock();
+            (
+                s.device_notes().unwrap_or_default().into_iter().collect(),
+                s.device_kinds().unwrap_or_default().into_iter().collect(),
+            )
+        };
         self.members()
             .into_iter()
             .map(|m| DeviceInfo {
@@ -790,6 +796,11 @@ impl Devices {
                 added_at: m.added_at,
                 added_by: (m.added_by != m.id).then(|| m.added_by.to_string()),
                 known: m.id == me || notes.get(&m.id.to_string()).copied().unwrap_or(false),
+                kind: if m.id == me {
+                    Some(self.kind)
+                } else {
+                    kinds.get(&m.id.to_string()).and_then(|k| DeviceKind::parse(k))
+                },
                 name: m.name,
             })
             .collect()
@@ -941,6 +952,24 @@ impl Devices {
             self.changed();
         }
         Ok(changed)
+    }
+
+    /// Asks the member at the other end of `link` what it is and keeps the answer. One from an
+    /// earlier version can't say, and a kind this version doesn't know is left out.
+    async fn fetch_kind(&self, link: &QuicLink) -> Result<(), String> {
+        let about = link.about().await.map_err(|e| e.to_string())?;
+        let Some(kind) = about.kind.as_deref().and_then(DeviceKind::parse) else {
+            return Ok(());
+        };
+        let new = self
+            .store
+            .lock()
+            .set_device_kind(&link.peer().to_string(), kind.as_str())
+            .map_err(|e| e.to_string())?;
+        if new {
+            self.changed();
+        }
+        Ok(())
     }
 
     /// Folders the group's members offer this device, oldest first, each sender apart (a share
@@ -1174,6 +1203,7 @@ impl Devices {
                 self.addresses.take_shared(link.peer(), &theirs);
             }
         }
+        let _ = self.fetch_kind(link).await;
         Ok(changed)
     }
 
@@ -1995,6 +2025,7 @@ type PairingHost = Arc<Mutex<Option<Arc<dyn PeerService>>>>;
 struct Gate {
     inner: Arc<DeviceService>,
     addresses: Arc<AddressBook>,
+    kind: DeviceKind,
     group: Arc<Mutex<GroupOps>>,
     pairing: PairingHost,
     /// Members that said their group changed, to ask for the news.
@@ -2123,10 +2154,17 @@ impl PeerService for Gate {
         self.addresses.own()
     }
 
+    async fn about(&self, peer: DeviceId) -> wasl_net::peer::About {
+        wasl_net::peer::About {
+            kind: self.member(peer).then(|| self.kind.as_str().to_owned()),
+        }
+    }
+
     fn for_remote(&self, remote: SocketAddr) -> Option<Arc<dyn PeerService>> {
         Some(Arc::new(Gate {
             inner: Arc::new(self.inner.from_remote(remote)),
             addresses: self.addresses.clone(),
+            kind: self.kind,
             group: self.group.clone(),
             pairing: self.pairing.clone(),
             group_changed: self.group_changed.clone(),

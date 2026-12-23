@@ -264,6 +264,24 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Keeps what `device` says it is in its note. True if that is new here; a device with no note
+    /// keeps none.
+    pub fn set_device_kind(&self, device: &str, kind: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE device_notes SET kind = ?2 WHERE device_id = ?1 AND kind IS NOT ?2",
+            params![device, kind],
+        )? > 0)
+    }
+
+    /// What each device that has said is: (device, kind).
+    pub fn device_kinds(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT device_id, kind FROM device_notes WHERE kind IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Sets the note on `device`.
     pub fn set_device_known(&self, device: &str, known: bool) -> Result<()> {
         self.conn.execute(

@@ -1223,7 +1223,7 @@ async fn device_list(json: bool) -> R<u8> {
         println!("{}", t!(DevicesOff));
         return Ok(OK);
     }
-    let mut rows = vec![vec![t!(ColName), t!(ColId), t!(ColState)]];
+    let mut rows = vec![vec![t!(ColName), t!(ColKind), t!(ColId), t!(ColState)]];
     let name_of = |id: &str| {
         info.devices
             .iter()
@@ -1269,7 +1269,13 @@ async fn device_list(json: bool) -> R<u8> {
         } else {
             out::styled(&t!(NotConnected), Tone::Quiet)
         };
-        rows.push(vec![i18n::clean(&d.name), d.id.clone(), state]);
+        let kind = match d.kind {
+            Some(wasl_ipc::DeviceKind::Desktop) => t!(KindDesktop),
+            Some(wasl_ipc::DeviceKind::Laptop) => t!(KindLaptop),
+            Some(wasl_ipc::DeviceKind::Phone) => t!(KindPhone),
+            None => "-".into(),
+        };
+        rows.push(vec![i18n::clean(&d.name), kind, d.id.clone(), state]);
     }
     print!("{}", out::table(&rows));
     if let Some(port) = info
@@ -2647,6 +2653,7 @@ mod tests {
             added_at: 0,
             added_by: None,
             known: true,
+            kind: None,
         };
         let info = wasl_ipc::DevicesInfo {
             enabled: true,

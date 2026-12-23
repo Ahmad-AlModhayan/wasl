@@ -587,3 +587,23 @@ fn a_former_device_is_kept_through_a_reset_until_it_is_forgotten_by_name() {
     s.forget_former_devices(None).unwrap();
     assert_eq!(None, s.former_device("b").unwrap());
 }
+
+#[test]
+fn a_devices_kind_is_kept_with_its_note_and_goes_with_it() {
+    let mut s = store();
+    assert!(
+        !s.set_device_kind("WASL-A", "phone").unwrap(),
+        "no note: not a member"
+    );
+    s.set_device_known("WASL-A", true).unwrap();
+    assert!(s.device_kinds().unwrap().is_empty(), "it hasn't said");
+    assert!(s.set_device_kind("WASL-A", "phone").unwrap());
+    assert!(!s.set_device_kind("WASL-A", "phone").unwrap(), "nothing new");
+    s.set_device_known("WASL-A", false).unwrap();
+    assert_eq!(
+        vec![("WASL-A".to_owned(), "phone".to_owned())],
+        s.device_kinds().unwrap()
+    );
+    s.forget_device("WASL-A").unwrap();
+    assert!(s.device_kinds().unwrap().is_empty());
+}

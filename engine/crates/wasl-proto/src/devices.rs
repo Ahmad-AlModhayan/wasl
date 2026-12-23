@@ -51,6 +51,33 @@ pub struct PairingStatus {
     pub failure: Option<String>,
 }
 
+/// What a device is, for the icon and the word beside its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum DeviceKind {
+    Desktop,
+    Laptop,
+    Phone,
+}
+
+impl DeviceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeviceKind::Desktop => "desktop",
+            DeviceKind::Laptop => "laptop",
+            DeviceKind::Phone => "phone",
+        }
+    }
+
+    /// The kind named `s`; `None` for one this version doesn't know.
+    pub fn parse(s: &str) -> Option<DeviceKind> {
+        [DeviceKind::Desktop, DeviceKind::Laptop, DeviceKind::Phone]
+            .into_iter()
+            .find(|k| k.as_str() == s)
+    }
+}
+
 /// One device of the group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "DeviceInfoWire", into = "DeviceInfoWire")]
@@ -71,6 +98,9 @@ pub struct DeviceInfo {
     /// until its person keeps it here; until then it gets no folder from this device. Absent from
     /// an older daemon, which knows every member.
     pub known: bool,
+    /// `None` until the device has said, as one on an earlier version never does.
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub kind: Option<DeviceKind>,
 }
 
 /// [`DeviceInfo`] as JSON. The clients of earlier releases don't know [`LinkPath::Private`] and
@@ -90,6 +120,9 @@ struct DeviceInfoWire {
     added_by: Option<String>,
     #[serde(default = "yes")]
     known: bool,
+    /// Text, so a kind a later version adds reads as not known here instead of failing the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
 }
 
 impl From<DeviceInfo> for DeviceInfoWire {
@@ -109,6 +142,7 @@ impl From<DeviceInfo> for DeviceInfoWire {
             added_at: d.added_at,
             added_by: d.added_by,
             known: d.known,
+            kind: d.kind.map(|k| k.as_str().to_owned()),
         }
     }
 }
@@ -128,6 +162,7 @@ impl From<DeviceInfoWire> for DeviceInfo {
             added_at: w.added_at,
             added_by: w.added_by,
             known: w.known,
+            kind: w.kind.as_deref().and_then(DeviceKind::parse),
         }
     }
 }
@@ -540,15 +575,21 @@ mod tests {
             added_at: 1,
             added_by: None,
             known: true,
+            kind: Some(DeviceKind::Laptop),
         };
         let json = serde_json::to_value(&info).unwrap();
+        assert_eq!("laptop", json["kind"]);
         assert_eq!("direct", json["path"]);
         assert_eq!(true, json["private_network"]);
         assert_eq!(info, serde_json::from_value(json).unwrap());
         // And an earlier daemon's answer still reads.
         let old = r#"{"id":"WASL-A","name":"Desktop","this_device":false,"connected":true,"path":"lan","added_at":1}"#;
         let old: DeviceInfo = serde_json::from_str(old).unwrap();
-        assert_eq!((Some(LinkPath::Lan), true), (old.path, old.known));
+        assert_eq!((Some(LinkPath::Lan), true, None), (old.path, old.known, old.kind));
+        // So does a later one's, with a kind this version has no word for.
+        let mut later = serde_json::to_value(&info).unwrap();
+        later["kind"] = "watch".into();
+        assert_eq!(None, serde_json::from_value::<DeviceInfo>(later).unwrap().kind);
     }
 }
 
