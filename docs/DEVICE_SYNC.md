@@ -222,10 +222,14 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
 
 ## 7. Finding each other (`wasl-net::discover`, `wasl-net::rendezvous`)
 
-- **LAN** (FR-N5): mDNS `_wasl._udp` announcing only a random per-boot token and port, never the
-  device ID. (Whoever starts a TLS handshake with the port is shown the certificate, and so the ID,
-  before they are refused.) A UDP broadcast probe on port 41414, for networks that block multicast, is
-  written but not used yet.
+- **LAN** (FR-N5): mDNS `_wasl._udp` announcing only a random per-boot token, the port and the
+  addresses on that network, never the device ID. (Whoever starts a TLS handshake with the port is
+  shown the certificate, and so the ID, before they are refused.) It runs on home networks alone: not
+  on mobile data, on Tailscale, on an IPv4 network of four addresses or fewer (many VPNs) or on an
+  interface with a public IPv4 address, and over IPv4 only where the router also gives out public
+  IPv6 addresses (a network without IPv4 is then left out). Any Wi-Fi with private addresses counts as
+  a home network. The interfaces are looked at again every five seconds. A UDP broadcast probe on port
+  41414, for networks that block multicast, is written but not used yet.
 - **Internet** (reach `lan_and_internet`, FR-N6–N7): each device publishes a signed
   `peers/<id>.json` (LAN addresses, IPv6 addresses, the public address from STUN, a UPnP/NAT-PMP
   mapped port if obtained, expiry ≤ 10 min) in the app-data folder. To connect, a device writes a
@@ -256,9 +260,11 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   `lan_and_internet` (a paused one counts). QUIC would answer some packets before there is a
   connection to refuse. Changing a pair's reach takes effect within two seconds for new
   connections, or within about eleven if the database is busy just then. For an address in Tailscale's range the
-  system is asked for the route, away from the packet path, at most 32 times a second; until the
-  answer is there the packet is dropped, and QUIC sends it again. Saved addresses of members and addresses let in
-  before do not count towards the 32, so a flood of forged senders does not shut them out. An answer is asked for again after 2 seconds and
+  system is asked for the route, away from the packet path; until the answer is there the packet is
+  dropped, and QUIC sends it again. New addresses are asked about at most 1,000 times a second, and so
+  are ones let in before when they are due again. Saved addresses of members go first and do not count.
+  A device whose address is not saved yet, such as one being paired over Tailscale, can be kept
+  waiting by a flood of forged packets for as long as it lasts. An answer is asked for again after 2 seconds and
   kept for 10 at most. One already open from outside ends within 30 seconds of silence; one this device made
   itself stays until either end closes it, and carries no files of a home-only pair. Answers from a device
   this one dials and from the STUN servers it asks are let in.

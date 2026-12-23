@@ -48,6 +48,13 @@ struct Saved {
     typed: Vec<SocketAddr>,
 }
 
+impl Saved {
+    fn ips(self) -> impl Iterator<Item = IpAddr> {
+        let all = self.shared.into_iter().chain(self.worked).chain(self.typed);
+        all.map(|a| a.ip())
+    }
+}
+
 /// The saved addresses of every device, and this device's own.
 pub(crate) struct AddressBook {
     store: SharedStore,
@@ -130,6 +137,8 @@ impl AddressBook {
             // A store that cannot keep them costs a later reconnect, never the link itself.
             let _ = store.set_device_addresses(&id, &row);
         }
+        // Not only at the next round of dials: a flood of forged packets may be coming in now.
+        self.nets.expect_also(after.ips());
     }
 
     /// Keeps the addresses `id` sent for itself, in place of those it sent before.
@@ -249,9 +258,13 @@ impl AddressBook {
     /// Tells [`Nets`] where `members` may send from, so their packets are let in whatever else
     /// comes in.
     pub(crate) fn expect(&self, members: &[wasl_net::GroupDevice]) {
-        let saved = members.iter().map(|m| self.load(m.id));
-        let ips = saved.flat_map(|s| s.shared.into_iter().chain(s.worked).chain(s.typed));
-        self.nets.expect(ips.map(|a| a.ip()));
+        // Locked to the end, so that nothing saved meanwhile is dropped again.
+        let store = self.store.lock();
+        let saved = members.iter().map(|m| {
+            let row = store.device_addresses(&m.id.to_string());
+            parse(row.ok().flatten())
+        });
+        self.nets.expect(saved.flat_map(Saved::ips));
     }
 
     /// Whether this device is on any network. One it was not on before starts every wait over.
@@ -338,6 +351,20 @@ mod tests {
 
     fn id() -> DeviceId {
         DeviceId::from_public_key(&[7; 32])
+    }
+
+    #[test]
+    fn a_flood_of_forged_packets_does_not_shut_out_a_device_whose_address_was_just_saved() {
+        let b = book(true);
+        for i in 0..5_000u16 {
+            let [x, y] = i.to_be_bytes();
+            b.nets.kind_known(IpAddr::from([100, 70, x, y]));
+        }
+        b.take_shared(id(), &[a("100.64.0.9:1111")]);
+        let device = a("100.64.0.9:1111").ip();
+        b.nets.kind_known(device);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(Some(NetKind::Private), b.nets.kind_known(device));
     }
 
     #[test]
