@@ -1090,20 +1090,14 @@ async fn a_folder_offered_before_its_first_sync_says_how_much_is_coming() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn offers_are_the_pairs_that_list_the_asker() {
+async fn offers_are_the_pairs_shared_with_the_asker() {
     let a = Device::new(1);
     a.write("one.txt", b"12345");
     a.write("sub/two.txt", b"678");
     a.sync.scan().await.unwrap();
     let (b, c) = (stranger(2), stranger(3));
-    assert!(
-        a.service.offers(b).await.is_empty(),
-        "all devices: offered to nobody"
-    );
-    a.store
-        .lock()
-        .set_share_scope("p", true, &[b.to_string()])
-        .unwrap();
+    // For all devices: offered to each one known here.
+    a.store.lock().set_device_known(&c.to_string(), false).unwrap();
     let offers = a.service.offers(b).await;
     assert_eq!(1, offers.len());
     assert_eq!(
@@ -1115,12 +1109,19 @@ async fn offers_are_the_pairs_that_list_the_asker() {
             offers[0].bytes
         )
     );
-    assert!(a.service.offers(c).await.is_empty());
+    assert!(a.service.offers(c).await.is_empty(), "new here");
+    // For chosen devices: to those and no others, known or new.
+    a.store
+        .lock()
+        .set_share_scope("p", false, &[c.to_string()])
+        .unwrap();
+    assert_eq!(1, a.service.offers(c).await.len());
+    assert!(a.service.offers(b).await.is_empty());
     // A pair that would not be served is not offered either.
     let mut pair = a.store.lock().get_pair("p").unwrap().unwrap();
     pair.enabled = false;
     a.store.lock().update_pair(&pair).unwrap();
-    assert!(a.service.offers(b).await.is_empty());
+    assert!(a.service.offers(c).await.is_empty());
 }
 
 impl Device {
