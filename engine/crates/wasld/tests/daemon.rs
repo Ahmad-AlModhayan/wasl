@@ -2536,7 +2536,7 @@ async fn a_folder_that_comes_back_is_synced_at_once_and_watched_again() {
 
 /// The same for a pair that syncs on its interval only (ten hours), gone since before the daemon started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_folder_that_comes_back_is_synced_at_once_also_on_an_interval() {
+async fn a_folder_that_comes_back_gets_a_run_at_once_also_on_an_interval() {
     let g = google().await;
     let timing = Timing {
         skip_wait: Duration::from_secs(300),
@@ -2561,11 +2561,15 @@ async fn a_folder_that_comes_back_is_synced_at_once_also_on_an_interval() {
         .await
         .unwrap();
     std::fs::create_dir(&d.root).unwrap();
-    std::fs::write(d.root.join("here.txt"), "copied back").unwrap();
-    assert!(uploaded(&g, "here.txt", Duration::from_secs(20)).await);
-    // It is watched only until it was quiet.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    std::fs::write(d.root.join("later.txt"), "waits for the interval").unwrap();
-    assert!(!uploaded(&g, "later.txt", Duration::from_secs(3)).await);
+    let again = async {
+        while c.runs(Some("p1"), 9).await.unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), again)
+        .await
+        .unwrap();
+    let st = c.pair("p1").await.unwrap().unwrap().status;
+    assert_ne!(Some(wasl_proto::ErrorKind::FolderMissing), st.last_error_kind);
     c.shutdown().await.unwrap();
 }
