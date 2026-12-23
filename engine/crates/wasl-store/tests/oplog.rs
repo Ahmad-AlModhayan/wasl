@@ -257,7 +257,7 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
     };
     let (before, changesets_before) = before;
     let s = Store::open(&path).unwrap();
-    assert_eq!(15, s.schema_version().unwrap());
+    assert_eq!(16, s.schema_version().unwrap());
     assert_eq!(changesets_before, changeset_rows(s.connection()));
     let mut after = dump(s.connection());
     let changesets = after.remove("oplog_changesets").unwrap();
@@ -291,6 +291,9 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
     after.remove("device_notes");
     assert_eq!(1, s.device_notes().unwrap().len());
     assert!(s.device_kinds().unwrap().is_empty());
+    // Schema v16 adds pairs.ordered_rules (NULL for every pair stored before it).
+    before.remove("pairs");
+    after.remove("pairs");
     assert_eq!(before, after);
     assert!(changesets.1.is_empty() && ops.1.is_empty());
 }

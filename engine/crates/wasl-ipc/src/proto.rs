@@ -207,6 +207,13 @@ pub enum Request {
         pair_id: String,
         path: String,
     },
+    /// Whether a folder on this computer is one Syncthing kept in step, and what its rules become
+    /// in a pair ([`wasl_proto::syncthing::SyncthingFolder`]). Changes nothing.
+    SyncthingFolder {
+        folder: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lang: Option<Lang>,
+    },
     Accounts,
     /// Starts Google sign-in in the browser; the result arrives as `Event::AccountAdded` or
     /// `Event::AccountFailed`. Returns the URL in case the browser could not be opened.
