@@ -426,6 +426,14 @@ impl WaslEngine {
         progress: Option<Arc<dyn ProgressSink>>,
     ) -> Result<Arc<WaslEngine>, WaslError> {
         let store = SharedStore::new(Store::open(&init.db_path)?);
+        // Beside the database, in the app's private folder.
+        if let Some(dir) = std::path::Path::new(&init.db_path).parent() {
+            let log = wasl_store::Log::in_dir(dir.join("logs"));
+            static PANICS: std::sync::Once = std::sync::Once::new();
+            PANICS.call_once(|| log.record_panics());
+            log.started("phone");
+            store.lock().set_log(log);
+        }
         let bin_dir = PathBuf::from(&init.bin_dir);
         let defaults = DriveEndpoints::default();
         let endpoints = DriveEndpoints {

@@ -207,3 +207,19 @@ fn a_picked_folder_has_no_free_space_to_report() {
     let status = &engine.folder_statuses(Lang::En).unwrap()[0];
     assert_eq!(FolderState::Synced, status.state);
 }
+
+#[test]
+fn the_phone_keeps_a_log_and_copies_diagnostics_without_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_with(dir.path(), |store, root| {
+        let mut pair = wasl_store::Pair::new("p", "planted-folder", root);
+        pair.account_id = Some("planted@example.com".into());
+        store.create_pair(&pair).unwrap();
+    });
+    let text = engine.diagnostics().unwrap();
+    assert!(text.contains("start program=phone version="), "{text}");
+    assert!(text.contains("folders: 1"), "{text}");
+    assert!(!text.contains("planted"), "{text}");
+    assert!(!text.contains("wasl-status-scenario"), "{text}");
+    assert!(dir.path().join("logs").join("wasl.log").is_file());
+}

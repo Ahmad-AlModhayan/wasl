@@ -2367,3 +2367,36 @@ async fn pausing_a_pair_does_not_wait_for_another_pairs_edit() {
     moving.abort();
     c.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn diagnostics_over_the_socket_name_no_account_folder_or_file() {
+    let g = google().await;
+    let d = start(&g, true).await;
+    std::fs::write(d.root.join("planted-file.txt"), "planted-content").unwrap();
+    let c = Client::connect(&d.paths).await.unwrap();
+    let mut named = pair(&d.root);
+    named.name = "planted-folder".into();
+    c.create_pair(named).await.unwrap();
+    assert_eq!(
+        RunStatus::Success,
+        c.sync("p1", Trigger::Preview).await.unwrap().status
+    );
+
+    let text = c.diagnostics().await.unwrap();
+    assert!(text.contains("start program=wasld version="), "{text}");
+    assert!(text.contains("folders: 1"), "{text}");
+    assert!(text.contains("run.end"), "{text}");
+    for planted in [
+        "planted",
+        ME,
+        "from drive",
+        "fresh",
+        "refresh-",
+        d.root.to_str().unwrap(),
+    ] {
+        assert!(!text.contains(planted), "{planted} in {text}");
+    }
+    let file = std::fs::read_to_string(d.paths.data.join("logs").join("wasl.log")).unwrap();
+    assert!(text.ends_with(&file), "{text}\n---\n{file}");
+    c.shutdown().await.unwrap();
+}

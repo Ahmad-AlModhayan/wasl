@@ -22,6 +22,9 @@ pub mod vault;
 pub mod vaults;
 pub mod views;
 
+/// Where the daemon's log is kept, under its data folder.
+pub const LOG_DIR: &str = "logs";
+
 use daemon::{Daemon, DaemonConfig, Ipc};
 use std::sync::Arc;
 use wasl_ipc::{Handler, Paths, Server};
@@ -126,6 +129,7 @@ pub async fn serve(paths: &Paths, cfg: DaemonConfig, timing: schedule::Timing) -
     if let Some(d) = &daemon.devices {
         d.close();
     }
+    daemon.note("stop");
     Ok(())
 }
 

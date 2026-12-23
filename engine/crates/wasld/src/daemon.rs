@@ -91,9 +91,20 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const OPLOG_ANSWER_MAX: usize = wasl_ipc::transport::MAX_LINE - 1024;
 
 impl Daemon {
+    /// A line in the log ([`wasl_store::Log`] takes only fixed words and numbers).
+    pub(crate) fn note(&self, what: &'static str) {
+        if let Some(log) = self.store.lock().log() {
+            log.event(what, &[]);
+        }
+    }
+
     pub fn open(cfg: DaemonConfig) -> Result<Arc<Daemon>, String> {
         std::fs::create_dir_all(&cfg.data_dir).map_err(|e| e.to_string())?;
         let store = SharedStore::new(Store::open(cfg.data_dir.join("wasl.db")).map_err(|e| e.to_string())?);
+        // Opening the store first: only the daemon that holds the data folder writes its log.
+        let log = wasl_store::Log::in_dir(cfg.data_dir.join(crate::LOG_DIR));
+        log.started("wasld");
+        store.lock().set_log(log);
         let tokens = Arc::new(DesktopTokens::new(cfg.oauth, cfg.secrets.clone(), store.clone()));
         let client = Arc::new(match cfg.drive_endpoints {
             Some(endpoints) => DriveClient::with_http(
@@ -218,6 +229,9 @@ impl Daemon {
         // and revert read, are untouched by it.
         if let Err(e) = engine.copy_agent_changesets_to_oplog() {
             eprintln!("wasld: copying agent changes into the op-log: {e}");
+            if let Some(log) = store.lock().log() {
+                log.event("error.oplog_copy", &[]);
+            }
         }
         let own_dirs = Arc::new(Mutex::new(vec![cfg.data_dir.clone()]));
         let pairs = wasl_pairs::Pairs::new(
@@ -1467,6 +1481,7 @@ impl Daemon {
                 self.emit(Event::Changed);
                 ok(())
             }
+            Request::Diagnostics => ok(self.engine.diagnostics().map_err(engine_err)?),
             Request::Setting { key } => ok(self.store.lock().setting(&key).map_err(store_err)?),
             // The device name keeps its own rules, whichever way it is set.
             Request::SetSetting { key, value } if key == wasl_devices::NAME_SETTING => {
