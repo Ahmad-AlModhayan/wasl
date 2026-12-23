@@ -192,6 +192,10 @@ async fn connection<H: Handler>(
                                         status: Box::new(status.in_lang(lang)),
                                     }
                                 }
+                                (Event::RunFinished { pair_id, outcome }, Some(lang)) => Event::RunFinished {
+                                    pair_id,
+                                    outcome: outcome.in_lang(lang),
+                                },
                                 (event, _) => event,
                             };
                             if w.lock().await.write(&Frame::Event { event }).await.is_err() {

@@ -1,5 +1,6 @@
 //! Pure data the planner reads and produces.
 
+use crate::plan_words::PlanReason;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -199,7 +200,8 @@ impl PlanInput {
     }
 }
 
-/// One unit of work decided by the planner.
+/// One unit of work decided by the planner. `why` is the typed reason (a preview lists its words once,
+/// in `Preview::reason_words`); `reason` is the older English. None from an older daemon.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum Action {
@@ -219,6 +221,8 @@ pub enum Action {
         parent_key: String,
         name: String,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<PlanReason>,
     },
     Download {
         key: String,
@@ -226,6 +230,8 @@ pub enum Action {
         local_rel: String,
         overwrites: bool,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<PlanReason>,
     },
     Export {
         key: String,
@@ -233,18 +239,24 @@ pub enum Action {
         local_rel: String,
         mime: String,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<PlanReason>,
     },
     DeleteLocal {
         key: String,
         local_rel: String,
         is_dir: bool,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<PlanReason>,
     },
     DeleteRemote {
         key: String,
         remote_id: String,
         is_dir: bool,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<PlanReason>,
     },
     Conflict {
         key: String,
@@ -267,6 +279,8 @@ pub enum Action {
     Skip {
         key: String,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<PlanReason>,
         warn: bool,
     },
     /// Metadata drift only: update the baseline row.
@@ -294,6 +308,19 @@ impl Action {
             | Action::Forget { key }
             | Action::Skip { key, .. }
             | Action::RefreshState { key, .. } => key,
+        }
+    }
+
+    /// The typed reason, for the actions that have one.
+    pub fn why(&self) -> Option<PlanReason> {
+        match self {
+            Action::Upload { why, .. }
+            | Action::Download { why, .. }
+            | Action::Export { why, .. }
+            | Action::DeleteLocal { why, .. }
+            | Action::DeleteRemote { why, .. }
+            | Action::Skip { why, .. } => *why,
+            _ => None,
         }
     }
 
@@ -378,6 +405,11 @@ pub struct PlanSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ffi", uniffi(default = None))]
     pub held: Option<crate::words::Rendered>,
+    /// [`PlanSummary::warnings`] as catalogue entries (`note.*`), one for each, in the same order.
+    /// Empty from an older daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ffi", uniffi(default = []))]
+    pub warning_words: Vec<crate::words::Rendered>,
     /// Files the method removes from the sending side once they arrived: every upload of "upload
     /// then delete" (to this device's bin) and every download of "download then delete" (to
     /// Drive's bin). Not counted in `delete_*`, so the mass-delete guard does not stop them.
@@ -386,6 +418,19 @@ pub struct PlanSummary {
 }
 
 impl PlanSummary {
+    /// The same summary with its catalogue entries in `lang`; the older English stays as it is.
+    pub fn in_lang(mut self, lang: crate::words::Lang) -> PlanSummary {
+        self.held = self.held.map(|h| h.in_lang(lang));
+        self.warning_words = self.warning_words.iter().map(|w| w.in_lang(lang)).collect();
+        self
+    }
+
+    /// Adds a warning in both forms.
+    pub fn warn(&mut self, note: crate::plan_words::Note) {
+        self.warnings.push(note.text);
+        self.warning_words.push(note.words);
+    }
+
     /// True when the plan moves, deletes or creates nothing (bookkeeping only).
     pub fn is_empty(&self) -> bool {
         self.uploads

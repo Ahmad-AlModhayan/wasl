@@ -26,7 +26,7 @@ use wasl_core::{Action, LocalEntry, PlanSummary, RemoteEntry, SyncPlan};
 use wasl_fs::LocalFs;
 use wasl_ignore::{FileKind, IgnoreRules};
 use wasl_net::{DeviceId, IndexPage, Offer, PeerError, PeerLink, PeerResult, PeerService, ShareId};
-use wasl_store::{OLD_INDEX_LIMIT, OVERWRITTEN, Pair, SharedStore};
+use wasl_store::{OLD_INDEX_LIMIT, OVERWRITTEN, Pair, SharedStore, Store};
 
 use crate::apply::Apply;
 use crate::engine::Preview;
@@ -228,13 +228,7 @@ impl DeviceSync {
         if let Some(index) = s.load_index(&self.pair.id)? {
             return Ok(index);
         }
-        // No other index of this device starts where this one does, so the two name it alone.
-        let start = s.next_index_start(self.clock.now_ms())?;
-        let mut h = blake3::Hasher::new();
-        h.update(self.me.to_string().as_bytes());
-        h.update(&start.to_be_bytes());
-        let id = *h.finalize().as_bytes();
-        let me = ShortId::from_be_bytes(std::array::from_fn(|i| id[i]));
+        let (me, start) = new_participant(&s, self.me, self.clock.now_ms())?;
         Ok(Index::starting_after(me, start))
     }
 
@@ -284,7 +278,7 @@ impl DeviceSync {
             self.clock.now_ms(),
         );
         let mut index = self.load_index()?;
-        let pair = self.pair.clone();
+        let (pair, device) = (self.pair.clone(), self.me);
         let builder = crate::engine::rules_builder(&self.pair);
         // A name this disk maps (`a:b` on Windows) is found on disk under its local name and goes
         // back to the key the index holds it under.
@@ -366,6 +360,15 @@ impl DeviceSync {
                     hash,
                 });
             }
+            // Not left out any more, and still here: it starts over below as a new file. Its content
+            // is known, unless it was hashed again just now.
+            let mut fresh: Vec<String> = Vec::new();
+            for s in &mut scanned {
+                if let Some(e) = index.entries.get(&s.key).filter(|_| index.is_aside(&s.key)) {
+                    s.hash = s.hash.take().or_else(|| e.version.hash.clone());
+                    fresh.push(s.key.clone());
+                }
+            }
             scanned.append(&mut held_seen);
             // What a rule leaves out isn't in the scan, and must not read as deleted: the others
             // would delete their copies (SRS FR-G5). Its entry stays as it is, told to no one.
@@ -380,8 +383,7 @@ impl DeviceSync {
                     .collect()
             };
             // Gone here while a rule left it out, and the rule is gone too: that was no deletion for
-            // the others. It is marked gone without a new version, told to no one: it comes back
-            // from whoever has it, and a new file here goes on from its history.
+            // the others, and it comes back from whoever has it.
             let forgotten: Vec<String> = {
                 let kept: HashSet<&str> = scanned.iter().chain(&aside).map(|s| s.key.as_str()).collect();
                 index
@@ -392,14 +394,13 @@ impl DeviceSync {
                     .collect()
             };
             for k in &forgotten {
-                index.forget_quietly(k, now);
                 store.lock().forget_chunks(&pair_id, k)?;
             }
-            let back: Vec<String> = scanned
-                .iter()
-                .filter(|s| index.is_aside(&s.key))
-                .map(|s| s.key.clone())
-                .collect();
+            fresh.extend(forgotten.iter().cloned());
+            if !fresh.is_empty() {
+                let (me, _) = new_participant(&store.lock(), device, now)?;
+                index.start_over(&fresh, me);
+            }
             for s in &aside {
                 if index.set_aside(&s.key) {
                     touched.push(s.key.clone());
@@ -409,28 +410,20 @@ impl DeviceSync {
             let changes = index.apply_scan(&scanned, now);
             report.changed = changes.changed.len();
             report.moves = changes.moves.len();
-            for k in back {
-                // One that also changed is reported as its new version already.
-                if index.is_aside(&k) {
-                    index.report_again(&k);
-                    report.changed += 1;
-                }
-                touched.push(k);
-            }
             for k in &changes.changed {
                 if index.get(k).is_some_and(|v| v.deleted) {
                     store.lock().forget_chunks(&pair_id, k)?;
                 }
             }
             let before = now - TOMBSTONE_RETENTION_MS;
-            let pruned: Vec<String> = index
+            let mut pruned: Vec<String> = index
                 .entries
                 .iter()
                 .filter(|(_, e)| e.version.deleted && e.version.mtime < before)
                 .map(|(k, _)| k.clone())
                 .collect();
             index.prune_tombstones(before);
-            touched.extend(forgotten);
+            pruned.extend(forgotten);
             touched.extend(changes.changed);
             store
                 .lock()
@@ -588,9 +581,6 @@ impl DeviceSync {
             let (remote, _, truncated) = self.collect(*link, 0).await?;
             let mut report = PullReport::default();
             let remote = self.allowed(remote, &mut report)?;
-            if truncated {
-                notes.push(format!("Only the first {} items were compared.", remote.len()));
-            }
             if !report.refused.is_empty() {
                 notes.push(format!(
                     "This device can't hold these names, so they are left out: {}",
@@ -618,8 +608,24 @@ impl DeviceSync {
                     same.insert(k.clone());
                 }
             }
+            let mut not_read = 0;
             for (k, e) in &index.entries {
-                if e.version.deleted || e.seq == 0 || self.held(&clashing, k) {
+                if e.seq == 0 || self.held(&clashing, k) {
+                    continue;
+                }
+                if e.version.deleted {
+                    // Deleted here after the last change there: its next pull deletes it too.
+                    if let Some(v) = live.get(k.as_str()).filter(|v| !v.deleted)
+                        && e.version.vv.compare(&v.vv) == Causality::Dominates
+                    {
+                        out.entry(k.clone()).or_insert_with(|| Action::DeleteRemote {
+                            key: k.clone(),
+                            remote_id: String::new(),
+                            is_dir: v.is_dir,
+                            reason: "deleted here".into(),
+                            why: None,
+                        });
+                    }
                     continue;
                 }
                 let here = local_entry(&self.lp(k), &e.version, e.local_size, e.local_mtime);
@@ -642,10 +648,18 @@ impl DeviceSync {
                         }
                     }
                     Some(v) if e.version.vv.compare(&v.vv) == Causality::DominatedBy => {}
+                    // It may well have this one: its list wasn't read to the end.
+                    None if truncated => not_read += 1,
                     _ => {
                         out.entry(k.clone()).or_insert_with(|| sent(k, here, "new here"));
                     }
                 }
+            }
+            if truncated {
+                notes.push(format!(
+                    "Only the first {} items on the other device were compared. {not_read} more items here aren't counted.",
+                    remote.len()
+                ));
             }
             for step in steps {
                 let key = step_key(&step).to_owned();
@@ -653,8 +667,14 @@ impl DeviceSync {
                     continue;
                 }
                 let version = match step {
+                    // The same content: only its history is taken over.
+                    Step::Take { version, .. }
+                        if mine(&key).is_some_and(|e| e.version.same_content(&version)) =>
+                    {
+                        continue;
+                    }
                     Step::Take { version, .. } => version,
-                    // Gone here without anyone told (a rule left it out): it comes back.
+                    // Deleted here and changed there: it comes back.
                     Step::Conflict { winner, .. } if mine(&key).is_none() => winner,
                     _ => continue,
                 };
@@ -666,11 +686,9 @@ impl DeviceSync {
                         local_rel,
                         is_dir: e.version.is_dir,
                         reason: "deleted on the other device".into(),
+                        why: None,
                     }
                 } else if version.is_dir {
-                    if mine(&key).is_some_and(|e| e.version.is_dir) {
-                        continue;
-                    }
                     Action::MkdirLocal {
                         key: key.clone(),
                         local_rel,
@@ -687,6 +705,7 @@ impl DeviceSync {
                             "new on the other device"
                         }
                         .into(),
+                        why: None,
                         key: key.clone(),
                     }
                 };
@@ -699,6 +718,7 @@ impl DeviceSync {
                 Action::Skip {
                     key: key.clone(),
                     reason: "the same name is spelled in two ways".into(),
+                    why: None,
                     warn: true,
                 },
             );
@@ -734,6 +754,7 @@ impl DeviceSync {
                     s.delete_local += 1;
                     sizes.insert(key.clone(), mine(key).map_or(0, |e| e.local_size));
                 }
+                Action::DeleteRemote { .. } => s.delete_remote += 1,
                 Action::Skip { key, .. } => {
                     s.skips += 1;
                     if let Some(e) = mine(key) {
@@ -748,8 +769,11 @@ impl DeviceSync {
             summary: s,
             blocked: false,
         };
+        // The catalogue has no words yet for what another device does: the English stands alone.
         let preview = Preview {
             plan,
+            note_words: Vec::new(),
+            reason_words: Vec::new(),
             notes,
             infos: Vec::new(),
             sizes,
@@ -878,9 +902,14 @@ impl DeviceSync {
             .collect();
         left.retain(|k, hash| !hash.is_empty() || files.iter().any(|f| above(f).any(|dir| dir == k)));
         self.save_put_off(&left, &peer)?;
+        let dropped: Vec<String> = changed
+            .iter()
+            .filter(|k| !index.entries.contains_key(*k))
+            .cloned()
+            .collect();
         {
             let mut s = self.store.lock();
-            s.save_index(&self.pair.id, &index, Some(&changed), &[])?;
+            s.save_index(&self.pair.id, &index, Some(&changed), &dropped)?;
             // Read again from the same point next time unless everything was applied.
             if report.deferred == 0 {
                 s.set_peer_since(&self.pair.id, &peer, since)?;
@@ -1344,9 +1373,10 @@ impl DeviceSync {
             };
             record(index, dest, version, e.local_size, e.local_mtime);
             if e.seq == 0 {
-                // A rule leaves it out here: told to no one, under either name.
+                // A rule leaves it out here: told to no one, under either name. The old one goes
+                // without a trace; the new one starts over once the rule goes.
                 index.set_aside(dest);
-                index.forget_quietly(from, self.clock.now_ms());
+                index.entries.remove(from);
             } else {
                 record(index, from, tomb, 0, 0);
             }
@@ -1842,7 +1872,19 @@ fn sent(key: &str, local: LocalEntry, reason: &str) -> Action {
         parent_key,
         name,
         reason: reason.to_owned(),
+        why: None,
     }
+}
+
+/// An id no index of this device counted its changes under before, and the number an index that is
+/// new altogether starts after: no other start is the same, so it and the device name the id alone.
+fn new_participant(s: &Store, device: DeviceId, now_ms: i64) -> Result<(ShortId, u64)> {
+    let start = s.next_index_start(now_ms)?;
+    let mut h = blake3::Hasher::new();
+    h.update(device.to_string().as_bytes());
+    h.update(&start.to_be_bytes());
+    let id = *h.finalize().as_bytes();
+    Ok((ShortId::from_be_bytes(std::array::from_fn(|i| id[i])), start))
 }
 
 /// Changes whenever the rules of the pair do: its own settings, or a rule file in its folder.
@@ -2058,6 +2100,58 @@ pub struct DeviceService {
     /// Where the request being answered came from (`None`: in process, or not known).
     remote: Option<SocketAddr>,
     nets: wasl_net::Nets,
+    counts: Arc<FolderCounts>,
+}
+
+/// What is in the folders offered before their first sync, when there is no index to ask, by pair
+/// ID.
+type FolderCounts = std::sync::Mutex<HashMap<String, Arc<FolderCount>>>;
+
+#[derive(Default)]
+struct FolderCount {
+    last: std::sync::Mutex<Option<Counted>>,
+    /// Held while the folder is counted: once at a time, however many devices ask.
+    counting: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Clone)]
+struct Counted {
+    /// The pair as it was then: other ignore rules or another folder are another count.
+    settings: Pair,
+    at: std::time::Instant,
+    /// Files and their bytes; `None` when the folder could not be read in full.
+    found: Option<(u64, u64)>,
+}
+
+/// How long a count stands before the folder is looked through again: a device asks every minute.
+const COUNT_STANDS: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long an answer to "what do you offer me" waits for folders to be counted. The count goes on
+/// after that, and a later answer has it. The asker gives its first exchange 10 seconds in all.
+const COUNT_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+impl FolderCount {
+    fn last(&self) -> Option<Counted> {
+        self.last.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn stands_for(&self, settings: &Pair) -> bool {
+        self.last()
+            .is_some_and(|c| c.settings == *settings && c.at.elapsed() < COUNT_STANDS)
+    }
+}
+
+/// The files a sync of `pair` would send from this device's folder, and their bytes. A folder that
+/// can't be read in full is an error, as it is for the sync.
+fn count_folder(fs: &dyn LocalFs, pair: &Pair) -> std::io::Result<(u64, u64)> {
+    let scan = wasl_fs::scan(fs, crate::engine::rules_builder(pair), &str::to_owned, || false)?;
+    if !scan.unreadable.is_empty() {
+        return Err(std::io::Error::other("a folder in it can't be read"));
+    }
+    let files = scan
+        .entries
+        .iter()
+        .filter(|e| !e.is_dir && !wasl_fs::is_internal_name(name_of(&e.rel)));
+    Ok(files.fold((0, 0), |(n, bytes), e| (n + 1, bytes + e.size)))
 }
 
 impl DeviceService {
@@ -2074,6 +2168,7 @@ impl DeviceService {
             on_notify: Arc::new(on_notify),
             remote: None,
             nets: wasl_net::Nets::system(),
+            counts: Arc::default(),
         }
     }
 
@@ -2091,7 +2186,51 @@ impl DeviceService {
             on_notify: self.on_notify.clone(),
             remote: Some(remote),
             nets: self.nets.clone(),
+            counts: self.counts.clone(),
         }
+    }
+
+    /// Files and bytes `pair` holds here: from the index, or, before the first sync has made one,
+    /// counted in the folder. A count not done by `until` answers with the last one of the same
+    /// folder and rules, else nothing.
+    async fn totals(&self, pair: &Pair, until: tokio::time::Instant) -> (u64, u64) {
+        if let Ok(Some(indexed)) = self.store.lock().index_totals(&pair.id) {
+            return indexed;
+        }
+        let settings = Pair {
+            status: Default::default(),
+            ..pair.clone()
+        };
+        let count = {
+            let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+            counts.entry(pair.id.clone()).or_default().clone()
+        };
+        if !count.stands_for(&settings)
+            && tokio::time::Instant::now() < until
+            // One already on its way is not waited for: a folder that hangs would use up the wait
+            // of every folder after it.
+            && let Ok(one) = count.counting.clone().try_lock_owned()
+        {
+            let (count, open, settings) = (count.clone(), self.local_fs.clone(), settings.clone());
+            // Its own thread, so it goes on when the wait below is over.
+            let counted = tokio::task::spawn_blocking(move || {
+                let _one = one;
+                let found = open(&settings)
+                    .ok()
+                    .and_then(|fs| count_folder(fs.as_ref(), &settings).ok());
+                *count.last.lock().unwrap_or_else(|p| p.into_inner()) = Some(Counted {
+                    settings,
+                    at: std::time::Instant::now(),
+                    found,
+                });
+            });
+            let _ = tokio::time::timeout_at(until, counted).await;
+        }
+        count
+            .last()
+            .filter(|c| c.settings == settings)
+            .and_then(|c| c.found)
+            .unwrap_or((0, 0))
     }
 
     /// The pair shared as `share`, if `peer` may sync it. The transport only lets members
@@ -2149,7 +2288,7 @@ impl PeerService for DeviceService {
     }
 
     /// The pairs that list `peer` by name and would be served to it now (§3.3): their name, and
-    /// files and bytes from this device's index.
+    /// files and bytes on this device ([`DeviceService::totals`]).
     async fn offers(&self, peer: DeviceId) -> Vec<Offer> {
         let listed = self
             .store
@@ -2157,6 +2296,7 @@ impl PeerService for DeviceService {
             .shares_offered_to(&peer.to_string())
             .unwrap_or_default();
         let mut out = Vec::new();
+        let until = tokio::time::Instant::now() + COUNT_WAIT;
         for (_, share) in listed {
             let Some(share) = ShareId::from_hex(&share) else {
                 continue;
@@ -2164,7 +2304,11 @@ impl PeerService for DeviceService {
             let Ok(pair) = self.pair(share, peer) else {
                 continue;
             };
-            let (files, bytes) = self.store.lock().index_totals(&pair.id).unwrap_or((0, 0));
+            let (files, bytes) = self.totals(&pair, until).await;
+            // The person may have stopped sharing it while it was counted.
+            if self.pair(share, peer).is_err() {
+                continue;
+            }
             out.push(Offer {
                 share,
                 name: wasl_net::peer::offer_name(&pair.name),

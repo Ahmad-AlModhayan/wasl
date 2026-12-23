@@ -229,7 +229,7 @@ impl PathFilter {
         if INTERNAL_SUFFIXES.iter().any(|s| name.ends_with(s)) {
             return Some(PairRule::Internal);
         }
-        if crate::syncthing::is_own_name(name) {
+        if crate::syncthing::is_own_path(rel) {
             return Some(PairRule::Syncthing);
         }
         if !self.sync_hidden && rel.split('/').any(|part| part.starts_with('.')) {

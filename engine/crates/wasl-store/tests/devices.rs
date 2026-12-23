@@ -395,12 +395,15 @@ fn one_device_flooding_offers_does_not_push_out_the_others() {
 #[test]
 fn index_totals_count_live_files() {
     let mut s = store();
-    assert_eq!((0, 0), s.index_totals("p").unwrap());
+    assert_eq!(None, s.index_totals("p").unwrap());
     let mut idx = Index::new(1);
     idx.apply_scan(&[file("a.txt", "h1", 10), file("b.txt", "h2", 20)], 100);
     idx.apply_scan(&[file("a.txt", "h1", 10)], 200);
     s.save_index("p", &idx, None, &[]).unwrap();
-    assert_eq!((1, 3), s.index_totals("p").unwrap());
+    assert_eq!(Some((1, 3)), s.index_totals("p").unwrap());
+    idx.apply_scan(&[], 300);
+    s.save_index("p", &idx, None, &[]).unwrap();
+    assert_eq!(Some((0, 0)), s.index_totals("p").unwrap(), "emptied, not new");
 }
 
 #[test]
@@ -571,6 +574,23 @@ fn accepting_onto_a_pair_that_was_shared_before_starts_over() {
         st.hold_for_preview && !st.pending_approval && !st.approve_once,
         "{st:?}"
     );
+}
+
+#[test]
+fn a_former_device_is_kept_through_a_reset_until_it_is_forgotten_by_name() {
+    let mut s = store();
+    s.keep_former_device("a", "Laptop").unwrap();
+    s.keep_former_device("b", "Phone").unwrap();
+    s.forget_device("a").unwrap();
+    assert_eq!(None, s.former_device("a").unwrap());
+    assert_eq!(Some("Phone".into()), s.former_device("b").unwrap());
+    s.keep_former_device("c", "Tablet").unwrap();
+    s.forget_all_devices().unwrap();
+    s.forget_former_devices(Some("c")).unwrap();
+    assert_eq!(None, s.former_device("c").unwrap());
+    assert_eq!(Some("Phone".into()), s.former_device("b").unwrap());
+    s.forget_former_devices(None).unwrap();
+    assert_eq!(None, s.former_device("b").unwrap());
 }
 
 #[test]

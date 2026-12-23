@@ -99,6 +99,7 @@ pub struct Lan {
 impl Lan {
     pub fn new() -> Result<Self, DiscoverError> {
         Ok(Self {
+            // every address: mDNS is multicast. Tests keep discovery off.
             daemon: ServiceDaemon::new().map_err(mdns_error)?,
         })
     }
@@ -310,6 +311,7 @@ impl Default for RateLimit {
 
 /// Opens the socket probes arrive on: all IPv4 interfaces, `port` (normally [`PROBE_PORT`]).
 pub async fn bind_responder(port: u16) -> std::io::Result<UdpSocket> {
+    // every address: any device on the network may ask. Tests open their own on loopback.
     let socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))).await?;
     socket.set_broadcast(true)?;
     Ok(socket)
@@ -346,8 +348,19 @@ pub fn broadcast_target() -> SocketAddr {
 /// arrive within `wait`: each device's token and its QUIC address (the sender's IP, the port it
 /// announced). Its own token is skipped.
 pub async fn probe(token: Token, targets: &[SocketAddr], wait: Duration) -> std::io::Result<Vec<Found>> {
+    // every address: answers come from any device on the network. Tests use `probe_from`.
     let socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await?;
     socket.set_broadcast(true)?;
+    probe_from(&socket, token, targets, wait).await
+}
+
+/// [`probe`] on a socket the caller opened.
+async fn probe_from(
+    socket: &UdpSocket,
+    token: Token,
+    targets: &[SocketAddr],
+    wait: Duration,
+) -> std::io::Result<Vec<Found>> {
     let packet = Packet::Probe(token).encode();
     for target in targets {
         // One unreachable target (no route, broadcast refused) must not stop the others.
@@ -525,12 +538,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_directed_probe_is_answered() {
-        let socket = bind_responder(0).await.unwrap();
+        let here = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let socket = UdpSocket::bind(here).await.unwrap();
+        let asking = UdpSocket::bind(here).await.unwrap();
         let port = socket.local_addr().unwrap().port();
         let theirs = Token::random();
         tokio::spawn(respond(socket, theirs, 4242));
         let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let found = probe(Token::random(), &[target], Duration::from_millis(500))
+        let found = probe_from(&asking, Token::random(), &[target], Duration::from_millis(500))
             .await
             .unwrap();
         assert_eq!(
@@ -541,14 +556,16 @@ mod tests {
             }]
         );
         // A device does not answer its own probe.
-        let own = probe(theirs, &[target], Duration::from_millis(300))
+        let own = probe_from(&asking, theirs, &[target], Duration::from_millis(300))
             .await
             .unwrap();
         assert!(own.is_empty());
     }
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "opens a port on every address, so the firewall asks")]
     async fn a_broadcast_probe_is_answered_where_broadcast_works() {
+        // every address: broadcasts do not reach loopback. Not run on Windows unless asked for.
         let socket = bind_responder(0).await.unwrap();
         let port = socket.local_addr().unwrap().port();
         let theirs = Token::random();
@@ -564,7 +581,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(windows, ignore = "opens a port on every address, so the firewall asks")]
     async fn mdns_finds_an_announced_device_where_multicast_works() {
+        // every address: mDNS is multicast. Not run on Windows unless asked for.
         let (announcer, browser) = match (Lan::new(), Lan::new()) {
             (Ok(a), Ok(b)) => (a, b),
             (a, b) => {
@@ -593,7 +612,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(windows, ignore = "opens a port on every address, so the firewall asks")]
     async fn a_pairing_announcement_is_found_only_while_it_is_up() {
+        // every address: mDNS is multicast. Not run on Windows unless asked for.
         let (announcer, browser) = match (Lan::new(), Lan::new()) {
             (Ok(a), Ok(b)) => (a, b),
             (a, b) => {

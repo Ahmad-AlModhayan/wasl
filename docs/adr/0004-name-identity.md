@@ -8,7 +8,7 @@ The engine compared names as exact strings, but the places a pair lives do not a
 name is:
 
 - Windows (NTFS), macOS (APFS) and Android's shared storage fold case: `Foo.txt` and `foo.txt` are
-  one file there. APFS also folds Unicode normalisation: `أحمد` written with U+0623 (NFC) or with
+  one file there. APFS also folds Unicode normalisation: `أخبار` written with U+0623 (NFC) or with
   U+0627 U+0654 (NFD, as macOS and HFS+ often hand names over) is one file.
 - Drive and Linux fold neither, so both spellings can sit side by side.
 - The Drive listing already folded case when it looked for duplicates, but nothing else did, and

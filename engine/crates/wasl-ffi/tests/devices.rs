@@ -643,5 +643,38 @@ async fn a_device_needing_an_update_comes_back_typed_through_the_binding() {
             .await,
         Err(ConnectError::Failed { .. })
     ));
+
+    // The Galaxy where it was last reached, and then another key there: it was reset. The old
+    // entry is named, and once it is removed the same refusal is a plain one again.
+    let galaxy = serve(VersionRange::CURRENT);
+    let at = galaxy.local_addr().unwrap();
+    assert_eq!(
+        b_id,
+        a.devices.connect_typed(at.to_string(), Lang::En).await.unwrap()
+    );
+    galaxy.close();
+    let galaxy_away = || {
+        let info = a.devices.info();
+        info.devices.iter().any(|d| d.id == b_id && !d.connected)
+    };
+    let reset = loop {
+        let key = wasl_net::DeviceKey::from_seed(&[98; 32]);
+        match wasl_net::Endpoint::bind(at, &key, Arc::new(|_: &[u8; 32]| true)) {
+            Ok(ep) if galaxy_away() => break ep,
+            _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        }
+    };
+    reset.serve(Arc::new(Nothing));
+    let Err(ConnectError::WasReset { reset: r }) = a.devices.connect_typed(at.to_string(), Lang::Ar).await
+    else {
+        panic!("a typed reason");
+    };
+    assert_eq!((b_id.as_str(), "Galaxy"), (r.device.as_str(), r.name.as_str()));
+    assert_eq!("أعيد ضبط Galaxy. اقرنه من جديد.", r.words.text);
+    a.devices.remove_device(r.device).unwrap();
+    assert!(matches!(
+        a.devices.connect_typed(at.to_string(), Lang::En).await,
+        Err(ConnectError::Failed { .. })
+    ));
     a.devices.shutdown();
 }

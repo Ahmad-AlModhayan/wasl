@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use wasl_ignore::IgnoreRules;
 use wasl_ignore::legacy::{PairRule, PathFilter};
 use wasl_ignore::ordered::{OrderedRules, check_rule};
-use wasl_ignore::syncthing::{Import, MAX_RULES, ReadError, Reason, System, import, is_own_name};
+use wasl_ignore::syncthing::{Import, MAX_RULES, ReadError, Reason, System, import};
 
 const LINUX: System = System {
     backslash_separates: false,
@@ -109,7 +109,17 @@ fn each_part_of_the_syntax_matches_as_syncthing_does() {
         ("{banana,pine*}", &["banana", "pineapple"], &["apple"]),
         ("*.{jpg,{png,gif}}", &["a.jpg", "b/a.gif"], &["a.bmp"]),
         ("some/dir/", &["some/dir/x", "a/some/dir/x"], &["some/dir"]),
-        ("a/**/b", &["a/x/b", "a/x/y/b"], &["a/b"]),
+        // As Syncthing 2.2.0 does: `a/b` starts with `a/` and ends with `/b`. Only in the root.
+        (
+            "a/**/b",
+            &["a/x/b", "a/x/y/b", "a/b", "a/b/c", "x/a/y/b"],
+            &["x/a/b", "a/xb", "ab"],
+        ),
+        ("/a/**/b", &["a/x/b", "a/b"], &["x/a/b"]),
+        ("foo**oo", &["foo", "fooo", "foo/x/oo"], &["fo", "x/foo"]),
+        ("(?i)a/**/b", &["A/B"], &["AB"]),
+        ("a/**/b*", &["a/x/bc"], &["a/b", "a/bc"]),
+        ("a/**/x/**/b", &["a/1/x/2/b"], &["a/x/b"]),
         ("**/foo", &["foo", "a/foo"], &["afoo"]),
         ("(?i)test", &["test", "TEST", "a/tEsT/x"], &["tests"]),
         ("test", &["test"], &["TEST"]),
@@ -263,7 +273,7 @@ fn syncthings_own_files_never_sync_and_say_so() {
         ".stfolder/syncthing-folder-1.txt",
         ".stversions/a~20240101.flac",
         ".stignore",
-        "Music/.stfolder",
+        ".stversions/Music/a~20240101.flac",
         "Music/.syncthing.a.flac.tmp",
         "Music/~syncthing~a.flac.tmp",
         ".STFOLDER",
@@ -284,8 +294,11 @@ fn syncthings_own_files_never_sync_and_say_so() {
         "~sync",
         "é.stfolder",
         ".syncthin\u{e9}",
+        // Below the root Syncthing syncs these like any other file.
+        "Music/.stfolder",
+        "Music/.stignore",
+        "Music/.stversions/a~20240101.flac",
     ] {
-        assert!(!is_own_name(name), "{name}");
         assert!(!r.is_ignored(name, false), "{name}");
     }
 }

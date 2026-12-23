@@ -16,10 +16,13 @@ const TEMP_PREFIXES: [&str; 2] = [".syncthing.", "~syncthing~"];
 /// More rules than any hand-written list; each costs time for every file.
 pub const MAX_RULES: usize = 2000;
 
-/// Whether `name` is one Syncthing keeps for itself: its folder mark, rules, old versions and
-/// unfinished downloads. They never sync, at any depth: each belongs to one device.
-pub fn is_own_name(name: &str) -> bool {
-    OWN_NAMES.iter().any(|n| name.eq_ignore_ascii_case(n))
+/// Whether `rel` is one of Syncthing's own files, which never sync: each belongs to one device. As
+/// in Syncthing, its mark, rules and old versions are its own only in the folder's root, with all
+/// that is in them; an unfinished download is one anywhere.
+pub fn is_own_path(rel: &str) -> bool {
+    let root = rel.split('/').next().unwrap_or(rel);
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    OWN_NAMES.iter().any(|n| root.eq_ignore_ascii_case(n))
         || TEMP_PREFIXES.iter().any(|p| {
             name.get(..p.len())
                 .is_some_and(|start| start.eq_ignore_ascii_case(p))

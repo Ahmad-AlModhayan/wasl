@@ -146,21 +146,21 @@ async fn case_only_rename_on_a_device_reaches_the_phone_as_one_file() {
 }
 
 // NFC: U+0623 (alef with hamza above); NFD: U+0627 U+0654. Latin: é as U+00E9 and as e + U+0301.
-const AHMAD_NFC: &str = "\u{0623}\u{062D}\u{0645}\u{062F}.txt";
-const AHMAD_NFD: &str = "\u{0627}\u{0654}\u{062D}\u{0645}\u{062F}.txt";
+const NEWS_NFC: &str = "\u{0623}\u{062E}\u{0628}\u{0627}\u{0631}.txt";
+const NEWS_NFD: &str = "\u{0627}\u{0654}\u{062E}\u{0628}\u{0627}\u{0631}.txt";
 const CAFE_NFC: &str = "caf\u{00E9}.txt";
 const CAFE_NFD: &str = "cafe\u{0301}.txt";
 
 async fn nfd_here_nfc_on_drive(w: World) {
-    w.put_drive(AHMAD_NFC, "same");
-    w.write(AHMAD_NFD, "same");
+    w.put_drive(NEWS_NFC, "same");
+    w.write(NEWS_NFD, "same");
     w.put_drive(CAFE_NFC, "café");
     w.write(CAFE_NFD, "café");
     for _ in 0..2 {
         let o = w.sync_from_preview().await;
         assert_eq!(RunStatus::Success, o.status, "{:?}", o.message);
     }
-    assert_eq!(map(&[(AHMAD_NFC, "same"), (CAFE_NFC, "café")]), w.drive_files());
+    assert_eq!(map(&[(NEWS_NFC, "same"), (CAFE_NFC, "café")]), w.drive_files());
     assert_eq!(2, w.local_files().len(), "{:?}", w.local_files());
 }
 

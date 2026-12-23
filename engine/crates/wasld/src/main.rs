@@ -63,6 +63,7 @@ fn main() {
         }
         (paths.clone(), release_config(&paths))
     };
+    wasl_store::Log::in_dir(paths.data.join(wasld::LOG_DIR)).record_panics();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -92,6 +93,8 @@ fn release_config(paths: &Paths) -> DaemonConfig {
         open_browser: true,
         device_name,
         sign_in_timeout: Duration::from_secs(300),
+        // every address: the real daemon. The one test that starts it is refused at the store's
+        // lock, before any port opens; the others use the `miqyas` build, on loopback.
         devices: Some(wasl_devices::DeviceConfig {
             kind: wasld::kind::this_computer(),
             ..Default::default()

@@ -36,6 +36,7 @@ fn ev(at: i64, level: EventLevel, action: &str, key: &str) -> RunEvent {
         message: format!("{action} {key}"),
         detail: None,
         bytes: 0,
+        words: None,
     }
 }
 

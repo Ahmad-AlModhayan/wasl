@@ -1,0 +1,262 @@
+//! The typed reasons and notes of a plan: why each item moves or is left out, and what a preview or
+//! a run says beside it. The planner and the engine set the type; the words come from the catalogue.
+//! The English strings older clients read are kept beside them, unchanged.
+
+use crate::words::{self, Lang, Rendered, Values};
+use serde::{Deserialize, Serialize};
+
+macro_rules! reasons {
+    ($($name:ident => $code:literal, $text:literal;)*) => {
+        /// Why a plan or a run does what it does with one item. On the wire it is its code (`size_limit`);
+        /// a code this version doesn't know reads as [`PlanReason::Other`], never as an error: an app
+        /// then shows the action's older `reason`, since several unknown codes read the same.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(from = "String", into = "&'static str")]
+        #[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+        pub enum PlanReason {
+            $($name,)*
+            /// From a newer Wasl.
+            Other,
+        }
+
+        impl PlanReason {
+            /// Every reason this version gives.
+            pub const ALL: &'static [PlanReason] = &[$(PlanReason::$name,)*];
+
+            /// The stable code; the catalogue's key is `reason.<code>`.
+            pub fn code(self) -> &'static str {
+                match self {
+                    $(PlanReason::$name => $code,)*
+                    PlanReason::Other => "other",
+                }
+            }
+
+            /// The English an older client reads, and what a run's log keeps.
+            pub fn text(self) -> &'static str {
+                match self {
+                    $(PlanReason::$name => $text,)*
+                    PlanReason::Other => "",
+                }
+            }
+        }
+    };
+}
+
+reasons! {
+    FolderRemovedOnDrive => "folder_removed_on_drive", "folder removed on Drive";
+    MirrorFolderNotOnDrive => "mirror_folder_not_on_drive", "mirror: folder not on Drive";
+    FolderKeptOnDrive => "folder_kept_on_drive", "kept on Drive: it has new or changed files";
+    FolderRemovedHere => "folder_removed_here", "folder removed on device";
+    MirrorFolderNotHere => "mirror_folder_not_here", "mirror: folder not on device";
+    GoogleFileReplaced => "google_file_replaced", "Google Doc replaced by a regular file on Drive";
+    GoogleFileLeftOut => "google_file_left_out", "Google Docs file ignored (export disabled or upload mode)";
+    GoogleFileRemoved => "google_file_removed", "exported Google Doc removed on Drive";
+    GoogleFileNoFormat => "google_file_no_format", "no export format for";
+    GoogleCopyEdited => "google_copy_edited", "restoring Google Doc export (local copy modified)";
+    GoogleFileChanged => "google_file_changed", "Google Doc changed on Drive";
+    SizeLimit => "size_limit", "larger than the pair's size limit";
+    NewOnDrive => "new_on_drive", "new on Drive";
+    NewHere => "new_here", "new on device";
+    ChangedOnDrive => "changed_on_drive", "changed on Drive";
+    DeletedOnDrive => "deleted_on_drive", "deleted on Drive";
+    DeletedOnDriveSentAgain => "deleted_on_drive_sent_again", "re-uploading: deleted on Drive but deletions are not propagated";
+    MissingOnDrive => "missing_on_drive", "missing on Drive";
+    ChangedHere => "changed_here", "changed on device";
+    DeletedHere => "deleted_here", "deleted on device";
+    DeletedHereBroughtBack => "deleted_here_brought_back", "restoring: deleted on device but deletions are not propagated";
+    ChangedOnDriveAfterDelete => "changed_on_drive_after_delete", "changed on Drive after local delete";
+    NewOrChangedHere => "new_or_changed_here", "new or changed on device";
+    AlreadyUploaded => "already_uploaded", "already uploaded once; not re-uploading after Drive deletion";
+    MirrorHere => "mirror_here", "mirror: device version";
+    MirrorHereOverDrive => "mirror_here_over_drive", "mirror: overwriting Drive change";
+    MirrorMissingOnDrive => "mirror_missing_on_drive", "mirror: missing on Drive";
+    MirrorNotHere => "mirror_not_here", "mirror: not on device";
+    NewOrChangedOnDrive => "new_or_changed_on_drive", "new or changed on Drive";
+    AlreadyDownloaded => "already_downloaded", "already downloaded once; device copy was removed";
+    MirrorDrive => "mirror_drive", "mirror: Drive version";
+    MirrorDriveOverHere => "mirror_drive_over_here", "mirror: overwriting device change";
+    MirrorMissingHere => "mirror_missing_here", "mirror: missing on device";
+    MirrorNotOnDrive => "mirror_not_on_drive", "mirror: not on Drive";
+    ConflictHereWins => "conflict_here_wins", "conflict: device wins";
+    ConflictDriveWins => "conflict_drive_wins", "conflict: Drive wins";
+    ConflictHereNewer => "conflict_here_newer", "conflict: device copy is newer";
+    ConflictDriveNewer => "conflict_drive_newer", "conflict: Drive copy is newer";
+    ChangedOnBothSides => "changed_on_both_sides", "modified on both sides";
+    RestoredAfterStop => "restored_after_stop", "restored after a stopped deletion";
+    FlaggedByDrive => "flagged_by_drive", "Google Drive flagged this file as malware or spam and only serves it to its owner. Download it from Drive's website if you trust it.";
+    ChangedOnDriveDuringSync => "changed_on_drive_during_sync", "Not uploaded: it changed on Drive during this sync. The next sync keeps both versions";
+    DeletedWhileUploading => "deleted_while_uploading", "Deleted on the device while it was uploading. The next sync treats it as deleted";
+    ChangedWhileUploading => "changed_while_uploading", "Changed while it was uploading (still being saved). The next sync uploads the latest version";
+    KeptChangedWhileUploading => "kept_changed_while_uploading", "Kept on the device: it changed while it was uploading";
+    ChangedWhileDownloading => "changed_while_downloading", "Changed on Drive while it was downloading. The next sync downloads the latest version";
+    FolderNotEmpty => "folder_not_empty", "Folder not empty on the device; left in place";
+    ChangedSincePlanned => "changed_since_planned", "Changed on the device after the plan was made, so it was left alone. The next sync plans it again";
+}
+
+impl From<String> for PlanReason {
+    fn from(code: String) -> PlanReason {
+        PlanReason::ALL
+            .iter()
+            .copied()
+            .find(|r| r.code() == code)
+            .unwrap_or(PlanReason::Other)
+    }
+}
+
+impl From<PlanReason> for &'static str {
+    fn from(r: PlanReason) -> &'static str {
+        r.code()
+    }
+}
+
+impl PlanReason {
+    /// The reason a run's log line gives, by the exact text the planner wrote: the log keeps the
+    /// text alone, so this also words runs from before reasons had a type.
+    pub fn of_text(text: &str) -> Option<PlanReason> {
+        // The one reason whose text ends with a value (the kind of Google file).
+        if text.starts_with(PlanReason::GoogleFileNoFormat.text()) {
+            return Some(PlanReason::GoogleFileNoFormat);
+        }
+        PlanReason::ALL.iter().copied().find(|r| r.text() == text)
+    }
+
+    /// The reason in words.
+    pub fn words(self, lang: Lang) -> Rendered {
+        say(&format!("reason.{}", self.code()), &Values::default(), lang)
+    }
+}
+
+/// A reason with its words: a preview lists each reason its plan gives once, not on every item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct ReasonWords {
+    pub reason: PlanReason,
+    pub words: Rendered,
+}
+
+/// Something a preview or a run says beside the plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    /// The English an older client reads, and what the run's log keeps.
+    pub text: String,
+    /// The catalogue's entry (`note.*`), in English; [`Rendered::in_lang`] words it again.
+    pub words: Rendered,
+}
+
+/// How many names a note lists.
+pub const NOTE_NAMES: usize = 5;
+
+impl Note {
+    pub fn new(key: &str, values: Values, text: impl Into<String>) -> Note {
+        Note {
+            text: text.into(),
+            words: say(key, &values, Lang::En),
+        }
+    }
+
+    /// A note about several items: how many there are, and the first few by name.
+    pub fn about<S: AsRef<str>>(key: &str, names: &[S], text: impl Into<String>) -> Note {
+        let first: Vec<&str> = names.iter().take(NOTE_NAMES).map(AsRef::as_ref).collect();
+        let values = Values::default().count(names.len() as u64).file(first.join(", "));
+        Note::new(key, values, text)
+    }
+}
+
+fn say(key: &str, values: &Values, lang: Lang) -> Rendered {
+    words::render(key, values, lang, None, &[], &mut |_| {})
+}
+
+/// What a plain folder says when its Drive folder holds a `vault.json` that can't be read.
+pub const PLAIN_ON_DAMAGED_VAULT: &str = "This pair's Drive folder has a vault.json that is damaged or too \
+     large to read, so it may be an encrypted vault: Wasl synced nothing, so no file went up \
+     unencrypted. Check the folder on Drive.";
+/// What a plain folder says when its Drive folder holds a vault.
+pub const PLAIN_ON_VAULT: &str = "This pair's Drive folder is an encrypted vault, but the pair isn't \
+     linked to it, so Wasl synced nothing: no file went up unencrypted. Remove the pair and add it \
+     again to sync through the vault.";
+const NESTED: (&str, &str) = (
+    "The folder ",
+    " inside this pair's Drive folder is an encrypted vault, so Wasl synced nothing: no file went up \
+     unencrypted. Exclude that folder from this pair (Excluded subfolders) and sync it as its own vault \
+     pair.",
+);
+/// What a plain folder says when a folder inside it holds a vault.
+pub fn plain_on_nested_vault(folder: &str) -> String {
+    format!("{}{folder}{}", NESTED.0, NESTED.1)
+}
+
+/// The entry for a plain folder that stopped at a vault, from the failure's whole text. The run keeps
+/// a kind and that text alone, and the sentences are the engine's own, compared from end to end, so
+/// no file's name can be taken for one.
+pub fn plain_vault_key(raw: &str) -> Option<&'static str> {
+    let raw = raw
+        .strip_prefix("Transferred data did not verify: ")
+        .unwrap_or(raw);
+    match raw {
+        PLAIN_ON_VAULT => Some("vault.plain_folder"),
+        PLAIN_ON_DAMAGED_VAULT => Some("vault.plain_folder_damaged"),
+        _ if nested_vault(raw).is_some() => Some("vault.plain_folder_inside"),
+        _ => None,
+    }
+}
+
+/// The folder a [`plain_on_nested_vault`] sentence names.
+pub fn nested_vault(raw: &str) -> Option<&str> {
+    let raw = raw
+        .strip_prefix("Transferred data did not verify: ")
+        .unwrap_or(raw);
+    raw.strip_prefix(NESTED.0)?.strip_suffix(NESTED.1)
+}
+
+/// `values` with what a failure's text names beside the folder: the vault inside it.
+pub fn failure_values(values: &Values, raw: Option<&str>) -> Values {
+    match raw.and_then(nested_vault) {
+        Some(inside) => values.clone().other(inside),
+        None => values.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_reason_has_words_in_both_languages_and_reads_back() {
+        for r in PlanReason::ALL.iter().copied() {
+            let key = format!("reason.{}", r.code());
+            assert_eq!(key, r.words(Lang::En).key);
+            assert_ne!(r.words(Lang::En).text, r.words(Lang::Ar).text, "{key}");
+            assert_eq!(Some(r), PlanReason::of_text(r.text()), "{key}");
+            let wire = serde_json::to_value(r).unwrap();
+            assert_eq!(serde_json::json!(r.code()), wire);
+            assert_eq!(r, serde_json::from_value(wire).unwrap());
+        }
+        assert_eq!(
+            Some(PlanReason::GoogleFileNoFormat),
+            PlanReason::of_text("no export format for application/vnd.google-apps.map")
+        );
+        assert_eq!(None, PlanReason::of_text("a reason nobody wrote"));
+        assert_eq!(None, PlanReason::of_text(""));
+    }
+
+    /// A plan from a newer daemon is still read.
+    #[test]
+    fn a_reason_from_a_newer_wasl_is_other() {
+        let r: PlanReason = serde_json::from_str("\"moon_phase\"").unwrap();
+        assert_eq!(PlanReason::Other, r);
+        assert_eq!("reason.other", r.words(Lang::Ar).key);
+    }
+
+    #[test]
+    fn a_note_counts_all_and_names_the_first_five() {
+        let names = ["a", "b", "c", "d", "e", "f"];
+        let n = Note::about("note.same_name_on_drive", &names, "old");
+        assert_eq!("old", n.text);
+        assert_eq!(Some(6), n.words.values.count);
+        assert_eq!(Some("a, b, c, d, e"), n.words.values.file.as_deref());
+        assert!(n.words.text.starts_with("6 items on Drive"), "{}", n.words.text);
+        let ar = n.words.in_lang(Lang::Ar);
+        assert!(ar.text.contains("6 عناصر"), "{}", ar.text);
+        assert!(ar.text.ends_with("a, b, c, d, e"), "{}", ar.text);
+    }
+}
