@@ -567,6 +567,8 @@ impl Devices {
         let folders = open_folder.clone();
         let saved = Arc::new(tokio::sync::watch::Sender::new(()));
         let (g, s) = (group.clone(), store.clone());
+        let (looks, looked) = mpsc::unbounded_channel();
+        let look = looks.clone();
         let service = DeviceService::new(
             store.clone(),
             move |p| folders(p),
@@ -577,6 +579,9 @@ impl Devices {
                 });
                 if now {
                     let _ = tx.send(pair_id);
+                } else {
+                    // Read over another connection, if there is one the folder may use.
+                    let _ = look.send(news::Look::Connected(peer));
                 }
             },
         )
@@ -596,7 +601,6 @@ impl Devices {
             default_name: default_name.to_owned(),
             on_change: on_change.clone(),
         }));
-        let (looks, looked) = mpsc::unbounded_channel();
         let devices = Arc::new_cyclic(|me| Devices {
             me: me.clone(),
             saved: saved.clone(),
@@ -2549,9 +2553,11 @@ impl Devices {
 
     /// The member at the other end of `link` leaves the folder out of what it shares: asks whether
     /// that is only for the way this device asked, keeps the answer for the folder's status and
-    /// returns it. A member on an earlier version doesn't know the question, and nothing is said.
-    async fn ask_other_way(&self, link: &RunLink<'_>, share: ShareId, pair: &Pair) -> bool {
-        let refused = link.link.other_way(share).await.unwrap_or(false);
+    /// returns it. A member on an earlier version doesn't know the question, and nothing is said:
+    /// `None`, as when it doesn't answer.
+    async fn ask_other_way(&self, link: &RunLink<'_>, share: ShareId, pair: &Pair) -> Option<bool> {
+        let answer = link.link.other_way(share).await.ok();
+        let refused = answer == Some(true);
         let key = (pair.id.clone(), link.peer());
         let new = if refused {
             self.refused_by().insert(key, pair.find_by.clone()).is_none()
@@ -2561,7 +2567,7 @@ impl Devices {
         if new {
             self.changed();
         }
-        refused
+        answer
     }
 
     /// The connected devices this pair syncs with.
@@ -2747,7 +2753,9 @@ impl Devices {
             let link = RunLink::new(self, link, pair, left);
             match link.shared().await {
                 Ok(s) if s.contains(&share) => links.push(link),
-                Ok(_) if self.ask_other_way(&link, share, pair).await => another_way.push(link.peer()),
+                Ok(_) if self.ask_other_way(&link, share, pair).await == Some(true) => {
+                    another_way.push(link.peer())
+                }
                 Ok(_) => without.push(link.peer()),
                 // A connection that no longer answers is no connection.
                 Err(_) => {}
@@ -2836,8 +2844,10 @@ impl Devices {
                 // The person chose another way: the next round goes that way.
                 _ if link.left() => continue,
                 Ok(_) => {
-                    if !self.ask_other_way(link, share, pair).await {
-                        // Nothing of it is given to this device any more, so there is nothing to read.
+                    let other_way = self.ask_other_way(link, share, pair).await;
+                    if other_way == Some(false) && self.on_lan(&link.link) {
+                        // Nothing of it is given to this device any more, so there is nothing to
+                        // read. A folder kept to the home network is only not given over the internet.
                         read();
                     }
                     if let Err(e) = sync.not_shared_by(link.peer()) {
@@ -2859,10 +2869,8 @@ impl Devices {
                 }
             }
             let pulled = sync.pull(link).await;
-            // What was read but can't be taken yet, as two names that clash, is tried again by itself
-            // ([`Devices::run_again_for`]), not at every connection. Unless the connection ended it.
-            let whole = link.link.is_open() && !link.left();
-            if matches!(&pulled, Ok(r) if !r.truncated && (r.deferred == 0 || whole)) {
+            // Names that clash wait for a person, and don't run the folder at every connection.
+            if matches!(&pulled, Ok(r) if !r.truncated && r.deferred == r.held) {
                 read();
             }
             if self.group().state().device(&link.peer()).is_none() {
