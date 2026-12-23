@@ -145,7 +145,9 @@ pub struct FolderStatus {
     #[serde(default, skip_serializing_if = "FindBy::is_automatic")]
     pub find_by: FindBy,
     /// One sentence for a folder whose chosen way leads to none of its devices now
-    /// (`folder.none_at_home`, `folder.none_on_tailscale`, `folder.none_at_address`).
+    /// (`folder.none_at_home`, `folder.none_on_tailscale`, `folder.none_at_address`),
+    /// or that one of them is kept from it by the way chosen on one side only
+    /// (`folder.asked_another_way`, `folder.refused_way`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_note: Option<Rendered>,
 }
@@ -731,6 +733,50 @@ pub fn with_peers(
     status
 }
 
+/// One of a folder's devices is kept from it only by the way its devices are to find each other
+/// (`Pair::find_by`), which a person chose on one of the two alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtherWay {
+    /// This device refuses the other one: its changes don't get there.
+    RefusedHere,
+    /// The other device refuses this one: its changes don't come here.
+    RefusedThere,
+}
+
+/// Adds, after [`with_route`], that `device` and this one are to find each other another way. Says
+/// nothing where the folder already says something about its way, is off or paused.
+pub fn with_other_way(
+    mut status: FolderStatus,
+    device: &str,
+    which: OtherWay,
+    only_devices: bool,
+    lang: Lang,
+) -> FolderStatus {
+    let off = status.state == FolderState::Off || status.wait == Some(WaitReason::Paused);
+    if off || status.route_note.is_some() {
+        return status;
+    }
+    let key = match which {
+        OtherWay::RefusedHere => "folder.asked_another_way",
+        OtherWay::RefusedThere => "folder.refused_way",
+    };
+    let values = Values::default().folder(status.name.clone()).device(device);
+    let note = words::render(key, &values, lang, None, &[], &mut |_| {});
+    waits_with(&mut status, &note, only_devices, lang);
+    status.route_note = Some(note);
+    status
+}
+
+/// A folder that syncs only between devices and would read synced waits with `note` instead.
+fn waits_with(status: &mut FolderStatus, note: &Rendered, only_devices: bool, lang: Lang) {
+    if status.state == FolderState::Synced && only_devices {
+        status.words = note.clone();
+        status.state = FolderState::Waiting;
+        status.wait = Some(WaitReason::Device);
+        status.short = Some(short_words(status, lang));
+    }
+}
+
 /// Adds how the folder's devices find each other, after [`with_peers`]. With a chosen way that
 /// leads to none of them now (`reached` is false) the status says so in one sentence, and a folder
 /// that syncs only between devices and would read synced waits with that sentence instead.
@@ -754,11 +800,7 @@ pub fn with_route(
             values = values.device(address.clone());
         }
         let note = words::render(key, &values, lang, None, &[], &mut |_| {});
-        if status.state == FolderState::Synced && only_devices {
-            status.words = note.clone();
-            status.state = FolderState::Waiting;
-            status.wait = Some(WaitReason::Device);
-        }
+        waits_with(&mut status, &note, only_devices, lang);
         status.route_note = Some(note);
     }
     status.find_by = find_by;
@@ -1745,6 +1787,40 @@ mod tests {
         for s in [off, decide(&facts(&p))] {
             let s = with_route(s, FindBy::Tailscale, false, true, Lang::En);
             assert_eq!(None, s.route_note);
+        }
+    }
+
+    #[test]
+    fn a_folder_says_that_only_one_of_two_devices_chose_the_way() {
+        let p = pair();
+        let laptop = || vec![peer("Laptop", DevicePresence::Online)];
+        let online = |only| with_peers(decide(&facts(&p)), laptop(), only, Lang::En);
+        for (which, key) in [
+            (OtherWay::RefusedHere, "folder.asked_another_way"),
+            (OtherWay::RefusedThere, "folder.refused_way"),
+        ] {
+            let s = with_other_way(online(true), "Laptop", which, true, Lang::En);
+            let note = s.route_note.clone().unwrap();
+            assert_eq!((key, &note), (note.key.as_str(), &s.words));
+            assert_eq!(
+                (FolderState::Waiting, Some(WaitReason::Device)),
+                (s.state, s.wait)
+            );
+            assert!(note.text.contains("Laptop") && note.text.contains("Photos"));
+            let ar = s.in_lang(Lang::Ar).route_note.unwrap();
+            assert!(ar.text.contains("Laptop") && ar.text.contains("اختر الطريقة نفسها"));
+            // Drive keeps the folder current: still synced, with the note beside it.
+            let drive = with_other_way(online(false), "Laptop", which, false, Lang::En);
+            assert_eq!(FolderState::Synced, drive.state);
+            assert_eq!(key, drive.route_note.unwrap().key);
+            // What the folder already says about its way stays.
+            let none = with_route(online(true), FindBy::Tailscale, false, true, Lang::En);
+            let none = with_other_way(none, "Laptop", which, true, Lang::En);
+            assert_eq!("folder.none_on_tailscale", none.route_note.unwrap().key);
+            let mut off = p.clone();
+            off.enabled = false;
+            let off = with_other_way(decide(&facts(&off)), "Laptop", which, true, Lang::En);
+            assert_eq!(None, off.route_note);
         }
     }
 

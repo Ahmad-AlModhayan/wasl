@@ -447,6 +447,30 @@ pub const ENTRIES: &[Entry] = &[
         &[Folder, Device],
         "The folder's devices are to find each other at a typed address, and nobody is reached there. `{device}` is the address.",
     ),
+    e(
+        "folder.asked_another_way",
+        Forms::single(
+            "{device} looks for {folder} another way than you chose here, so your files don't reach it. Choose the same way on both devices.",
+        ),
+        Forms::single(
+            "يبحث {device} عن {folder} بطريقة غير التي اخترتها هنا، لذلك لا تصل إليه ملفاتك. اختر الطريقة نفسها على الجهازين.",
+        ),
+        None,
+        &[Folder, Device],
+        "Beside a folder's status on the device whose person chose how the folder's devices find each other. {device} asked for the folder another way and was refused, so this device's changes don't get there. It goes away when {device} syncs the folder again.",
+    ),
+    e(
+        "folder.refused_way",
+        Forms::single(
+            "{device} shares {folder} only the way chosen there, so its files don't reach this device. Choose the same way on both devices.",
+        ),
+        Forms::single(
+            "يشارك {device} المجلد {folder} بالطريقة المختارة عليه فقط، لذلك لا تصل ملفاته إلى هذا الجهاز. اختر الطريقة نفسها على الجهازين.",
+        ),
+        None,
+        &[Folder, Device],
+        "Beside a folder's status on the device that was refused: the person of {device} chose another way for the folder's devices to find each other than the one this device uses. It goes away when the folder syncs again.",
+    ),
     // ---- a device in "my devices"
     e(
         "device.online",

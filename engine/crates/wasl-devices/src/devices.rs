@@ -48,7 +48,7 @@ use wasl_net::{
 use wasl_proto::Note;
 use wasl_proto::{
     DeviceFacts, DeviceKind, DeviceNeedsUpdate, DeviceStatus, DeviceWasReset, FolderPeer, FolderStatus, Lang,
-    ResetSide, UpdateSide, device_status,
+    OtherWay, ResetSide, UpdateSide, device_status,
     devices::{UNNAMED_DEVICE, fit_name},
 };
 use wasl_store::{LogValue, NewOffer, OfferState, Pair, RunStats, SharedStore};
@@ -232,6 +232,8 @@ pub type OpenFolder = Arc<dyn Fn(&Pair) -> wasl_engine::Result<Arc<dyn LocalFs>>
 /// How long a device run waits for a Drive run of the same pair before it reports "already
 /// syncing".
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long a run waits for a connection the way that was chosen in the middle of it.
+const NEW_WAY_WAIT: Duration = Duration::from_secs(10);
 
 /// A pair's place in `Devices::running`, freed when dropped.
 struct RunningPlace<'a> {
@@ -400,6 +402,12 @@ pub struct Devices {
     lan: Mutex<Option<Lan>>,
     /// Background work (group exchange, discovery), stopped by [`Devices::close`].
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Sent to after every save of a folder: what is on its way looks again whether it may go on.
+    saved: Arc<tokio::sync::watch::Sender<()>>,
+    /// This device's own service, which knows whom it refused a folder for its way.
+    service: Arc<DeviceService>,
+    /// Members that refuse this device a folder only for the way it asks, and the way it asked by.
+    refused_by: Mutex<HashMap<(String, DeviceId), FindBy>>,
     /// This device is on a metered network (mobile data): ask peers to compress harder.
     metered: AtomicBool,
     /// Told when arrivals, offers or names change (see [`Devices::on_change`]).
@@ -504,6 +512,7 @@ impl Devices {
         let (group_tx, group_rx) = mpsc::unbounded_channel();
         let on_change: Arc<Mutex<Option<OnChange>>> = Arc::new(Mutex::new(None));
         let folders = open_folder.clone();
+        let saved = Arc::new(tokio::sync::watch::Sender::new(()));
         let service = DeviceService::new(
             store.clone(),
             move |p| folders(p),
@@ -511,11 +520,13 @@ impl Devices {
                 let _ = tx.send(pair_id);
             },
         )
-        .with_nets(cfg.nets.clone());
+        .with_nets(cfg.nets.clone())
+        .with_saves(saved.clone());
+        let service = Arc::new(service);
         let listening = endpoint.local_addr().ok();
         let addresses = Arc::new(AddressBook::new(store.clone(), cfg.nets.clone(), listening));
         endpoint.serve(Arc::new(Gate {
-            inner: Arc::new(service),
+            inner: service.clone(),
             addresses: addresses.clone(),
             kind: cfg.kind,
             group: group.clone(),
@@ -527,6 +538,9 @@ impl Devices {
         }));
         let devices = Arc::new_cyclic(|me| Devices {
             me: me.clone(),
+            saved: saved.clone(),
+            service: service.clone(),
+            refused_by: Mutex::default(),
             key,
             default_name: default_name.to_owned(),
             rt,
@@ -971,13 +985,44 @@ impl Devices {
                             DeviceId::parse(&d.device_id).is_ok_and(|id| self.link_for(id, p).is_some())
                         })
                 });
+                let other_way = pair.as_ref().and_then(|p| self.other_way(p, &peers));
                 let status = wasl_proto::with_peers(status, peers, only_devices, lang);
-                match pair {
+                let status = match pair {
                     Some(p) => wasl_proto::with_route(status, p.find_by, reached, only_devices, lang),
+                    None => status,
+                };
+                match other_way {
+                    Some((name, which)) => {
+                        wasl_proto::with_other_way(status, &name, which, only_devices, lang)
+                    }
                     None => status,
                 }
             })
             .collect()
+    }
+
+    /// The first of `peers` that is there but kept from `pair`, or keeps it from this device, only
+    /// for the way the two find each other: its name, and which of the two refuses.
+    fn other_way(&self, pair: &Pair, peers: &[FolderPeer]) -> Option<(String, OtherWay)> {
+        let there = self.connected();
+        let refused_by = self.refused_by().clone();
+        peers.iter().find_map(|p| {
+            let id = DeviceId::parse(&p.device_id)
+                .ok()
+                .filter(|id| there.contains(id))?;
+            let which = if refused_by.get(&(pair.id.clone(), id)) == Some(&pair.find_by) {
+                OtherWay::RefusedThere
+            } else if self.service.refused_way(pair, id) {
+                OtherWay::RefusedHere
+            } else {
+                return None;
+            };
+            Some((p.name.clone(), which))
+        })
+    }
+
+    fn refused_by(&self) -> std::sync::MutexGuard<'_, HashMap<(String, DeviceId), FindBy>> {
+        self.refused_by.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Asks the member at the other end of `link` for the folders it offers this device and keeps
@@ -1303,8 +1348,10 @@ impl Devices {
         }
     }
 
-    /// A folder was saved: a way it is the first to ask for is looked for at once.
+    /// A folder was saved: a way it is the first to ask for is looked for at once, and files on
+    /// their way over a connection its choice no longer takes are stopped, in both directions.
     pub fn folder_saved(&self) {
+        self.saved.send_replace(());
         self.addresses.news.notify_one();
     }
 
@@ -2078,16 +2125,24 @@ impl Devices {
         self.exchange_groups().await;
         let started = std::time::Instant::now();
         self.note("devices.start", &pair.id, &[]);
-        let (mut result, mut ignored);
+        let (mut result, mut ignored, mut left);
+        let mut now = self.as_saved(pair);
         loop {
-            (result, ignored) = self.sync_once(pair).await;
+            (result, ignored, left) = self.sync_once(&now).await;
             let more = self
                 .again
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&pair.id);
-            if !more {
+            if !more && !left {
                 break;
+            }
+            now = self.as_saved(pair);
+            if !now.enabled || now.route == wasl_core::Route::Drive {
+                break;
+            }
+            if left {
+                self.new_way(&now).await;
             }
         }
         // Also when no device answered: the scan alone may have changed what the folder holds.
@@ -2105,6 +2160,21 @@ impl Devices {
             self.record(pair, &result, ignored, trigger);
         }
         result
+    }
+
+    /// `pair` as it is saved now: each round of a run starts from that.
+    fn as_saved(&self, pair: &Pair) -> Pair {
+        let stored = self.store.lock().get_pair(&pair.id).ok().flatten();
+        stored.unwrap_or_else(|| pair.clone())
+    }
+
+    /// Waits a moment for a connection `pair` may use, after its person chose another way in the
+    /// middle of a run: it is looked for from the moment that was saved.
+    async fn new_way(&self, pair: &Pair) {
+        let until = tokio::time::Instant::now() + NEW_WAY_WAIT;
+        while self.links_for(pair).is_empty() && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     /// A new pair waits for its preview with devices too: nothing moves until the person starts it
@@ -2209,6 +2279,22 @@ impl Devices {
         let _ = s.set_pair_status(&pair.id, &st);
     }
 
+    /// The member at the other end of `link` leaves the folder out of what it shares: asks whether
+    /// that is only for the way this device asked, and keeps the answer for the folder's status. A
+    /// member on an earlier version doesn't know the question, and nothing is said.
+    async fn ask_other_way(&self, link: &RunLink<'_>, share: ShareId, pair: &Pair) {
+        let refused = link.link.other_way(share).await.unwrap_or(false);
+        let key = (pair.id.clone(), link.peer());
+        let new = if refused {
+            self.refused_by().insert(key, pair.find_by.clone()).is_none()
+        } else {
+            self.refused_by().remove(&key).is_some()
+        };
+        if new {
+            self.changed();
+        }
+    }
+
     /// The connected devices this pair syncs with.
     fn links_for(&self, pair: &Pair) -> Vec<QuicLink> {
         let members: HashSet<DeviceId> = self.members().iter().map(|m| m.id).collect();
@@ -2273,7 +2359,14 @@ impl Devices {
         Ok(preview)
     }
 
-    async fn sync_once(&self, pair: &Pair) -> (RunOutcome, u32) {
+    /// Also returns whether a connection was left because the person chose another way meanwhile.
+    async fn sync_once(&self, pair: &Pair) -> (RunOutcome, u32, bool) {
+        let left = AtomicBool::new(false);
+        let (outcome, ignored) = self.sync_over_links(pair, &left).await;
+        (outcome, ignored, left.into_inner())
+    }
+
+    async fn sync_over_links(&self, pair: &Pair, left: &AtomicBool) -> (RunOutcome, u32) {
         let stored = self.store.lock().share_id(&pair.id);
         let share = match stored {
             Ok(Some(s)) => match ShareId::from_hex(&s) {
@@ -2310,14 +2403,24 @@ impl Devices {
             Err(e) => return (failed(e), 0),
         };
         let links = self.links_for(pair);
+        let links: Vec<RunLink<'_>> = links
+            .into_iter()
+            .map(|l| RunLink::new(self, l, pair, left))
+            .collect();
         let (mut taken, mut deferred, mut failures) = (0, 0, Vec::new());
         let (mut synced_with, mut summary) = (0usize, PlanSummary::default());
         let mut clashes: Vec<String> = Vec::new();
         let mut changed_since_planned: Vec<String> = Vec::new();
         for link in &links {
             match link.shared().await {
-                Ok(shared) if shared.contains(&share) => synced_with += 1,
+                Ok(shared) if shared.contains(&share) => {
+                    self.refused_by().remove(&(pair.id.clone(), link.peer()));
+                    synced_with += 1;
+                }
+                // The person chose another way: the next round goes that way.
+                _ if link.left() => continue,
                 Ok(_) => {
+                    self.ask_other_way(link, share, pair).await;
                     if let Err(e) = sync.not_shared_by(link.peer()) {
                         failures.push(format!("{}: {e}", link.peer()));
                     }
@@ -2325,9 +2428,9 @@ impl Devices {
                 }
                 Err(_) => {
                     // Only this one: a newer connection may have taken its place meanwhile.
-                    self.links().retain(|_, l| !l.is_same(link));
+                    self.links().retain(|_, l| !l.is_same(&link.link));
                     self.routed().retain(|(l, _)| {
-                        let other = !l.is_same(link);
+                        let other = !l.is_same(&link.link);
                         if !other {
                             l.close();
                         }
@@ -2336,8 +2439,21 @@ impl Devices {
                     continue;
                 }
             }
-            match sync.pull(link).await {
-                Ok(r) => {
+            let pulled = sync.pull(link).await;
+            // What was cut short by a choice on either side is no mistake: files that came stay, and
+            // the rest comes the way that was chosen.
+            let short = !matches!(&pulled, Ok(r) if r.deferred == 0);
+            if short && !link.left() && link.shared().await.is_ok_and(|s| !s.contains(&share)) {
+                self.ask_other_way(link, share, pair).await;
+            }
+            let cut =
+                short && (link.left() || self.refused_by().contains_key(&(pair.id.clone(), link.peer())));
+            match pulled {
+                Err(_) if cut => synced_with -= 1,
+                Ok(mut r) => {
+                    if cut {
+                        r.deferred = 0;
+                    }
                     taken += r.taken + r.conflicts;
                     deferred += r.deferred + usize::from(r.truncated);
                     summary.downloads += r.received as u32;
@@ -2442,6 +2558,108 @@ impl Drop for Devices {
 type PairingHost = Arc<Mutex<Option<Arc<dyn PeerService>>>>;
 
 /// What the endpoint serves: sync requests for members only, pairing rounds while a code is open.
+/// A connection as one round of a run uses it. It ends for that round once the person chooses a way
+/// ([`Pair::find_by`]) the connection doesn't go: what was asked for is dropped, and nothing more is
+/// asked for.
+struct RunLink<'a> {
+    devices: &'a Devices,
+    link: QuicLink,
+    path: LinkPath,
+    /// The pair as the round began.
+    pair: &'a Pair,
+    /// Set for the round once one of its connections was left.
+    any_left: &'a AtomicBool,
+}
+
+impl<'a> RunLink<'a> {
+    fn new(devices: &'a Devices, link: QuicLink, pair: &'a Pair, any_left: &'a AtomicBool) -> Self {
+        let further = devices
+            .routed()
+            .iter()
+            .find(|(l, _)| l.is_same(&link))
+            .map(|f| f.1);
+        let path = further
+            .or_else(|| devices.path_of(&link.peer()))
+            .unwrap_or(LinkPath::Punched);
+        Self {
+            devices,
+            link,
+            path,
+            pair,
+            any_left,
+        }
+    }
+
+    /// Whether the choice was changed to one this connection doesn't fit.
+    fn left(&self) -> bool {
+        let by = self.devices.as_saved(self.pair).find_by;
+        let internet = self.pair.reach != wasl_core::Reach::Lan;
+        let left = by != self.pair.find_by && !self.devices.takes(&self.link, self.path, &by, internet);
+        if left {
+            self.any_left.store(true, Ordering::Relaxed);
+        }
+        left
+    }
+
+    /// `asked`, unless the connection is left before the answer is there.
+    async fn unless_left<T>(&self, asked: impl Future<Output = PeerResult<T>>) -> PeerResult<T> {
+        let mut saved = self.devices.saved.subscribe();
+        tokio::pin!(asked);
+        loop {
+            if self.left() {
+                return Err(PeerError::NotShared);
+            }
+            tokio::select! {
+                biased;
+                Ok(()) = saved.changed() => {}
+                answer = &mut asked => return answer,
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PeerLink for RunLink<'_> {
+    fn peer(&self) -> DeviceId {
+        self.link.peer()
+    }
+    async fn shared(&self) -> PeerResult<Vec<ShareId>> {
+        self.unless_left(self.link.shared()).await
+    }
+    async fn changes_since(&self, pair: ShareId, since: u64, limit: usize) -> PeerResult<IndexPage> {
+        self.unless_left(self.link.changes_since(pair, since, limit))
+            .await
+    }
+    async fn chunk_list(&self, pair: ShareId, key: &str, blake3: Hash) -> PeerResult<ChunkList> {
+        self.unless_left(self.link.chunk_list(pair, key, blake3)).await
+    }
+    async fn chunk(&self, pair: ShareId, hash: Hash) -> PeerResult<Vec<u8>> {
+        self.unless_left(self.link.chunk(pair, hash)).await
+    }
+    async fn notify(&self, pair: ShareId, seq: u64) -> PeerResult<()> {
+        self.unless_left(self.link.notify(pair, seq)).await
+    }
+    // A run asks for nothing else.
+    async fn pair(&self, round: PairRound) -> PeerResult<PairReply> {
+        self.link.pair(round).await
+    }
+    async fn group_ops(&self, heads: Vec<OpId>) -> PeerResult<Vec<GroupOp>> {
+        self.link.group_ops(heads).await
+    }
+    async fn group_changed(&self) -> PeerResult<()> {
+        self.link.group_changed().await
+    }
+    async fn offers(&self) -> PeerResult<Vec<wasl_net::Offer>> {
+        self.link.offers().await
+    }
+    async fn addresses(&self, ours: Vec<SocketAddr>) -> PeerResult<Vec<SocketAddr>> {
+        self.link.addresses(ours).await
+    }
+    async fn about(&self) -> PeerResult<wasl_net::peer::About> {
+        self.link.about().await
+    }
+}
+
 struct Gate {
     inner: Arc<DeviceService>,
     addresses: Arc<AddressBook>,
@@ -2465,6 +2683,16 @@ impl Gate {
             self.addresses.heard_from(peer);
         }
         member
+    }
+
+    /// Tells the app when a member was refused a folder for its way, or is served it again.
+    fn tell_refusals(&self) {
+        if self.inner.refusals_changed() {
+            let told = self.on_change.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(told) = told {
+                told();
+            }
+        }
     }
 }
 
@@ -2491,7 +2719,9 @@ impl PeerService for Gate {
         if !self.member(peer) {
             return Err(PeerError::NotShared);
         }
-        self.inner.changes_since(peer, pair, since, limit).await
+        let page = self.inner.changes_since(peer, pair, since, limit).await;
+        self.tell_refusals();
+        page
     }
 
     async fn chunk_list(
@@ -2582,6 +2812,16 @@ impl PeerService for Gate {
         wasl_net::peer::About {
             kind: self.member(peer).then(|| self.kind.as_str().to_owned()),
         }
+    }
+
+    async fn other_way(&self, peer: DeviceId, pair: ShareId) -> bool {
+        let refused = self.member(peer) && self.inner.other_way(peer, pair).await;
+        self.tell_refusals();
+        refused
+    }
+
+    async fn way_left(&self, peer: DeviceId, pair: ShareId) {
+        self.inner.way_left(peer, pair).await;
     }
 
     fn for_remote(&self, remote: SocketAddr) -> Option<Arc<dyn PeerService>> {

@@ -50,8 +50,8 @@ pub use run::{ErrorKind, RunStatus};
 pub use run_items::{RunItem, fix_words, run_items};
 pub use status::{
     CANT_REACH_AFTER_MS, DeviceFacts, DevicePresence, DeviceStatus, Facts, FolderCounts, FolderPeer,
-    FolderState, FolderStatus, LastRun, OverallState, OverallStatus, WaitReason, device_status,
-    folder_status, overall_status, with_peers, with_route,
+    FolderState, FolderStatus, LastRun, OtherWay, OverallState, OverallStatus, WaitReason, device_status,
+    folder_status, overall_status, with_other_way, with_peers, with_route,
 };
 pub use store::{
     AgentEntry, BinEntry, BinSide, Changeset, ChangesetStatus, ConflictRecord, DEFAULT_WATCH_IGNORES,

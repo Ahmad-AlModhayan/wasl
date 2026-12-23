@@ -738,6 +738,45 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_home_address_is_left_out_on_a_metered_network() {
+        let (b, by) = (book(true), FindBy::from("192.168.1.5:4242".to_owned()));
+        let typed = vec![a("192.168.1.5:4242")];
+        assert_eq!(
+            [Vec::new(), Vec::new(), typed],
+            b.to_dial_by(id(), &by, false, false)
+        );
+        assert!(b.to_dial_by(id(), &by, false, true).iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn a_members_messages_start_as_many_rounds_however_many_ways_folders_ask_for() {
+        let b = book(true);
+        let ways = [
+            FindBy::Automatic,
+            FindBy::HomeNetwork,
+            FindBy::Tailscale,
+            FindBy::from("192.168.1.5:4242".to_owned()),
+        ];
+        let round = |by: &FindBy| b.round(id(), by, true, false, false).is_some();
+        assert!(ways.iter().all(round), "each way's own first round");
+        let answered = (0..5).flat_map(|_| &ways).filter(|by| round(by)).count();
+        assert_eq!(4, answered, "MAX_ANSWERS_PER_MINUTE for all ways together");
+    }
+
+    #[test]
+    fn the_waits_of_a_way_are_forgotten_once_no_folder_asks_for_it() {
+        let b = book(true);
+        let dials = |by: &FindBy| b.round(id(), by, false, false, false).is_some();
+        let ways = [FindBy::Automatic, FindBy::Tailscale];
+        assert!(ways.iter().all(dials));
+        b.keep_ways(&[(id(), FindBy::Tailscale)]);
+        assert!(!ways.iter().any(dials), "asked for still: both wait");
+        b.keep_ways(&[]);
+        assert!(!dials(&FindBy::Automatic), "always wanted");
+        assert!(dials(&FindBy::Tailscale), "a new choice starts at once");
+    }
+
+    #[test]
     fn a_member_that_repeats_itself_is_heard_once() {
         let b = book(true);
         assert!(b.hear(id()));

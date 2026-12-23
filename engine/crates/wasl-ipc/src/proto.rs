@@ -64,6 +64,54 @@ impl VersionRange {
     }
 }
 
+/// A pair as a client saves it whole: on the wire the same object as [`Pair`]. An app from before
+/// `find_by` leaves that field out, and so says nothing about it. (Every other field is required, or
+/// has "as stored" as its empty value.)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WholePair {
+    pair: Pair,
+    knows_find_by: bool,
+}
+
+impl WholePair {
+    /// The pair to save over `stored`: what the client said nothing about is as stored.
+    pub fn over(self, stored: Option<&Pair>) -> Pair {
+        let mut pair = self.pair;
+        if let Some(stored) = stored.filter(|_| !self.knows_find_by) {
+            pair.find_by = stored.find_by.clone();
+        }
+        pair
+    }
+
+    pub fn id(&self) -> &str {
+        &self.pair.id
+    }
+}
+
+impl From<Pair> for WholePair {
+    fn from(pair: Pair) -> Self {
+        Self {
+            pair,
+            knows_find_by: true,
+        }
+    }
+}
+
+impl Serialize for WholePair {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.pair.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for WholePair {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let fields = serde_json::Value::deserialize(d)?;
+        let knows_find_by = fields.get("find_by").is_some();
+        let pair = serde_json::from_value(fields).map_err(serde::de::Error::custom)?;
+        Ok(Self { pair, knows_find_by })
+    }
+}
+
 /// What a client asks. Results are typed per request (see `Client`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -87,9 +135,10 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lang: Option<Lang>,
     },
-    /// As [`Request::CreatePair`] for the `lang`.
+    /// As [`Request::CreatePair`] for the `lang`. A field the client leaves out because it doesn't
+    /// know it stays as stored ([`WholePair`]).
     UpdatePair {
-        pair: Pair,
+        pair: WholePair,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lang: Option<Lang>,
     },

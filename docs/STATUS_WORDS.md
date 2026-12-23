@@ -180,6 +180,22 @@ falling back to English.
 - English: No device answers at {device}, so {folder} isn't syncing with your devices.
 - Arabic: لا يستجيب أي جهاز على العنوان {device}، لذلك لا تتم مزامنة {folder} مع أجهزتك.
 
+## `folder.asked_another_way`
+
+- Note: Beside a folder's status on the device whose person chose how the folder's devices find each other. {device} asked for the folder another way and was refused, so this device's changes don't get there. It goes away when {device} syncs the folder again.
+- Values: folder, device
+- Fix: none
+- English: {device} looks for {folder} another way than you chose here, so your files don't reach it. Choose the same way on both devices.
+- Arabic: يبحث {device} عن {folder} بطريقة غير التي اخترتها هنا، لذلك لا تصل إليه ملفاتك. اختر الطريقة نفسها على الجهازين.
+
+## `folder.refused_way`
+
+- Note: Beside a folder's status on the device that was refused: the person of {device} chose another way for the folder's devices to find each other than the one this device uses. It goes away when the folder syncs again.
+- Values: folder, device
+- Fix: none
+- English: {device} shares {folder} only the way chosen there, so its files don't reach this device. Choose the same way on both devices.
+- Arabic: يشارك {device} المجلد {folder} بالطريقة المختارة عليه فقط، لذلك لا تصل ملفاته إلى هذا الجهاز. اختر الطريقة نفسها على الجهازين.
+
 ## `device.online`
 
 - Note: Status of a device in the list of the person's devices: connected now and not syncing.

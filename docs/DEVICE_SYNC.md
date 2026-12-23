@@ -305,6 +305,13 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   each device for itself and holds on both ends: this device dials and pulls that way only, and answers a request
   for the folder that came another way as if it were not shared. So when the two devices choose differently, nothing
   moves in at least one direction: choose the same on both, except that a typed address is where the *other* device is.
+  Both then say so (`folder.asked_another_way` where the other device is refused, `folder.refused_way` where this one
+  is): a device that finds the folder missing from what a member shares asks whether that is only for the way it asked
+  (`Request::OtherWay`). A device on an earlier version doesn't know the question, and neither side says anything.
+  A change of the choice holds from the moment it is saved, also for files on their way: a run drops what it asked for
+  over a connection that no longer fits and starts another round over one that does (it waits 10 seconds for it), and
+  an answer still going out to a member that asked another way is cut. Neither counts as a mistake.
+  A save of the whole pair by an app that doesn't know `find_by` leaves it as stored.
   An answer goes to the whole network a typed address is on, since a device may send from another of its addresses.
   A folder is still offered to a new device over any connection it may use.
   The choice only narrows. Members alone are answered, and a typed address on the internet needs reach

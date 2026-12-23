@@ -3959,3 +3959,8 @@ async fn a_code_leads_to_this_device_the_way_that_was_chosen() {
     assert_eq!(Paired, until(&a, Paired).await.stage);
     assert_eq!(Paired, until(&b, Paired).await.stage);
 }
+
+// macOS has no loopback address but 127.0.0.1.
+#[cfg(not(target_os = "macos"))]
+#[path = "devices/ways.rs"]
+mod ways;

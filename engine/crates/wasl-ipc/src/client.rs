@@ -226,7 +226,11 @@ impl Client {
         .await
     }
     pub async fn update_pair(&self, pair: Pair) -> Result<(), ClientError> {
-        self.call(Request::UpdatePair { pair, lang: None }).await
+        self.call(Request::UpdatePair {
+            pair: pair.into(),
+            lang: None,
+        })
+        .await
     }
     /// Saves only the fields of the pair that `changes` names ([`Request::PatchPair`]).
     pub async fn patch_pair(&self, id: &str, changes: serde_json::Value) -> Result<(), ClientError> {
@@ -254,7 +258,7 @@ impl Client {
     /// [`Client::update_pair`] with a refusal by a pair rule worded in `lang`.
     pub async fn update_pair_in(&self, pair: Pair, lang: Lang) -> Result<(), ClientError> {
         self.call(Request::UpdatePair {
-            pair,
+            pair: pair.into(),
             lang: Some(lang),
         })
         .await

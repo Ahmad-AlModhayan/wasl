@@ -144,7 +144,7 @@ impl Store {
         self.conn.execute(
             &format!("INSERT INTO pairs ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
                 ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
-                ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43)"),
+                ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44)"),
             rusqlite::params_from_iter(values(p)),
         )?;
         Ok(())
@@ -443,7 +443,7 @@ fn save_options(conn: &rusqlite::Connection, p: &Pair) -> Result<()> {
             propagate_deletions = ?22, mass_delete_guard = ?23, docs_export = ?24, docs_format = ?25,
             preserve_mtime = ?26, vault_id = ?27, gitignore = ?28, presets_json = ?29, interval_minutes = ?30,
             instant_sync = ?31, updated_at = ?33,
-            ordered_rules = COALESCE(?34, ordered_rules)
+            ordered_rules = COALESCE(?34, ordered_rules), find_by = ?35
          WHERE id = ?1",
         rusqlite::params_from_iter(v),
     )?;

@@ -802,7 +802,9 @@ impl Daemon {
                 ok(())
             }
             Request::UpdatePair { pair, lang } => {
-                let _edit = self.editing(&pair.id).await;
+                let _edit = self.editing(pair.id()).await;
+                let stored = self.store.lock().get_pair(pair.id()).map_err(store_err)?;
+                let pair = pair.over(stored.as_ref());
                 // The same pair rules and the same save as the phone's (ADR-0001, wasl#12).
                 let lang = lang.unwrap_or(Lang::En);
                 self.pairs

@@ -1693,6 +1693,11 @@ pub struct DeviceService {
     remote: Option<SocketAddr>,
     nets: wasl_net::Nets,
     counts: Arc<FolderCounts>,
+    /// Sent to after every save of a folder.
+    saved: Arc<tokio::sync::watch::Sender<()>>,
+    refused: Arc<RefusedWays>,
+    /// `refused` changed since it was last asked.
+    refusals_changed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What is in the folders offered before their first sync, when there is no index to ask, by pair
@@ -1746,6 +1751,9 @@ fn count_folder(fs: &dyn LocalFs, pair: &Pair) -> std::io::Result<(u64, u64)> {
     Ok(files.fold((0, 0), |(n, bytes), e| (n + 1, bytes + e.size)))
 }
 
+/// Members refused a folder only because of the way they asked for it, and where they asked from.
+type RefusedWays = std::sync::Mutex<HashMap<(String, DeviceId), SocketAddr>>;
+
 impl DeviceService {
     /// `local_fs` opens a pair's folder; `on_notify(peer, pair_id, seq)` is called when a peer
     /// says a pair changed (start a pull).
@@ -1761,7 +1769,39 @@ impl DeviceService {
             remote: None,
             nets: wasl_net::Nets::system(),
             counts: Arc::default(),
+            saved: Arc::new(tokio::sync::watch::Sender::new(())),
+            refused: Arc::default(),
+            refusals_changed: Arc::default(),
         }
+    }
+
+    /// Told of every save of a folder ([`DeviceService::with_saves`]): what is being served looks
+    /// again whether it still goes a way its folder takes.
+    pub fn with_saves(mut self, saved: Arc<tokio::sync::watch::Sender<()>>) -> Self {
+        self.saved = saved;
+        self
+    }
+
+    /// Whether `peer` was refused `pair` for the way it asked, and as the pair is now would be again.
+    /// Forgotten once it is served the pair.
+    pub fn refused_way(&self, pair: &Pair, peer: DeviceId) -> bool {
+        let at = self.refused().get(&(pair.id.clone(), peer)).copied();
+        at.is_some_and(|a| !self.nets.answers(&pair.find_by, a.ip()))
+    }
+
+    /// Whether somebody was refused for their way, or is served again, since this was last asked.
+    pub fn refusals_changed(&self) -> bool {
+        self.refusals_changed
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn note_refusals_changed(&self) {
+        self.refusals_changed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn refused(&self) -> std::sync::MutexGuard<'_, HashMap<(String, DeviceId), SocketAddr>> {
+        self.refused.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// The same service, telling home and Tailscale addresses apart from others with `nets`.
@@ -1779,6 +1819,9 @@ impl DeviceService {
             remote: Some(remote),
             nets: self.nets.clone(),
             counts: self.counts.clone(),
+            saved: self.saved.clone(),
+            refused: self.refused.clone(),
+            refusals_changed: self.refusals_changed.clone(),
         }
     }
 
@@ -1835,11 +1878,16 @@ impl DeviceService {
     /// other another way ([`Pair::find_by`]) to a request that didn't come that way.
     fn pair(&self, share: ShareId, peer: DeviceId) -> PeerResult<Pair> {
         let pair = self.pair_any_way(share, peer)?;
-        let other_way = |a: SocketAddr| !self.nets.answers(&pair.find_by, a.ip());
-        if self.remote.is_some_and(other_way) {
+        if self.came_another_way(&pair) {
             return Err(PeerError::NotShared);
         }
         Ok(pair)
+    }
+
+    /// Whether this request came another way than `pair`'s devices are to find each other.
+    fn came_another_way(&self, pair: &Pair) -> bool {
+        self.remote
+            .is_some_and(|a| !self.nets.answers(&pair.find_by, a.ip()))
     }
 
     /// [`DeviceService::pair`] whichever way the request came, for the list of folders offered:
@@ -1875,6 +1923,9 @@ impl DeviceService {
     /// gives them too.
     fn started(&self, share: ShareId, peer: DeviceId) -> PeerResult<Option<Pair>> {
         let pair = self.pair(share, peer)?;
+        if self.refused().remove(&(pair.id.clone(), peer)).is_some() {
+            self.note_refusals_changed();
+        }
         let waits = pair.status.hold_for_preview && !pair.status.approve_once;
         Ok((!waits).then_some(pair))
     }
@@ -1996,6 +2047,32 @@ impl PeerService for DeviceService {
         })
         .await
         .map_err(|e| PeerError::Remote(e.to_string()))?
+    }
+
+    async fn other_way(&self, peer: DeviceId, pair: ShareId) -> bool {
+        let Ok(pair) = self.pair_any_way(pair, peer) else {
+            return false;
+        };
+        let refused = self.came_another_way(&pair);
+        if let Some(at) = self.remote.filter(|_| refused)
+            && self.refused().insert((pair.id, peer), at).is_none()
+        {
+            self.note_refusals_changed();
+        }
+        refused
+    }
+
+    async fn way_left(&self, peer: DeviceId, pair: ShareId) {
+        let mut saved = self.saved.subscribe();
+        // Asked before the first save too: one may have come since the request was let in.
+        while !self
+            .pair_any_way(pair, peer)
+            .is_ok_and(|p| self.came_another_way(&p))
+        {
+            if saved.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
     }
 
     async fn notify(&self, peer: DeviceId, pair: ShareId, seq: u64) {
