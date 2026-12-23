@@ -211,11 +211,13 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
             if watchers.contains_key(*id) {
                 continue;
             }
+            let late = starting.contains_key(*id);
             if let Some(w) = started_watcher(&mut starting, id, &p.local_root, &changed) {
                 watchers.insert((*id).to_owned(), w);
                 // A run in flight scanned after the pair became active, and a change it missed is
-                // followed up like any change while it runs; only a pair at rest has a gap.
-                if !daemon.engine.is_running(id) {
+                // followed up like any change while it runs; only a pair at rest has a gap, or one whose
+                // run may have scanned while its watcher was still on its way.
+                if late || !daemon.engine.is_running(id) {
                     catch_up(&changed, id, Instant::now());
                 }
             }
@@ -246,7 +248,10 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                         }
                     }
                     let last_change = lock(&changed).get(&p.id).and_then(Seen::latest);
-                    back = runs_on_its_own(p) && held.back_and_quiet(last_change, now, timing.settle);
+                    // Without its watcher it can't be told whether it is quiet.
+                    back = runs_on_its_own(p)
+                        && !starting.contains_key(&p.id)
+                        && held.back_and_quiet(last_change, now, timing.settle);
                     // What it waited for may be over: tried at once, counting afresh.
                     if held.as_of.ended_by(&Standing::of(p, &no_sign_in)) || back {
                         waiting.remove(&p.id);

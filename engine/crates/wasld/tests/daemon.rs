@@ -2561,15 +2561,17 @@ async fn a_folder_that_comes_back_gets_a_run_at_once_also_on_an_interval() {
         .await
         .unwrap();
     std::fs::create_dir(&d.root).unwrap();
+    // The next run found the folder: it says something else now.
     let again = async {
-        while c.runs(Some("p1"), 9).await.unwrap().len() < 2 {
+        while c.pair("p1").await.unwrap().unwrap().status.last_error_kind
+            == Some(wasl_proto::ErrorKind::FolderMissing)
+        {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
     tokio::time::timeout(Duration::from_secs(20), again)
         .await
         .unwrap();
-    let st = c.pair("p1").await.unwrap().unwrap().status;
-    assert_ne!(Some(wasl_proto::ErrorKind::FolderMissing), st.last_error_kind);
+    assert_eq!(2, c.runs(Some("p1"), 9).await.unwrap().len());
     c.shutdown().await.unwrap();
 }
