@@ -236,9 +236,12 @@ async fn the_previous_release_keeps_syncing_a_folder_drive_is_added_to() {
         p.status
     );
     let sent = google.received_requests().await.unwrap();
+    // (The devices' own news may go to the account by now; that is no file of the folder.)
+    let names = ["before.txt", "from-new.txt", "from-old.txt"];
     assert!(
-        sent.iter().all(|r| !r.url.path().starts_with("/upload")),
-        "nothing goes to Drive before its preview"
+        sent.iter()
+            .all(|r| !names.iter().any(|n| String::from_utf8_lossy(&r.body).contains(n))),
+        "no file goes to Drive before its preview"
     );
 }
 
