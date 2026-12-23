@@ -548,16 +548,19 @@ mod tests {
     fn a_reset_is_worded_by_the_side_it_happened_on_in_both_languages() {
         let peer = DeviceWasReset::new(ResetSide::Peer, ID, "Pixel", Lang::En);
         assert_eq!(
-            ("device.peer_was_reset", "Pixel was reset. Pair it again."),
+            ("device.peer_was_reset", "Pixel was reset. Add it again."),
             (peer.words.key.as_str(), peer.words.text.as_str())
         );
         let this = DeviceWasReset::new(ResetSide::This, ID, "Pixel", Lang::En);
         assert_eq!(
-            ("device.this_was_reset", "This device was reset. Pair it again."),
+            (
+                "device.this_was_reset",
+                "This device was reset. Add it to your devices again."
+            ),
             (this.words.key.as_str(), this.words.text.as_str())
         );
         let ar = peer.in_lang(Lang::Ar);
-        assert_eq!("أعيد ضبط Pixel. اقرنه من جديد.", ar.words.text);
+        assert_eq!("أُعيد ضبط Pixel. أضِفه من جديد.", ar.words.text);
         assert_eq!(
             (ID, "Pixel", None),
             (ar.device.as_str(), ar.name.as_str(), ar.words.fix)

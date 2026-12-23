@@ -2432,8 +2432,9 @@ fn load_group(path: &Path) -> Result<Option<GroupOps>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
-    let damaged =
-        |why: String| format!("The device group file is damaged ({why}). Pair this computer again.");
+    let damaged = |why: String| {
+        format!("The device group file is damaged ({why}). Add this computer to your devices again.")
+    };
     let doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| damaged(e.to_string()))?;
     let genesis: OpId = serde_json::from_value(doc["genesis"].clone()).map_err(|e| damaged(e.to_string()))?;
     let ops = serde_json::to_vec(&doc["ops"]).map_err(|e| damaged(e.to_string()))?;
