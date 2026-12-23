@@ -2045,6 +2045,39 @@ async fn a_text_that_lost_is_read_again_when_the_one_that_won_gets_an_older_time
     assert!(a.files().values().any(|t| t == b"older on A"), "kept as a copy");
 }
 
+/// A file saved again after the scan listed it and before the scan read it: the other device gets
+/// the text that was read, or the one after it, and is not left without the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_saved_while_the_scan_reads_it_still_reaches_the_other_device() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    let bin = tempfile::tempdir().unwrap();
+    let slow = Arc::new(common::SlowOpens {
+        delay: std::time::Duration::from_millis(600),
+        ..Default::default()
+    });
+    let slow_scan = DeviceSync::new(
+        a.store.clone(),
+        common::slow_opens_fs(Arc::new(StdFs::new(&a.root, bin.path())), slow),
+        a.pair.clone(),
+        SHARE,
+        a.key.id(),
+        a.clock.clone(),
+    );
+    a.write("x.txt", b"short");
+    let save = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        a.write("x.txt", b"a longer text");
+    };
+    let (scanned, ()) = tokio::join!(slow_scan.scan(), save);
+    scanned.unwrap();
+    for _ in 0..3 {
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+    }
+    let both = BTreeMap::from([("x.txt".to_owned(), b"a longer text".to_vec())]);
+    assert_eq!((&both, &both), (&a.files(), &b.files()));
+}
+
 /// A puts a file where a folder was while B edits a file in the folder: both texts stay.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folder_replaced_by_a_file_while_a_file_in_it_is_edited_keeps_both() {

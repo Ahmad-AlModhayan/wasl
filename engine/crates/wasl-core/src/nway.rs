@@ -172,7 +172,9 @@ impl Index {
                 Some(e) if !e.version.deleted && e.version.is_dir == s.is_dir => {
                     s.is_dir
                         || (s.hash.is_none() && e.local_size == s.size && e.local_mtime == s.mtime)
-                        || e.version.hash == s.hash
+                        // A version with its content's hash and another size was recorded wrongly
+                        // by an earlier release, and the others refused it: it is made again.
+                        || (e.version.hash == s.hash && e.version.size == s.size)
                 }
                 _ => false,
             };

@@ -558,6 +558,11 @@ impl SlowOpens {
     }
 }
 
+/// `inner` with every open made slow and counted.
+pub fn slow_opens_fs(inner: Arc<StdFs>, slow: Arc<SlowOpens>) -> Arc<dyn LocalFs> {
+    Arc::new(SlowOpenFs { inner, slow })
+}
+
 /// The pair's folder with every open made slow and counted.
 struct SlowOpenFs {
     inner: Arc<StdFs>,

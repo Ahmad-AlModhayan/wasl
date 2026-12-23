@@ -342,20 +342,22 @@ impl DeviceSync {
                 }
                 let key = key_of(&e.rel);
                 let stale_cut = recut && !e.is_dir && medium.contains(&e.size);
-                let hash = if e.is_dir || !(stale_cut || index.needs_hash(&key, e.size, e.mtime)) {
-                    None
+                // The size of what was read, not of what was listed: the file may have been saved in
+                // between, and the others refuse a version whose size isn't its content's.
+                let (hash, size) = if e.is_dir || !(stale_cut || index.needs_hash(&key, e.size, e.mtime)) {
+                    (None, e.size)
                 } else {
                     let params = ChunkParams::for_size(e.size);
                     let list = wasl_chunk::chunk_reader(fs.open_read(&e.rel)?, &params)?;
                     remember_chunks(&store, &pair_id, &key, &list)?;
                     report.hashed += 1;
                     touched.push(key.clone());
-                    Some(wasl_chunk::to_hex(&list.blake3))
+                    (Some(wasl_chunk::to_hex(&list.blake3)), list.size)
                 };
                 scanned.push(Scanned {
                     key,
                     is_dir: e.is_dir,
-                    size: e.size,
+                    size,
                     mtime: e.mtime,
                     hash,
                 });
