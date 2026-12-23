@@ -211,6 +211,15 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets how far `peer`'s index of the pair was read: it is read from its start again.
+    pub fn forget_progress_of(&self, pair_id: &str, peer: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM peer_progress WHERE pair_id = ?1 AND peer = ?2",
+            params![pair_id, peer],
+        )?;
+        Ok(())
+    }
+
     /// Forgets how far every peer's index of the pair was read: each is read from its start again.
     pub fn forget_peer_progress(&self, pair_id: &str) -> Result<()> {
         forget_progress(&self.conn, pair_id)

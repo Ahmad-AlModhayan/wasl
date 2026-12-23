@@ -1215,6 +1215,34 @@ async fn a_stranger_at_a_tailscale_address_is_refused() {
     assert!(link.is_err(), "a stranger got a link");
 }
 
+/// A run that left something asks for the next one itself, and only until nothing is left.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_run_left_starts_the_next_run() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (a, b) = pair_up().await;
+    std::fs::write(a.root.join("f.txt"), b"one").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    b.daemon.run("p", Trigger::Manual).await;
+    std::fs::write(a.root.join("f.txt"), b"edited").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    // Open in a program on B that lets it be read, not replaced.
+    let mut how = std::fs::OpenOptions::new();
+    let open = how.read(true).share_mode(1).open(b.root.join("f.txt")).unwrap();
+    let mut asked = b.daemon.take_notifications().unwrap();
+    while asked.try_recv().is_ok() {}
+    b.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(b"one".to_vec(), std::fs::read(b.root.join("f.txt")).unwrap());
+    assert!(asked.try_recv().is_err(), "not at once: the file is still open");
+    drop(open);
+    let next = tokio::time::timeout(Duration::from_secs(30), asked.recv()).await;
+    assert_eq!(Some("p".to_owned()), next.expect("no run was asked for"));
+    b.daemon.run("p", Trigger::Instant).await;
+    assert_eq!(b"edited".to_vec(), std::fs::read(b.root.join("f.txt")).unwrap());
+    let more = tokio::time::timeout(Duration::from_secs(35), asked.recv()).await;
+    assert!(more.is_err(), "nothing is left, and a run was asked for");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn two_daemons_sync_a_pair_and_notify_each_other() {
     let (a, b) = pair_up().await;
@@ -4256,6 +4284,10 @@ async fn devices_of_the_group_left_for_another_are_forgotten() {
     db.add_member(dd.public_key(), "Tablet", 2).unwrap();
     db.join(&da.group_ops(), &da.public_key()).unwrap();
     assert_eq!((Some(true), Some(true)), (known(&a), known(&d)));
+    // It stays known through a restart, before the group's news of it is back.
+    let again = restarted(&b, "Desktop", |_| {});
+    let kept = again.store.lock().device_known(&id(&d)).unwrap();
+    assert_eq!(Some(true), kept);
 
     dc.add_member(db.public_key(), "Desktop", 1).unwrap();
     db.join(&dc.group_ops(), &dc.public_key()).unwrap();
@@ -4670,6 +4702,14 @@ async fn a_folder_shared_with_chosen_devices_in_one_call_is_seen_by_no_other() {
     };
     assert_eq!(Some(sharing), da.sharing("Projects").unwrap());
     assert_eq!(0, asking.await.unwrap(), "C was never shown it");
+    // What `wasl pair share` asks for without devices: it leaves the choice as it is.
+    let plain = Request::SharePair {
+        id: "Projects".into(),
+        share: None,
+    };
+    a.daemon.handle(plain).await.unwrap();
+    let left = da.sharing("Projects").unwrap().unwrap();
+    assert_eq!((false, vec![id(&b)]), (left.all_devices, left.devices));
 
     // With all devices, by a code of another device: told at once too, no device named.
     let code = wasl_net::ShareId::random().to_hex();
@@ -4686,4 +4726,26 @@ async fn a_folder_shared_with_chosen_devices_in_one_call_is_seen_by_no_other() {
     };
     a.daemon.handle(with_all).await.unwrap();
     offers_until(&b, "B is told at once", |o| o.iter().any(|o| o.share == code)).await;
+}
+
+/// A join stopped between its two saves has noted the other device as known, and the group doesn't
+/// have it. When another device brings that one in later, it is new here until it is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_stopped_half_way_leaves_the_other_device_not_known() {
+    let (a, b, d) = (node("Laptop"), node("Desktop"), node("Phone"));
+    let devices = |n: &Node| n.daemon.devices.clone().unwrap();
+    b.daemon.store.lock().start_join(&id(&a)).unwrap();
+    assert_eq!(Some(true), b.daemon.store.lock().device_known(&id(&a)).unwrap());
+    let again = restarted(&b, "Desktop", |_| {});
+    assert_eq!(None, again.store.lock().device_known(&id(&a)).unwrap());
+    let db = again.devices.clone().unwrap();
+    db.add_member(devices(&d).public_key(), "Phone", 2).unwrap();
+    devices(&d).join(&db.group_ops(), &db.public_key()).unwrap();
+    devices(&d)
+        .add_member(devices(&a).public_key(), "Laptop", 3)
+        .unwrap();
+    db.receive_ops(&devices(&d).group_ops()).unwrap();
+    assert_eq!(Some(false), again.store.lock().device_known(&id(&a)).unwrap());
+    let own = db.id().to_string();
+    assert_eq!(Some(true), again.store.lock().device_known(&own).unwrap());
 }

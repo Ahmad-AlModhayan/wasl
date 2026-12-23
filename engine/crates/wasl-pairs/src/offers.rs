@@ -45,7 +45,7 @@ impl Pairs {
             self.env.link_vault(&mut wanted).await.map_err(PairError::Vault)?;
         }
         make_folder(&wanted.local_root)?;
-        {
+        let accept = || -> Result<(), PairError> {
             // The rules again under the lock the pair is saved with, as in `create` (#60).
             let mut s = self.store.lock();
             check_in_store(&s, &wanted)?;
@@ -55,7 +55,10 @@ impl Pairs {
                 let _ = s.delete_pair(&wanted.id);
                 return Err(e.into());
             }
-        }
+            Ok(())
+        };
+        // Its sender may have been removed meanwhile: linking the vault asks Drive.
+        devices.while_member(from, accept).ok_or(Problem::OfferGone)??;
         devices.changed();
         Ok(wanted)
     }
@@ -87,7 +90,7 @@ impl Pairs {
         // Every run of the pair holds this lock, and a Drive run lifts the hold when it starts on
         // its plan: joining in the middle of one would lose the preview.
         let lock = engine.pair_locks().try_acquire(id);
-        let pair = {
+        let accept = || -> Result<Pair, PairError> {
             let mut s = self.store.lock();
             let mut pair = s
                 .get_pair(id)?
@@ -111,8 +114,9 @@ impl Pairs {
             check_without_store(&pair, &self.env.own_dirs())?;
             check_in_store(&s, &pair)?;
             s.accept_received_share(id, share, &from.to_string(), Some(pair.route))?;
-            s.get_pair(id)?.unwrap_or(pair)
+            Ok(s.get_pair(id)?.unwrap_or(pair))
         };
+        let pair = devices.while_member(from, accept).ok_or(Problem::OfferGone)??;
         drop(lock);
         devices.changed();
         Ok(pair)

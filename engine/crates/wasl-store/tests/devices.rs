@@ -71,6 +71,10 @@ fn peer_progress_is_per_pair_and_peer() {
     s.set_peer_since("q", "WASL-X", 7).unwrap();
     assert_eq!(42, s.peer_since("p", "WASL-X").unwrap());
     assert_eq!(0, s.peer_since("p", "WASL-Y").unwrap());
+    s.set_peer_since("p", "WASL-Y", 5).unwrap();
+    s.forget_progress_of("p", "WASL-X").unwrap();
+    let kept = [("p", "WASL-X"), ("q", "WASL-X"), ("p", "WASL-Y")].map(|(p, d)| s.peer_since(p, d).unwrap());
+    assert_eq!([0, 7, 5], kept);
 }
 
 #[test]
@@ -1001,4 +1005,34 @@ fn a_pair_is_shared_with_its_devices_in_one_step() {
             .is_err()
     );
     assert_eq!(2, s.shares().unwrap().len());
+}
+
+/// 48 devices offer the same 64 folders, all declined: taking in one more answer stays quick, as
+/// the store is locked meanwhile.
+#[test]
+fn an_answer_is_quick_with_many_devices() {
+    let mut s = store();
+    let all: Vec<_> = (0..64)
+        .map(|i| offer(&format!("{i:032x}"), &format!("Folder {i}")))
+        .collect();
+    let name = |d: usize| format!("WASL-{d:052}");
+    for d in 0..48 {
+        s.set_device_known(&name(d), true).unwrap();
+    }
+    s.put_received_offers(&name(0), &all, 1).unwrap();
+    for o in &all {
+        s.set_offer_state(&o.share, &name(0), OfferState::Declined)
+            .unwrap();
+    }
+    for d in 1..48 {
+        s.put_received_offers(&name(d), &all, 2).unwrap();
+    }
+    // The quickest of a few, so a busy computer doesn't fail it.
+    let took = (3..8).map(|now| {
+        let t = std::time::Instant::now();
+        s.put_received_offers(&name(1), &all, now).unwrap();
+        t.elapsed()
+    });
+    let took = took.min().unwrap();
+    assert!(took < std::time::Duration::from_millis(200), "{took:?}");
 }

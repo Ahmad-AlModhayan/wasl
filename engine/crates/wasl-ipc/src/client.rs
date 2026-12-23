@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use wasl_proto::devices::DeviceName;
+use wasl_proto::engine::SpeedLimits;
 use wasl_proto::syncthing::SyncthingFolder;
 use wasl_proto::{
     BinEntry, Changeset, ChangesetDetails, ConflictChoice, ConflictDetails, ConflictRecord, ConflictUndo,
@@ -569,6 +570,19 @@ impl Client {
         self.call(Request::Devices).await
     }
     /// The name this computer goes by, with device sync on or off.
+    /// An older daemon can't be asked: [`ClientError::NeedsUpdate`].
+    pub async fn speed_limits(&self) -> Result<SpeedLimits, ClientError> {
+        self.since(2)?;
+        self.call(Request::SpeedLimits).await
+    }
+
+    /// Sets both limits and answers what now holds. An older daemon can't be asked:
+    /// [`ClientError::NeedsUpdate`].
+    pub async fn set_speed_limits(&self, limits: SpeedLimits) -> Result<SpeedLimits, ClientError> {
+        self.since(2)?;
+        self.call(Request::SetSpeedLimits { limits }).await
+    }
+
     pub async fn device_name(&self) -> Result<DeviceName, ClientError> {
         self.call(Request::DeviceName).await
     }

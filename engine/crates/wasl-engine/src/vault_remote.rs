@@ -330,6 +330,10 @@ impl Remote for VaultRemote {
     }
 
     /// Items keep their Drive ids in a vault.
+    async fn real_id(&self, folder_id: &str) -> Result<String> {
+        self.inner.real_id(folder_id).await
+    }
+
     async fn whereabouts(&self, id: &str) -> Result<Whereabouts> {
         self.inner.whereabouts(id).await
     }

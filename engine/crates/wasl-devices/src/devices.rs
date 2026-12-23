@@ -197,11 +197,27 @@ fn own_name(store: &SharedStore, default: &str) -> String {
         .unwrap_or_else(|| UNNAMED_DEVICE.into())
 }
 
+/// Writes something about `id` to the store, unless the group has removed it: its rows are cleared
+/// once, at the removal, and an answer that was on its way must not bring one back. `g` is the
+/// group, locked by the caller, so a removal comes before this or after it, never in between.
+fn keep_about<T>(
+    g: &GroupOps,
+    store: &SharedStore,
+    id: DeviceId,
+    write: impl FnOnce(&mut wasl_store::Store) -> T,
+) -> Option<T> {
+    g.state().device(&id)?;
+    Some(write(&mut store.lock()))
+}
+
 /// Keeps the name `peer` says it has. True if it is news.
-fn note_peer_name(store: &SharedStore, peer: DeviceId, said: &str) -> bool {
+fn note_peer_name(g: &GroupOps, store: &SharedStore, peer: DeviceId, said: &str) -> bool {
+    keep_about(g, store, peer, |s| put_peer_name(s, peer, said)).unwrap_or(false)
+}
+
+fn put_peer_name(s: &wasl_store::Store, peer: DeviceId, said: &str) -> bool {
     let Some(name) = fit_name(said) else { return false };
     let key = peer_name_setting(&peer);
-    let s = store.lock();
     if s.setting(&key).ok().flatten().as_deref() == Some(name.as_str()) {
         return false;
     }
@@ -368,6 +384,28 @@ fn chosen_port(store: &SharedStore) -> Option<u16> {
     saved.parse().ok().filter(|p| *p >= MIN_PORT)
 }
 
+/// How long a folder waits before it runs again for what a run left, in seconds.
+const RETRY_PAUSES: [u64; 6] = [15, 30, 60, 120, 240, 480];
+
+struct Retry {
+    /// Runs in a row that left something and brought nothing.
+    tries: usize,
+    at: tokio::time::Instant,
+}
+
+/// What a run still has to do when a round of it ends.
+#[derive(Default)]
+struct Rest {
+    /// Something changed here that not every device could be told.
+    untold: bool,
+    /// Something was brought here, in any round.
+    moved: bool,
+    /// The last round left something that a later run may take, or read.
+    waits: bool,
+    /// A device has more than its last pull read.
+    more: bool,
+}
+
 /// This device in its group.
 pub struct Devices {
     /// This value, for the tasks that watch links (they must not keep the devices alive).
@@ -404,6 +442,10 @@ pub struct Devices {
     pair_locks: Mutex<wasl_engine::PairLocks>,
     running: Mutex<HashSet<String>>,
     again: Mutex<HashSet<String>>,
+    /// Folders whose last run left something, and when they run again for it.
+    retries: Arc<Mutex<HashMap<String, Retry>>>,
+    /// Says that a pair is to run, as another device's news does.
+    run_pair: mpsc::UnboundedSender<String>,
     token: Token,
     lan: Mutex<Option<Lan>>,
     /// Background work (group exchange, discovery), stopped by [`Devices::close`].
@@ -515,6 +557,7 @@ impl Devices {
             taken,
         };
         let (tx, rx) = mpsc::unbounded_channel();
+        let run_pair = tx.clone();
         let (group_tx, group_rx) = mpsc::unbounded_channel();
         let on_change: Arc<Mutex<Option<OnChange>>> = Arc::new(Mutex::new(None));
         let folders = open_folder.clone();
@@ -567,6 +610,8 @@ impl Devices {
             pair_locks: Mutex::new(wasl_engine::PairLocks::default()),
             running: Mutex::new(HashSet::new()),
             again: Mutex::new(HashSet::new()),
+            retries: Arc::default(),
+            run_pair,
             token: Token::random(),
             lan: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
@@ -574,6 +619,7 @@ impl Devices {
             on_change,
         });
         devices.note_members();
+        devices.finish_stopped_join();
         devices.forget_strangers_addresses();
         let exchange = tokio::spawn(exchange_groups(Arc::downgrade(&devices), group_rx));
         let redial = tokio::spawn(redial_saved(Arc::downgrade(&devices), devices.addresses.clone()));
@@ -730,7 +776,7 @@ impl Devices {
             self.rt.spawn(async move {
                 let answer = link.exchange_names(&mine).await;
                 if let (Ok(theirs), Some(d)) = (answer, me.upgrade())
-                    && note_peer_name(&d.store, link.peer(), &theirs)
+                    && note_peer_name(&d.group(), &d.store, link.peer(), &theirs)
                 {
                     d.changed();
                 }
@@ -791,16 +837,28 @@ impl Devices {
             .map_err(|e| e.to_string())?;
         g.insert(op.clone()).map_err(|e| e.to_string())?;
         save_group(&self.group_path, &g)?;
+        self.know(&g, DeviceId::from_public_key(&pk))?;
         drop(g);
-        let id = DeviceId::from_public_key(&pk).to_string();
-        let known = {
-            let s = self.store.lock();
-            let _ = s.forget_former_devices(Some(&id));
-            s.set_device_known(&id, true)
-        };
-        known.map_err(|e| e.to_string())?;
         self.announce_group(None);
         Ok(op)
+    }
+
+    /// The person here checked this member: it is known, and no device from before a reset.
+    fn know(&self, g: &GroupOps, id: DeviceId) -> Result<(), String> {
+        keep_about(g, &self.store, id, |s| {
+            let _ = s.forget_former_devices(Some(&id.to_string()));
+            s.set_device_known(&id.to_string(), true)
+        })
+        .ok_or(NOT_IN_GROUP)?
+        .map_err(|e| e.to_string())
+    }
+
+    /// Runs `f` unless the group has removed `id`, and lets no removal in until it is done: for what
+    /// writes about the device to the store. `f` may lock the store, but asks nothing of this.
+    pub fn while_member<T>(&self, id: DeviceId, f: impl FnOnce() -> T) -> Option<T> {
+        let g = self.group();
+        g.state().device(&id)?;
+        Some(f())
     }
 
     /// Calls `f` when arrivals or offers change without a request (the daemon sends its clients
@@ -822,12 +880,13 @@ impl Devices {
     /// known, so nothing changes for devices that already sync; afterwards an arrival is new. This
     /// device is always known. True if a new member was noted.
     fn note_members(&self) -> bool {
-        let members = self.members();
+        // Locked until the notes are written: a device removed meanwhile gets none.
+        let g = self.group();
         let s = self.store.lock();
         // A store that cannot say counts as noted: arrivals are then new (fail closed).
         let first = !s.has_device_notes().unwrap_or(true);
         let mut arrived = false;
-        for m in &members {
+        for m in g.state().devices() {
             let _ = s.forget_former_devices(Some(&m.id.to_string()));
             if s.note_device(&m.id.to_string(), first).unwrap_or(false) && !first {
                 arrived = true;
@@ -837,17 +896,27 @@ impl Devices {
         arrived
     }
 
+    /// Ends a join that a stop cut short ([`Store::start_join`](wasl_store::Store::start_join)): the
+    /// other device stays known only if the saved group has it. Otherwise it would be known
+    /// here, without the person keeping it, once another device brings it in.
+    fn finish_stopped_join(&self) {
+        // Before the store is locked: the members' names come from it.
+        let members = self.members();
+        let mut s = self.store.lock();
+        if let Ok(Some(peer)) = s.join_started() {
+            let _ = s.end_join(members.iter().any(|m| m.id.to_string() == peer));
+        }
+    }
+
     /// The person here keeps a member another device added: it is known on this device and is
     /// offered the folders shared with all devices (§3.1, §3.3), now if it is connected. Other
     /// devices decide for themselves.
     pub fn keep_device(&self, id: DeviceId) -> Result<(), String> {
-        if !self.members().iter().any(|m| m.id == id) {
-            return Err(NOT_IN_GROUP.into());
-        }
-        self.store
-            .lock()
-            .set_device_known(&id.to_string(), true)
-            .map_err(|e| e.to_string())?;
+        keep_about(&self.group(), &self.store, id, |s| {
+            s.set_device_known(&id.to_string(), true)
+        })
+        .ok_or(NOT_IN_GROUP)?
+        .map_err(|e| e.to_string())?;
         self.changed();
         self.announce_group(None);
         Ok(())
@@ -1058,20 +1127,20 @@ impl Devices {
                 with_drive: o.with_drive,
             })
             .collect();
-        let changed = {
-            let mut s = self.store.lock();
-            let before = s.received_offers().map_err(|e| e.to_string())?;
+        let changed = keep_about(&self.group(), &self.store, peer, |s| {
+            let before = s.received_offers()?;
             if all {
-                s.put_received_offers(&peer.to_string(), &offers, now_ms())
+                s.put_received_offers(&peer.to_string(), &offers, now_ms())?;
             } else {
-                s.put_some_received_offers(&peer.to_string(), &offers, now_ms())
+                s.put_some_received_offers(&peer.to_string(), &offers, now_ms())?;
             }
-            .map_err(|e| e.to_string())?;
-            s.trim_received_offers(MAX_OFFERS_PER_DEVICE, MAX_OFFERS_KEPT)
-                .map_err(|e| e.to_string())?;
+            s.trim_received_offers(MAX_OFFERS_PER_DEVICE, MAX_OFFERS_KEPT)?;
             // Not what was put: one that waits for room is put and cut again each time.
-            s.received_offers().map_err(|e| e.to_string())? != before
-        };
+            Ok::<_, wasl_store::StoreError>(s.received_offers()? != before)
+        })
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(false);
         if changed {
             self.changed();
         }
@@ -1171,7 +1240,9 @@ impl Devices {
     /// refused at its next request. Members tell each other their groups changed, so the devices
     /// listed ask for their offers now.
     pub fn share_with(&self, pair_id: &str, all_devices: bool, devices: &[DeviceId]) -> Result<(), String> {
-        let ids = self.other_members(devices)?;
+        // Locked until the list is saved: a device removed meanwhile is not on it.
+        let g = self.group();
+        let ids = self.other_members(&g, devices)?;
         {
             let mut s = self.store.lock();
             if s.share_id(pair_id).map_err(|e| e.to_string())?.is_none() {
@@ -1180,37 +1251,48 @@ impl Devices {
             s.set_share_scope(pair_id, all_devices, &ids)
                 .map_err(|e| e.to_string())?;
         }
+        drop(g);
         self.announce_group(None);
         Ok(())
     }
 
-    /// Shares the pair `pair_id` as `share` and says with whom ([`Devices::share_with`]) in one step,
-    /// saved together: a device that isn't chosen never sees it shared. The connected devices ask
-    /// for their offers now.
+    /// Shares the pair `pair_id` and says with whom ([`Devices::share_with`]) in one step, saved
+    /// together: a device that isn't chosen never sees it shared. The connected devices ask for
+    /// their offers now. Without a `share` to use, the pair keeps the one it has or gets a new one,
+    /// chosen in the same step: two calls at once return the same one. Returns the pair's share.
     pub fn share_pair_with(
         &self,
         pair_id: &str,
-        share: ShareId,
+        share: Option<ShareId>,
         all_devices: bool,
         devices: &[DeviceId],
-    ) -> Result<(), String> {
-        let ids = self.other_members(devices)?;
-        self.store
-            .lock()
-            .share_pair_with(pair_id, &share.to_hex(), all_devices, &ids)
-            .map_err(|e| e.to_string())?;
+    ) -> Result<ShareId, String> {
+        // Locked until the list is saved: a device removed meanwhile is not on it.
+        let g = self.group();
+        let ids = self.other_members(&g, devices)?;
+        let share = {
+            let mut s = self.store.lock();
+            let share = match (share, s.share_id(pair_id).map_err(|e| e.to_string())?) {
+                (Some(given), _) => given,
+                (None, Some(has)) => ShareId::from_hex(&has).ok_or("This pair's share code is damaged.")?,
+                (None, None) => ShareId::random(),
+            };
+            s.share_pair_with(pair_id, &share.to_hex(), all_devices, &ids)
+                .map_err(|e| e.to_string())?;
+            share
+        };
+        drop(g);
         self.announce_group(None);
-        Ok(())
+        Ok(share)
     }
 
     /// The IDs of `devices`, each once, all of them other members of the group.
-    fn other_members(&self, devices: &[DeviceId]) -> Result<Vec<String>, String> {
-        let members: HashSet<DeviceId> = self.members().iter().map(|m| m.id).collect();
+    fn other_members(&self, g: &GroupOps, devices: &[DeviceId]) -> Result<Vec<String>, String> {
         for d in devices {
             if *d == self.key.id() {
                 return Err("A folder is always on this device; pick other devices.".into());
             }
-            if !members.contains(d) {
+            if g.state().device(d).is_none() {
                 return Err(format!(
                     "{d} isn't one of your devices. Add it under Devices first, then share the folder with it."
                 ));
@@ -1361,7 +1443,7 @@ impl Devices {
         // A device from before names were exchanged can't read this and answers with an error:
         // it keeps the name the group has for it.
         if let Ok(theirs) = link.exchange_names(&self.name()).await
-            && note_peer_name(&self.store, link.peer(), &theirs)
+            && note_peer_name(&self.group(), &self.store, link.peer(), &theirs)
         {
             self.changed();
         }
@@ -1573,17 +1655,11 @@ impl Devices {
         }
         // Before the group is in place: the peer may ask what it is offered as soon as it is in.
         let peer = DeviceId::from_public_key(peer_pk).to_string();
-        let before = {
-            let s = self.store.lock();
-            let before = s.device_known(&peer).map_err(|e| e.to_string())?;
-            s.set_device_known(&peer, true).map_err(|e| e.to_string())?;
-            before
-        };
-        if let Err(e) = save_group(&self.group_path, &joined) {
-            // Not joined: should another device bring the peer in later, it is new here.
-            let _ = self.store.lock().restore_device_known(&peer, before);
-            return Err(e);
-        }
+        self.store.lock().start_join(&peer).map_err(|e| e.to_string())?;
+        let saved = save_group(&self.group_path, &joined);
+        // Not joined: should another device bring the peer in later, it is new here.
+        let _ = self.store.lock().end_join(saved.is_ok());
+        saved?;
         let left = self.members();
         // In the same group a device can also be missing because the peer hasn't heard of it yet.
         let (same, removed) = {
@@ -2071,7 +2147,7 @@ impl Devices {
             self.addresses.linked(id);
             if let Some(old) = old.filter(|_| stays) {
                 self.keep_for_folders(link, path);
-                self.note_seen(id);
+                self.note_seen(&g, id);
                 return Some(old);
             }
             self.set_path(id, path);
@@ -2079,7 +2155,7 @@ impl Devices {
             if let Some(old) = self.links().insert(id, link.clone()) {
                 old.close();
             }
-            self.note_seen(id);
+            self.note_seen(&g, id);
             if path != LinkPath::Punched {
                 self.addresses.note_worked(id, link.remote_addr());
             }
@@ -2089,14 +2165,16 @@ impl Devices {
     }
 
     /// Notes that `id` was reachable just now, for "last seen" (issue #32).
-    fn note_seen(&self, id: DeviceId) {
-        let _ = self.store.lock().note_device_seen(&id.to_string(), now_ms());
+    fn note_seen(&self, g: &GroupOps, id: DeviceId) {
+        keep_about(g, &self.store, id, |s| {
+            let _ = s.note_device_seen(&id.to_string(), now_ms());
+        });
     }
 
     /// Notes the time for every connected device: what a device last seen is read from.
     fn note_connected_seen(&self) {
         for id in self.connected() {
-            self.note_seen(id);
+            self.note_seen(&self.group(), id);
         }
     }
 
@@ -2110,7 +2188,7 @@ impl Devices {
         rt.spawn(async move {
             link.closed().await;
             let Some(d) = me.upgrade() else { return };
-            d.note_seen(link.peer());
+            d.note_seen(&d.group(), link.peer());
             d.addresses.linked(link.peer());
             d.links().retain(|_, l| l.is_open());
             let id = link.peer();
@@ -2250,10 +2328,10 @@ impl Devices {
         let started = std::time::Instant::now();
         self.note("devices.start", &pair.id, &[]);
         let (mut result, mut ignored, mut left);
-        let mut untold = false;
+        let mut rest = Rest::default();
         let mut now = self.as_saved(pair);
         loop {
-            (result, ignored, left) = self.sync_once(&now, &mut untold).await;
+            (result, ignored, left) = self.sync_once(&now, &mut rest).await;
             let more = self
                 .again
                 .lock()
@@ -2271,6 +2349,7 @@ impl Devices {
                 break;
             }
         }
+        self.run_again_for(&pair.id, &rest);
         // Also when no device answered: the scan alone may have changed what the folder holds.
         let _ = self.store.lock().store_folder_bytes(&pair.id);
         let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -2286,6 +2365,45 @@ impl Devices {
             self.record(pair, &result, ignored, trigger);
         }
         result
+    }
+
+    /// What a run left goes on by itself: at once when a device had more than one pull reads, else
+    /// after a pause that doubles for as long as nothing arrives. After [`RETRY_PAUSES`] only the
+    /// folder's interval is left, so something that can't go on doesn't keep the device busy.
+    fn run_again_for(&self, pair_id: &str, rest: &Rest) {
+        let at = {
+            let mut retries = self.retries.lock().unwrap_or_else(|p| p.into_inner());
+            if !rest.waits && !rest.more {
+                retries.remove(pair_id);
+                return;
+            }
+            let tries = retries
+                .get(pair_id)
+                .filter(|_| !rest.moved)
+                .map_or(0, |r| r.tries);
+            let pause = match (rest.more, RETRY_PAUSES.get(tries)) {
+                (true, _) => Duration::ZERO,
+                (false, Some(s)) => Duration::from_secs(*s),
+                (false, None) => return,
+            };
+            let at = tokio::time::Instant::now() + pause;
+            retries.insert(pair_id.to_owned(), Retry { tries: tries + 1, at });
+            at
+        };
+        let (retries, run_pair, id) = (self.retries.clone(), self.run_pair.clone(), pair_id.to_owned());
+        tokio::spawn(async move {
+            tokio::time::sleep_until(at).await;
+            // A run since then has its own say.
+            let still = |r: &Retry| r.at == at;
+            if retries
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&id)
+                .is_some_and(still)
+            {
+                let _ = run_pair.send(id);
+            }
+        });
     }
 
     /// `pair` as it is saved now: each round of a run starts from that.
@@ -2486,6 +2604,7 @@ impl Devices {
         // its files are still being read.
         let pair_lock = Arc::new(pair_lock);
         let mut scanned = false;
+        let mut unread = Vec::new();
         let (mut preview, silent, waiting) = loop {
             // As in a run: the way chosen by now, and the devices that share the pair for it.
             let (now, left) = (self.as_saved(pair), AtomicBool::new(false));
@@ -2494,7 +2613,7 @@ impl Devices {
                 () = stop.cancelled() => return Err(EngineError::Cancelled),
             };
             if !scanned {
-                sync.scan_watched(watch, pair_lock.clone()).await?;
+                unread = sync.scan_watched(watch, pair_lock.clone()).await?.unread_notes();
                 watch.enter(Phase::ListingRemote);
                 scanned = true;
             }
@@ -2525,6 +2644,11 @@ impl Devices {
                 break done;
             }
         };
+        for note in unread {
+            preview.plan.summary.warn(note.clone());
+            preview.notes.push(note.text);
+            preview.note_words.push(note.words);
+        }
         let files = preview.plan.summary.local_files;
         // Read now: this folder may have been started while it was compared.
         let status = self.store.lock().get_pair(&pair.id)?.map(|p| p.status);
@@ -2623,14 +2747,14 @@ impl Devices {
     }
 
     /// Also returns whether a connection was left because the person chose another way meanwhile.
-    /// `untold`: something changed here that the round before couldn't tell every device.
-    async fn sync_once(&self, pair: &Pair, untold: &mut bool) -> (RunOutcome, u32, bool) {
+    async fn sync_once(&self, pair: &Pair, rest: &mut Rest) -> (RunOutcome, u32, bool) {
         let left = AtomicBool::new(false);
-        let (outcome, ignored) = self.sync_over_links(pair, &left, untold).await;
+        (rest.waits, rest.more) = (false, false);
+        let (outcome, ignored) = self.sync_over_links(pair, &left, rest).await;
         (outcome, ignored, left.into_inner())
     }
 
-    async fn sync_over_links(&self, pair: &Pair, left: &AtomicBool, untold: &mut bool) -> (RunOutcome, u32) {
+    async fn sync_over_links(&self, pair: &Pair, left: &AtomicBool, rest: &mut Rest) -> (RunOutcome, u32) {
         let stored = self.store.lock().share_id(&pair.id);
         let share = match stored {
             Ok(Some(s)) => match ShareId::from_hex(&s) {
@@ -2666,7 +2790,9 @@ impl Devices {
             Ok(s) => s,
             Err(e) => return (failed(e), 0),
         };
-        *untold |= scan.changed > 0;
+        rest.untold |= scan.changed > 0;
+        let unread = scan.unread_notes();
+        rest.waits |= !unread.is_empty();
         let links = self.links_for(pair);
         let links: Vec<RunLink<'_>> = links
             .into_iter()
@@ -2705,6 +2831,12 @@ impl Devices {
                 }
             }
             let pulled = sync.pull(link).await;
+            if self.group().state().device(&link.peer()).is_none() {
+                // Removed while its files came: how far its index was read went back in. Only that: a
+                // group joined again may not list a device yet that is still one of the person's.
+                let peer = link.peer().to_string();
+                let _ = self.store.lock().forget_progress_of(&pair.id, &peer);
+            }
             // What was cut short by a choice on either side is no mistake: files that came stay, and
             // the rest comes the way that was chosen.
             let short = !matches!(&pulled, Ok(r) if r.deferred == 0);
@@ -2716,9 +2848,18 @@ impl Devices {
             match pulled {
                 Err(_) if cut => synced_with -= 1,
                 Ok(mut r) => {
+                    // Also what only this device's index says anew. What is just announced again, for
+                    // the others to read once more, waits while something else does: the next pull
+                    // reads the same again, and says the same, so two devices could go on for ever.
+                    let moved = r.taken + r.conflicts > 0;
+                    let anew = r.adopted > r.said_again || (r.said_again > 0 && r.deferred == 0);
+                    rest.untold |= moved || anew;
                     if cut {
-                        r.deferred = 0;
+                        (r.deferred, r.held) = (0, 0);
                     }
+                    rest.moved |= moved;
+                    rest.waits |= r.deferred > r.held;
+                    rest.more |= r.truncated && r.deferred == 0;
                     taken += r.taken + r.conflicts;
                     deferred += r.deferred + usize::from(r.truncated);
                     summary.downloads += r.received as u32;
@@ -2731,8 +2872,7 @@ impl Devices {
                 Err(e) => failures.push(format!("{}: {e}", link.peer())),
             }
         }
-        *untold |= taken > 0;
-        if *untold {
+        if rest.untold {
             // Tell the others to pull; a pull here is enough to learn our new sequence.
             let seq = self
                 .store
@@ -2747,7 +2887,7 @@ impl Devices {
                 }
             }
             // One left on the way here is told in the next round.
-            *untold = left.load(Ordering::Relaxed);
+            rest.untold = left.load(Ordering::Relaxed);
         }
         if synced_with == 0 && failures.is_empty() {
             // Nothing was synced: no device that has this folder is connected (#148).
@@ -2780,6 +2920,10 @@ impl Devices {
                 ),
             ));
         }
+        for note in &unread {
+            message = format!("{message}. {}", note.text);
+            summary.warn(note.clone());
+        }
         clashes.sort();
         clashes.dedup();
         if !clashes.is_empty() {
@@ -2788,7 +2932,7 @@ impl Devices {
             message = format!("{message}. {note}");
             summary.warn(Note::about("note.names_read_the_same", &clashes, note));
         }
-        let mut done = if failures.is_empty() && clashes.is_empty() {
+        let mut done = if failures.is_empty() && clashes.is_empty() && unread.is_empty() {
             outcome(RunStatus::Success, Some(message))
         } else if failures.is_empty() {
             outcome(RunStatus::Partial, Some(message))
@@ -3060,7 +3204,11 @@ impl PeerService for Gate {
         if !self.member(peer) {
             return Err(PeerError::NotShared);
         }
-        if note_peer_name(&self.store, peer, &theirs) {
+        let new = {
+            let g = self.group.lock().unwrap_or_else(|p| p.into_inner());
+            note_peer_name(&g, &self.store, peer, &theirs)
+        };
+        if new {
             let told = self.on_change.lock().unwrap_or_else(|p| p.into_inner()).clone();
             if let Some(told) = told {
                 told();
@@ -3246,6 +3394,61 @@ fn save_group(path: &Path, g: &GroupOps) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The end of a removed device's connection, and an answer that was still on its way, can come
+    /// after the removal cleared what was kept about it. Neither writes a row again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_ends_after_a_removal_writes_nothing_about_the_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |name: &str| {
+            let cfg = DeviceConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                discover: false,
+                kind: wasl_proto::DeviceKind::Desktop,
+                nets: Nets::new(Arc::new(|| Ok(Vec::new())), Arc::new(|_| None))
+                    .with_loopback_as("192.168.1.3".parse().unwrap()),
+            };
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+            let no_folder = Arc::new(|_: &Pair| unreachable!("no folder is opened"));
+            let store = SharedStore::new(wasl_store::Store::open_in_memory().unwrap());
+            let keys = wasl_net::MemoryKeyStore::default();
+            Devices::open(&dir.path().join(name), &keys, store, no_folder, name, &cfg)
+                .unwrap()
+                .0
+        };
+        let (a, b) = (open("Desktop"), open("Phone"));
+        a.add_member(b.public_key(), "Phone", 1).unwrap();
+        b.join(&a.group_ops(), &a.public_key()).unwrap();
+        assert_eq!(b.id(), a.connect(b.local_addr().unwrap()).await.unwrap());
+        let link = a.links()[&b.id()].clone();
+        a.exchange_group(&link).await.unwrap();
+        let rows = |table: &str, column: &str| -> i64 {
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE instr({column}, ?1) > 0");
+            let s = a.store.lock();
+            s.connection()
+                .query_row(&sql, [b.id().to_string()], |r| r.get(0))
+                .unwrap()
+        };
+        let kept = || {
+            (
+                rows("device_notes", "device_id"),
+                rows("device_seen", "device_id"),
+                rows("settings", "key"),
+            )
+        };
+        assert_eq!((1, 1), (kept().0, kept().1));
+
+        a.remove_member(b.id()).unwrap();
+        // An answer with its name, read before the removal and kept after it.
+        assert!(!note_peer_name(&a.group(), &a.store, b.id(), "Late"));
+        // The connection has ended, so this is its end being noticed, only later than usual.
+        a.watch_link(&link);
+        assert_eq!(None, a.while_member(b.id(), || ()));
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            assert_eq!((0, 0, 0), kept());
+        }
+    }
 
     /// A member that restarts sends the same addresses again a moment later. That its connection
     /// ended is what tells it from one that merely goes on sending.

@@ -124,7 +124,7 @@ impl Daemon {
         store.lock().set_log(log.clone());
         let mut failed = StartFailed(Some(log));
         let tokens = Arc::new(DesktopTokens::new(cfg.oauth, cfg.secrets.clone(), store.clone()));
-        let client = Arc::new(match cfg.drive_endpoints {
+        let client = match cfg.drive_endpoints {
             Some(endpoints) => DriveClient::with_http(
                 DriveClient::http_client_builder()
                     .build()
@@ -136,7 +136,12 @@ impl Daemon {
                 },
             ),
             None => DriveClient::new(tokens.clone()).map_err(|e| e.to_string())?,
-        });
+        };
+        let limits = {
+            let s = store.lock();
+            (s.upload_limiter(), s.download_limiter())
+        };
+        let client = Arc::new(client.with_limiters(limits.0, limits.1));
         let vaults = Arc::new(Vaults::new(
             store.clone(),
             cfg.vault_keys.clone(),
@@ -459,13 +464,13 @@ impl Daemon {
     /// The code to share the pair `id` as: `share` when given, else the one it has, else a new one.
     /// Refused when it is no code or another pair here uses it. And the pair.
     fn share_to_use(
-        &self,
+        s: &wasl_store::Store,
         id: &str,
         share: Option<String>,
     ) -> Result<(wasl_net::ShareId, Pair), RemoteError> {
         // Without a code, a pair already shared keeps its code: a new one would cut off
         // the devices using it.
-        let existing = self.store.lock().share_id(id).map_err(store_err)?;
+        let existing = s.share_id(id).map_err(store_err)?;
         let share = match (share, existing) {
             (Some(code), _) => wasl_net::ShareId::from_hex(code.trim()).ok_or_else(|| {
                 RemoteError::refused(
@@ -485,7 +490,6 @@ impl Daemon {
             })?,
             (None, None) => wasl_net::ShareId::random(),
         };
-        let s = self.store.lock();
         let pair = s.get_pair(id).map_err(store_err)?.ok_or_else(|| {
             RemoteError::refused(
                 ErrorKind::NotFound,
@@ -504,7 +508,6 @@ impl Daemon {
                 "Another pair on this computer already uses that share code.",
             ));
         }
-        drop(s);
         Ok((share, pair))
     }
 
@@ -777,7 +780,7 @@ impl Daemon {
             .unwrap_or(trimmed)
             .trim_matches('/');
         let mut current = DriveFolder {
-            id: "root".into(),
+            id: wasl_drive::MY_DRIVE.into(),
             name: "My Drive".into(),
             drive_id: None,
         };
@@ -1303,6 +1306,12 @@ impl Daemon {
                 create,
             } => ok(self.resolve_drive_path(&account, &path, create).await?),
             Request::Devices => ok(self.devices_info()),
+            Request::SpeedLimits => ok(self.store.lock().speed_limits()),
+            Request::SetSpeedLimits { limits } => {
+                self.store.lock().set_speed_limits(limits).map_err(store_err)?;
+                self.emit(Event::Changed);
+                ok(self.store.lock().speed_limits())
+            }
             Request::DeviceName => ok(self.device_name()?),
             Request::SetDeviceName { name } => ok(self.set_device_name(&name)?),
             Request::DevicePort { lang } => ok(self.devices_or_off()?.port(lang)),
@@ -1390,8 +1399,10 @@ impl Daemon {
             Request::SharePair { id, share } => {
                 let _edit = self.editing(&id).await;
                 self.devices_or_off()?;
-                let (share, pair) = self.share_to_use(&id, share)?;
+                // Chosen and saved under one lock: an offer accepted onto this folder at the same
+                // moment keeps its share.
                 let s = self.store.lock();
+                let (share, pair) = Self::share_to_use(&s, &id, share)?;
                 s.set_share_id(&id, &share.to_hex()).map_err(store_err)?;
                 if pair.route == wasl_core::Route::Drive {
                     let route = if pair.drive_folder_id.is_some() {
@@ -1453,8 +1464,11 @@ impl Daemon {
                     .iter()
                     .map(|s| device_id(s))
                     .collect::<Result<Vec<_>, _>>()?;
-                let (share, _) = self.share_to_use(&id, share)?;
-                d.share_pair_with(&id, share, all, &ids).map_err(refusal)?;
+                let given = share.is_some();
+                let (share, _) = Self::share_to_use(&self.store.lock(), &id, share)?;
+                let share = d
+                    .share_pair_with(&id, given.then_some(share), all, &ids)
+                    .map_err(refusal)?;
                 self.emit(Event::Changed);
                 ok(share.to_hex())
             }
