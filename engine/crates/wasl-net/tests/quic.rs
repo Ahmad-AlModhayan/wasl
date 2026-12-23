@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use wasl_chunk::{Chunk, ChunkList, Hash};
@@ -26,6 +28,8 @@ struct Fake {
     chunks: HashMap<Hash, Vec<u8>>,
     asked_by: Mutex<Vec<DeviceId>>,
     notified: Mutex<Vec<(DeviceId, ShareId, u64)>>,
+    /// Whether the pair's way was left ([`PeerService::way_left`]).
+    left: tokio::sync::watch::Sender<bool>,
 }
 
 fn version(n: u64) -> Version {
@@ -70,6 +74,7 @@ impl Fake {
             ]),
             asked_by: Mutex::new(Vec::new()),
             notified: Mutex::new(Vec::new()),
+            left: tokio::sync::watch::Sender::new(false),
         }
     }
 
@@ -128,6 +133,10 @@ impl PeerService for Fake {
     async fn chunk(&self, peer: DeviceId, pair: ShareId, hash: Hash) -> PeerResult<Vec<u8>> {
         self.check(peer, pair)?;
         self.chunks.get(&hash).cloned().ok_or(PeerError::Gone)
+    }
+
+    async fn way_left(&self, _peer: DeviceId, _pair: ShareId) {
+        let _ = self.left.subscribe().wait_for(|left| *left).await;
     }
 
     async fn notify(&self, peer: DeviceId, pair: ShareId, seq: u64) {
@@ -272,6 +281,59 @@ async fn a_pair_that_is_not_shared_is_refused() {
     assert_eq!(link.shared().await.unwrap(), vec![]);
     assert_eq!(link.changes_since(PAIR, 0, 10).await, Err(PeerError::NotShared));
     assert_eq!(link.chunk(PAIR, [0; 32]).await, Err(PeerError::NotShared));
+}
+
+/// An answer is on its way until the other device has it: one that was written, but waits for the
+/// network, is cut too.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_waits_for_the_network_is_cut_when_its_way_is_left() {
+    let (a, b) = (key(1), key(2));
+    let fake = Arc::new(Fake::new(&[b.id()]));
+    let srv = server(&a, trusting(&[&b]), fake.clone());
+    let to = srv.local_addr().unwrap();
+    // A network between them that can lose all the server says.
+    let front = tokio::net::UdpSocket::bind(loopback()).await.unwrap();
+    let back = tokio::net::UdpSocket::bind(loopback()).await.unwrap();
+    let addr = front.local_addr().unwrap();
+    let lost = Arc::new(AtomicBool::new(false));
+    let losing = lost.clone();
+    let network = tokio::spawn(async move {
+        let (mut there, mut here) = (vec![0; 65_536], vec![0; 65_536]);
+        let mut client = None;
+        loop {
+            tokio::select! {
+                Ok((n, from)) = front.recv_from(&mut there) => {
+                    client = Some(from);
+                    let _ = back.send_to(&there[..n], to).await;
+                }
+                Ok((n, _)) = back.recv_from(&mut here) => {
+                    if let Some(client) = client.filter(|_| !losing.load(Ordering::SeqCst)) {
+                        let _ = front.send_to(&here[..n], client).await;
+                    }
+                }
+            }
+        }
+    });
+    let client = Endpoint::bind(loopback(), &b, trusting(&[&a])).unwrap();
+    let link = client.connect(addr, Some(a.id())).await.unwrap();
+    let small = *blake3::hash(b"small").as_bytes();
+    assert_eq!(link.chunk(PAIR, small).await.unwrap(), b"small");
+
+    let asked = || fake.asked_by.lock().unwrap().len();
+    let before = asked();
+    lost.store(true, Ordering::SeqCst);
+    let chunk = tokio::spawn(async move { link.chunk(PAIR, small).await });
+    while asked() == before {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The answer is written by then: there is nothing to wait for but the network.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    fake.left.send_replace(true);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    lost.store(false, Ordering::SeqCst);
+    let got = tokio::time::timeout(Duration::from_secs(20), chunk).await;
+    assert_eq!(got.unwrap().unwrap(), Err(PeerError::NotShared));
+    network.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -678,3 +678,21 @@ async fn a_device_needing_an_update_comes_back_typed_through_the_binding() {
     ));
     a.devices.shutdown();
 }
+
+#[allow(clippy::result_large_err)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_for_one_way_is_refused_with_words_when_that_way_is_not_there() {
+    let a = phone("Pixel").await;
+    let ask = |by: &str, lang| {
+        let (d, by) = (a.devices.clone(), by.to_owned());
+        std::thread::spawn(move || d.invite_by(by.into(), lang))
+            .join()
+            .unwrap()
+    };
+    let wasl_mobile::InviteError::Refused { words } = ask("my desk", wasl_proto::Lang::Ar).unwrap_err();
+    assert_eq!("pair.bad_address", words.key);
+    assert!(words.text.contains("ليس"), "{}", words.text);
+    let made = ask("127.0.0.1", wasl_proto::Lang::En).unwrap();
+    assert_eq!("127.0.0.1", made.find_by.as_str());
+    assert!(made.code.is_some());
+}
