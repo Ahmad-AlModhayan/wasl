@@ -378,7 +378,7 @@ fn a_second_store_on_the_same_file_refuses_to_open_and_leaves_the_database_alone
         other => panic!("expected AlreadyOpen, got {:?}", other.err()),
     }
     // The first keeps working.
-    assert_eq!(15, first.schema_version().unwrap());
+    assert_eq!(16, first.schema_version().unwrap());
 }
 
 #[test]
