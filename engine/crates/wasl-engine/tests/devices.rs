@@ -4576,3 +4576,102 @@ async fn a_file_and_a_folder_that_each_left_the_others_name_settle() {
         assert_eq!(holds, a.holds(b"written on B"));
     }
 }
+
+/// A rule leaves a file out that was synced before, and it changes or goes: that is nobody's business, and
+/// must not hold up its folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_left_out_file_does_not_hold_up_a_folder_rename() {
+    for text in [Some("x, and more"), None] {
+        let (a, mut b) = (Device::new(1), Device::new(2));
+        a.write("Docs/a.txt", b"a");
+        a.write("Docs/x.log", b"x");
+        a.sync.scan().await.unwrap();
+        b.pull_from(&a).await;
+        set_rules(&mut b, &["x.log"]);
+        b.sync.scan().await.unwrap();
+        match text {
+            Some(text) => b.write("Docs/x.log", text.as_bytes()),
+            None => std::fs::remove_file(b.root.join("Docs/x.log")).unwrap(),
+        }
+        std::fs::rename(a.root.join("Docs"), a.root.join("docs")).unwrap();
+        a.sync.scan().await.unwrap();
+        let r = b.pull_from(&a).await;
+        assert_eq!((0, 0), (r.deferred, r.bytes_fetched), "{text:?}: {r:?}");
+        assert!(
+            b.files().contains_key("docs/a.txt"),
+            "{text:?}: {:?}",
+            names_of(&b)
+        );
+        assert_eq!(text.is_some(), b.holds(b"x, and more"));
+        until_quiet(&[&a, &b]).await;
+        assert!(a.holds(b"x") && a.holds(b"a"));
+    }
+}
+
+/// B follows a rename and is stopped anywhere in that pull. Then A deletes the folder: it stays deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_deleted_after_a_stopped_rename_stays_deleted() {
+    // Whether A also edits a file, and adds one, when it renames.
+    let names = [("Docs", "docs"), ("Caf\u{e9}", "Cafe\u{301}")];
+    for (more, (old, new)) in [false, true].into_iter().flat_map(|m| names.map(|n| (m, n))) {
+        for at in 0.. {
+            let (a, mut b) = (Device::new(1), Device::new(2));
+            a.write(&format!("{old}/a.txt"), b"one");
+            a.write(&format!("{old}/in/b.txt"), b"two");
+            a.write("other.txt", b"other");
+            a.sync.scan().await.unwrap();
+            b.pull_from(&a).await;
+            std::fs::rename(a.root.join(old), a.root.join(new)).unwrap();
+            if more {
+                a.write(&format!("{new}/a.txt"), b"one, edited on A");
+                a.write(&format!("{new}/new.txt"), b"three");
+            }
+            a.sync.scan().await.unwrap();
+            let plan = FaultPlan::stop_at(at);
+            b.restart(Some(plan.clone()));
+            b.sync.scan().await.unwrap();
+            let _ = b.sync.pull(&b.link_to(&a)).await;
+            let stopped = plan.stopped_at();
+            b.restart(None);
+            std::fs::remove_dir_all(a.root.join(new)).unwrap();
+            until_quiet(&[&a, &b]).await;
+            for d in [&a, &b] {
+                assert_eq!(
+                    ["other.txt"],
+                    names_of(d)[..],
+                    "{old}, more {more}, stop {at} {stopped:?}"
+                );
+            }
+            if stopped.is_none() {
+                break;
+            }
+        }
+    }
+}
+
+/// The list of what changed is longer than one pull reads, and the old names come last in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_big_folder_rename_read_in_parts_is_followed() {
+    let (a, mut b) = (Device::new(1), Device::new(2));
+    for n in 0..600 {
+        a.write(&format!("Docs/{n}.txt"), n.to_string().as_bytes());
+    }
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    let whole = DeviceSync::new(
+        b.store.clone(),
+        b.fs.clone(),
+        b.pair.clone(),
+        SHARE,
+        b.key.id(),
+        b.clock.clone(),
+    );
+    b.sync = whole.with_pull_limit(10, 1 << 20);
+    std::fs::rename(a.root.join("Docs"), a.root.join("docs")).unwrap();
+    a.sync.scan().await.unwrap();
+    for _ in 0..8 {
+        let r = b.pull_from(&a).await;
+        assert_eq!((0, 0), (r.clashes.len(), r.bytes_fetched), "{r:?}");
+    }
+    assert_eq!(a.files(), b.files());
+}

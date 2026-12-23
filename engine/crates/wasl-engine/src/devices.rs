@@ -59,6 +59,8 @@ const PAGE: usize = 1024;
 pub const MAX_PULL_ENTRIES: usize = 200_000;
 /// Most bytes of index entries (keys and versions, roughly) one pull collects from a peer.
 pub const MAX_PULL_BYTES: usize = 128 << 20;
+/// How many times more a pull collects that much, while a renamed folder's old names are still to come.
+const MORE_FOR_A_RENAME: usize = 2;
 
 /// What a scan changed.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -578,8 +580,16 @@ impl DeviceSync {
         let mut arriving: Vec<(String, Version)> = serde_json::from_str(&note).unwrap_or_default();
         // Recorded already, and maybe changed since: the stop came after the pull was saved.
         arriving.retain(|(key, v)| {
-            let known = index.get(key).map(|l| l.vv.compare(&v.vv));
-            !matches!(known, Some(Causality::Equal | Causality::Dominates))
+            !index.get(key).is_some_and(|l| match l.vv.compare(&v.vv) {
+                Causality::Equal => l.deleted == v.deleted,
+                c => c == Causality::Dominates,
+            })
+        });
+        // A folder that was to be renamed and wasn't yet: a disk that folds names finds it under both.
+        let mut listed = HashMap::new();
+        arriving.retain(|(key, _)| {
+            let rel = self.lp(key);
+            !matches!(self.fs.stat(&rel), Ok(Some(_))) || self.spelled_so(&rel, &mut listed)
         });
         let mut files = Vec::new();
         let since = SystemClock.now_ms();
@@ -682,6 +692,22 @@ impl DeviceSync {
             }
         }
         Ok((remote, since, truncated, waits))
+    }
+
+    /// Whether `remote` has a new spelling of a name that is here, and nothing yet about the old one:
+    /// a rename whose other half wasn't read, or a name clash.
+    fn half_a_rename(&self, index: &Index, remote: &BTreeMap<String, Version>) -> bool {
+        let new: HashMap<String, &String> = remote
+            .iter()
+            .filter(|(k, v)| !v.deleted && index.get(k).is_none_or(|l| l.deleted))
+            .map(|(k, _)| (self.name(k), k))
+            .collect();
+        !new.is_empty()
+            && index
+                .entries
+                .iter()
+                .filter(|(k, e)| !e.version.deleted && e.seq > 0 && !remote.contains_key(*k))
+                .any(|(k, _)| new.contains_key(&self.name(k)))
     }
 
     /// Of what a peer sent, the entries this device acts on; the rest are counted in `report`.
@@ -1078,20 +1104,38 @@ impl DeviceSync {
             self.scan().await?; // An earlier pull was stopped: its note is dealt with first.
         }
         let start = self.read_so_far(link).await?;
-        let (remote, since, truncated, _) = self.collect(link, start).await?;
+        let (mut remote, mut since, mut truncated, _) = self.collect(link, start).await?;
+        let mut index = self.load_index()?;
+        // The old names of a big renamed folder come after all its new ones.
+        for _ in 0..MORE_FOR_A_RENAME {
+            if !truncated || !self.half_a_rename(&index, &remote) {
+                break;
+            }
+            let more;
+            (more, since, truncated, _) = self.collect(link, since).await?;
+            remote.extend(more);
+        }
         let mut report = PullReport {
             truncated,
             ..PullReport::default()
         };
         let remote = self.allowed(remote, &mut report)?;
-        let mut index = self.load_index()?;
         let read_at = index.seq;
         let mut changed: Vec<String> = Vec::new();
         // Every key not dealt with yet, and in the end the ones left for a later pull: a folder
         // isn't judged while something in it still waits.
         let mut waiting = Waiting::default();
+        // What moved with a followed rename, noted down before the disk changed.
+        let mut moved: Vec<(String, Version)> = Vec::new();
         let (steps, leaving) = self
-            .same_names(&mut index, &remote, &mut waiting, &mut changed, &mut report)
+            .same_names(
+                &mut index,
+                &remote,
+                &mut waiting,
+                &mut moved,
+                &mut changed,
+                &mut report,
+            )
             .await;
         // A rename in place that was stopped is the end of the run, not a step that failed: the
         // steps after it must not run on a disk the process has left.
@@ -1123,12 +1167,17 @@ impl DeviceSync {
                 }
                 Step::Adopt { .. } => None,
             })
-            .filter(|(key, v)| !v.deleted && made_again(&index, key, v.is_dir))
+            // The saved index knows nothing yet of a folder that was renamed here.
+            .filter(|(key, v)| !v.deleted && (!moved.is_empty() || made_again(&index, key, v.is_dir)))
             .collect();
         let made_again: HashSet<String> = arriving.iter().map(|(k, _)| (*k).to_owned()).collect();
         if !arriving.is_empty() {
-            let note = serde_json::to_string(&arriving).map_err(|e| EngineError::Other(e.to_string()))?;
-            self.store.lock().set_setting(&arriving_key, &note)?;
+            let all: Vec<(&str, &Version)> = moved
+                .iter()
+                .map(|(k, v)| (k.as_str(), v))
+                .chain(arriving)
+                .collect();
+            self.note_arriving(&all)?;
         }
         let mut unused: BTreeSet<String> = BTreeSet::new();
         // A step that waits for something later in this same pull comes up once more at the end.
@@ -1247,7 +1296,7 @@ impl DeviceSync {
             if report.deferred == 0 {
                 s.set_peer_since(&self.pair.id, &peer, since)?;
             }
-            if !made_again.is_empty() {
+            if !made_again.is_empty() || !moved.is_empty() {
                 let now = self.clock.now_ms();
                 unused.extend(load_unused(&s, &self.pair.id, now)?);
                 // What the index says of a folder that still waits is not saved.
@@ -1278,6 +1327,7 @@ impl DeviceSync {
         index: &mut Index,
         remote: &[(String, Version)],
         open: &mut Waiting,
+        noted: &mut Vec<(String, Version)>,
         changed: &mut Vec<String>,
         report: &mut PullReport,
     ) -> (Vec<Step>, Leaving) {
@@ -1391,7 +1441,7 @@ impl DeviceSync {
                     && (!we_renamed || peer_done || from_folder || new > old)
                 {
                     match self
-                        .follow_rename(index, (old, new), &peer, changed, report)
+                        .follow_rename(index, (old, new), &peer, noted, changed, report)
                         .await
                     {
                         Follow::Done(moved, left) => {
@@ -1471,6 +1521,29 @@ impl DeviceSync {
         (steps, leaving)
     }
 
+    /// Notes down what a pull is about to put or move here, for the scan after a stop
+    /// ([`Self::finish_stopped_pull`]).
+    fn note_arriving<K: AsRef<str>, V: std::borrow::Borrow<Version>>(&self, items: &[(K, V)]) -> Result<()> {
+        let items: Vec<(&str, &Version)> = items.iter().map(|(k, v)| (k.as_ref(), v.borrow())).collect();
+        let note = serde_json::to_string(&items).map_err(|e| EngineError::Other(e.to_string()))?;
+        Ok(self
+            .store
+            .lock()
+            .set_setting(&arriving_key(&self.pair.id), &note)?)
+    }
+
+    /// Whether the folders down to `rel` list it under exactly this spelling.
+    fn spelled_so(&self, rel: &str, listed: &mut HashMap<String, HashSet<String>>) -> bool {
+        above(rel).chain([rel]).all(|part| {
+            let dir = parent_of(part).unwrap_or("");
+            let names = listed.entry(dir.to_owned()).or_insert_with(|| {
+                let inside = self.fs.list(dir).unwrap_or_default();
+                inside.into_iter().map(|c| c.name).collect()
+            });
+            names.contains(name_of(part))
+        })
+    }
+
     /// Whether the folder at `dir` holds something here that `theirs` doesn't delete, or that the index
     /// doesn't know (a rule leaves it out).
     fn keeps_something(&self, index: &Index, dir: &str, theirs: &HashMap<&str, &Version>) -> bool {
@@ -1527,7 +1600,9 @@ impl DeviceSync {
     ///   renamed it, so the usual conflict rule decides and neither content is lost.
     ///
     /// Items inside are renamed before the folder that holds them, so a stop in between leaves
-    /// spellings that the next pull recognizes. [`Follow::Later`]: something is not as indexed, or
+    /// spellings that the next pull recognizes. What moves is noted in `noted` and in the store
+    /// first, so that the scan after a stop doesn't take it for something made here: the peer may
+    /// have deleted the folder by then. [`Follow::Later`]: something is not as indexed, or
     /// the disk refused; deletions made until then are recorded, and renames made inside are found
     /// by the next scan.
     async fn follow_rename(
@@ -1535,6 +1610,7 @@ impl DeviceSync {
         index: &mut Index,
         (old, new): (&str, &str),
         peer: &PeerPage<'_>,
+        noted: &mut Vec<(String, Version)>,
         changed: &mut Vec<String>,
         report: &mut PullReport,
     ) -> Follow {
@@ -1563,6 +1639,8 @@ impl DeviceSync {
                     .take_while(|(k, _)| k.starts_with(&under)),
             )
             .filter(|(_, e)| !e.version.deleted)
+            // One that a rule leaves out may have gone since: then nothing of it moves.
+            .filter(|(k, e)| e.seq > 0 || matches!(self.fs.stat(&self.lp(k)), Ok(Some(_))))
             .map(|(k, e)| (k.clone(), e.clone()))
             .collect();
         // Two spellings of one name here keep their own: only one could take the peer's.
@@ -1588,7 +1666,8 @@ impl DeviceSync {
                 .is_some_and(|t| !t.deleted && t.is_dir == e.version.is_dir)
         };
         for (k, e) in &moving {
-            if !self.clean(index, k).unwrap_or(false) {
+            // One that a rule leaves out goes along as it is now, under its own name.
+            if e.seq > 0 && !self.clean(index, k).unwrap_or(false) {
                 return Follow::Later;
             }
             let dest = if k == old {
@@ -1608,7 +1687,7 @@ impl DeviceSync {
                     .filter(|t| parent_of(t) == Some(&dir))
                     .collect();
                 match theirs_here.as_slice() {
-                    [one] => (*one).to_owned(),
+                    [one] if e.seq > 0 => (*one).to_owned(),
                     _ => format!("{dir}/{}", name_of(k)),
                 }
             };
@@ -1665,6 +1744,40 @@ impl DeviceSync {
             holds.extend(parent_of(k));
         }
         let gone_already = |k: &str| dropped.contains(k) && !later.contains(k);
+        let version_of = |from: &str, e: &IndexEntry, index: &Index| {
+            let dest = &to[from];
+            let base = index.get(dest).map(|v| v.vv.clone()).unwrap_or_default();
+            let there = theirs.get(dest.as_str());
+            let same = unchanged(from, e);
+            match there {
+                Some(t) if same && t.same_content(&e.version) => (*t).clone(),
+                // Only what the peer changed besides: its version is taken over this one.
+                Some(t) if same && !t.deleted => Version {
+                    vv: base,
+                    ..e.version.clone()
+                },
+                // The peer's version may be in a page not read yet.
+                _ if same && peer.truncated => Version {
+                    vv: base,
+                    ..e.version.clone()
+                },
+                _ => Version {
+                    vv: base.ticked(index.me),
+                    author: index.me,
+                    ..e.version.clone()
+                },
+            }
+        };
+        let ours_too = |(k, e): &&(String, IndexEntry)| e.seq > 0 && unchanged(k, e) && !gone_already(k);
+        noted.extend(
+            moving
+                .iter()
+                .filter(ours_too)
+                .map(|(k, e)| (to[k.as_str()].clone(), version_of(k, e, index))),
+        );
+        if self.note_arriving(noted).is_err() {
+            return Follow::Later;
+        }
         let mut last = None;
         for (k, _) in moving.iter().rev() {
             if gone_already(k) {
@@ -1688,27 +1801,8 @@ impl DeviceSync {
                 continue;
             }
             let dest = &to[from.as_str()];
-            let base = index.get(dest).map(|v| v.vv.clone()).unwrap_or_default();
-            let (there, gone) = (theirs.get(dest.as_str()), theirs.get(from.as_str()));
-            let same = unchanged(from, e);
-            let version = match there {
-                Some(t) if same && t.same_content(&e.version) => (*t).clone(),
-                // Only what the peer changed besides: its version is taken over this one.
-                Some(t) if same && !t.deleted => Version {
-                    vv: base,
-                    ..e.version.clone()
-                },
-                // The peer's version may be in a page not read yet.
-                _ if same && peer.truncated => Version {
-                    vv: base,
-                    ..e.version.clone()
-                },
-                _ => Version {
-                    vv: base.ticked(index.me),
-                    author: index.me,
-                    ..e.version.clone()
-                },
-            };
+            let (gone, same) = (theirs.get(from.as_str()), unchanged(from, e));
+            let version = version_of(from, e, index);
             let mut seen = e.version.vv.clone();
             if let Some(t) = gone {
                 seen.merge(&t.vv);
