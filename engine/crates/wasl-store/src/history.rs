@@ -80,13 +80,18 @@ impl Store {
                 error_kind.map(ErrorKind::as_str)
             ],
         )?;
-        // What the status line shows as the folder's size, whatever kind of run this was.
-        let pair: Option<String> = self
+        // What the status line shows as the folder's size, whatever kind of run this was. Only
+        // something to show: the run is recorded even when this can't be.
+        let pair = self
             .conn
-            .query_row("SELECT pair_id FROM runs WHERE id = ?1", [id], |r| r.get(0))
-            .optional()?;
-        if let Some(pair) = pair {
-            self.store_folder_bytes(&pair)?;
+            .query_row("SELECT pair_id FROM runs WHERE id = ?1", [id], |r| {
+                r.get::<_, String>(0)
+            });
+        if let Ok(pair) = pair
+            && self.store_folder_bytes(&pair).is_err()
+        {
+            // Better added up again at the next status than left old.
+            let _ = self.remove_setting(&crate::pairs::folder_bytes_key(&pair));
         }
         Ok(())
     }

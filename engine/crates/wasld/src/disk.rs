@@ -98,8 +98,12 @@ impl FreeSpace {
         }
         let key = state.volume_of.get(folder).map_or(folder, String::as_str);
         let volume = state.volumes.get(key)?;
-        if volume.asking.is_some_and(|since| since.elapsed() >= self.timeout) {
-            return None;
+        if let Some(since) = volume.asking {
+            // Overdue, or the last answer is from long ago: not knowing beats showing it.
+            let stale = self.max_age + self.timeout;
+            if since.elapsed() >= self.timeout || volume.answered.is_some_and(|at| at.elapsed() >= stale) {
+                return None;
+            }
         }
         volume.free
     }
@@ -242,8 +246,8 @@ mod tests {
     fn a_drive_that_stops_answering_is_no_longer_shown_and_is_asked_only_once() {
         let (probe, go, asked) = held("v", 7);
         go.send(()).unwrap();
-        // Every answer is old at once, and a question is overdue after 100 ms.
-        let free = FreeSpace::with(probe, Duration::ZERO, Duration::from_millis(100), SHORT);
+        // Every answer is old at once, and a question is overdue after 3 s.
+        let free = FreeSpace::with(probe, Duration::ZERO, Duration::from_secs(3), SHORT);
         until(|| free.get("/sync") == Some(7));
         assert_eq!(
             Some(7),
@@ -270,6 +274,17 @@ mod tests {
         // The drive has room again: a healthy one says so at once, not at the call after.
         free_now.store(7, Ordering::SeqCst);
         assert_eq!(Some(7), free.get("/sync"));
+    }
+
+    #[test]
+    fn an_answer_from_long_ago_is_not_shown_while_the_drive_is_slow() {
+        let (probe, go, _) = held("v", 7);
+        go.send(()).unwrap();
+        let free = FreeSpace::with(probe, Duration::ZERO, Duration::from_secs(2), SHORT);
+        until(|| free.get("/sync") == Some(7));
+        // Nobody asks for a while; then the drive takes its time to say again.
+        std::thread::sleep(Duration::from_millis(2100));
+        assert_eq!(None, free.get("/sync"));
     }
 
     #[test]
