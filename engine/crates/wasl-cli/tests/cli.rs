@@ -50,6 +50,8 @@ struct Fake {
     /// When set, the account's sign-in is in trouble: the daemon's raw cause and, when it knows it,
     /// the typed cause.
     account_trouble: Mutex<Option<(String, Option<wasl_proto::SignInCause>)>>,
+    /// The entries `Request::BinEntries` returns.
+    bin: Mutex<Vec<wasl_proto::BinEntry>>,
     /// The runs `Request::Runs` returns.
     run_history: Mutex<Vec<wasl_proto::RunRecord>>,
     /// When set, creating a pair is refused by this pair rule, as the daemon words it.
@@ -345,6 +347,7 @@ impl Handler for Fake {
                 })
             }
             Request::Pairs => ok(pairs()),
+            Request::BinEntries { .. } => ok(self.bin.lock().unwrap().clone()),
             Request::Accounts => {
                 if self.accounts_empty.load(std::sync::atomic::Ordering::SeqCst) {
                     ok(Vec::<Account>::new())
@@ -1505,7 +1508,9 @@ async fn no_command_shows_the_daemons_raw_text_in_either_language() {
         ] {
             let r = wasl(d.dir.path(), lang, args).await;
             let what = format!("`wasl {}` in {lang}", args.join(" "));
-            assert_eq!(0, r.code, "{what}: {}", r.stderr);
+            // A folder in trouble is something for the person to do, in JSON too.
+            let code = if args[0] == "problems" { 6 } else { 0 };
+            assert_eq!(code, r.code, "{what}: {}", r.stderr);
             assert_clean(&what, &format!("{}{}", r.stdout, r.stderr), false);
             let v: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
             assert!(!v.to_string().contains("\"details\""), "{what}: {v}");
@@ -1983,7 +1988,7 @@ async fn devices_are_listed_in_both_languages() {
         r.stdout
     );
     assert!(
-        r.stdout.contains("هاتفي") && r.stdout.contains("connected (same network)"),
+        r.stdout.contains("هاتفي") && r.stdout.contains("Connected (same network)"),
         "{}",
         r.stdout
     );
@@ -2027,7 +2032,7 @@ async fn a_new_device_is_shown_with_who_added_it_and_can_be_kept() {
     let d = start();
     let r = wasl(d.dir.path(), "en", &["device", "list"]).await;
     assert_eq!(0, r.code, "{}", r.stderr);
-    assert!(r.stdout.contains("new: not kept here yet"), "{}", r.stdout);
+    assert!(r.stdout.contains("New: not kept here yet"), "{}", r.stdout);
     assert!(
         r.stdout.contains("هاتفي added Work laptop to your devices"),
         "{}",
@@ -2711,4 +2716,168 @@ async fn a_device_that_needs_an_update_or_was_reset_is_worded_in_both_languages(
         assert!(r.stderr.contains(want), "{lang} {address}: {}", r.stderr);
         assert!(!r.stderr.contains("Details:"), "{}", r.stderr);
     }
+}
+
+/// `wasl` with one of its streams read by no one, as after `wasl ... | head -1` has had enough: the
+/// exit code and what it wrote to the other stream.
+async fn wasl_unread(home: &Path, args: &[&str], closed: Closed) -> (i32, String) {
+    let home: PathBuf = home.to_owned();
+    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_wasl"))
+            .args(&args)
+            .env("WASL_HOME", &home)
+            .env("WASL_LANG", "en")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Closed before the command has reached the daemon, so before it has anything to say.
+        match closed {
+            Closed::Output => drop(child.stdout.take()),
+            Closed::Errors => drop(child.stderr.take()),
+        }
+        let out = child.wait_with_output().unwrap();
+        let read = match closed {
+            Closed::Output => out.stderr,
+            Closed::Errors => out.stdout,
+        };
+        (out.status.code().unwrap_or(-1), String::from_utf8(read).unwrap())
+    })
+    .await
+    .unwrap()
+}
+
+#[derive(Clone, Copy)]
+enum Closed {
+    Output,
+    Errors,
+}
+
+fn bin_entry(id: &str, key: &str) -> wasl_proto::BinEntry {
+    wasl_proto::BinEntry {
+        entry: wasl_proto::NewBinEntry {
+            id: id.into(),
+            pair_id: WORK.into(),
+            side: wasl_proto::BinSide::Local,
+            key: key.into(),
+            reason: "DELETED".into(),
+            location: String::new(),
+            deleted_at: 1_790_000_000_000,
+            expires_at: 1_792_000_000_000,
+            size: 10,
+            account_id: None,
+            remote_file_id: None,
+            display_name: None,
+            pair_name: Some("Work".into()),
+        },
+        version_no: 1,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_pipe_ends_quietly_and_keeps_the_exit_code() {
+    let d = a_daemon_in_trouble();
+    *d.fake.bin.lock().unwrap() = (0..500).map(|i| bin_entry(&format!("b{i}"), "a.txt")).collect();
+    for args in [
+        &["bin", "list"][..],
+        &["bin", "list", "--json"],
+        &["status"],
+        &["pair", "list"],
+    ] {
+        let (code, stderr) = wasl_unread(d.dir.path(), args, Closed::Output).await;
+        assert_eq!(0, code, "{args:?}: {stderr}");
+        assert_eq!("", stderr, "{args:?}");
+    }
+    // The answer is in the exit code, whether or not anyone read the words.
+    let (code, stderr) = wasl_unread(d.dir.path(), &["problems"], Closed::Output).await;
+    assert_eq!(6, code, "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    let (code, _) = wasl_unread(d.dir.path(), &["pause", "nothing-like-this"], Closed::Errors).await;
+    assert_eq!(4, code);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn problems_exits_6_when_something_needs_you() {
+    let d = start();
+    for args in [&["problems"][..], &["problems", "--json"]] {
+        let r = wasl(d.dir.path(), "en", args).await;
+        assert_eq!(0, r.code, "{args:?}: {}{}", r.stdout, r.stderr);
+    }
+    *d.fake.photos_run.lock().unwrap() =
+        Some((RunStatus::Failed, wasl_proto::ErrorKind::NotFound, "gone".into()));
+    for args in [&["problems"][..], &["problems", "--json"]] {
+        let r = wasl(d.dir.path(), "en", args).await;
+        assert_eq!(6, r.code, "{args:?}: {}{}", r.stdout, r.stderr);
+        assert!(r.stdout.contains("Photos"), "{}", r.stdout);
+        assert_eq!("", r.stderr, "{args:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn help_lists_the_exit_codes_and_names_no_file_of_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = wasl(dir.path(), "en", &["--help"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    for line in [
+        "Exit codes:",
+        "3  Wasl is not running",
+        "6  something needs you (wasl problems)",
+    ] {
+        assert!(r.stdout.contains(line), "{line}: {}", r.stdout);
+    }
+    assert!(!r.stdout.contains("docs/"), "{}", r.stdout);
+    assert!(
+        !r.stdout.lines().any(|l| l.trim_start().starts_with("pin ")),
+        "{}",
+        r.stdout
+    );
+    for args in [
+        &["agent", "--help"][..],
+        &["oplog", "--help"],
+        &["vault", "upgrade", "--help"],
+    ] {
+        let r = wasl(dir.path(), "en", args).await;
+        assert!(!r.stdout.contains("docs/"), "{args:?}: {}", r.stdout);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_of_no_runs_is_refused_rather_than_called_empty() {
+    let d = start();
+    let r = wasl(d.dir.path(), "en", &["history", "--limit", "0"]).await;
+    assert_eq!(2, r.code, "{}{}", r.stdout, r.stderr);
+    assert!(!r.stdout.contains("No sync runs yet"), "{}", r.stdout);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bin_list_can_be_cut_short_and_a_long_path_widens_no_other_row() {
+    let d = start();
+    let long = format!("{}end.txt", "folder/".repeat(30));
+    *d.fake.bin.lock().unwrap() = vec![
+        bin_entry("new", "short.txt"),
+        bin_entry("mid", &long),
+        bin_entry("old", "older.txt"),
+    ];
+    let r = wasl(d.dir.path(), "en", &["bin", "list"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    // The long path is printed whole, and the other rows are not padded to its length.
+    assert!(r.stdout.contains(&long), "{}", r.stdout);
+    let short_row = r.stdout.lines().find(|l| l.contains("short.txt")).unwrap();
+    assert!(short_row.len() < 150, "{}: {short_row}", short_row.len());
+
+    let r = wasl(d.dir.path(), "en", &["bin", "list", "--limit", "2"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert!(r.stdout.contains("short.txt"), "{}", r.stdout);
+    assert!(!r.stdout.contains("older.txt"), "{}", r.stdout);
+    assert!(r.stderr.contains("Showing the newest 2 of 3"), "{}", r.stderr);
+    let r = wasl(d.dir.path(), "ar", &["bin", "list", "--limit", "2"]).await;
+    assert!(r.stderr.contains("تُعرض أحدث 2 من 3"), "{}", r.stderr);
+    let r = wasl(d.dir.path(), "en", &["bin", "list", "--limit", "1", "--json"]).await;
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(1, v.as_array().unwrap().len(), "{v}");
+    let r = wasl(d.dir.path(), "en", &["bin", "list", "--limit", "0"]).await;
+    assert_eq!(2, r.code, "{}", r.stdout);
 }

@@ -552,3 +552,29 @@ fn a_version_recorded_with_a_wrong_size_is_made_again() {
     assert!(!index.needs_hash("x.txt", 13, 100));
     assert!(index.apply_scan(&[seen(13)], 3000).changed.is_empty());
 }
+
+#[test]
+fn a_file_no_rule_leaves_out_any_more_goes_on_from_what_was_seen_before_the_rule() {
+    use wasl_core::vv::Causality::{Concurrent, Dominates};
+    let mut a = Device::new(1);
+    a.write("x.txt", "text");
+    a.scan();
+    let before = a.idx.get("x.txt").unwrap().vv.clone();
+    assert!(a.idx.set_aside("x.txt"));
+    let (deleted_there, seq) = (before.ticked(2), a.idx.seq);
+    a.idx.count_on("x.txt");
+    assert_eq!(1, a.idx.changes_since(seq).len());
+    let back = a.idx.get("x.txt").unwrap().vv.clone();
+    assert_eq!(
+        (Dominates, Concurrent),
+        (back.compare(&before), back.compare(&deleted_there))
+    );
+    a.delete("x.txt");
+    a.scan();
+    let gone = a.idx.get("x.txt").unwrap();
+    assert!(gone.deleted);
+    assert_eq!(
+        (Dominates, Concurrent),
+        (gone.vv.compare(&before), gone.vv.compare(&deleted_there))
+    );
+}

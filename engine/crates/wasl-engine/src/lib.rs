@@ -27,6 +27,7 @@ mod remote;
 mod run_items;
 mod status;
 mod support;
+mod syncthing;
 mod undo;
 mod vault_remote;
 mod vault_v2_remote;
@@ -41,7 +42,7 @@ pub use agent::{
 pub use apply::{BIN_RETENTION_MS, CHANGED_SINCE_PLANNED, CHANGED_SINCE_PLANNED_MESSAGE, MAX_LOCAL_VERSIONS};
 pub use devices::{
     DeviceService, DeviceSync, MAX_PULL_BYTES, MAX_PULL_ENTRIES, PullReport, ScanReport,
-    TOMBSTONE_RETENTION_MS, shares_by_id,
+    TOMBSTONE_RETENTION_MS, same_names_note, shares_by_id,
 };
 pub use drive_remote::DriveRemote;
 pub use engine::{
@@ -59,6 +60,7 @@ pub use pair_lock::{PairGuard, PairLocks};
 pub use plain_guard::PlainGuard;
 pub use remote::{ItemUpdate, Listing, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec};
 pub use support::{CancelToken, Clock, Phase, Progress, ProgressListener, SystemClock, stamp_utc};
+pub use syncthing::syncthing_folder;
 pub use undo::{
     KeepBy, SnapshotStats, UndoStore, WatchSnapshots, check_watch_root, hash_clones, snapshot_folder,
 };

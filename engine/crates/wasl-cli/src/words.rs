@@ -3,6 +3,7 @@
 
 use crate::i18n;
 use std::collections::HashSet;
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use wasl_proto::words::{self, Lang, Rendered, Values};
@@ -76,7 +77,8 @@ pub fn say(key: &str, values: &Values, raw: Option<&str>) -> Rendered {
             .unwrap_or_else(|p| p.into_inner())
             .insert(line.clone());
         if fresh {
-            eprintln!("{line}");
+            // Not `eprintln!`, which ends the program when nobody reads standard error.
+            let _ = writeln!(std::io::stderr(), "{line}");
         }
     })
 }

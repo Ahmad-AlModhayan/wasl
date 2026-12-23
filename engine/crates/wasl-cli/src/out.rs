@@ -84,6 +84,10 @@ pub fn styled(text: &str, tone: Tone) -> String {
     format!("{}{}", style_tag(), paint(text, tone))
 }
 
+/// The widest a column is padded to. A longer cell (a deep path) is printed whole and pushes only
+/// its own row.
+const PAD_UP_TO: usize = 60;
+
 /// Rows padded into columns two spaces apart; the first row is the header. Cells are data and
 /// pass through [`clean`], except cells made with [`styled`].
 pub fn table(rows: &[Vec<String>]) -> String {
@@ -102,7 +106,7 @@ pub fn table(rows: &[Vec<String>]) -> String {
     let mut widths = vec![0; cols];
     for row in &rows {
         for (i, cell) in row.iter().enumerate() {
-            widths[i] = widths[i].max(width(cell));
+            widths[i] = widths[i].max(width(cell).min(PAD_UP_TO));
         }
     }
     let mut s = String::new();
@@ -116,7 +120,7 @@ pub fn table(rows: &[Vec<String>]) -> String {
             };
             line.push_str(&cell);
             if i + 1 < row.len() {
-                line.push_str(&" ".repeat(widths[i] - width(&cell) + 2));
+                line.push_str(&" ".repeat(widths[i].saturating_sub(width(&cell)) + 2));
             }
         }
         s.push_str(line.trim_end());
