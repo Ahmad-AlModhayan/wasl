@@ -570,12 +570,14 @@ impl Devices {
         let service = DeviceService::new(
             store.clone(),
             move |p| folders(p),
-            move |peer, pair_id, _| {
+            move |peer, pair_id, now| {
                 let g = g.lock().unwrap_or_else(|p| p.into_inner());
                 keep_about(&g, &s, peer, |s| {
                     let _ = s.note_news_from(&pair_id, &peer.to_string());
                 });
-                let _ = tx.send(pair_id);
+                if now {
+                    let _ = tx.send(pair_id);
+                }
             },
         )
         .with_nets(cfg.nets.clone())
@@ -2819,6 +2821,13 @@ impl Devices {
         let mut clashes: Vec<String> = Vec::new();
         let mut changed_since_planned: Vec<String> = Vec::new();
         for link in &links {
+            let peer = link.peer().to_string();
+            let said = self.store.lock().news_from(&peer).unwrap_or_default();
+            let read = || {
+                for (id, n) in said.iter().filter(|(id, _)| *id == pair.id) {
+                    let _ = self.store.lock().news_read(id, &peer, *n);
+                }
+            };
             match link.shared().await {
                 Ok(shared) if shared.contains(&share) => {
                     self.refused_by().remove(&(pair.id.clone(), link.peer()));
@@ -2827,7 +2836,10 @@ impl Devices {
                 // The person chose another way: the next round goes that way.
                 _ if link.left() => continue,
                 Ok(_) => {
-                    self.ask_other_way(link, share, pair).await;
+                    if !self.ask_other_way(link, share, pair).await {
+                        // Nothing of it is given to this device any more, so there is nothing to read.
+                        read();
+                    }
                     if let Err(e) = sync.not_shared_by(link.peer()) {
                         failures.push(format!("{}: {e}", link.peer()));
                     }
@@ -2846,13 +2858,12 @@ impl Devices {
                     continue;
                 }
             }
-            let peer = link.peer().to_string();
-            let said = self.store.lock().news_from(&peer).unwrap_or_default();
             let pulled = sync.pull(link).await;
-            if matches!(&pulled, Ok(r) if r.deferred == 0 && !r.truncated) {
-                for (id, n) in said.iter().filter(|(id, _)| *id == pair.id) {
-                    let _ = self.store.lock().news_read(id, &peer, *n);
-                }
+            // What was read but can't be taken yet, as two names that clash, is tried again by itself
+            // ([`Devices::run_again_for`]), not at every connection. Unless the connection ended it.
+            let whole = link.link.is_open() && !link.left();
+            if matches!(&pulled, Ok(r) if !r.truncated && (r.deferred == 0 || whole)) {
+                read();
             }
             if self.group().state().device(&link.peer()).is_none() {
                 // Removed while its files came: how far its index was read went back in. Only that: a

@@ -178,6 +178,68 @@ async fn a_change_is_told_once_the_folders_way_has_a_connection() {
     arrives(&b, "new.txt", back).await;
 }
 
+/// The device that is told is the one whose folder waits for another way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_told_another_way_is_read_once_the_way_chosen_there_has_a_connection() {
+    let (a, b) = pair_up().await;
+    let runs = [serve(&b.daemon)];
+    find_by(&b, "tailscale").await.unwrap();
+    quiet(&runs).await;
+    let before = runs[0].load(SeqCst);
+    std::fs::write(a.root.join("new.txt"), "x").unwrap();
+    a.daemon.run("p", Trigger::Instant).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!b.root.join("new.txt").exists());
+    assert_eq!(before, runs[0].load(SeqCst), "nothing to run for yet");
+    let back = Instant::now();
+    find_by(&b, "automatic").await.unwrap();
+    arrives(&b, "new.txt", back).await;
+}
+
+/// While a folder waits for its preview nothing of it is given, so nothing of it is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_is_told_once_the_folder_was_started() {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    group(&a, &[&b]);
+    serve(&b.daemon);
+    std::fs::write(a.root.join("new.txt"), "x").unwrap();
+    a.daemon.run("p", Trigger::Instant).await;
+    let hold = |on: bool| {
+        let s = a.daemon.store.lock();
+        let mut st = s.get_pair("p").unwrap().unwrap().status;
+        st.hold_for_preview = on;
+        s.set_pair_status("p", &st).unwrap();
+    };
+    hold(true);
+    dial(&a.daemon, &b.daemon).await;
+    dial(&b.daemon, &a.daemon).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!b.root.join("new.txt").exists());
+    assert_eq!(1, kept(&a), "still to be told");
+    hold(false);
+    let back = Instant::now();
+    a.daemon.run("p", Trigger::Instant).await;
+    arrives(&b, "new.txt", back).await;
+}
+
+/// What can't be read any more doesn't run the folder at every connection from then on.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_of_a_folder_that_is_no_longer_shared_goes() {
+    for other_stopped in [true, false] {
+        let (a, b) = (node("Laptop"), node("Desktop"));
+        group(&a, &[&b]);
+        let runs = [serve(&b.daemon)];
+        let id = a.daemon.devices.as_ref().unwrap().id().to_string();
+        b.daemon.store.lock().note_news_from("p", &id).unwrap();
+        let stopped = if other_stopped { &a } else { &b };
+        let none = stopped.daemon.store.lock().set_share_scope("p", false, &[]);
+        none.unwrap();
+        dial(&b.daemon, &a.daemon).await;
+        quiet(&runs).await;
+        assert_eq!(0, kept(&b), "the other device stopped: {other_stopped}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn three_devices_that_meet_again_stop_talking() {
     let (a, b, c) = (node("Laptop"), node("Desktop"), node("Tablet"));

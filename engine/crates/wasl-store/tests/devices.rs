@@ -147,10 +147,14 @@ fn news_stays_until_each_device_was_told_of_the_last_of_it() {
     s.set_share_id("p", "aa").unwrap();
     let mut idx = Index::new(1);
     idx.apply_scan(&[file("a.txt", "h", 1)], 1);
-    let rules = ("rules", "none");
-    s.save_scan("p", &idx, &[], &[], rules, false, false).unwrap();
+    let notes = |news| wasl_store::ScanNotes {
+        rules: ("rules", "none"),
+        read_again: false,
+        news,
+    };
+    s.save_scan("p", &idx, &[], &[], notes(false)).unwrap();
     assert!(s.device_news(None).unwrap().is_empty(), "nothing changed");
-    s.save_scan("p", &idx, &["a.txt".into()], &[], rules, false, true)
+    s.save_scan("p", &idx, &["a.txt".into()], &[], notes(true))
         .unwrap();
     // Only for the devices the folder is shared with.
     s.note_device("X", true).unwrap();

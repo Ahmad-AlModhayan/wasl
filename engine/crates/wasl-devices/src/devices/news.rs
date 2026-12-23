@@ -68,7 +68,9 @@ impl Devices {
             let (Some(pair), Some(share), Some(seq)) = (pair, share, seq) else {
                 continue;
             };
-            if !syncs(&pair) {
+            // Nothing of a folder is given before it is started: told now, the other would read nothing.
+            let waits = pair.status.hold_for_preview && !pair.status.approve_once;
+            if !syncs(&pair) || waits {
                 continue;
             }
             let Some(link) = self.link_for(id, &pair) else {
@@ -88,9 +90,18 @@ impl Devices {
     /// this device has a connection to read over.
     fn read_news_of(&self, id: DeviceId) {
         let rows = self.store.lock().news_from(&id.to_string());
-        for (pair_id, _) in rows.unwrap_or_default() {
-            let pair = self.store.lock().get_pair(&pair_id).ok().flatten();
-            if pair.is_some_and(|p| syncs(&p) && self.link_for(id, &p).is_some()) {
+        for (pair_id, n) in rows.unwrap_or_default() {
+            let (pair, allowed) = {
+                let s = self.store.lock();
+                let device = id.to_string();
+                let allowed = s.share_allows(&pair_id, &device);
+                if let Ok(false) = allowed {
+                    // No longer shared with it: never read.
+                    let _ = s.news_read(&pair_id, &device, n);
+                }
+                (s.get_pair(&pair_id).ok().flatten(), allowed.unwrap_or(false))
+            };
+            if allowed && pair.is_some_and(|p| syncs(&p) && self.link_for(id, &p).is_some()) {
                 let _ = self.run_pair.send(pair_id);
             }
         }

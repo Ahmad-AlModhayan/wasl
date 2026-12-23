@@ -148,28 +148,23 @@ impl Store {
         Ok(())
     }
 
-    /// [`Store::save_index`] for a scan, with what must not be saved without it: the note of the
-    /// rules it went by (a setting: its key and value), and with `read_again` that every peer's
-    /// index is read from its start. All of it is saved or none: a stop can't leave files set aside
-    /// for a rule while the note says otherwise. With `news` every device it is shared with is to be
-    /// told ([`Store::device_news`]), however this run ends.
+    /// [`Store::save_index`] for a scan, with what must not be saved without it. All of it is saved
+    /// or none: a stop can't leave files set aside for a rule while the note says otherwise.
     pub fn save_scan(
         &mut self,
         pair_id: &str,
         index: &Index,
         only: &[String],
         removed: &[String],
-        rules: (&str, &str),
-        read_again: bool,
-        news: bool,
+        notes: ScanNotes<'_>,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
         write_index(&tx, pair_id, index, Some(only), removed)?;
-        if read_again {
+        if notes.read_again {
             forget_progress(&tx, pair_id)?;
         }
-        crate::settings::put(&tx, rules.0, rules.1)?;
-        if news {
+        crate::settings::put(&tx, notes.rules.0, notes.rules.1)?;
+        if notes.news {
             put_news(&tx, pair_id, EVERYONE, false)?;
         }
         tx.commit()?;
@@ -474,6 +469,18 @@ impl Store {
             )
             .optional()?)
     }
+}
+
+/// What is saved together with the index of a scan ([`Store::save_scan`]).
+#[derive(Debug, Clone, Copy)]
+pub struct ScanNotes<'a> {
+    /// The rules it went by: a setting, its key and value.
+    pub rules: (&'a str, &'a str),
+    /// Every peer's index is to be read from its start.
+    pub read_again: bool,
+    /// Every device the folder is shared with is to be told ([`Store::device_news`]), however this
+    /// run ends.
+    pub news: bool,
 }
 
 fn write_index(
