@@ -63,17 +63,21 @@ pub const NO_LONGER_OFFERED: &str =
 pub const NOT_IN_GROUP: &str =
     "That device isn't one of your devices any more. Add it again under Devices to sync with it.";
 
+/// Most addresses of one name that are dialed. A computer has a few; whoever answers for the name
+/// could give thousands.
+const MAX_OF_A_NAME: usize = 8;
+
 /// Which of two failures at addresses of one name, each with its place in the list, a person is
-/// told: that a device is there but too old, or this one is, then that one of the two was reset,
-/// else the later address's.
+/// told: that a device is there but too old, or this one is, then that one was reset, else the
+/// later address's.
 fn telling(a: (usize, ConnectError), b: (usize, ConnectError)) -> (usize, ConnectError) {
     let weight = |(at, e): &(usize, ConnectError)| {
-        let says = match e {
+        let said = match e {
             ConnectError::NeedsUpdate(_) => 2,
             ConnectError::WasReset(_) => 1,
             ConnectError::Failed(_) => 0,
         };
-        (says, *at)
+        (said, *at)
     };
     if weight(&b) > weight(&a) { b } else { a }
 }
@@ -1310,36 +1314,43 @@ impl Devices {
         self.addresses.ask();
     }
 
-    /// Dials the saved addresses of the members this device has no link to, of each when its wait
-    /// is over or its message says that it is back or somewhere else ([`AddressBook::round`]). Without any network
+    /// Dials the saved addresses of the members this device has no link to, and the home and
+    /// Tailscale ones of those it has only a link beyond the home network to: that one gives way
+    /// ([`Devices::keep_link`]), and folders kept to the home network sync again. Of each when its
+    /// wait is over or its message says that it is back or somewhere else ([`AddressBook::round`]). Without any network
     /// nobody is dialed. Returns when to come back.
     async fn redial(&self) -> tokio::time::Instant {
         let heard = self.addresses.take_heard();
         if !self.addresses.on_a_network() {
             return self.addresses.next_round(&[]);
         }
+        let mut links: Vec<QuicLink> = self.links().values().cloned().collect();
+        links.retain(QuicLink::is_open);
+        // (Not above: `on_lan` takes the links lock again.)
+        let (near, far): (Vec<_>, Vec<_>) = links.iter().partition(|l| self.on_lan(l));
+        let has = |links: &[&QuicLink], id: DeviceId| links.iter().any(|l| l.peer() == id);
         let mut others = self.members();
         self.addresses.expect(&others);
         others.retain(|m| m.id != self.id());
         let others: Vec<DeviceId> = others.iter().map(|m| m.id).collect();
-        // The ways folders ask for, where no connection takes them yet.
+        // The ways folders ask for.
         let mut ways = self.chosen_ways(&others);
         self.drop_unasked(&ways);
         let asked: Vec<(DeviceId, FindBy)> = ways.iter().map(|w| (w.0, w.1.clone())).collect();
         self.addresses.keep_ways(&asked);
-        ways.retain(|(id, by, internet)| self.link_by(*id, by, *internet).is_none());
         let internet = crate::reach::uses_internet(&self.store.lock(), false);
-        let connected = self.connected();
-        let missing = others.into_iter().filter(|id| !connected.contains(id));
-        let missing: Vec<_> = missing.map(|id| (id, FindBy::Automatic, internet)).collect();
-        let looked_for = missing.iter().chain(&ways);
-        let ids: Vec<(DeviceId, FindBy)> = looked_for.map(|w| (w.0, w.1.clone())).collect();
+        let missing = others.into_iter().filter(|id| !has(&near, *id));
+        let missing: Vec<_> = missing
+            .map(|id| (id, FindBy::Automatic, internet && !has(&far, id)))
+            .collect();
+        let mut ids: Vec<(DeviceId, FindBy)> = missing.iter().map(|w| (w.0, w.1.clone())).collect();
         self.dial_round(missing, &heard).await;
         // A device the automatic way didn't lead to may still have a folder's connection.
         self.promote();
-        // Only then, and where that led nowhere they can use: the usual connection is made the
-        // automatic way, not the way of one folder.
+        // Only then, and where no connection takes them: the usual one is made the automatic way,
+        // not the way of one folder. Asked now, since that round may have replaced one they used.
         ways.retain(|(id, by, internet)| self.link_by(*id, by, *internet).is_none());
+        ids.extend(ways.iter().map(|w| (w.0, w.1.clone())));
         let mut heard = heard;
         heard.extend(self.addresses.take_back());
         self.dial_round(ways, &heard).await;
@@ -1720,15 +1731,32 @@ impl Devices {
         Ok(id)
     }
 
-    /// [`Devices::connect`] at whichever of `addrs`, the addresses of one name, answers first: a
-    /// name may stand for addresses that lead nowhere from here. `None` without any address.
+    /// `addrs`, the addresses of one name, as they are dialed: at home first, then over Tailscale,
+    /// then public ones, [`MAX_OF_A_NAME`] in all. A name often gives a computer's public address
+    /// before its home ones, and a folder kept to the home network cannot use a link to that.
+    fn nearest_first(&self, addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+        let mut addrs = addrs.to_vec();
+        addrs.sort_by_cached_key(|a| match self.nets.kind(a.ip()) {
+            NetKind::Home => 0,
+            NetKind::Private => 1,
+            NetKind::Public => 2,
+        });
+        addrs.truncate(MAX_OF_A_NAME);
+        addrs
+    }
+
+    /// [`Devices::connect`] at whichever of `addrs`, the addresses of one name, answers first, the
+    /// nearest begun first: a name may stand for addresses that lead nowhere from here. `None`
+    /// without any address.
     pub async fn connect_any(&self, addrs: &[SocketAddr]) -> Option<Result<DeviceId, ConnectError>> {
         self.look_for_devices();
+        let addrs = &self.nearest_first(addrs)[..];
         let mut dials = one_after_another(addrs, |addr| async move {
             let dial = self.endpoint.connect_trusting(addr, self.members_only());
             (addr, dial.await)
         });
-        // By the address's place in the list: the last one's reason is told, whichever ended last.
+        // By the address's place in the list: the last home or Tailscale one's reason is told, or
+        // else the last public one's, whichever ended last.
         let mut failed: Option<(usize, ConnectError)> = None;
         while let Some((addr, dialed)) = dials.next().await {
             let e = match dialed {
@@ -1739,19 +1767,39 @@ impl Devices {
                         if g.state().device(&id).is_some() {
                             self.addresses.note_typed(id, addr);
                         }
+                        drop(g);
+                        if self.path_to(addr) == LinkPath::Direct {
+                            self.go_on_nearer(id, addrs);
+                        }
                         return Some(Ok(id));
                     }
                     None => NOT_IN_GROUP.to_owned().into(),
                 },
                 Err(e) => self.connect_error(addr, e).await,
             };
-            let at = addrs.iter().position(|a| *a == addr).unwrap_or(0);
+            // Any address nearer than a public one says more than that one, which comes last.
+            let nearer = usize::from(self.nets.kind(addr.ip()) != NetKind::Public);
+            let at = addrs.iter().position(|a| *a == addr).unwrap_or(0) + nearer * MAX_OF_A_NAME;
             failed = Some(match failed {
                 Some(before) => telling(before, (at, e)),
                 None => (at, e),
             });
         }
         failed.map(|(_, e)| Err(e))
+    }
+
+    /// `id` answered at a public address of its name first. Goes on dialing the home and Tailscale
+    /// ones among `addrs`: one may only be slow, and a device from before addresses were told does
+    /// not tell it.
+    fn go_on_nearer(&self, id: DeviceId, addrs: &[SocketAddr]) {
+        let mut near = addrs.to_vec();
+        near.retain(|a| self.nets.kind(a.ip()) != NetKind::Public);
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            if let Some(d) = me.upgrade() {
+                d.dial_first(id, &near, false).await;
+            }
+        });
     }
 
     /// Connects to the device at `addr` (it must be in the group), then compares groups with it.
@@ -1773,6 +1821,10 @@ impl Devices {
     async fn settle(&self, link: QuicLink, addr: SocketAddr) -> Option<DeviceId> {
         let link = self.keep_link(&link, self.path_to(addr)).await?;
         let _ = tokio::time::timeout(FIRST_EXCHANGE, self.exchange_group(&link)).await;
+        if !self.on_lan(&link) {
+            // It has told its addresses now: one of them may be at home.
+            self.addresses.look_nearer(link.peer());
+        }
         Some(link.peer())
     }
 
@@ -2604,6 +2656,41 @@ fn save_group(path: &Path, g: &GroupOps) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A member that restarts sends the same addresses again a moment later. That its connection
+    /// ended is what tells it from one that merely goes on sending.
+    #[tokio::test(start_paused = true)]
+    async fn a_member_whose_connection_ended_is_looked_for_when_it_is_back() {
+        let store = SharedStore::new(wasl_store::Store::open_in_memory().unwrap());
+        let key = DeviceKey::generate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let group = fresh_group(&key, "Phone", &dir.path().join("group.json")).unwrap();
+        let book = Arc::new(AddressBook::new(store.clone(), Nets::system(), None));
+        let no_folder = |_: &Pair| unreachable!("no folder is opened");
+        let gate = Gate {
+            inner: Arc::new(DeviceService::new(store.clone(), no_folder, |_, _, _| {})),
+            addresses: book.clone(),
+            kind: DeviceKind::Phone,
+            group: Arc::new(Mutex::new(group)),
+            pairing: Arc::default(),
+            group_changed: mpsc::unbounded_channel().0,
+            store,
+            default_name: "Phone".into(),
+            on_change: Arc::default(),
+        };
+        let member = DeviceId::from_public_key(&[7; 32]);
+        assert!(book.hear(member));
+        assert_eq!(vec![member], book.take_heard());
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            book.hear(member) && book.take_heard().is_empty(),
+            "it goes on sending"
+        );
+        gate.disconnected(member);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(book.hear(member));
+        assert_eq!(vec![member], book.take_heard());
+    }
 
     #[test]
     fn a_code_carries_the_addresses_of_the_networks_asked_for() {

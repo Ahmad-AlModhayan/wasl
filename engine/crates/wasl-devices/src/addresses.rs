@@ -294,7 +294,9 @@ impl AddressBook {
             // While it stays connected the same message comes every minute, and says nothing new.
             back |= r.came_back(id);
         }
-        heard.insert(id, (now, back));
+        // What was new before stays new until it is looked at.
+        let new = back || heard.get(&id).is_some_and(|(_, new)| *new);
+        heard.insert(id, (now, new));
         if back {
             self.news.notify_one();
         }
@@ -327,6 +329,11 @@ impl AddressBook {
         let now = Instant::now();
         self.rounds().values_mut().for_each(|r| r.asked(now));
         self.news.notify_one();
+    }
+
+    /// `id` is linked beyond the home network: its home addresses are dialed now.
+    pub(crate) fn look_nearer(&self, id: DeviceId) {
+        self.dial_again(id);
     }
 
     /// Tells [`Nets`] where `members` may send from, so their packets are let in whatever else
@@ -411,6 +418,11 @@ impl AddressBook {
 
     /// `id` lost its usual connection but has another: the automatic way is tried now.
     pub(crate) fn lost_usual(&self, id: DeviceId) {
+        self.dial_again(id);
+    }
+
+    /// The next automatic round for `id` is now.
+    fn dial_again(&self, id: DeviceId) {
         if let Some(r) = self.rounds().get_mut(&FindBy::Automatic) {
             r.again(id);
         }
@@ -600,6 +612,20 @@ mod tests {
         assert!(!message_dials(&b, &[one, a("10.0.0.3:2222")]));
     }
 
+    /// The member goes on sending while a round is under way: what was new stays to be looked at.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_message_does_not_hide_a_new_address() {
+        let b = book(false);
+        assert!(message_dials(&b, &[a("192.168.1.2:2222")]));
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert!(b.hear(id()));
+            b.take_shared(id(), &[a("10.0.0.3:2222")]);
+        }
+        assert_eq!(vec![id()], b.take_heard());
+        assert!(b.take_heard().is_empty(), "once");
+    }
+
     #[test]
     fn home_comes_first_then_tailscale_then_typed() {
         let b = book(true);
@@ -630,6 +656,16 @@ mod tests {
         let [home, _, typed] = b.to_dial(id(), false, false);
         assert!(!home.contains(&near));
         assert_eq!(vec![near, a("192.168.8.8:3333")], typed);
+    }
+
+    #[test]
+    fn a_link_local_address_that_worked_is_not_kept() {
+        let b = book(false);
+        // It means nothing without its interface, which is not kept.
+        b.note_worked(id(), a("[fe80::2%3]:4000"));
+        assert_eq!(None, b.load(id()).worked);
+        b.note_worked(id(), a("[fd12::2]:4000"));
+        assert_eq!(Some(a("[fd12::2]:4000")), b.load(id()).worked);
     }
 
     #[test]

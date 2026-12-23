@@ -44,8 +44,15 @@ Android app) plus dependency audits; each finding was checked against the code b
   "LAN and internet" is on (a paused one counts), it answers any address. Packets from anywhere else are dropped: no
   packet comes back, so no certificate and no refusal. (A closed port usually answers "unreachable", so a scanner can
   still tell that something holds this one.) A source address can be forged, but the answer then goes to
-  the forged address, and no connection comes of it. So pairing with a device at a public address also needs such a pair
-  on the device that shows the code.
+  the forged address, and no connection comes of it. That holds for home senders too: where a router lets IPv6 in, a
+  packet from outside to this device's public address with an invented `fd..` sender is answered, and the answer goes to
+  the invented address, not to whoever sent it. So pairing with a device at a public address also needs such a pair
+  on the device that shows the code. Known limit on Windows: a program already running on that computer can open the same
+  port on `0.0.0.0` after Wasl and then gets the IPv4 packets. It can stop IPv4 links and see who dials: the address, the
+  time, and that it is Wasl. It cannot read or change what is synced, nor stand in for the device: a member accepts only
+  the key it expects, and packets passed on stay encrypted.
+- A typed name is dialed at 8 of its addresses at most, home ones first, then Tailscale, then public ones, so whoever
+  answers for the name cannot make this device send to thousands.
 - Vault v2: Argon2id (64 MiB, t=3) → HKDF subkeys, AES-256-GCM chunks bound to file id and keyed chunk id, AES-SIV names
   bound to their folder, authenticated manifests, per-device rollback protection, zeroized keys.
 - Local: the daemon's IPC uses a mutual HMAC challenge over a per-start token, a first-instance named pipe that refuses

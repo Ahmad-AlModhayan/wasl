@@ -277,7 +277,7 @@ async fn the_rule_holds_for_ipv4_on_a_socket_for_both() {
 #[cfg_attr(windows, ignore = "listens on every address")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_rule_holds_for_both_kinds_on_every_address() {
-    // every address: what this checks. Not run on Windows unless asked for.
+    // every address: this is what it tests. Not run on Windows unless asked for.
     keeps_the_rule("[::]:0", "127.0.0.1:0").await;
     keeps_the_rule("[::]:0", "[::1]:0").await;
 }

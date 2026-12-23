@@ -130,6 +130,8 @@ pub struct Nets {
     route: Route,
     /// Tests only: loopback addresses count as this one.
     loopback_as: Option<IpAddr>,
+    /// The same for one address each.
+    one_as: Vec<(IpAddr, IpAddr)>,
     seen: Arc<Mutex<Option<Seen>>>,
     known: Arc<Mutex<Known>>,
     /// There is something to look up in `known`.
@@ -243,6 +245,7 @@ impl Nets {
             interfaces,
             route,
             loopback_as: None,
+            one_as: Vec::new(),
             seen: Arc::default(),
             known: Arc::default(),
             work: Arc::default(),
@@ -257,8 +260,18 @@ impl Nets {
         self
     }
 
+    /// The same for the address `one` alone, so that a test can reach one device in two ways.
+    #[doc(hidden)]
+    pub fn with_one_as(mut self, one: IpAddr, ip: IpAddr) -> Self {
+        self.one_as.push((one, ip));
+        self
+    }
+
     /// `ip` in its plain form, and in a test what the loopback interface plays.
     fn seen_as(&self, ip: IpAddr) -> IpAddr {
+        if let Some((_, other)) = self.one_as.iter().find(|(one, _)| *one == ip.to_canonical()) {
+            return *other;
+        }
         match (ip.to_canonical(), self.loopback_as) {
             (ip, Some(other)) if ip.is_loopback() => other,
             (ip, _) => ip,
@@ -636,6 +649,17 @@ mod tests {
         ];
         assert_eq!(both.to_vec(), own("[::]:4000", 8));
         assert_eq!(vec![both[0], both[2], both[3]], own("[::]:4000", 3));
+        // IPv4 before IPv6, whatever the order the system lists them in.
+        let n = nets(vec![
+            iface("Wi-Fi", "fd00::4", true),
+            iface("Wi-Fi", "fd00::5", true),
+            iface("Wi-Fi", "10.0.0.4", true),
+        ]);
+        let two = n.own_addrs("[::]:4000".parse().unwrap(), 2);
+        assert_eq!(
+            vec!["10.0.0.4:4000", "[fd00::4]:4000"],
+            two.iter().map(ToString::to_string).collect::<Vec<_>>()
+        );
         // The one the system goes out through is kept before others.
         let n = nets(vec![
             iface("vEthernet", "172.17.0.1", true),
@@ -863,6 +887,39 @@ mod tests {
             assert!(lookups <= most + 1, "{lookups} lookups in {took:?}");
             assert_eq!(Some(NetKind::Private), n.kind_known(saved), "outside the limit");
         }
+    }
+
+    #[test]
+    fn new_senders_do_not_take_the_place_of_one_let_in_before() {
+        let up = iface("Tailscale", "100.101.2.3", true);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (wait, looked_up) = (Mutex::new(wait), Arc::new(Mutex::new(Vec::new())));
+        let log = looked_up.clone();
+        let n = Nets::new(
+            Arc::new(move || Ok(vec![up.clone()])),
+            Arc::new(move |ip| {
+                log.lock().unwrap().push(ip);
+                // Each lookup waits until the test drops `go`, so what is asked stays waiting.
+                let _ = wait.lock().unwrap().recv();
+                Some("100.101.2.3".parse().unwrap())
+            }),
+        );
+        for i in 0..2 * u16::try_from(LOOKUPS_PER_SECOND).unwrap() {
+            let [a, b] = i.to_be_bytes();
+            n.kind_known(Ipv4Addr::new(100, 70, a, b).into());
+        }
+        let connected: IpAddr = "100.64.0.1".parse().unwrap();
+        let before = std::time::Instant::now() - FRESH;
+        n.known().kinds.insert(connected, (before, NetKind::Private));
+        assert_eq!(Some(NetKind::Private), n.kind_known(connected));
+        drop(go);
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while !n.known().is_idle() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // At most one new one was already being looked up.
+        let place = looked_up.lock().unwrap().iter().position(|ip| *ip == connected);
+        assert!(place.is_some_and(|p| p <= 1), "looked up in place {place:?}");
     }
 
     #[test]

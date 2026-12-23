@@ -108,16 +108,16 @@ impl Rounds {
         may
     }
 
-    /// `id` is looked for again at once, and the waits start again.
-    pub(crate) fn again(&mut self, id: DeviceId) {
-        if let Some(r) = self.0.get_mut(&id) {
+    /// Everything starts over, with a round now: this device's networks changed, or what they cost.
+    pub(crate) fn restart(&mut self) {
+        for r in self.0.values_mut() {
             (r.last, r.failed) = (None, 0);
         }
     }
 
-    /// Everything starts over, with a round now: this device's networks changed, or what they cost.
-    pub(crate) fn restart(&mut self) {
-        for r in self.0.values_mut() {
+    /// The next round for `id` is now.
+    pub(crate) fn again(&mut self, id: DeviceId) {
+        if let Some(r) = self.0.get_mut(&id) {
             (r.last, r.failed) = (None, 0);
         }
     }

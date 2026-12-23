@@ -1284,19 +1284,22 @@ impl Daemon {
                         )
                     })?
                     .collect();
-                let (last, needs_update, was_reset) = match d.connect_any(&addrs).await {
+                let (mut needs_update, mut was_reset) = (None, None);
+                let last = match d.connect_any(&addrs).await {
                     Some(Ok(id)) => {
                         self.emit(Event::Changed);
                         return ok(id.to_string());
                     }
-                    Some(Err(wasl_devices::ConnectError::NeedsUpdate(n))) => {
-                        (n.words.text.clone(), Some(n), None)
+                    Some(Err(e)) => {
+                        let said = e.to_string();
+                        match e {
+                            wasl_devices::ConnectError::NeedsUpdate(n) => needs_update = Some(n),
+                            wasl_devices::ConnectError::WasReset(r) => was_reset = Some(r),
+                            wasl_devices::ConnectError::Failed(_) => {}
+                        }
+                        said
                     }
-                    Some(Err(wasl_devices::ConnectError::WasReset(r))) => {
-                        (r.words.text.clone(), None, Some(r))
-                    }
-                    Some(Err(e)) => (e.to_string(), None, None),
-                    None => (format!("Can't find {address}"), None, None),
+                    None => format!("Can't find {address}"),
                 };
                 // Still a network failure to a client from before `needs_update` existed.
                 let mut err = RemoteError::refused(

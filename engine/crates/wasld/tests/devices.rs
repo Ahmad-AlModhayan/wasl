@@ -341,6 +341,134 @@ async fn addresses_that_lead_nowhere_do_not_hold_up_a_connection_or_a_pairing() 
     assert_eq!(da.connect(unusable).await.unwrap_err(), told);
 }
 
+/// What another device's public address is here, for [`two_ways`].
+#[cfg(not(target_os = "macos"))]
+const PUBLIC: &str = "127.0.0.2";
+
+/// A with a home-only folder, and B, whose folder uses the internet: A reaches B at home, and at
+/// the public address in front of `B`, which a name often gives first. B tells its home
+/// address or, like a release from before that, does not. In one group, not connected.
+#[cfg(not(target_os = "macos"))]
+fn two_ways(tells: bool) -> (Node, Node, std::net::SocketAddr) {
+    let a = node_with("Laptop", |c| {
+        c.nets =
+            at("192.168.1.2", false).with_one_as(PUBLIC.parse().unwrap(), "2001:db8::9".parse().unwrap());
+    });
+    let b = node_with("Desktop", |c| {
+        if tells {
+            c.nets = at("192.168.1.3", false);
+        }
+    });
+    set_reach(&b, wasl_core::Reach::LanAndInternet, false);
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    let front = std::net::UdpSocket::bind((PUBLIC, 0)).unwrap();
+    let (public, _) = passage_from(front, db.local_addr().unwrap());
+    (a, b, public)
+}
+
+/// The name of a computer at home often stands for its public IPv6 address first.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_leads_to_the_home_address_and_a_home_only_folder_syncs() {
+    let (a, b, public) = two_ways(true);
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    let name = [public, db.local_addr().unwrap()];
+    assert_eq!(db.id(), da.connect_any(&name).await.unwrap().unwrap());
+    assert_eq!(Some(wasl_devices::LinkPath::Lan), da.path_of(&db.id()));
+    std::fs::write(b.root.join("song.txt"), b"x").unwrap();
+    b.daemon.run("p", Trigger::Manual).await;
+    a.daemon.run("p", Trigger::Manual).await;
+    assert!(a.root.join("song.txt").exists());
+}
+
+/// Also when the name gives the public address alone: the device tells its home one.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_beyond_the_home_network_gives_way_to_one_at_home() {
+    let (a, b, public) = two_ways(true);
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    assert_eq!(db.id(), da.connect_any(&[public]).await.unwrap().unwrap());
+    eventually("linked at home", || {
+        da.path_of(&db.id()) == Some(wasl_devices::LinkPath::Lan)
+    })
+    .await;
+    std::fs::write(b.root.join("song.txt"), b"x").unwrap();
+    b.daemon.run("p", Trigger::Manual).await;
+    a.daemon.run("p", Trigger::Manual).await;
+    assert!(a.root.join("song.txt").exists());
+}
+
+/// A device from before addresses were told, whose home address answers later than its public one.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_home_address_of_a_name_still_takes_over() {
+    let (a, b, public) = two_ways(false);
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    let (home, to) = (silent(), db.local_addr().unwrap());
+    let name = [public, home.local_addr().unwrap()];
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        passage_from(home, to);
+    });
+    assert_eq!(db.id(), da.connect_any(&name).await.unwrap().unwrap());
+    assert_eq!(Some(wasl_devices::LinkPath::Direct), da.path_of(&db.id()));
+    eventually("linked at home", || {
+        da.path_of(&db.id()) == Some(wasl_devices::LinkPath::Lan)
+    })
+    .await;
+}
+
+/// Home addresses are dialed first, and what one of them said counts for more than what became of a
+/// public one.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_a_name_that_fails_everywhere_the_home_address_is_told() {
+    let public = "[::1]:1".parse().unwrap();
+    let a = node_with("Phone", |c| {
+        c.nets = at("192.168.1.2", false).with_one_as("::1".parse().unwrap(), "2001:db8::9".parse().unwrap());
+    });
+    let stranger = node("Stranger");
+    let refuses = stranger.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    let da = a.daemon.devices.clone().unwrap();
+    let alone = da.connect(refuses).await.unwrap_err();
+    for name in [[public, refuses], [refuses, public]] {
+        assert_eq!(alone, da.connect_any(&name).await.unwrap().unwrap_err());
+    }
+}
+
+/// Whoever answers for a name could give thousands of addresses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_is_dialed_at_eight_addresses_at_most() {
+    let (a, b) = (node("Phone"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    // Each refuses at once, so that all are dialed in little time.
+    let mut name = vec!["[::1]:1".parse().unwrap(); 8];
+    name.push(db.local_addr().unwrap());
+    assert!(
+        da.connect_any(&name).await.unwrap().is_err(),
+        "the ninth is left out"
+    );
+    assert_eq!(db.id(), da.connect_any(&name[1..]).await.unwrap().unwrap());
+}
+
 /// A sees B at a public address, B sees A at home; both in one group, not connected.
 fn a_with_b_outside() -> (Node, Node) {
     let a = node_with("Desktop", |c| c.nets = at("203.0.113.9", false));
@@ -747,7 +875,15 @@ async fn a_device_found_again_during_a_transfer_does_not_cut_it() {
 /// Passes packets between whoever sends to it and `to`, until it is told to stop: then both ends
 /// hear nothing any more, as when a device loses its power or its network.
 fn passage(to: std::net::SocketAddr) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
-    let front = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+    passage_from(std::net::UdpSocket::bind("127.0.0.1:0").unwrap(), to)
+}
+
+/// [`passage`] with this front.
+fn passage_from(
+    front: std::net::UdpSocket,
+    to: std::net::SocketAddr,
+) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
+    let front = Arc::new(front);
     let back = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
     let addr = front.local_addr().unwrap();
     let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -296,6 +296,9 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
 - **One connection to each device:** when a handshake shows that a device is connected already, the
   new connection is closed and the old one stays, since a transfer may be running on it. The old one gives way
   when it no longer answers (2 seconds), or when it goes beyond the home network and the new one does not.
+  A device linked only beyond the home network is therefore still dialed, by the same waits, at its home and Tailscale
+  addresses. The addresses of a typed name are dialed nearest first (home, Tailscale, public), 8 at most, and when a
+  public one answers first the nearer ones are still tried: a folder kept to the home network never uses such a link.
 - **How a folder's devices find each other** (`Pair.find_by`, the same four choices, saved with `PatchPair`). Automatic
   is all of the above. With another choice the folder syncs only over a connection that is made that way: home
   network, Tailscale, or the typed address (compared without its port, since a router may change it). It is kept on
