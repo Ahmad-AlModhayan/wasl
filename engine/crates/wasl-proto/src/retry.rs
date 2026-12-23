@@ -22,8 +22,8 @@
 //! - **While waiting**, nothing else starts the folder (neither its interval nor a change in the
 //!   folder), so a run's pause is not cut short and tries are not used up faster than the policy says.
 //!   "Sync now" always runs at once, and counts as a try.
-//! - **After giving up**, the folder goes back to its own interval and its changes, and "Try again"
-//!   runs it at once.
+//! - **After giving up**, the folder goes back to its own interval and its changes, less and less often
+//!   while it keeps failing, and "Try again" runs it at once.
 //!
 //! This is the only place these numbers live; a test pins them. The decision about what a given run
 //! error means (passing or lasting) is [`ErrorKind::transient`].
