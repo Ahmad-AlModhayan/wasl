@@ -1516,6 +1516,7 @@ mod tests {
                         name: format!("{peer}"),
                         files: u64::from(i),
                         bytes: 7,
+                        with_drive: false,
                     })
                     .collect()
             }

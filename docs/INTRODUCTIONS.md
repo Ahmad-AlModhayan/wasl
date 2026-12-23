@@ -93,8 +93,8 @@ The two combine: a pair served to all known devices may also list devices, which
 
 **On the wire.**
 - A new request, `Request::Offers`, answered with `Response::Offers(Vec<Offer>)`.
-- An offer is `{share, name, files, bytes}`. The name is at most 128 bytes, the counts come from the pair's index (before the first sync, from the folder itself, looked through at most every 10 minutes), and there are at most 64 offers.
-- Only members ask and only members answer, and an offer reveals nothing the sender isn't already willing to serve to that device.
+- An offer is `{share, name, files, bytes, with_drive}`. `with_drive` (2026-12) says that the sender also syncs the pair with Google Drive; a version before it doesn't send it, which reads as no, and ignores it when it is sent. The name is at most 128 bytes, the counts come from the pair's index (before the first sync, from the folder itself, looked through at most every 10 minutes), and there are at most 64 offers.
+- Only members ask and only members answer. An offer goes only to a device the sender would serve the pair to. Besides what that device would get anyway, it says only whether the sender also keeps the pair on Drive: never the account or the Drive folder.
 
 **Receiving.**
 - A device asks each connected peer for its offers:
@@ -127,6 +127,10 @@ The two combine: a pair served to all known devices may also list devices, which
     - Refused, each with typed words: an offer no longer made, a share a pair here already syncs, a folder whose pair is shared under another share (it is never re-keyed), and a folder that is syncing right now. The pair rules apply as for any pair.
     - A Devices-only pair held for its preview runs only when started from the preview (`Trigger::Preview`); scheduled, notified and "sync now" runs skip it. `wasl pair preview <pair>` shows what its first sync would do with the other devices, and `--start` then starts it; with no device to compare with it says why and starts nothing.
     - The phone's older `accept_offer(pair, share, from)` stays for apps that make the pair first; it applies the same rules to that pair.
+  - **A pair that also syncs with Drive** (2026-12) is accepted the same way on a device with no Google account: there it syncs with devices only, straight with the offering device, and the sender's pair keeps its route.
+    - The offer says so before it is accepted: apps show it beside the offer (`OfferInfo.with_drive`, words `offer.also_with_drive`), `wasl device offers` only with `--json`. The accepted pair says "Syncs with your devices; Drive copy is kept by *Laptop*" (`folder.drive_kept_by`), from `Sharing{id}`: its `drive_kept_by` is the name of that device.
+    - It is there only while it holds: the pair here has the route Devices and is still shared with the device its offer was accepted from, and that device said at the last exchange that it syncs the folder with Drive. When it says no, the line goes. When it stops offering the folder, the line goes after an answer that leaves nothing out (asked at home, fewer than 64 offers). A pair joined with a share code took no offer, so it has no such line, also when it had one before its share was stopped here.
+    - What a sender said is kept in the settings, `offer_with_drive:<from>:<share>`, beside its row in `received_offers` and gone with it. The answer to the offer doesn't touch it.
   - A held pair is listed and offered to the devices it is shared with, but serves none of its files until its preview is started.
   - Held for its preview on every device: the device side of a run skips a held pair until the person starts it from the preview (`approve_once`), so nothing comes from the offering device before then.
   - A device isn't offered a folder a pair of its own already syncs: after accepting, the receiver lists the sender on its pair, which would otherwise read on the sender as an offer of its own folder.
@@ -209,7 +213,7 @@ Share codes stay available under "More" for devices that can't ask for offers (0
 - `wasl-devices`: fetching offers, notes on arrival, `offers()`, `decline_offer`, `share_pair_with`, `share_with`, `keep_device`.
 
 **Daemon and CLI.**
-- IPC: `Offers`, `DeclineOffer{share, from}`, `AcceptOffer{share, from, local_root, name}`, `SharePairWith{id, share, all, devices}`, `ShareWith{id, all, devices}`, `Sharing{id}`, `KeepDevice{id}`; `DeviceInfo` gains `added_by` and `known` (`added_at` was there), both read with defaults from an older daemon. Offers name their sender because one share can be offered by several devices (§3.3).
+- IPC: `Offers`, `DeclineOffer{share, from}`, `AcceptOffer{share, from, local_root, name}`, `SharePairWith{id, share, all, devices}`, `ShareWith{id, all, devices}`, `Sharing{id}`, `KeepDevice{id}`; `DeviceInfo` gains `added_by` and `known` (`added_at` was there), both read with defaults from an older daemon. `OfferInfo.with_drive` and `PairSharing.drive_kept_by` (2026-12) are read with defaults too. Offers name their sender because one share can be offered by several devices (§3.3).
 - CLI: `wasl device offers`, `wasl device accept`, `wasl device decline`, `wasl device keep`, `wasl pair share --with <device>`; `wasl device list` shows what each device is, new devices and who added them.
 - Phone binding (`WaslDevices`): `offers`, `decline_offer`, `accept_offer_as` (and the older `accept_offer`), `keep_device`, `share_pair_with`, `share_with`, `sharing`; `info` carries `added_by`, `known` and `kind`.
 

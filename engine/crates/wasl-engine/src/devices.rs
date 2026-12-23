@@ -2591,6 +2591,7 @@ impl PeerService for DeviceService {
                 name: wasl_net::peer::offer_name(&pair.name),
                 files,
                 bytes,
+                with_drive: pair.route != wasl_core::Route::Devices,
             });
             if out.len() == wasl_net::peer::MAX_OFFERS {
                 break;
