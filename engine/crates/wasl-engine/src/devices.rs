@@ -622,6 +622,7 @@ impl DeviceSync {
                             remote_id: String::new(),
                             is_dir: v.is_dir,
                             reason: "deleted here".into(),
+                            why: None,
                         });
                     }
                     continue;
@@ -684,6 +685,7 @@ impl DeviceSync {
                         local_rel,
                         is_dir: e.version.is_dir,
                         reason: "deleted on the other device".into(),
+                        why: None,
                     }
                 } else if version.is_dir {
                     Action::MkdirLocal {
@@ -702,6 +704,7 @@ impl DeviceSync {
                             "new on the other device"
                         }
                         .into(),
+                        why: None,
                         key: key.clone(),
                     }
                 };
@@ -714,6 +717,7 @@ impl DeviceSync {
                 Action::Skip {
                     key: key.clone(),
                     reason: "the same name is spelled in two ways".into(),
+                    why: None,
                     warn: true,
                 },
             );
@@ -764,8 +768,11 @@ impl DeviceSync {
             summary: s,
             blocked: false,
         };
+        // The catalogue has no words yet for what another device does: the English stands alone.
         let preview = Preview {
             plan,
+            note_words: Vec::new(),
+            reason_words: Vec::new(),
             notes,
             infos: Vec::new(),
             sizes,
@@ -1483,6 +1490,7 @@ fn sent(key: &str, local: LocalEntry, reason: &str) -> Action {
         parent_key,
         name,
         reason: reason.to_owned(),
+        why: None,
     }
 }
 

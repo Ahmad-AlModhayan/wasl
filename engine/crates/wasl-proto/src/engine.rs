@@ -52,6 +52,14 @@ pub struct RunOutcome {
     pub blocker: Option<Blocker>,
 }
 
+impl RunOutcome {
+    /// The same outcome with its summary's catalogue entries in `lang`.
+    pub fn in_lang(mut self, lang: crate::words::Lang) -> RunOutcome {
+        self.summary = self.summary.map(|s| s.in_lang(lang));
+        self
+    }
+}
+
 /// A dry run: the plan and notes the user sees before anything happens (FR-F1).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
@@ -66,6 +74,27 @@ pub struct Preview {
     /// Sizes of the files the plan deletes or skips (their actions carry none): the device's size
     /// for device-side items, Drive's for Drive-side ones.
     pub sizes: HashMap<String, u64>,
+    /// [`Preview::notes`] as catalogue entries, one for each, in the same order. Empty from an older
+    /// daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ffi", uniffi(default = []))]
+    pub note_words: Vec<crate::words::Rendered>,
+    /// The words of every reason the plan's actions give ([`crate::Action`]'s `why`), each once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ffi", uniffi(default = []))]
+    pub reason_words: Vec<crate::plan_words::ReasonWords>,
+}
+
+impl Preview {
+    /// The same preview with every catalogue entry in `lang`; the older English stays as it is.
+    pub fn in_lang(mut self, lang: crate::words::Lang) -> Preview {
+        self.plan.summary = self.plan.summary.in_lang(lang);
+        self.note_words = self.note_words.iter().map(|w| w.in_lang(lang)).collect();
+        for r in &mut self.reason_words {
+            r.words = r.words.in_lang(lang);
+        }
+        self
+    }
 }
 
 pub const HOLD_MESSAGE: &str = "Waiting for your preview";

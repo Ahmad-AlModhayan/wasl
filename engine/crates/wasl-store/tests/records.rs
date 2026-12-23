@@ -238,6 +238,7 @@ fn runs_and_their_events_round_trip_in_order() {
         message: format!("m{n}"),
         detail: (n == 2).then(|| "md5 mismatch".into()),
         bytes: n * 10,
+        words: None,
     };
     s.append_events("r1", &[ev(1), ev(2)]).unwrap();
     s.append_events("r1", &[ev(3)]).unwrap();
@@ -635,4 +636,20 @@ fn a_folders_size_is_stored_at_the_end_of_a_run_and_read_from_there() {
     s.store_folder_bytes("p").unwrap();
     s.delete_pair("p").unwrap();
     assert_eq!(None, s.setting("folder_bytes:p").unwrap(), "gone with the pair");
+}
+
+#[test]
+fn history_brought_in_is_not_logged_and_a_restore_has_its_own_word() {
+    let mut s = store_with(&["p"]);
+    let dir = tempfile::tempdir().unwrap();
+    let log = wasl_store::Log::in_dir(dir.path());
+    s.set_log(log.clone());
+    s.unlogged(|s| {
+        s.start_run("old", "p", "manual", 1).unwrap();
+        s.finish_run("old", RunStatus::Success, &Default::default(), None, 2)
+            .unwrap();
+    });
+    assert_eq!("", log.tail(usize::MAX));
+    s.start_run("r", "p", "restore", 1).unwrap();
+    assert!(log.tail(usize::MAX).contains("trigger=restore"));
 }

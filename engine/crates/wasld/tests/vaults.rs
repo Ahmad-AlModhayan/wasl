@@ -753,6 +753,13 @@ async fn a_plain_pair_whose_folder_becomes_a_vault_stops_before_uploading_anythi
         "{:?}",
         out.message
     );
+    assert_eq!(
+        "vault.plain_folder",
+        wasl_proto::words::classify(
+            out.error_kind.expect("a kind"),
+            out.message.as_deref().unwrap_or("")
+        )
+    );
     assert_eq!(before, s.drive.bytes_uploaded(), "nothing went up unencrypted");
     assert!(
         !std::fs::read_dir(&root)
@@ -769,6 +776,13 @@ async fn a_plain_pair_whose_folder_becomes_a_vault_stops_before_uploading_anythi
             out.message.as_deref().unwrap_or("").contains("damaged or too"),
             "{name}: {:?}",
             out.message
+        );
+        assert_eq!(
+            "vault.plain_folder_damaged",
+            wasl_proto::words::classify(
+                out.error_kind.expect("a kind"),
+                out.message.as_deref().unwrap_or("")
+            )
         );
         assert_eq!(before, s.drive.bytes_uploaded(), "{name}: nothing went up");
     }
@@ -838,6 +852,10 @@ async fn a_vault_in_a_subfolder_of_a_plain_pair_stops_it_until_the_subfolder_is_
     assert_ne!(RunStatus::Success, out.status);
     let msg = out.message.unwrap_or_default();
     assert!(msg.contains("Secret") && msg.contains("Exclude"), "{msg}");
+    assert_eq!(
+        "vault.plain_folder_inside",
+        wasl_proto::words::classify(out.error_kind.expect("a kind"), &msg)
+    );
     assert_eq!(before, s.drive.bytes_uploaded(), "nothing went up unencrypted");
 
     // Excluded from the pair, the vault folder is left alone and the rest syncs.

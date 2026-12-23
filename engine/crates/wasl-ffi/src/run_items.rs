@@ -2,7 +2,15 @@
 //! engine words them once (`Engine::run_items`), the same as the daemon's `run_items` request.
 
 use crate::{WaslEngine, WaslError};
-use wasl_proto::{Lang, RunItem};
+use wasl_proto::{Lang, Rendered, RunItem};
+
+/// Any catalogue entry the engine gave (a preview's `note_words`, `reason_words` and `held`, a
+/// summary's `warning_words`, a run event's `words`, a status) in `lang`, from its key and values.
+/// Those records are in English until worded again; the key, values, fix and details stay.
+#[uniffi::export]
+pub fn words_in(words: Rendered, lang: Lang) -> Rendered {
+    words.in_lang(lang)
+}
 
 #[uniffi::export]
 impl WaslEngine {

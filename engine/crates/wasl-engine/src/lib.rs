@@ -10,6 +10,7 @@ mod actions;
 mod agent;
 mod apply;
 mod devices;
+mod diagnostics;
 mod drive_remote;
 mod engine;
 mod error;

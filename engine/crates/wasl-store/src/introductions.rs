@@ -347,6 +347,28 @@ impl Store {
         Ok(())
     }
 
+    /// Keeps the name of a device this one was grouped with before it was reset, to say so when
+    /// that device is dialled again. Not one of the rows [`Store::forget_all_devices`] clears: it
+    /// is in no list, and a second reset must not lose it.
+    pub fn keep_former_device(&self, device: &str, name: &str) -> Result<()> {
+        self.set_setting(&format!("former_device:{device}"), name)
+    }
+
+    /// Drops the name of `device`, which is in the group again, or with none that of all of them.
+    pub fn forget_former_devices(&self, device: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM settings WHERE key GLOB 'former_device:*'
+             AND (?1 IS NULL OR key = 'former_device:' || ?1)",
+            [device],
+        )?;
+        Ok(())
+    }
+
+    /// The name of `device` if this one was grouped with it before it was reset.
+    pub fn former_device(&self, device: &str) -> Result<Option<String>> {
+        self.setting(&format!("former_device:{device}"))
+    }
+
     /// Forgets everything keyed to `device`: its note, when it was last seen, the folders shared
     /// with it by name, the folders it offered, how far its indexes were read and its addresses. For a device
     /// the group removed (wasl#13): nothing about it may resurface in a list. One transaction.
@@ -359,6 +381,7 @@ impl Store {
             "DELETE FROM received_offers WHERE from_device = ?1",
             "DELETE FROM peer_progress WHERE peer = ?1",
             "DELETE FROM settings WHERE key = 'peer_name:' || ?1",
+            "DELETE FROM settings WHERE key = 'former_device:' || ?1",
             "DELETE FROM settings WHERE key = 'device_addresses:' || ?1",
         ] {
             tx.execute(sql, [device])?;

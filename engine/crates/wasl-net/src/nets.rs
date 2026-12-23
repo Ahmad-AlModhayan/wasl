@@ -54,14 +54,23 @@ pub type Interfaces = Arc<dyn Fn() -> std::io::Result<Vec<Interface>> + Send + S
 /// This device's own address the system would send from to reach another.
 pub type Route = Arc<dyn Fn(IpAddr) -> Option<IpAddr> + Send + Sync>;
 
+/// Where a socket that only talks to `to` is opened: a free port on every address, or on the
+/// loopback one when `to` is this computer.
+pub(crate) fn from_any_port(to: IpAddr) -> SocketAddr {
+    let ip: IpAddr = match (to, to.is_loopback()) {
+        (IpAddr::V4(_), true) => Ipv4Addr::LOCALHOST.into(),
+        (IpAddr::V6(_), true) => Ipv6Addr::LOCALHOST.into(),
+        // every address: the system picks the one that reaches `to`; tests ask for loopback.
+        (IpAddr::V4(_), false) => Ipv4Addr::UNSPECIFIED.into(),
+        (IpAddr::V6(_), false) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    SocketAddr::new(ip, 0)
+}
+
 /// Asks the system for its route to `ip`. Connecting a UDP socket only looks the route up;
 /// nothing is sent.
 fn system_route(ip: IpAddr) -> Option<IpAddr> {
-    let any: IpAddr = match ip {
-        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
-    };
-    let socket = UdpSocket::bind(SocketAddr::new(any, 0)).ok()?;
+    let socket = UdpSocket::bind(from_any_port(ip)).ok()?;
     socket.connect(SocketAddr::new(ip, 9)).ok()?;
     Some(socket.local_addr().ok()?.ip().to_canonical())
 }
@@ -694,6 +703,10 @@ mod tests {
     #[test]
     fn this_machine_can_be_asked() {
         assert_eq!(NetKind::Home, kind(&Nets::system(), "127.0.0.1"));
-        let _ = kind(&Nets::system(), "100.64.0.1");
+        // With Tailscale up, this looks its route up from a port on every address, and the
+        // Windows firewall may ask.
+        if !cfg!(windows) {
+            let _ = kind(&Nets::system(), "100.64.0.1");
+        }
     }
 }

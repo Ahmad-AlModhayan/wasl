@@ -280,6 +280,22 @@ pub struct RunEvent {
     pub message: String,
     pub detail: Option<String>,
     pub bytes: u64,
+    /// Why, as the catalogue's entry (`reason.*`), for an item left out for a reason Wasl knows; `message`
+    /// is the older English. Worked out when the event is read, never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub words: Option<crate::words::Rendered>,
+}
+
+impl RunEvent {
+    /// This event with its words, in English.
+    pub fn worded(mut self) -> RunEvent {
+        self.words = matches!(self.action.as_str(), "SKIP" | "CHANGED_SINCE_PLANNED")
+            .then(|| crate::plan_words::PlanReason::of_text(&self.message))
+            .flatten()
+            .map(|r| r.words(crate::words::Lang::En));
+        self
+    }
 }
 
 /// A file changed on both sides (SRS FR-F4).
