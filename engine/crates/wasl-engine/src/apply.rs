@@ -354,7 +354,7 @@ impl Apply {
         }
         let Some(old) = old else {
             kill_point!(self, AfterBin);
-            return self.install_new(staged, rel, mtime).await;
+            return self.install_new(staged, key, rel, mtime).await;
         };
         let old_rel = rel.to_owned();
         // The copy is indexed right after it is made and before the swap, so a stop at any of the
@@ -378,18 +378,14 @@ impl Apply {
             // Deleted here since the look.
             Ok(None) => {
                 kill_point!(self, AfterBin);
-                return self.install_new(staged, rel, mtime).await;
+                return self.install_new(staged, key, rel, mtime).await;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
                 // This file system (or this kind of item) can't copy to the bin: the old way, the
                 // bin first, then the install.
                 self.bin_untrimmed(key, rel, reason).await?;
                 kill_point!(self, AfterBin);
-                let installed = self.install_new(staged, rel, mtime).await?;
-                if installed.is_some() {
-                    let _ = self.trim_versions(key).await;
-                }
-                return Ok(installed);
+                return self.install_new(staged, key, rel, mtime).await;
             }
             Err(e) => return Err(EngineError::from_name_io(e)),
         };
@@ -418,11 +414,19 @@ impl Apply {
 
     /// Puts the staged file where nothing was. `None`: somebody made a file with that name in the
     /// meantime, and it stays.
-    async fn install_new(&self, staged: PathBuf, rel: &str, mtime: Option<i64>) -> Result<Option<FsEntry>> {
+    async fn install_new(
+        &self,
+        staged: PathBuf,
+        key: &str,
+        rel: &str,
+        mtime: Option<i64>,
+    ) -> Result<Option<FsEntry>> {
         let (r, to_move) = (rel.to_owned(), staged.clone());
         match self.fs_raw(move |fs| fs.install_new(&to_move, &r, mtime)).await? {
             Ok(installed) => {
                 kill_point!(self, AfterRename);
+                // The place may be empty because an earlier version just went to the bin.
+                let _ = self.trim_versions(key).await;
                 Ok(Some(installed))
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {

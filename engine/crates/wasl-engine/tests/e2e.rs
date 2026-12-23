@@ -1714,6 +1714,42 @@ async fn a_changed_file_the_device_refuses_to_read_is_skipped_by_name_and_the_re
     );
 }
 
+/// Somebody saves a file in the very moment a download gets its name. Theirs stays, and the next run
+/// sees two versions and keeps both.
+#[tokio::test]
+async fn a_file_saved_in_the_moment_a_download_arrives_is_never_lost() {
+    for (had_it, before) in [(false, true), (true, true), (false, false), (true, false)] {
+        let what = format!("had it: {had_it}, before the swap: {before}");
+        let w = World::new();
+        w.write(if had_it { "n.txt" } else { "other.txt" }, "the first");
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+        w.put_drive("n.txt", "from Drive");
+        let opens = Arc::new(SlowOpens::default());
+        let place = w.path("n.txt");
+        let moment = if before {
+            &opens.before_swap
+        } else {
+            &opens.after_swap
+        };
+        *moment.lock().unwrap() = Some(Box::new(move || std::fs::write(place, "by hand!!!").unwrap()));
+        *w.env.slow_opens.lock().unwrap() = Some(opens.clone());
+        w.sync().await;
+        assert!(moment.lock().unwrap().is_none(), "{what}");
+        assert_eq!("by hand!!!", w.local_files()["n.txt"], "{what}");
+
+        for _ in 0..2 {
+            assert_eq!(RunStatus::Success, w.sync().await.status, "{what}");
+        }
+        let texts: Vec<_> = w.local_files().into_values().collect();
+        assert_eq!(w.local_files(), w.drive_files(), "{what}");
+        assert!(texts.contains(&"by hand!!!".to_string()), "{what}: {texts:?}");
+        assert!(
+            !before || texts.contains(&"from Drive".to_string()),
+            "{what}: {texts:?}"
+        );
+    }
+}
+
 /// A file moved or deleted between the scan and the read (an app saving through a temp file and a
 /// rename) failed the whole folder-picker pair with Android's raw error (#154). It is skipped by
 /// name, the rest syncs, the run doesn't fail, and the next run picks it up.

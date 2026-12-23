@@ -638,6 +638,16 @@ mod tests {
             names.sort();
             names
         }
+        fn can_exchange(&self) -> bool {
+            let (x, y) = (self.root.join("x"), self.root.join("y"));
+            fs::write(&x, "x").unwrap();
+            fs::write(&y, "y").unwrap();
+            let can = offered().and_then(|()| exchange(&x, &y)).is_ok();
+            assert_eq!(can, self.read("x") == "y");
+            fs::remove_file(x).unwrap();
+            fs::remove_file(y).unwrap();
+            can
+        }
         /// Replaces `a.txt`, which holds "earlier" and is years old, with "arrived".
         fn replace(&self) -> io::Result<Option<FsEntry>> {
             let a = self.root.join("a.txt");
@@ -695,7 +705,8 @@ mod tests {
                 at("before the swap", write_into(&f.root.join(theirs), "by hand"));
                 let done = f.fs.install_new(&staged, arriving, None);
                 assert_eq!("by hand", f.read(theirs));
-                if cfg!(any(windows, target_os = "macos")) {
+                assert!(done.is_err() || !cfg!(any(windows, target_os = "macos")));
+                if f.root.join(arriving).exists() && done.is_err() {
                     assert_eq!(io::ErrorKind::AlreadyExists, done.unwrap_err().kind());
                 } else {
                     assert_eq!("arrived", f.read(&done.unwrap().name));
@@ -747,11 +758,12 @@ mod tests {
 
                 // Another file put over it in the very last moment: only a disk that lets two
                 // files change places can tell.
-                if point == "before the swap" && (plain || cfg!(windows)) {
-                    continue;
-                }
                 let f = Folder::new();
                 let a = f.root.join("a.txt");
+                if point == "before the swap" && !f.can_exchange() {
+                    assert!(plain || !cfg!(target_os = "macos"));
+                    continue;
+                }
                 at(point, save_over(&a, "by hand!"));
                 assert_eq!(None, f.replace().unwrap(), "{plain} {point}");
                 assert_eq!("by hand!", f.read("a.txt"), "{plain} {point}");

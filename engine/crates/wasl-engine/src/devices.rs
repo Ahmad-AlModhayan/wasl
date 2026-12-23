@@ -1049,7 +1049,7 @@ impl DeviceSync {
                     author,
                 } => {
                     if let Some(e) = index.entries.get(&key).cloned() {
-                        let mut v = e.version;
+                        let mut v = e.version.clone();
                         v.vv = vv;
                         v.mtime = mtime;
                         v.author = author;

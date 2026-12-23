@@ -27,6 +27,21 @@ fn file(key: &str, hash: &str, mtime: i64) -> Scanned {
 }
 
 #[test]
+fn a_file_to_read_again_is_remembered_with_its_time() {
+    let mut s = store();
+    let mut index = Index::new(1);
+    index.apply_scan(
+        &[file("new.txt", "aa", 100_000), file("old.txt", "bb", 5)],
+        101_000,
+    );
+    s.save_index("p", &index, None, &[]).unwrap();
+    let back = s.index("p").unwrap().unwrap();
+    assert_eq!(index.entries, back.entries);
+    assert!(back.needs_hash("new.txt", 3, 100_000));
+    assert!(!back.needs_hash("old.txt", 3, 5));
+}
+
+#[test]
 fn share_ids_map_both_ways() {
     let s = store();
     assert_eq!(None, s.share_id("p").unwrap());
