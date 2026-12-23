@@ -23,6 +23,8 @@ const WAITS: [Duration; 4] = [
 
 /// A person who asks again sooner than this gets no second round: the first is still under way.
 const ASKED_EVERY: Duration = Duration::from_secs(10);
+/// A connected device sends something every minute, so one silent for this long was away.
+const AWAY: Duration = MINUTE.saturating_mul(2);
 /// Most rounds one member's messages start in a minute (docs/SECURITY.md S2-5), as for hole
 /// punching (S2-3).
 const MAX_ANSWERS_PER_MINUTE: usize = 4;
@@ -31,8 +33,12 @@ const MAX_ANSWERS_PER_MINUTE: usize = 4;
 struct Round {
     /// When the last round started.
     last: Option<Instant>,
-    /// Rounds since the device was last heard from.
+    /// Rounds in a row that led to no link.
     failed: usize,
+    /// When the device last sent something, over a connection of its own.
+    heard: Option<Instant>,
+    /// It was away before that, and its addresses were not looked at yet.
+    back: bool,
     /// When messages of the device's own started a round, in the last minute.
     answered: VecDeque<Instant>,
 }
@@ -53,17 +59,41 @@ impl Rounds {
         self.next(id).is_none_or(|t| now >= t)
     }
 
-    /// A round for `id` starts. It counts as failed until the device is heard from.
+    /// A round for `id` starts. It counts as failed until there is a link.
     pub(crate) fn started(&mut self, id: DeviceId, now: Instant) {
         let r = self.0.entry(id).or_default();
         r.last = Some(now);
         r.failed += 1;
     }
 
-    /// `id` is there: the waits start again from one minute.
-    pub(crate) fn heard(&mut self, id: DeviceId) {
+    /// `id` sent something at `now`. If it was away, the waits start again from one minute. One that
+    /// goes on reaching this device while no dial reaches it is like one that does not answer: a
+    /// firewall there may turn every dial away.
+    pub(crate) fn heard(&mut self, id: DeviceId, now: Instant) {
+        let r = self.0.entry(id).or_default();
+        if r.heard.is_none_or(|t| now - t >= AWAY) {
+            (r.failed, r.back) = (0, true);
+        }
+        r.heard = Some(now);
+    }
+
+    /// Whether `id` came back since this was last asked.
+    pub(crate) fn came_back(&mut self, id: DeviceId) -> bool {
+        self.0.get_mut(&id).is_some_and(|r| std::mem::take(&mut r.back))
+    }
+
+    /// `id` has other addresses now: the waits start again from one minute.
+    pub(crate) fn moved(&mut self, id: DeviceId) {
         if let Some(r) = self.0.get_mut(&id) {
             r.failed = 0;
+        }
+    }
+
+    /// A link to `id` was made or lost: the waits start again, and what it sends next counts as a
+    /// return.
+    pub(crate) fn linked(&mut self, id: DeviceId) {
+        if let Some(r) = self.0.get_mut(&id) {
+            (r.failed, r.heard) = (0, None);
         }
     }
 
@@ -78,7 +108,7 @@ impl Rounds {
         may
     }
 
-    /// Everything starts over, with a round now: this device's networks changed.
+    /// Everything starts over, with a round now: this device's networks changed, or what they cost.
     pub(crate) fn restart(&mut self) {
         for r in self.0.values_mut() {
             (r.last, r.failed) = (None, 0);
@@ -121,7 +151,7 @@ mod tests {
         let (mut r, t) = (Rounds::default(), Instant::now());
         assert_eq!(vec![0, 1, 3, 8, 23, 38, 53], minutes(&mut r, t, 60));
         let t = t + MINUTE * 60;
-        r.heard(id());
+        r.heard(id(), t);
         assert_eq!(vec![0, 1, 3, 8, 23], minutes(&mut r, t, 25));
         let t = t + MINUTE * 25;
         assert!(!r.due(id(), t));

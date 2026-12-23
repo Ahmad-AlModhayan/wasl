@@ -119,20 +119,21 @@ impl AddressBook {
 
     /// Changes what is kept about `id`. The caller holds the group locked and saw `id` in it, so a
     /// removal cannot slip in between and leave the addresses behind.
-    fn update(&self, id: DeviceId, change: impl FnOnce(&mut Saved)) {
+    /// Returns whether it changed.
+    fn update(&self, id: DeviceId, change: impl FnOnce(&mut Saved)) -> bool {
         let id = id.to_string();
         let store = self.store.lock();
         let before = parse(store.device_addresses(&id).ok().flatten());
         let mut after = before.clone();
         change(&mut after);
-        if after != before
-            && let Ok(row) = serde_json::to_string(&after)
-        {
+        let changed = after != before;
+        if changed && let Ok(row) = serde_json::to_string(&after) {
             // A store that cannot keep them costs a later reconnect, never the link itself.
             let _ = store.set_device_addresses(&id, &row);
         }
         // Not only at the next round of dials: a flood of forged packets may be coming in now.
         self.nets.expect_also(after.ips());
+        changed
     }
 
     /// Keeps the addresses `id` sent for itself, in place of those it sent before.
@@ -143,7 +144,7 @@ impl AddressBook {
                 list.push(a);
             }
         }
-        self.update(id, |s| {
+        let moved = self.update(id, |s| {
             // Tailscale is only off there now: its addresses stay the same, and are what is needed
             // when the two next meet away from home.
             // Its port may be a new one: a device has one for all its addresses.
@@ -157,6 +158,13 @@ impl AddressBook {
             }
             s.shared = list;
         });
+        if moved {
+            self.rounds().moved(id);
+            if let Some((_, new)) = self.heard.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&id) {
+                *new = true;
+                self.news.notify_one();
+            }
+        }
     }
 
     /// Notes that `id` was reached at `addr`, when that is an address on a network of its own.
@@ -230,9 +238,15 @@ impl AddressBook {
         if heard.get(&id).is_some_and(|(at, _)| at.elapsed() < HEAR_EVERY) {
             return false;
         }
-        heard.insert(id, (Instant::now(), true));
-        self.rounds().heard(id);
-        self.news.notify_one();
+        let now = Instant::now();
+        let mut rounds = self.rounds();
+        rounds.heard(id, now);
+        // While it stays connected the same message comes every minute, and says nothing new.
+        let back = rounds.came_back(id);
+        heard.insert(id, (now, back));
+        if back {
+            self.news.notify_one();
+        }
         true
     }
 
@@ -240,9 +254,20 @@ impl AddressBook {
         self.rounds.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// `id` is there, by whatever sign: if it goes away again, it is looked for within a minute.
+    /// `id` sent something over a connection of its own.
     pub(crate) fn heard_from(&self, id: DeviceId) {
-        self.rounds().heard(id);
+        self.rounds().heard(id, Instant::now());
+    }
+
+    /// A link to `id` was made or lost: from now on it is looked for within a minute.
+    pub(crate) fn linked(&self, id: DeviceId) {
+        self.rounds().linked(id);
+    }
+
+    /// All that are not connected are dialed now, and the waits start over.
+    pub(crate) fn start_over(&self) {
+        self.rounds().restart();
+        self.news.notify_one();
     }
 
     /// A person wants the devices now: all that are not connected are dialed at once.
@@ -361,6 +386,45 @@ mod tests {
         b.nets.kind_known(device);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(Some(NetKind::Private), b.nets.kind_known(device));
+    }
+
+    /// The minutes in which `id` is dialed while it stays connected to this device from its side: a
+    /// request and its addresses each minute, `sent(minute)`.
+    async fn dialed(b: &AddressBook, minutes: u32, sent: impl Fn(u32) -> SocketAddr) -> Vec<u32> {
+        let mut out = Vec::new();
+        for m in 0..minutes {
+            b.heard_from(id());
+            if b.hear(id()) {
+                b.take_shared(id(), &[sent(m)]);
+            }
+            let heard = b.take_heard();
+            if b.round(id(), heard.contains(&id()), false, false).is_some() {
+                out.push(m);
+            }
+            // The round by the clock, if the message did not start one.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if b.round(id(), false, false, false).is_some() {
+                out.push(m);
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        out
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_device_that_only_reaches_this_one_is_dialed_less_and_less() {
+        let b = book(false);
+        let home = a("192.168.1.2:2222");
+        assert_eq!(vec![0, 1, 3, 8, 23, 38], dialed(&b, 50, |_| home).await);
+        // It was gone for a while: its first message starts over.
+        tokio::time::sleep(Duration::from_secs(150)).await;
+        assert_eq!(vec![0, 1, 3], dialed(&b, 6, |_| home).await);
+        // It moves to another network.
+        let moved = |m| if m < 1 { home } else { a("192.168.9.2:2222") };
+        assert_eq!(vec![1, 2, 4], dialed(&b, 8, moved).await);
+        // A link to it was made and lost.
+        b.linked(id());
+        assert_eq!(vec![0, 1, 3], dialed(&b, 6, |_| a("192.168.9.2:2222")).await);
     }
 
     #[test]

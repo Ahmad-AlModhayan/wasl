@@ -61,6 +61,13 @@ pub const NO_LONGER_OFFERED: &str =
 pub const NOT_IN_GROUP: &str =
     "That device isn't one of your devices any more. Add it again under Devices to sync with it.";
 
+/// Which of two failures at addresses of one name, each with its place in the list, a person is
+/// told: that a device is there but too old, or this one is, else the later address's.
+fn telling(a: (usize, ConnectError), b: (usize, ConnectError)) -> (usize, ConnectError) {
+    let weight = |(at, e): &(usize, ConnectError)| (matches!(e, ConnectError::NeedsUpdate(_)), *at);
+    if weight(&b) > weight(&a) { b } else { a }
+}
+
 /// `dial` for each of `addrs`, each begun a moment after the one before without waiting for it: an
 /// address that leads nowhere stays silent for half a minute.
 pub(crate) fn one_after_another<T, F: Future<Output = T>>(
@@ -1372,7 +1379,10 @@ impl Devices {
     /// it asks peers to compress harder; on battery it compresses what it sends only lightly.
     /// Applies to open links at once.
     pub fn set_budget(&self, metered: bool, on_battery: bool) {
-        self.metered.store(metered, Ordering::Relaxed);
+        if self.metered.swap(metered, Ordering::Relaxed) != metered {
+            // Other addresses are dialed now.
+            self.addresses.start_over();
+        }
         self.endpoint.set_compression_cap(if on_battery {
             compress::LEVEL_LAN
         } else {
@@ -1448,16 +1458,11 @@ impl Devices {
                 },
                 Err(e) => self.connect_error(e),
             };
-            // A device that is there but too old, or this one is, says more than an address that
-            // was not reachable.
             let at = addrs.iter().position(|a| *a == addr).unwrap_or(0);
-            let says_more = |e: &ConnectError, at| (matches!(e, ConnectError::NeedsUpdate(_)), at);
-            if failed
-                .as_ref()
-                .is_none_or(|(i, f)| says_more(&e, at) > says_more(f, *i))
-            {
-                failed = Some((at, e));
-            }
+            failed = Some(match failed {
+                Some(before) => telling(before, (at, e)),
+                None => (at, e),
+            });
         }
         failed.map(|(_, e)| Err(e))
     }
@@ -1538,7 +1543,7 @@ impl Devices {
             if !unchanged {
                 continue;
             }
-            self.addresses.heard_from(id);
+            self.addresses.linked(id);
             if let Some(old) = old.filter(|_| stays) {
                 link.close();
                 self.note_seen(id);
@@ -1581,7 +1586,7 @@ impl Devices {
             link.closed().await;
             let Some(d) = me.upgrade() else { return };
             d.note_seen(link.peer());
-            d.addresses.heard_from(link.peer());
+            d.addresses.linked(link.peer());
             d.links().retain(|_, l| l.is_open());
             d.changed();
         });
@@ -2235,6 +2240,21 @@ fn save_group(path: &Path, g: &GroupOps) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn of_several_failures_the_update_is_told_else_the_last_address() {
+        let failed = |at, m: &str| (at, ConnectError::Failed(m.into()));
+        let update = |at| {
+            let n = DeviceNeedsUpdate::new(wasl_proto::UpdateSide::Peer, "x", None, Lang::En);
+            (at, ConnectError::NeedsUpdate(Box::new(n)))
+        };
+        // The second address refused at once, the first was silent and failed later.
+        let (refused, silent) = (failed(1, "refused"), failed(0, "timed out"));
+        assert_eq!(refused, telling(refused.clone(), silent.clone()));
+        assert_eq!(refused, telling(silent, refused.clone()));
+        assert_eq!(update(0), telling(update(0), refused.clone()));
+        assert_eq!(update(0), telling(refused, update(0)));
+    }
 
     #[test]
     fn names_lose_control_and_bidi_characters() {
