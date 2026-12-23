@@ -619,6 +619,7 @@ impl Devices {
             on_change,
         });
         devices.note_members();
+        devices.finish_stopped_join();
         devices.forget_strangers_addresses();
         let exchange = tokio::spawn(exchange_groups(Arc::downgrade(&devices), group_rx));
         let redial = tokio::spawn(redial_saved(Arc::downgrade(&devices), devices.addresses.clone()));
@@ -893,6 +894,18 @@ impl Devices {
         }
         let _ = s.set_device_known(&self.key.id().to_string(), true);
         arrived
+    }
+
+    /// Ends a join that a stop cut short ([`Store::start_join`](wasl_store::Store::start_join)): the
+    /// other device stays known only if the saved group has it. Otherwise it would be known
+    /// here, without the person keeping it, once another device brings it in.
+    fn finish_stopped_join(&self) {
+        // Before the store is locked: the members' names come from it.
+        let members = self.members();
+        let mut s = self.store.lock();
+        if let Ok(Some(peer)) = s.join_started() {
+            let _ = s.end_join(members.iter().any(|m| m.id.to_string() == peer));
+        }
     }
 
     /// The person here keeps a member another device added: it is known on this device and is
@@ -1227,6 +1240,52 @@ impl Devices {
     pub fn share_with(&self, pair_id: &str, all_devices: bool, devices: &[DeviceId]) -> Result<(), String> {
         // Locked until the list is saved: a device removed meanwhile is not on it.
         let g = self.group();
+        let ids = self.other_members(&g, devices)?;
+        {
+            let mut s = self.store.lock();
+            if s.share_id(pair_id).map_err(|e| e.to_string())?.is_none() {
+                return Err("Share this pair with your devices first.".into());
+            }
+            s.set_share_scope(pair_id, all_devices, &ids)
+                .map_err(|e| e.to_string())?;
+        }
+        drop(g);
+        self.announce_group(None);
+        Ok(())
+    }
+
+    /// Shares the pair `pair_id` and says with whom ([`Devices::share_with`]) in one step, saved
+    /// together: a device that isn't chosen never sees it shared. The connected devices ask for
+    /// their offers now. Without a `share` to use, the pair keeps the one it has or gets a new one,
+    /// chosen in the same step: two calls at once return the same one. Returns the pair's share.
+    pub fn share_pair_with(
+        &self,
+        pair_id: &str,
+        share: Option<ShareId>,
+        all_devices: bool,
+        devices: &[DeviceId],
+    ) -> Result<ShareId, String> {
+        // Locked until the list is saved: a device removed meanwhile is not on it.
+        let g = self.group();
+        let ids = self.other_members(&g, devices)?;
+        let share = {
+            let mut s = self.store.lock();
+            let share = match (share, s.share_id(pair_id).map_err(|e| e.to_string())?) {
+                (Some(given), _) => given,
+                (None, Some(has)) => ShareId::from_hex(&has).ok_or("This pair's share code is damaged.")?,
+                (None, None) => ShareId::random(),
+            };
+            s.share_pair_with(pair_id, &share.to_hex(), all_devices, &ids)
+                .map_err(|e| e.to_string())?;
+            share
+        };
+        drop(g);
+        self.announce_group(None);
+        Ok(share)
+    }
+
+    /// The IDs of `devices`, each once, all of them other members of the group.
+    fn other_members(&self, g: &GroupOps, devices: &[DeviceId]) -> Result<Vec<String>, String> {
         for d in devices {
             if *d == self.key.id() {
                 return Err("A folder is always on this device; pick other devices.".into());
@@ -1237,20 +1296,10 @@ impl Devices {
                 ));
             }
         }
-        {
-            let mut s = self.store.lock();
-            if s.share_id(pair_id).map_err(|e| e.to_string())?.is_none() {
-                return Err("Share this pair with your devices first.".into());
-            }
-            let mut ids: Vec<String> = devices.iter().map(ToString::to_string).collect();
-            ids.sort();
-            ids.dedup();
-            s.set_share_scope(pair_id, all_devices, &ids)
-                .map_err(|e| e.to_string())?;
-        }
-        drop(g);
-        self.announce_group(None);
-        Ok(())
+        let mut ids: Vec<String> = devices.iter().map(ToString::to_string).collect();
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
     }
 
     /// Who the pair `pair_id` is shared with, if it is shared; devices no longer in the group are
@@ -1585,17 +1634,11 @@ impl Devices {
         }
         // Before the group is in place: the peer may ask what it is offered as soon as it is in.
         let peer = DeviceId::from_public_key(peer_pk).to_string();
-        let before = {
-            let s = self.store.lock();
-            let before = s.device_known(&peer).map_err(|e| e.to_string())?;
-            s.set_device_known(&peer, true).map_err(|e| e.to_string())?;
-            before
-        };
-        if let Err(e) = save_group(&self.group_path, &joined) {
-            // Not joined: should another device bring the peer in later, it is new here.
-            let _ = self.store.lock().restore_device_known(&peer, before);
-            return Err(e);
-        }
+        self.store.lock().start_join(&peer).map_err(|e| e.to_string())?;
+        let saved = save_group(&self.group_path, &joined);
+        // Not joined: should another device bring the peer in later, it is new here.
+        let _ = self.store.lock().end_join(saved.is_ok());
+        saved?;
         let left = self.members();
         // In the same group a device can also be missing because the peer hasn't heard of it yet.
         let (same, removed) = {

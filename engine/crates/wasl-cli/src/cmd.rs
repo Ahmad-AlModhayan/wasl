@@ -960,7 +960,11 @@ async fn pair_add(
     pair.created_at = now;
     pair.updated_at = now;
     c.create_pair(pair.clone()).await?;
-    if shared && let Err(e) = share(&c, &pair.id, to.all_devices, &devices).await {
+    if shared
+        && let Err(e) = c
+            .share_pair_with(&pair.id, None, to.all_devices, ids_of(&devices))
+            .await
+    {
         // A folder that reaches no device is not what was asked for: taken back.
         if c.delete_pair(&pair.id).await.is_err() {
             eprintln!("{}", t!(PairStays, pair.name));
@@ -1505,7 +1509,7 @@ async fn named_devices(c: &Client, with: &[String]) -> R<Vec<(String, String)>> 
 type Named = Vec<(String, String)>;
 
 /// The devices `--all-devices` offers the folder to now: every other one kept here. They are also
-/// named on the folder, for a background service from before it offered such a folder by itself.
+/// named on the folder, which puts it first when there are more than one answer holds.
 /// Second, the ones not kept yet.
 async fn other_devices(c: &Client) -> R<(Named, Named)> {
     let info = c.devices().await?;
@@ -1535,12 +1539,6 @@ fn ids_of(devices: &[(String, String)]) -> Vec<String> {
 fn names_of(devices: &[(String, String)]) -> String {
     let names: Vec<&str> = devices.iter().map(|(_, n)| n.as_str()).collect();
     names.join(", ")
-}
-
-/// Shares a new folder with all your devices, or with the ones named.
-async fn share(c: &Client, pair: &str, all: bool, devices: &[(String, String)]) -> Result<(), ClientError> {
-    c.share_pair(pair, None).await?;
-    c.share_with(pair, all, ids_of(devices)).await
 }
 
 async fn device_keep(reference: &str) -> R<u8> {
@@ -1802,12 +1800,14 @@ async fn pair_share(reference: &str, code: Option<&str>, with: &[String]) -> R<u
     let c = connect().await?;
     let p = resolve(&c, reference).await?;
     let devices = named_devices(&c, with).await?;
-    let share = c.share_pair(&p.id, code).await?;
     if !devices.is_empty() {
-        c.share_with(&p.id, false, ids_of(&devices)).await?;
+        c.share_pair_with(&p.id, code, false, ids_of(&devices)).await?;
         println!("{}", t!(PairOffered, p.name, names_of(&devices)));
         return Ok(OK);
     }
+    // With all devices, or, shared already, with whom it was chosen: decided in the service, so a
+    // choice made at this moment stays.
+    let share = c.share_pair(&p.id, code).await?;
     if code.is_some() {
         println!("{}", t!(PairJoinedShare, p.name));
     } else {

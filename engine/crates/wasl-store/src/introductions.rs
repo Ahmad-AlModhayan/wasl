@@ -11,6 +11,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// The settings that keep where a device can be reached start with this, then its ID.
 const ADDRESSES: &str = "device_addresses:";
 
+/// The setting that is there while this device joins a group: the peer, then what was noted of it.
+const JOINING: &str = "joining_device";
+
 /// Where an offer this device received stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfferState {
@@ -112,15 +115,34 @@ impl Store {
                 "This folder isn't shared yet. Share it first, then choose its devices.".into(),
             ));
         }
-        tx.execute("DELETE FROM pair_share_devices WHERE pair_id = ?1", [pair_id])?;
-        {
-            let mut put = tx.prepare_cached(
-                "INSERT OR IGNORE INTO pair_share_devices (pair_id, device_id) VALUES (?1, ?2)",
-            )?;
-            for d in devices {
-                put.execute(params![pair_id, d])?;
-            }
-        }
+        put_share_devices(&tx, pair_id, devices)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Shares a pair as `share` and sets who it is served to, in one transaction: no device can see
+    /// it shared with anyone else in between. A pair that syncs only with Drive syncs with devices
+    /// too from now on.
+    pub fn share_pair_with(
+        &mut self,
+        pair_id: &str,
+        share: &str,
+        all: bool,
+        devices: &[String],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO pair_shares (pair_id, share_id, all_devices) VALUES (?1, ?2, ?3)
+             ON CONFLICT (pair_id) DO UPDATE SET
+               share_id = excluded.share_id, all_devices = excluded.all_devices",
+            params![pair_id, share, all],
+        )?;
+        put_share_devices(&tx, pair_id, devices)?;
+        tx.execute(
+            "UPDATE pairs SET route = CASE WHEN drive_folder_id IS NULL THEN 'devices' ELSE 'drive_and_devices' END
+             WHERE id = ?1 AND route = 'drive'",
+            [pair_id],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -267,16 +289,51 @@ impl Store {
             .optional()?)
     }
 
-    /// Puts back what [`Store::device_known`] said about `device` before.
-    pub fn restore_device_known(&self, device: &str, before: Option<bool>) -> Result<()> {
-        match before {
-            Some(known) => self.set_device_known(device, known),
-            None => {
-                self.conn
-                    .execute("DELETE FROM device_notes WHERE device_id = ?1", [device])?;
-                Ok(())
-            }
+    /// Notes `peer`, whose group this device is about to join, as known, and what was noted before
+    /// beside it, until [`Store::end_join`]: a stop before the group is saved can then be undone.
+    pub fn start_join(&mut self, peer: &str) -> Result<()> {
+        let before = match self.device_known(peer)? {
+            Some(true) => "known",
+            Some(false) => "new",
+            None => "none",
+        };
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [JOINING, &format!("{peer} {before}")],
+        )?;
+        tx.execute(
+            "INSERT INTO device_notes (device_id, known) VALUES (?1, 1)
+             ON CONFLICT (device_id) DO UPDATE SET known = 1",
+            [peer],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The device whose group this one was joining, while [`Store::end_join`] hasn't been called.
+    pub fn join_started(&self) -> Result<Option<String>> {
+        let started = self.setting(JOINING)?;
+        Ok(started.and_then(|s| Some(s.split_once(' ')?.0.to_owned())))
+    }
+
+    /// Ends what [`Store::start_join`] began. Not `joined`, the note on the peer is what it was.
+    pub fn end_join(&mut self, joined: bool) -> Result<()> {
+        let started = self.setting(JOINING)?;
+        let tx = self.conn.transaction()?;
+        if let Some((peer, before)) = started.as_deref().and_then(|s| s.split_once(' '))
+            && !joined
+        {
+            match before {
+                "known" => 0,
+                "new" => tx.execute("UPDATE device_notes SET known = 0 WHERE device_id = ?1", [peer])?,
+                _ => tx.execute("DELETE FROM device_notes WHERE device_id = ?1", [peer])?,
+            };
         }
+        tx.execute("DELETE FROM settings WHERE key = ?1", [JOINING])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Every note: (device, known).
@@ -441,6 +498,7 @@ impl Store {
             // The names members said they go by (`peer_name:<id>`).
             "DELETE FROM settings WHERE key >= 'peer_name:' AND key < 'peer_name;'",
             "DELETE FROM settings WHERE key GLOB 'device_addresses:*'",
+            "DELETE FROM settings WHERE key = 'joining_device'",
         ] {
             tx.execute(sql, [])?;
         }
@@ -650,6 +708,17 @@ impl Store {
     }
 }
 
+/// Replaces the devices a pair is shared with by name.
+fn put_share_devices(tx: &rusqlite::Transaction<'_>, pair_id: &str, devices: &[String]) -> Result<()> {
+    tx.execute("DELETE FROM pair_share_devices WHERE pair_id = ?1", [pair_id])?;
+    let mut put =
+        tx.prepare_cached("INSERT OR IGNORE INTO pair_share_devices (pair_id, device_id) VALUES (?1, ?2)")?;
+    for d in devices {
+        put.execute(params![pair_id, d])?;
+    }
+    Ok(())
+}
+
 /// The setting that says whose no declined `from`'s offer of `share`, when it was not said to
 /// `from` itself. A row of the settings for the reason given at [`Store::device_addresses`].
 fn answered_key(from: &str, share: &str) -> String {
@@ -709,13 +778,17 @@ fn answer_by_others_no(tx: &rusqlite::Transaction<'_>, share: &str, from: &str) 
     Ok(())
 }
 
-/// Drops what the settings keep about offers that are gone.
+/// Drops what the settings keep about offers that are gone. Each key (`<what>:<from>:<share>`) is
+/// taken apart and its offer looked up: comparing every key with every offer took over a second
+/// with many devices.
 fn drop_notes_of_gone_offers(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     tx.execute(
         "DELETE FROM settings WHERE (key GLOB 'offer_answered:*' OR key GLOB 'offer_refused:*')
          AND NOT EXISTS (SELECT 1 FROM received_offers
-                         WHERE key IN ('offer_answered:' || from_device || ':' || share,
-                                       'offer_refused:' || from_device || ':' || share))",
+                         WHERE from_device = substr(key, instr(key, ':') + 1,
+                                                    instr(substr(key, instr(key, ':') + 1), ':') - 1)
+                           AND share = substr(key, instr(key, ':') + 1
+                                                   + instr(substr(key, instr(key, ':') + 1), ':')))",
         [],
     )?;
     Ok(())

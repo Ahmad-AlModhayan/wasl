@@ -4087,7 +4087,8 @@ async fn a_computer_with_no_name_has_one_name_everywhere() {
     assert_eq!(devices.name(), named["name"].as_str().unwrap());
 }
 
-/// Two of one person's devices, connected at home, with nothing shared yet.
+/// Two of one person's devices, connected at home, with only the folder p, which
+/// both have.
 async fn two_at_home() -> (Node, Node) {
     let (a, b) = (node("Laptop"), node("Desktop"));
     let (da, db) = (
@@ -4217,6 +4218,10 @@ async fn devices_of_the_group_left_for_another_are_forgotten() {
     db.add_member(dd.public_key(), "Tablet", 2).unwrap();
     db.join(&da.group_ops(), &da.public_key()).unwrap();
     assert_eq!((Some(true), Some(true)), (known(&a), known(&d)));
+    // It stays known through a restart, before the group's news of it is back.
+    let again = restarted(&b, "Desktop", |_| {});
+    let kept = again.store.lock().device_known(&id(&d)).unwrap();
+    assert_eq!(Some(true), kept);
 
     dc.add_member(db.public_key(), "Desktop", 1).unwrap();
     db.join(&dc.group_ops(), &dc.public_key()).unwrap();
@@ -4557,3 +4562,123 @@ async fn a_code_leads_to_this_device_the_way_that_was_chosen() {
 #[cfg(not(target_os = "macos"))]
 #[path = "devices/ways.rs"]
 mod ways;
+
+/// Shared with one device in one call: the other one, which asks all the time, never hears of it,
+/// and the chosen one is told at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_shared_with_chosen_devices_in_one_call_is_seen_by_no_other() {
+    use wasl_ipc::{PairSharing, Request};
+    use wasl_net::PeerLink;
+    let (a, b) = two_at_home().await;
+    let c = node("Tablet");
+    let (da, dc) = (
+        a.daemon.devices.clone().unwrap(),
+        c.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(dc.public_key(), "Tablet", 2).unwrap();
+    dc.join(&da.group_ops(), &da.public_key()).unwrap();
+    // Each looks for the others by itself, which is off in these tests: A tells B over its own.
+    let to_b = b.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    da.connect(to_b).await.unwrap();
+    let ask = dc.endpoint().connect(da.local_addr().unwrap(), Some(da.id()));
+    let ask = ask.await.unwrap();
+    let asking = tokio::spawn(async move {
+        let mut seen = 0;
+        for _ in 0..200 {
+            let offered = ask.offers().await.unwrap().into_iter().map(|o| o.share);
+            let shared = ask.shared().await.unwrap();
+            // Every device of these tests has the folder p.
+            seen += offered.chain(shared).filter(|s| *s != SHARE).count();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        seen
+    });
+    let folder = a.root.parent().unwrap().join("Projects");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut pair = Pair::new("Projects", "Projects", folder.to_str().unwrap());
+    pair.route = Route::Devices;
+    a.daemon.store.lock().create_pair(&pair).unwrap();
+    let share_with = |id: &str, devices: Vec<String>| Request::SharePairWith {
+        id: id.into(),
+        share: None,
+        all: false,
+        devices,
+    };
+    // Refused: nothing is shared.
+    for devices in [vec![id(&a)], vec!["junk".into()]] {
+        assert!(a.daemon.handle(share_with("Projects", devices)).await.is_err());
+    }
+    assert!(a.daemon.handle(share_with("nope", vec![id(&b)])).await.is_err());
+    for code in ["junk".to_string(), SHARE.to_hex()] {
+        let with_code = Request::SharePairWith {
+            id: "Projects".into(),
+            share: Some(code),
+            all: true,
+            devices: vec![],
+        };
+        assert!(
+            a.daemon.handle(with_code).await.is_err(),
+            "no code, or another folder's"
+        );
+    }
+    assert_eq!(None, da.sharing("Projects").unwrap());
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let share = a.daemon.handle(share_with("Projects", vec![id(&b)])).await;
+    let share: String = serde_json::from_value(share.unwrap()).unwrap();
+    let got = offers_until(&b, "B is told at once", |o| !o.is_empty()).await;
+    assert_eq!(share, got[0].share);
+    let sharing = PairSharing {
+        share,
+        all_devices: false,
+        devices: vec![id(&b)],
+    };
+    assert_eq!(Some(sharing), da.sharing("Projects").unwrap());
+    assert_eq!(0, asking.await.unwrap(), "C was never shown it");
+    // What `wasl pair share` asks for without devices: it leaves the choice as it is.
+    let plain = Request::SharePair {
+        id: "Projects".into(),
+        share: None,
+    };
+    a.daemon.handle(plain).await.unwrap();
+    let left = da.sharing("Projects").unwrap().unwrap();
+    assert_eq!((false, vec![id(&b)]), (left.all_devices, left.devices));
+
+    // With all devices, by a code of another device: told at once too, no device named.
+    let code = wasl_net::ShareId::random().to_hex();
+    let folder = a.root.parent().unwrap().join("Photos");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut pair = Pair::new("Photos", "Photos", folder.to_str().unwrap());
+    pair.route = Route::Devices;
+    a.daemon.store.lock().create_pair(&pair).unwrap();
+    let with_all = Request::SharePairWith {
+        id: "Photos".into(),
+        share: Some(code.clone()),
+        all: true,
+        devices: vec![],
+    };
+    a.daemon.handle(with_all).await.unwrap();
+    offers_until(&b, "B is told at once", |o| o.iter().any(|o| o.share == code)).await;
+}
+
+/// A join stopped between its two saves has noted the other device as known, and the group doesn't
+/// have it. When another device brings that one in later, it is new here until it is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_stopped_half_way_leaves_the_other_device_not_known() {
+    let (a, b, d) = (node("Laptop"), node("Desktop"), node("Phone"));
+    let devices = |n: &Node| n.daemon.devices.clone().unwrap();
+    b.daemon.store.lock().start_join(&id(&a)).unwrap();
+    assert_eq!(Some(true), b.daemon.store.lock().device_known(&id(&a)).unwrap());
+    let again = restarted(&b, "Desktop", |_| {});
+    assert_eq!(None, again.store.lock().device_known(&id(&a)).unwrap());
+    let db = again.devices.clone().unwrap();
+    db.add_member(devices(&d).public_key(), "Phone", 2).unwrap();
+    devices(&d).join(&db.group_ops(), &db.public_key()).unwrap();
+    devices(&d)
+        .add_member(devices(&a).public_key(), "Laptop", 3)
+        .unwrap();
+    db.receive_ops(&devices(&d).group_ops()).unwrap();
+    assert_eq!(Some(false), again.store.lock().device_known(&id(&a)).unwrap());
+    let own = db.id().to_string();
+    assert_eq!(Some(true), again.store.lock().device_known(&own).unwrap());
+}

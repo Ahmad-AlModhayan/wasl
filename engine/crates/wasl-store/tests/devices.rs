@@ -899,3 +899,66 @@ fn an_accepted_offer_outlasts_the_device_that_was_told_no() {
     s.forget_device("WASL-A").unwrap();
     assert_eq!(OfferState::Accepted, state(&s, "s1", "WASL-B"));
 }
+
+#[test]
+fn a_pair_is_shared_with_its_devices_in_one_step() {
+    let mut s = store();
+    s.set_device_known("WASL-A", true).unwrap();
+    s.set_device_known("WASL-B", true).unwrap();
+    let route = |s: &Store| s.get_pair("p").unwrap().unwrap().route;
+    assert_eq!(Route::Drive, route(&s));
+    s.share_pair_with("p", "aa", false, &["WASL-A".into()]).unwrap();
+    assert_eq!(Some("aa".into()), s.share_id("p").unwrap());
+    assert!(s.share_allows("p", "WASL-A").unwrap());
+    assert!(!s.share_allows("p", "WASL-B").unwrap());
+    assert_eq!(Route::Devices, route(&s), "it has no Drive folder");
+    // Again: the devices are replaced.
+    s.share_pair_with("p", "aa", true, &[]).unwrap();
+    assert!(s.share_devices("p").unwrap().is_empty());
+    assert!(s.share_allows("p", "WASL-B").unwrap());
+    // A Drive folder keeps syncing with Drive.
+    let mut q = s.get_pair("q").unwrap().unwrap();
+    q.drive_folder_id = Some("folder".into());
+    s.update_pair(&q).unwrap();
+    s.share_pair_with("q", "cc", false, &[]).unwrap();
+    assert_eq!(Route::DriveAndDevices, s.get_pair("q").unwrap().unwrap().route);
+    // Nothing is left behind when it can't be saved: a share is one pair's, and the pair is there.
+    assert!(s.share_pair_with("q", "aa", true, &["WASL-A".into()]).is_err());
+    assert_eq!(Some(false), s.share_all_devices("q").unwrap());
+    assert!(s.share_devices("q").unwrap().is_empty());
+    assert!(
+        s.share_pair_with("nobody", "dd", true, &["WASL-A".into()])
+            .is_err()
+    );
+    assert_eq!(2, s.shares().unwrap().len());
+}
+
+/// 48 devices offer the same 64 folders, all declined: taking in one more answer stays quick, as
+/// the store is locked meanwhile.
+#[test]
+fn an_answer_is_quick_with_many_devices() {
+    let mut s = store();
+    let all: Vec<_> = (0..64)
+        .map(|i| offer(&format!("{i:032x}"), &format!("Folder {i}")))
+        .collect();
+    let name = |d: usize| format!("WASL-{d:052}");
+    for d in 0..48 {
+        s.set_device_known(&name(d), true).unwrap();
+    }
+    s.put_received_offers(&name(0), &all, 1).unwrap();
+    for o in &all {
+        s.set_offer_state(&o.share, &name(0), OfferState::Declined)
+            .unwrap();
+    }
+    for d in 1..48 {
+        s.put_received_offers(&name(d), &all, 2).unwrap();
+    }
+    // The quickest of a few, so a busy computer doesn't fail it.
+    let took = (3..8).map(|now| {
+        let t = std::time::Instant::now();
+        s.put_received_offers(&name(1), &all, now).unwrap();
+        t.elapsed()
+    });
+    let took = took.min().unwrap();
+    assert!(took < std::time::Duration::from_millis(200), "{took:?}");
+}
