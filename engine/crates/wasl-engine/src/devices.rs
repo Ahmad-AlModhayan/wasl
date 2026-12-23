@@ -2111,17 +2111,17 @@ impl PeerService for DeviceService {
             .collect()
     }
 
-    /// The pairs that list `peer` by name and would be served to it now (§3.3): their name, and
+    /// The pairs shared with `peer` that would be served to it now (§3.3): their name, and
     /// files and bytes on this device ([`DeviceService::totals`]).
     async fn offers(&self, peer: DeviceId) -> Vec<Offer> {
-        let listed = self
+        let shared = self
             .store
             .lock()
             .shares_offered_to(&peer.to_string())
             .unwrap_or_default();
         let mut out = Vec::new();
         let until = tokio::time::Instant::now() + COUNT_WAIT;
-        for (_, share) in listed {
+        for (_, share) in shared {
             let Some(share) = ShareId::from_hex(&share) else {
                 continue;
             };

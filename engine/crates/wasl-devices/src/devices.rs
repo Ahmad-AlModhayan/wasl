@@ -172,7 +172,7 @@ const REDIAL_GAP: Duration = Duration::from_secs(1);
 /// How long a connection to a device that has just been reached again gets to show that it still
 /// works.
 const OLD_LINK_ANSWERS: Duration = Duration::from_secs(2);
-/// Most offers kept from one device, and in all (docs/INTRODUCTIONS.md §4).
+/// Most offers waiting for an answer from one device, and in all (docs/INTRODUCTIONS.md §4).
 pub const MAX_OFFERS_PER_DEVICE: usize = 64;
 pub const MAX_OFFERS_KEPT: usize = 256;
 
@@ -837,8 +837,9 @@ impl Devices {
         arrived
     }
 
-    /// The person here keeps a member another device added: it is known on this device and
-    /// gets the folders shared with all devices (§3.1). Other devices decide for themselves.
+    /// The person here keeps a member another device added: it is known on this device and is
+    /// offered the folders shared with all devices (§3.1, §3.3), now if it is connected. Other
+    /// devices decide for themselves.
     pub fn keep_device(&self, id: DeviceId) -> Result<(), String> {
         if !self.members().iter().any(|m| m.id == id) {
             return Err(NOT_IN_GROUP.into());
@@ -848,6 +849,7 @@ impl Devices {
             .set_device_known(&id.to_string(), true)
             .map_err(|e| e.to_string())?;
         self.changed();
+        self.announce_group(None);
         Ok(())
     }
 
@@ -1034,34 +1036,40 @@ impl Devices {
 
     /// Asks the member at the other end of `link` for the folders it offers this device and keeps
     /// them (§3.3): under the member's authenticated ID, names cleaned, first seen by this device's
-    /// clock, offers it no longer makes dropped unless accepted, within the limits (§4). True if
-    /// anything changed.
+    /// clock, offers it no longer makes dropped unless accepted (or declined, when the answer may
+    /// leave folders out), within the limits (§4). True if anything changed.
     pub async fn fetch_offers(&self, link: &QuicLink) -> Result<bool, String> {
         let peer = link.peer();
         if peer == self.key.id() || !self.members().iter().any(|m| m.id == peer) {
             return Ok(false);
         }
         let offers = link.offers().await.map_err(|e| e.to_string())?;
+        // A full answer had no room for more, and one from beyond the home network leaves out the
+        // folders kept to it.
+        let all = self.on_lan(link) && offers.len() < wasl_net::peer::MAX_OFFERS;
         let offers: Vec<NewOffer> = offers
             .into_iter()
             .take(wasl_net::peer::MAX_OFFERS)
-            .filter_map(|o| {
-                Some(NewOffer {
-                    share: o.share.to_hex(),
-                    name: clean_offer_name(&o.name)?,
-                    files: o.files,
-                    bytes: o.bytes,
-                })
+            .map(|o| NewOffer {
+                share: o.share.to_hex(),
+                name: clean_offer_name(&o.name).unwrap_or_default(),
+                files: o.files,
+                bytes: o.bytes,
             })
             .collect();
         let changed = {
             let mut s = self.store.lock();
-            let changed = s
-                .put_received_offers(&peer.to_string(), &offers, now_ms())
-                .map_err(|e| e.to_string())?;
+            let before = s.received_offers().map_err(|e| e.to_string())?;
+            if all {
+                s.put_received_offers(&peer.to_string(), &offers, now_ms())
+            } else {
+                s.put_some_received_offers(&peer.to_string(), &offers, now_ms())
+            }
+            .map_err(|e| e.to_string())?;
             s.trim_received_offers(MAX_OFFERS_PER_DEVICE, MAX_OFFERS_KEPT)
                 .map_err(|e| e.to_string())?;
-            changed
+            // Not what was put: one that waits for room is put and cut again each time.
+            s.received_offers().map_err(|e| e.to_string())? != before
         };
         if changed {
             self.changed();
@@ -1156,8 +1164,8 @@ impl Devices {
         }
     }
 
-    /// Who the shared pair `pair_id` is served to (§3.2): all devices known here, and the devices
-    /// it is shared with by name, which are offered it. Replaces the list; a device left off it is
+    /// Who the shared pair `pair_id` is served and offered to (§3.2): all devices known here, and
+    /// the devices it is shared with by name. Replaces the list; a device left off it is
     /// refused at its next request. Members tell each other their groups changed, so the devices
     /// listed ask for their offers now.
     pub fn share_with(&self, pair_id: &str, all_devices: bool, devices: &[DeviceId]) -> Result<(), String> {
@@ -1517,19 +1525,37 @@ impl Devices {
         if !joined.state().trusts_key(&self.key.public()) {
             return Err("That group does not list this computer yet.".into());
         }
-        save_group(&self.group_path, &joined)?;
-        {
+        // Before the group is in place: the peer may ask what it is offered as soon as it is in.
+        let peer = DeviceId::from_public_key(peer_pk).to_string();
+        let before = {
+            let s = self.store.lock();
+            let before = s.device_known(&peer).map_err(|e| e.to_string())?;
+            s.set_device_known(&peer, true).map_err(|e| e.to_string())?;
+            before
+        };
+        if let Err(e) = save_group(&self.group_path, &joined) {
+            // Not joined: should another device bring the peer in later, it is new here.
+            let _ = self.store.lock().restore_device_known(&peer, before);
+            return Err(e);
+        }
+        let left = self.members();
+        // In the same group a device can also be missing because the peer hasn't heard of it yet.
+        let (same, removed) = {
             let mut g = self.group();
+            let same = g.genesis() == joined.genesis();
             *g = joined;
             self.close_untrusted(&g);
             // Members of the group this device left, which the new one never heard of.
             self.endpoint.close_accepted(|id| g.state().device(id).is_some());
-        }
+            (same, g.state().removed().to_vec())
+        };
         self.forget_strangers_addresses();
-        self.store
-            .lock()
-            .set_device_known(&DeviceId::from_public_key(peer_pk).to_string(), true)
-            .map_err(|e| e.to_string())?;
+        let members = self.members();
+        for gone in left.iter().filter(|m| !members.iter().any(|n| n.id == m.id)) {
+            if !same || removed.contains(&gone.id) {
+                self.forget_device(gone.id);
+            }
+        }
         // A new group makes an earlier "you were removed" note moot.
         let _ = self.store.lock().set_setting(REMOVED_SETTING, "");
         if self.note_members() {
