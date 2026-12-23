@@ -383,10 +383,11 @@ async fn a_nearer_choice_ends_the_connection_over_the_internet() {
     let internet = Way::new(INTERNET, &b).await;
     let key = devices(&b).public_key();
     let trust: wasl_net::Trust = Arc::new(move |pk: &[u8; 32]| *pk == key);
-    let dial = devices(&a).endpoint().connect_trusting(internet.addr, trust);
+    let da = devices(&a);
+    let dial = da.endpoint().connect_trusting(internet.addr, trust);
     let link = dial.await.unwrap();
     let direct = wasl_devices::LinkPath::Direct;
-    devices(&a).adopt_link(link.clone(), direct).await;
+    da.adopt_link(link.clone(), direct).await;
     tokio::time::sleep(Duration::from_secs(7)).await;
     assert!(link.is_open(), "the folder may use the internet");
     find_by(&a, "tailscale").await.unwrap();
