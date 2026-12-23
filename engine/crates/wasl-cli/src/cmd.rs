@@ -965,13 +965,8 @@ async fn pair_add(
             .share_pair_with(&pair.id, None, to.all_devices, ids_of(&devices))
             .await
     {
-        // A folder that reaches no device is not what was asked for: taken back. On a connection of
-        // its own, as a service from before this call ends the one it came over.
-        let taken_back = match connect().await {
-            Ok(c) => c.delete_pair(&pair.id).await.is_ok(),
-            Err(_) => false,
-        };
-        if !taken_back {
+        // A folder that reaches no device is not what was asked for: taken back.
+        if c.delete_pair(&pair.id).await.is_err() {
             eprintln!("{}", t!(PairStays, pair.name));
         }
         return Err(e.into());

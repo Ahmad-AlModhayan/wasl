@@ -623,7 +623,8 @@ impl Client {
         })
         .await
     }
-    /// Shares a pair and says with whom, in one step. Returns the share code.
+    /// Shares a pair and says with whom, in one step. Returns the share code. An older daemon can't
+    /// be asked: [`ClientError::NeedsUpdate`].
     pub async fn share_pair_with(
         &self,
         id: &str,
@@ -631,6 +632,7 @@ impl Client {
         all: bool,
         devices: Vec<String>,
     ) -> Result<String, ClientError> {
+        self.since(2)?;
         self.call(Request::SharePairWith {
             id: id.into(),
             share: share.map(Into::into),

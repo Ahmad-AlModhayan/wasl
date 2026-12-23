@@ -209,7 +209,7 @@ async fn this_release_is_offered_a_folder_the_previous_one_names_it_on() {
 /// sent them, and the preview asked on the same connection is answered. From the release that has
 /// them on, it answers them.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_previous_releases_daemon_is_not_asked_to_watch_a_preview() {
+async fn the_previous_releases_daemon_is_not_asked_what_it_cannot_read() {
     let wasld = previous(PREVIOUS_WASLD);
     let root = tempfile::tempdir().unwrap();
     let old = Device::start(&wasld, root.path(), "Old").await;
@@ -229,6 +229,12 @@ async fn the_previous_releases_daemon_is_not_asked_to_watch_a_preview() {
             Err(ClientError::NeedsUpdate { behind: Behind::Peer }) => assert!(client.protocol < 2),
             Err(e) => panic!("{e:?}\n{}", old.logs()),
         }
+    }
+    // Nor is it asked to share a folder and say with whom in one step.
+    match client.share_pair_with("watched", None, true, Vec::new()).await {
+        Ok(_) => assert!(client.protocol >= 2, "protocol {}", client.protocol),
+        Err(ClientError::NeedsUpdate { behind: Behind::Peer }) => assert!(client.protocol < 2),
+        Err(e) => panic!("{e:?}\n{}", old.logs()),
     }
     // Whatever it answers, it is the daemon's answer, not a lost connection.
     let preview = client.preview("watched").await;
