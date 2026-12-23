@@ -1431,12 +1431,15 @@ impl Devices {
             let dial = self.endpoint.connect_trusting(addr, self.members_only());
             (addr, dial.await)
         });
-        let mut failed: Option<ConnectError> = None;
+        // By the address's place in the list: the last one's reason is told, whichever ended last.
+        let mut failed: Option<(usize, ConnectError)> = None;
         while let Some((addr, dialed)) = dials.next().await {
             let e = match dialed {
                 Ok(link) => match self.settle(link, addr).await {
                     Some(id) => {
-                        if self.group().state().device(&id).is_some() {
+                        // Locked until it is saved, so that no removal comes in between.
+                        let g = self.group();
+                        if g.state().device(&id).is_some() {
                             self.addresses.note_typed(id, addr);
                         }
                         return Some(Ok(id));
@@ -1447,11 +1450,16 @@ impl Devices {
             };
             // A device that is there but too old, or this one is, says more than an address that
             // was not reachable.
-            if !matches!(failed, Some(ConnectError::NeedsUpdate(_))) {
-                failed = Some(e);
+            let at = addrs.iter().position(|a| *a == addr).unwrap_or(0);
+            let says_more = |e: &ConnectError, at| (matches!(e, ConnectError::NeedsUpdate(_)), at);
+            if failed
+                .as_ref()
+                .is_none_or(|(i, f)| says_more(&e, at) > says_more(f, *i))
+            {
+                failed = Some((at, e));
             }
         }
-        failed.map(Err)
+        failed.map(|(_, e)| Err(e))
     }
 
     /// Connects to the device at `addr` (it must be in the group), then compares groups with it.

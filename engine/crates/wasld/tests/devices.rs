@@ -329,6 +329,16 @@ async fn addresses_that_lead_nowhere_do_not_hold_up_a_connection_or_a_pairing() 
     assert_eq!(db.id(), da.connect_any(&addrs).await.unwrap().unwrap());
     assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
     assert!(da.connect_any(&[]).await.is_none());
+
+    // The reason told is the last address's, also when it is the first to fail.
+    let stranger = node("Stranger");
+    let refuses = stranger.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    let alone = da.connect(refuses).await.unwrap_err();
+    let unusable = "[::1]:1".parse().unwrap();
+    let told = da.connect_any(&[unusable, refuses]).await.unwrap().unwrap_err();
+    assert_eq!(alone, told);
+    let told = da.connect_any(&[refuses, unusable]).await.unwrap().unwrap_err();
+    assert_eq!(da.connect(unusable).await.unwrap_err(), told);
 }
 
 /// A sees B at a public address, B sees A at home; both in one group, not connected.
