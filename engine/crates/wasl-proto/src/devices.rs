@@ -560,7 +560,7 @@ mod tests {
             (this.words.key.as_str(), this.words.text.as_str())
         );
         let ar = peer.in_lang(Lang::Ar);
-        assert_eq!("أعيد ضبط Pixel. اقرنه من جديد.", ar.words.text);
+        assert_eq!("أُعيد ضبط Pixel. أضِفه من جديد.", ar.words.text);
         assert_eq!(
             (ID, "Pixel", None),
             (ar.device.as_str(), ar.name.as_str(), ar.words.fix)
