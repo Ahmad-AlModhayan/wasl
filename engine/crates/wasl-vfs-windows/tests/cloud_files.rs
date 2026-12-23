@@ -489,6 +489,30 @@ fn dehydrate_unpinned_keeps_only_pinned_content() {
     assert_eq!("mine", fs::read_to_string(fx.p("mine.txt")).unwrap());
 }
 
+/// Another program reading a file for a moment (a scanner looking at what was just downloaded)
+/// does not leave its content on the disk.
+#[test]
+fn a_file_held_open_for_a_moment_is_still_freed() {
+    let fx = Fixture::new("held", FakeSource::default());
+    let a = fref("a", "1", MIB);
+    fx.root()
+        .sync(&Tree::new([file("a.bin", "a", "1", a.size, T0)]))
+        .unwrap();
+    type Free = fn(&OnDemandRoot) -> wasl_vfs_windows::Result<()>;
+    let ways: [Free; 2] = [|r| r.dehydrate_unpinned(), |r| r.dehydrate("a.bin")];
+    for free in ways {
+        assert!(read_all(&fx.p("a.bin")) == content(&a, 0, a.size));
+        let held = fs::File::open(fx.p("a.bin")).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+        free(fx.root()).unwrap();
+        assert_eq!(0, fx.on_disk("a.bin"));
+        release.join().unwrap();
+    }
+}
+
 /// Security review 2026-10: a placeholder whose identity names a file outside the folder's tree
 /// (made by another program) is not served.
 #[test]
@@ -595,6 +619,54 @@ fn a_file_freed_in_a_pinned_folder_stays_freed() {
         attrib("+P", &fx.p(last));
         fx.wait_until("the last pin", || fx.on_disk(last) == MIB);
         assert_eq!((MIB, 0), (fx.on_disk("dir/keep.bin"), fx.on_disk("dir/free.bin")));
+    }
+}
+
+/// Any later change of an "always keep" folder's attributes leaves a freed file in it freed.
+#[test]
+fn a_change_of_a_pinned_folder_does_not_download_a_freed_file() {
+    let fx = Fixture::new("touched", FakeSource::default());
+    let tree = Tree::new([
+        file("dir/keep.bin", "keep", "1", MIB, T0),
+        file("dir/free.bin", "free", "1", MIB, T0),
+        file("z.bin", "z", "1", MIB, T0),
+    ]);
+    fx.root().sync(&tree).unwrap();
+    fx.root().pin("dir").unwrap();
+    fx.root().dehydrate("dir/free.bin").unwrap();
+    attrib("+H", &fx.p("dir"));
+    // Acted on after the folder's change.
+    attrib("+P", &fx.p("z.bin"));
+    fx.wait_until("the last pin", || fx.on_disk("z.bin") == MIB);
+    assert_eq!((MIB, 0), (fx.on_disk("dir/keep.bin"), fx.on_disk("dir/free.bin")));
+}
+
+/// Freed right after its folder was pinned, while the notices of that pin are still on their way.
+#[test]
+fn a_file_freed_right_after_its_folder_is_pinned_stays_freed() {
+    let fx = Fixture::new("atonce", FakeSource::default());
+    let names: Vec<String> = (0..8).map(|i| format!("d{i}")).collect();
+    let mut nodes = vec![file("z.bin", "z", "1", MIB, T0)];
+    for d in &names {
+        nodes.push(file(&format!("{d}/free.bin"), &format!("{d}-free"), "1", MIB, T0));
+        nodes.push(file(&format!("{d}/keep.bin"), &format!("{d}-keep"), "1", MIB, T0));
+    }
+    fx.root().sync(&Tree::new(nodes)).unwrap();
+    for d in &names {
+        fx.root().pin(d).unwrap();
+        fx.root().dehydrate(format!("{d}/free.bin")).unwrap();
+    }
+    attrib("+P", &fx.p("z.bin"));
+    fx.wait_until("the last pin", || fx.on_disk("z.bin") == MIB);
+    for d in &names {
+        assert_eq!(
+            (MIB, 0),
+            (
+                fx.on_disk(&format!("{d}/keep.bin")),
+                fx.on_disk(&format!("{d}/free.bin"))
+            ),
+            "{d}"
+        );
     }
 }
 
