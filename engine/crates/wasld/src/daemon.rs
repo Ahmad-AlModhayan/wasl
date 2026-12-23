@@ -855,6 +855,11 @@ impl Daemon {
                     None => preview,
                 })
             }
+            Request::PreviewProgress { id } => ok(e.preview_progress(&id)),
+            Request::CancelPreview { id } => {
+                e.cancel_preview(&id);
+                ok(())
+            }
             Request::Sync { id, trigger } => {
                 let outcome = self.run(&id, trigger).await;
                 ok(match wasl_ipc::server::request_lang() {

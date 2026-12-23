@@ -38,10 +38,10 @@ fn ranges_meet_at_the_highest_common_version_or_say_who_is_behind() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_current_client_and_daemon_speak_version_one() {
+async fn a_current_client_and_daemon_speak_version_two() {
     let dir = tempfile::tempdir().unwrap();
     let paths = daemon(dir.path(), VersionRange::CURRENT);
-    assert_eq!(1, Client::connect(&paths).await.unwrap().protocol);
+    assert_eq!(2, Client::connect(&paths).await.unwrap().protocol);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -66,12 +66,32 @@ async fn a_client_that_needs_a_newer_version_is_told_the_daemon_is_behind() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_only_speaks_older_versions_is_told_it_is_behind() {
     let dir = tempfile::tempdir().unwrap();
-    let paths = daemon(dir.path(), r(2, 3));
+    let paths = daemon(dir.path(), r(3, 4));
     let err = Client::connect(&paths).await.err().unwrap();
     assert!(
         matches!(err, ClientError::NeedsUpdate { behind: Behind::This }),
         "{err:?}"
     );
+}
+
+/// A service from before these requests drops the connection on one it can't read, taking every
+/// call in flight with it. So they are never sent to it, and the connection stays usable.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_service_is_not_sent_the_preview_requests_it_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = daemon(dir.path(), r(1, 1));
+    let c = Client::connect(&paths).await.unwrap();
+    let behind = |e: ClientError| {
+        assert!(
+            matches!(e, ClientError::NeedsUpdate { behind: Behind::Peer }),
+            "{e:?}"
+        )
+    };
+    behind(c.preview_progress("p").await.unwrap_err());
+    behind(c.cancel_preview("p").await.unwrap_err());
+    c.call::<()>(crate::Request::Preview { id: "p".into() })
+        .await
+        .unwrap();
 }
 
 /// A client from before ranges: `{"hello":{"version":1,"nonce":..}}`, then a `Welcome` it reads

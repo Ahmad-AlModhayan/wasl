@@ -19,8 +19,8 @@ use wasl_proto::devices::DeviceName;
 use wasl_proto::syncthing::SyncthingFolder;
 use wasl_proto::{
     BinEntry, Changeset, ChangesetDetails, ConflictChoice, ConflictDetails, ConflictRecord, ConflictUndo,
-    DeletionReview, FileVersions, JournalReport, Lang, OplogFilter, OplogPage, Pair, Preview, RestoreResult,
-    RevertReport, RunEvent, RunItem, RunOutcome, RunRecord, Trigger, VersionRef, Watch,
+    DeletionReview, FileVersions, JournalReport, Lang, OplogFilter, OplogPage, Pair, Preview, Progress,
+    RestoreResult, RevertReport, RunEvent, RunItem, RunOutcome, RunRecord, Trigger, VersionRef, Watch,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -289,6 +289,27 @@ impl Client {
     }
     pub async fn preview(&self, id: &str) -> Result<Preview, ClientError> {
         self.call(Request::Preview { id: id.into() }).await
+    }
+    /// A daemon drops the connection on a request it can't read, and every call in flight with it,
+    /// so one added in protocol `version` is only sent to a daemon that speaks it.
+    fn since(&self, version: u32) -> Result<(), ClientError> {
+        if self.protocol < version {
+            return Err(ClientError::NeedsUpdate { behind: Behind::Peer });
+        }
+        Ok(())
+    }
+
+    /// The progress of the preview [`Client::preview`] is making, on this connection or another;
+    /// None when none is being made. An older daemon can't be asked: [`ClientError::NeedsUpdate`].
+    pub async fn preview_progress(&self, id: &str) -> Result<Option<Progress>, ClientError> {
+        self.since(2)?;
+        self.call(Request::PreviewProgress { id: id.into() }).await
+    }
+    /// Stops the pair's preview; [`Client::preview`] then fails as cancelled. An older daemon can't
+    /// be asked: [`ClientError::NeedsUpdate`].
+    pub async fn cancel_preview(&self, id: &str) -> Result<(), ClientError> {
+        self.since(2)?;
+        self.call(Request::CancelPreview { id: id.into() }).await
     }
     pub async fn sync(&self, id: &str, trigger: Trigger) -> Result<RunOutcome, ClientError> {
         self.call(Request::Sync {

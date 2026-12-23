@@ -22,6 +22,7 @@ use std::process::Command;
 use std::time::Duration;
 use support::{CURRENT, Device, PAIR_ID, eventually, expect_file, id_of, pair, share_folder};
 use wasl_core::{Reach, Route};
+use wasl_ipc::{Behind, ClientError};
 use wasl_store::Pair;
 
 const PREVIOUS_WASLD: &str = "WASL_PREVIOUS_WASLD";
@@ -165,6 +166,37 @@ async fn the_previous_release_gets_the_files_of_a_share_this_one_accepts_again()
 async fn this_release_gets_the_files_of_a_share_the_previous_one_accepts_again() {
     let (_root, old, new) = mixed().await;
     accept_the_same_share_again(&new, &old).await;
+}
+
+/// The previous release's daemon can't read the requests that watch and stop a preview, so this
+/// tree's client doesn't send them, and the preview asked on the same connection is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_previous_releases_daemon_is_not_asked_to_watch_a_preview() {
+    let wasld = previous(PREVIOUS_WASLD);
+    let root = tempfile::tempdir().unwrap();
+    let old = Device::start(&wasld, root.path(), "Old").await;
+    let mut p = Pair::new("watched", "Watched", &old.folder.display().to_string());
+    p.route = Route::Devices;
+    p.reach = Reach::Lan;
+    let client = old.client().await;
+    client.create_pair(p).await.unwrap();
+
+    let behind = |e: ClientError| {
+        assert!(
+            matches!(e, ClientError::NeedsUpdate { behind: Behind::Peer }),
+            "{e:?}"
+        )
+    };
+    behind(client.preview_progress("watched").await.unwrap_err());
+    behind(client.cancel_preview("watched").await.unwrap_err());
+    // Whatever it answers, it is the daemon's answer, not a lost connection.
+    let preview = client.preview("watched").await;
+    assert!(
+        matches!(preview, Ok(_) | Err(ClientError::Remote(_))),
+        "{preview:?}\n{}",
+        old.logs()
+    );
+    client.pairs().await.unwrap();
 }
 
 /// The previous release's command line connects to this tree's daemon and lists its pairs.
