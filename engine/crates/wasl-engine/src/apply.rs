@@ -179,10 +179,21 @@ impl Apply {
     /// Moves a file the plan wants gone to the bin, unless it changed since the plan. `false`: left
     /// alone.
     pub(crate) async fn delete(&self, key: &str, rel: &str, reason: &str) -> Result<bool> {
-        if !self.as_planned(rel).await? {
+        let (as_planned, now) = self.look(rel).await?;
+        if !as_planned {
             return Ok(false);
         }
-        self.bin(key, rel, reason).await?;
+        match now {
+            Some(seen) if !seen.is_dir => {
+                let (r, size) = (rel.to_owned(), seen.size);
+                let Some(location) = self.fs(move |fs| fs.bin_unless_saved(&r, &seen)).await? else {
+                    return Ok(false);
+                };
+                self.index_binned(key, rel, reason, location, size).await?;
+                self.trim_versions(key).await?;
+            }
+            _ => self.bin(key, rel, reason).await?,
+        }
         kill_point!(self, AfterBin);
         Ok(true)
     }

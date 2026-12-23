@@ -639,6 +639,10 @@ impl LocalFs for SlowOpenFs {
         run(&self.slow.after_swap);
         r
     }
+    fn bin_unless_saved(&self, rel: &str, seen: &wasl_fs::FsEntry) -> std::io::Result<Option<String>> {
+        run(&self.slow.before_swap);
+        self.inner.bin_unless_saved(rel, seen)
+    }
     fn bin_copy(&self, rel: &str) -> std::io::Result<Option<String>> {
         self.inner.bin_copy(rel)
     }

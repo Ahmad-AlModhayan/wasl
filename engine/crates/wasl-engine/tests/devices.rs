@@ -353,6 +353,28 @@ async fn a_file_saved_in_the_moment_another_arrives_under_its_name_is_never_lost
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_file_saved_in_the_moment_its_deletion_arrives_stays() {
+    let saves = Arc::new(common::SlowOpens::default());
+    let a = Device::new(1);
+    let b = Device::build(2, None, Disk::Saved(saves.clone()));
+    a.write("n.txt", b"the first");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    std::fs::remove_file(a.root.join("n.txt")).unwrap();
+    a.sync.scan().await.unwrap();
+    b.sync.scan().await.unwrap();
+    let place = b.root.join("n.txt");
+    *saves.before_swap.lock().unwrap() = Some(Box::new(move || std::fs::write(place, "saved on B").unwrap()));
+    let r = b.sync.pull(&b.link_to(&a)).await.unwrap();
+    assert!(saves.before_swap.lock().unwrap().is_none());
+    assert_eq!((1, 0), (r.deferred, b.bin_count()));
+    b.pull_from(&a).await;
+    a.pull_from(&b).await;
+    assert_eq!(b"saved on B".to_vec(), b.files()["n.txt"]);
+    assert_eq!(a.files(), b.files());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn concurrent_edits_keep_both_and_converge() {
     let (a, b) = (Device::new(1), Device::new(2));
     a.write("plan.txt", b"base");

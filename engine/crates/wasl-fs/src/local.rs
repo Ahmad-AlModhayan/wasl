@@ -128,6 +128,19 @@ pub trait LocalFs: Send + Sync {
     /// Moves the file at `rel` to the recycle bin. Returns an opaque location for restoring it.
     fn move_to_bin(&self, rel: &str) -> io::Result<String>;
 
+    /// [`LocalFs::move_to_bin`] for the file the caller saw as `seen`. `None`: somebody saved it
+    /// since, and it stays.
+    ///
+    /// This default looks right before it moves the file. One saved between the two is in the bin.
+    fn bin_unless_saved(&self, rel: &str, seen: &FsEntry) -> io::Result<Option<String>> {
+        match self.stat(rel)? {
+            Some(now) if (now.is_dir, now.size, now.mtime_ms) == (seen.is_dir, seen.size, seen.mtime_ms) => {
+                self.move_to_bin(rel).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Puts a binned file back at `rel` (which must not exist).
     fn restore_from_bin(&self, location: &str, rel: &str) -> io::Result<()>;
 

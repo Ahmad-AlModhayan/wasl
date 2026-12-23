@@ -171,8 +171,9 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
   disk refuses a name that is taken, in whatever spelling it takes for the same name. Where a file
   was, Linux, Android and macOS let the two files change places, and what comes out is looked at:
   if somebody saved it since, they change places again. What is recorded is the arriving file's own
-  size and time, and a file read within two seconds of its own time is read once more by the next
-  scan, because a coarse clock can give a later save the same time.
+  size and time. A file that is to be deleted and was saved in the moment it went to the bin comes
+  back from there, and waits as well. A file read within two seconds of its own time is read once
+  more by the next scan, because a coarse clock can give a later save the same time.
 - **What is left of that gap** is the time between the last look at a place and the swap, well under
   a millisecond:
   - A program that puts a new file over the old one is not noticed on Windows, or on a disk where

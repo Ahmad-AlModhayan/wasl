@@ -60,6 +60,32 @@ impl StdFs {
         Ok(p)
     }
 
+    /// Moves the file at `rel` to the bin: its location there, and whether that was a rename.
+    fn to_bin(&self, rel: &str) -> io::Result<(String, bool)> {
+        let src = self.path(rel)?;
+        if rel.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the pair root cannot be binned",
+            ));
+        }
+        fs::create_dir_all(&self.bin_dir)?;
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        // Never over a binned file, even one another process put there.
+        loop {
+            let location = format!(
+                "{}_{}_{name}",
+                now_ms(),
+                BIN_COUNTER.fetch_add(1, Ordering::Relaxed)
+            );
+            let target = self.bin_path(&location)?;
+            if fs::symlink_metadata(&target).is_err() {
+                let renamed = move_file(&src, &target)?;
+                return Ok((location, renamed));
+            }
+        }
+    }
+
     /// Makes the staged file ready to take the name `rel`: its time is set and it is on disk before
     /// it does, so after a power cut the file is the old one or the whole new one, never a name
     /// with nothing behind it. Returns the place and what will be there.
@@ -135,10 +161,11 @@ macro_rules! moment {
 }
 
 /// Moves `from` to `to`, copying when they are on different volumes. A file saved while it is
-/// copied stays, and the copy goes: the caller tries again.
-fn move_file(from: &Path, to: &Path) -> io::Result<()> {
+/// copied stays, and the copy goes: the caller tries again. Whether it was a rename, so that `to`
+/// is the very file `from` was.
+fn move_file(from: &Path, to: &Path) -> io::Result<bool> {
     if fs::rename(from, to).is_ok() {
-        return Ok(());
+        return Ok(true);
     }
     let before = stamp(from)?;
     fs::copy(from, to)?;
@@ -146,7 +173,7 @@ fn move_file(from: &Path, to: &Path) -> io::Result<()> {
         let _ = fs::remove_file(to);
         return Err(io::Error::other("the file was saved while it was moved"));
     }
-    fs::remove_file(from)
+    fs::remove_file(from).map(|()| false)
 }
 
 /// Whether nothing has the name `to`: an error of kind `AlreadyExists` when something has, in
@@ -284,6 +311,15 @@ fn not_offered(e: &io::Error) -> bool {
         return [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS, Errno::INVAL].contains(&code);
     }
     e.kind() == io::ErrorKind::Unsupported
+}
+
+/// Whether the file at `p` is still the one seen as `seen`.
+fn is_as_seen(p: &Path, seen: &FsEntry) -> io::Result<bool> {
+    match fs::symlink_metadata(p) {
+        Ok(m) => Ok(m.is_file() && m.len() == seen.size && mtime_ms(&m) == seen.mtime_ms),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// What tells one saved state of a file from another.
@@ -436,11 +472,7 @@ impl LocalFs for StdFs {
     ) -> io::Result<Option<FsEntry>> {
         let (target, new) = self.ready(staged, rel, mtime_ms)?;
         let copy = copy.map(|c| self.bin_path(c)).transpose()?;
-        let as_seen = |p: &Path| match fs::symlink_metadata(p) {
-            Ok(m) => Ok(m.is_file() && m.len() == seen.size && self::mtime_ms(&m) == seen.mtime_ms),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
-        };
+        let as_seen = |p: &Path| is_as_seen(p, seen);
         moment!("before the last look");
         if !as_seen(&target)? {
             return Ok(None);
@@ -557,28 +589,23 @@ impl LocalFs for StdFs {
     }
 
     fn move_to_bin(&self, rel: &str) -> io::Result<String> {
+        self.to_bin(rel).map(|(location, _)| location)
+    }
+
+    fn bin_unless_saved(&self, rel: &str, seen: &FsEntry) -> io::Result<Option<String>> {
         let src = self.path(rel)?;
-        if rel.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the pair root cannot be binned",
-            ));
+        if !is_as_seen(&src, seen)? {
+            return Ok(None);
         }
-        fs::create_dir_all(&self.bin_dir)?;
-        let name = rel.rsplit('/').next().unwrap_or(rel);
-        // Never over a binned file, even one another process put there.
-        loop {
-            let location = format!(
-                "{}_{}_{name}",
-                now_ms(),
-                BIN_COUNTER.fetch_add(1, Ordering::Relaxed)
-            );
-            let target = self.bin_path(&location)?;
-            if fs::symlink_metadata(&target).is_err() {
-                move_file(&src, &target)?;
-                return Ok(location);
-            }
+        moment!("before the move to the bin");
+        let (location, renamed) = self.to_bin(rel)?;
+        // What went is there to look at. If the name is taken again by now, that is a newer save,
+        // and this one stays in the bin.
+        let binned = self.bin_path(&location)?;
+        if renamed && !is_as_seen(&binned, seen).unwrap_or(true) && move_own(&binned, &src).is_ok() {
+            return Ok(None);
         }
+        Ok(Some(location))
     }
 
     fn bin_copy(&self, rel: &str) -> io::Result<Option<String>> {
@@ -844,6 +871,26 @@ mod tests {
                 assert_eq!(None, f.replace().unwrap(), "{plain} {point}");
                 assert_eq!("by hand!", f.read("a.txt"), "{plain} {point}");
             }
+        }
+    }
+
+    #[test]
+    fn a_file_saved_in_the_moment_it_is_deleted_stays() {
+        for (over, saved) in [(false, true), (true, true), (false, false)] {
+            let f = Folder::new();
+            let a = f.root.join("a.txt");
+            fs::write(&a, "earlier").unwrap();
+            filetime::set_file_mtime(&a, FileTime::from_unix_time(1_700_000_000, 0)).unwrap();
+            let seen = f.fs.stat("a.txt").unwrap().unwrap();
+            match (saved, over) {
+                (false, _) => {}
+                (_, true) => at("before the move to the bin", save_over(&a, "by hand")),
+                (_, false) => at("before the move to the bin", write_into(&a, "by hand")),
+            }
+            let gone = f.fs.bin_unless_saved("a.txt", &seen).unwrap();
+            assert_eq!(!saved, gone.is_some());
+            assert_eq!(!saved, f.names().is_empty());
+            assert!(!saved || f.read("a.txt") == "by hand");
         }
     }
 
