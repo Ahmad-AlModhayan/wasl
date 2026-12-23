@@ -141,6 +141,12 @@ pub trait Remote: Send + Sync {
         Ok(None)
     }
 
+    /// The folder's own ID, which is what [`Remote::whereabouts`] names it by: a folder saved by
+    /// Drive's alias for My Drive has another. A wrapper passes it on.
+    async fn real_id(&self, folder_id: &str) -> Result<String> {
+        Ok(folder_id.to_owned())
+    }
+
     /// Where the item is now, read past any listing cache: a listing can leave out an item that is
     /// there, so one that is missing from it is asked about before anything is deleted for it. For
     /// files and folders. A gone item is an answer, not an error.

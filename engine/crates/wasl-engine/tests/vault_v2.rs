@@ -1066,3 +1066,41 @@ async fn a_chunk_download_that_does_not_stop_is_cut_off() {
         "{written} bytes written"
     );
 }
+
+/// The top of My Drive, saved by its alias: a file there that Drive has but doesn't list yet is
+/// asked about and stays, encrypted or not.
+#[tokio::test]
+async fn at_the_top_of_my_drive_a_file_not_listed_yet_stays() {
+    for kind in ["plain", "format 1", "format 2"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let w = World::with(
+            |p| {
+                p.drive_folder_id = Some(wasl_drive::MY_DRIVE.into());
+                p.vault_id = (kind != "plain").then(|| "v".into());
+            },
+            Some(Box::new(move |drive| -> Arc<dyn Remote> {
+                match kind {
+                    "plain" => drive,
+                    "format 1" => {
+                        let k = Arc::new(wasl_crypto::VaultKeys::new([0x11; 32], [0x22; 32]));
+                        Arc::new(wasl_engine::VaultRemote::new(drive, k, dir))
+                    }
+                    _ => Arc::new(VaultV2Remote::new(drive, keys(), dir)),
+                }
+            })),
+        );
+        w.write("old.txt", "old");
+        w.sync().await;
+        w.drive.lag_listing(true);
+        w.write("new.txt", "new");
+        w.write("dir/in.txt", "in");
+        w.sync().await;
+        let before = w.local_files();
+        assert_eq!(3, before.len());
+
+        let run = w.sync_from_preview().await;
+        assert_eq!(before, w.local_files(), "{kind}: {:?}", run.message);
+        assert!(w.drive.calls("Whereabouts") > 0, "{kind}: Drive was asked");
+    }
+}

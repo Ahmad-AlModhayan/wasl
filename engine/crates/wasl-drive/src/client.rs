@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 
 use crate::limiter::BandwidthLimiter;
 use crate::models::{
-    About, ChangeList, DriveFile, DriveList, FILE_FIELDS, FOLDER_MIME, FileList, NewFileMetadata,
+    About, ChangeList, DriveFile, DriveList, FILE_FIELDS, FOLDER_MIME, FileList, MY_DRIVE, NewFileMetadata,
     PatchFileMetadata, PatchRevision, Revision, RevisionList, SharedDrive, StartPageToken,
 };
 use crate::{DriveError, Result};
@@ -439,7 +439,7 @@ impl DriveClient {
 
     /// The id of the My Drive root.
     pub async fn root_id(&self, account: &str) -> Result<String> {
-        Ok(self.get_file(account, "root").await?.id)
+        Ok(self.get_file(account, MY_DRIVE).await?.id)
     }
 
     pub async fn get_file(&self, account: &str, file_id: &str) -> Result<DriveFile> {

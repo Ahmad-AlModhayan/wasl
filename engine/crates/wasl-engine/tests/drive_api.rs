@@ -518,3 +518,103 @@ async fn drive_says_where_an_item_is_by_its_id() {
     assert_eq!(Whereabouts::In(None), remote.whereabouts("shared").await.unwrap());
     assert!(remote.whereabouts("refused").await.is_err());
 }
+
+/// An encrypted folder at the top of My Drive, saved by its alias, while Drive's items name it by
+/// its ID. Listed as empty, every file in it would be deleted on this device.
+#[tokio::test]
+async fn an_encrypted_my_drive_named_by_its_alias_lists_the_same() {
+    use wasl_crypto::v2::{DirId, Placement, VaultKeysV2, names};
+
+    let keys = Arc::new(VaultKeysV2::from_ikm(&[0x42; 32]));
+    let top_file = names::encrypt_name(&keys, &DirId::ROOT, "top.txt").unwrap();
+    let folder = names::encrypt_name(&keys, &DirId::ROOT, "docs").unwrap();
+    let dir_id = DirId::random().unwrap();
+    let at = Placement::from_encrypted(&DirId::ROOT, &folder).unwrap();
+    let prop = dir_id.to_property(&keys, &at);
+    let inner_file = names::encrypt_name(&keys, &dir_id, "inside.txt").unwrap();
+
+    let file = |id: &str, name: &str, parent: &str| {
+        format!(
+            r#"{{"id":"{id}","name":"{name}","mimeType":"application/octet-stream","parents":["{parent}"],
+                "size":"9","md5Checksum":"{id}","modifiedTime":"2026-01-02T03:04:05.000Z","version":"1"}}"#
+        )
+    };
+    let in_root = format!(
+        r#"{},{{"id":"DOCS","name":"{folder}","mimeType":"application/vnd.google-apps.folder",
+            "parents":["ROOT"],"appProperties":{{"wasl.dir":"{prop}"}},"version":"1"}}"#,
+        file("TOP", &top_file, "ROOT")
+    );
+    let in_docs = file("INSIDE", &inner_file, "DOCS");
+
+    let server = MockServer::builder().start().await;
+    let get = |p: &str| Mock::given(method("GET")).and(path(format!("/drive/v3/{p}")));
+    for id in ["root", "ROOT"] {
+        get(&format!("files/{id}"))
+            .respond_with(json(
+                r#"{"id":"ROOT","name":"My Drive","mimeType":"application/vnd.google-apps.folder"}"#.into(),
+            ))
+            .mount(&server)
+            .await;
+    }
+    get("changes/startPageToken")
+        .respond_with(json(r#"{"startPageToken":"1"}"#.into()))
+        .mount(&server)
+        .await;
+    get("changes")
+        .respond_with(json(r#"{"newStartPageToken":"1","changes":[]}"#.into()))
+        .mount(&server)
+        .await;
+    // Folder by folder for the first, live listing; anything else is the full read.
+    for (id, files) in [("root", &in_root), ("ROOT", &in_root), ("DOCS", &in_docs)] {
+        get("files")
+            .and(query_param("q", format!("'{id}' in parents and trashed = false")))
+            .respond_with(json(format!(r#"{{"files":[{files}]}}"#)))
+            .mount(&server)
+            .await;
+    }
+    get("files")
+        .respond_with(json(format!(r#"{{"files":[{in_root},{in_docs}]}}"#)))
+        .with_priority(9)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    for (i, saved_as) in ["ROOT", "root"].into_iter().enumerate() {
+        let store = SharedStore::new(Store::open(dir.path().join(format!("{i}.db"))).unwrap());
+        store.lock().set_account_email(ACCOUNT, ACCOUNT).unwrap();
+        let client = Arc::new(DriveClient::with_http(
+            DriveClient::http_client_builder().build().unwrap(),
+            Arc::new(Tokens),
+            DriveClientConfig {
+                endpoints: DriveEndpoints {
+                    base: format!("{}/drive/v3", server.uri()),
+                    upload: format!("{}/upload/drive/v3", server.uri()),
+                },
+                ..DriveClientConfig::default()
+            },
+        ));
+        let cache = Arc::new(DriveNodeCache::new(client.clone(), Arc::new(store.clone())));
+        let vault = wasl_engine::VaultV2Remote::new(
+            Arc::new(DriveRemote {
+                account: ACCOUNT.into(),
+                client,
+                cache: cache.clone(),
+                sessions: Arc::new(store.clone()),
+                flagged: Default::default(),
+            }),
+            keys.clone(),
+            dir.path().join("tmp"),
+        );
+        for from in ["live", "cache"] {
+            let listing = vault.list_subtree(saved_as, None).await.unwrap();
+            let mut listed: Vec<&str> = listing.entries.iter().map(|e| e.key.as_str()).collect();
+            listed.sort_unstable();
+            assert_eq!(
+                vec!["docs", "docs/inside.txt", "top.txt"],
+                listed,
+                "{saved_as}, {from}"
+            );
+            cache.refresh(ACCOUNT, None, false).await.unwrap();
+        }
+    }
+}
