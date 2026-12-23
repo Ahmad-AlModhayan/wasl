@@ -208,3 +208,13 @@ async fn tries_used_by_a_lasting_failure_are_not_counted_against_a_passing_one()
     assert!(s.needs_you.is_empty());
     assert_eq!(Some(1), s.retry.map(|r| r.attempt));
 }
+
+/// Status reads the folder's size from what a run left stored, so the run has to store it.
+#[tokio::test]
+async fn a_run_leaves_the_folders_size_stored() {
+    let w = World::new();
+    w.write("a.txt", "abc");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    let stored = w.engine.store().lock().setting("folder_bytes:p1").unwrap();
+    assert_eq!(Some("3".to_owned()), stored);
+}

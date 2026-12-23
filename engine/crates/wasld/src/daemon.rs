@@ -74,6 +74,8 @@ pub struct Daemon {
     /// One lock per pair, held while it is read and saved again, so a patch keeps what another
     /// edit just wrote. Per pair: a folder move waits on Drive, and another pair's Pause must not.
     edits: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Room left on the pairs' drives, asked for off the status path.
+    free_space: crate::disk::FreeSpace,
     /// The agent accept waiting for the person's confirmation, if any (one at a time).
     confirming: Arc<Mutex<Option<Pending>>>,
     /// How long each changeset waits before its next confirmation (after a refusal).
@@ -247,6 +249,7 @@ impl Daemon {
             pairs,
             user_folders: cfg.user_folders.unwrap_or_else(crate::suggest::user_folders),
             edits: Mutex::new(HashMap::new()),
+            free_space: Default::default(),
             confirming: Arc::new(Mutex::new(None)),
             cooldowns: Mutex::new(Cooldowns::default()),
             unnamed_logged: Mutex::default(),
@@ -543,7 +546,7 @@ impl Daemon {
                 folder_bytes,
                 skipped,
                 peers: self.peers(&pair.id, &devices),
-                free_bytes: crate::disk::free_bytes(&pair.local_root),
+                free_bytes: self.free_space.get(&pair.local_root),
                 status: folders.iter().find(|f| f.pair_id == pair.id).cloned(),
                 pair,
             });
@@ -579,7 +582,7 @@ impl Daemon {
         let mut logged = self.unnamed_logged.lock().unwrap_or_else(|p| p.into_inner());
         let statuses = self
             .engine
-            .folder_statuses(lang, &|p| crate::disk::free_bytes(&p.local_root), &mut |line| {
+            .folder_statuses(lang, &|p| self.free_space.get(&p.local_root), &mut |line| {
                 if logged.insert(line.clone()) {
                     eprintln!("{line}");
                 }
@@ -2279,5 +2282,61 @@ mod confirm_tests {
             !shown.contains(&token) && shown.contains("claude-code"),
             "{shown}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokens::MemorySecrets;
+
+    /// #104: asking a hung network mount for its room blocked the whole status answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drive_that_does_not_answer_does_not_delay_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(DaemonConfig {
+            data_dir: dir.path().join("data"),
+            oauth: OAuthConfig {
+                client_id: "test".into(),
+                client_secret: "test".into(),
+                auth_url: "http://127.0.0.1:9/auth".into(),
+                token_url: "http://127.0.0.1:9/token".into(),
+                userinfo_url: "http://127.0.0.1:9/userinfo".into(),
+                scopes: vec![],
+            },
+            secrets: Arc::new(MemorySecrets::default()),
+            vault_keys: Arc::new(MemorySecrets::default()),
+            drive_endpoints: None,
+            open_browser: false,
+            device_name: "Test PC".into(),
+            sign_in_timeout: Duration::from_secs(10),
+            devices: None,
+            view_backend: None,
+            view_refresh: Duration::from_secs(300),
+            user_folders: Some(Vec::new()),
+        })
+        .unwrap();
+        let folder = dir.path().join("Sync");
+        daemon
+            .store
+            .lock()
+            .create_pair(&Pair::new("p1", "Sync", folder.to_str().unwrap()))
+            .unwrap();
+        let (_never, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        daemon.free_space.answer_with(move |_| {
+            let _ = wait.lock().unwrap().recv();
+            None
+        });
+        let status = daemon.clone();
+        let answered = tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::task::spawn_blocking(move || status.status(Lang::En)),
+        )
+        .await
+        .expect("status answered while the drive did not")
+        .unwrap()
+        .unwrap();
+        assert_eq!(None, answered.pairs[0].free_bytes);
     }
 }
