@@ -336,6 +336,13 @@ impl Engine {
             .contains_key(pair_id)
     }
 
+    /// Whether the pair's own folder can be opened now. May block for as long as the place it is on does.
+    pub fn folder_opens(&self, pair: &Pair) -> bool {
+        self.env
+            .local_fs(pair)
+            .is_ok_and(|fs| crate::support::root_gone(fs.as_ref()).is_none())
+    }
+
     /// Whether the local path `rel` (local names, `/`-separated) is as the last sync left it: a
     /// file with the size and mtime the baseline holds, a folder the baseline holds, or nothing
     /// where the baseline has nothing. A run's own writes pass once the run has recorded them; an

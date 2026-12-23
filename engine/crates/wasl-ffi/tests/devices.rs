@@ -670,7 +670,7 @@ async fn a_device_needing_an_update_comes_back_typed_through_the_binding() {
         panic!("a typed reason");
     };
     assert_eq!((b_id.as_str(), "Galaxy"), (r.device.as_str(), r.name.as_str()));
-    assert_eq!("أعيد ضبط Galaxy. اقرنه من جديد.", r.words.text);
+    assert_eq!("أُعيد ضبط Galaxy. أضِفه من جديد.", r.words.text);
     a.devices.remove_device(r.device).unwrap();
     assert!(matches!(
         a.devices.connect_typed(at.to_string(), Lang::En).await,
