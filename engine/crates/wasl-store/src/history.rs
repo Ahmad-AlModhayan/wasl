@@ -41,10 +41,17 @@ fn conflict_from_row(r: &Row<'_>) -> rusqlite::Result<ConflictRecord> {
 
 /// The trigger as one of its fixed words.
 fn trigger_word(trigger: &str) -> &'static str {
-    ["manual", "preview", "schedule", "instant", "automation"]
-        .into_iter()
-        .find(|w| *w == trigger)
-        .unwrap_or("other")
+    [
+        "manual",
+        "preview",
+        "schedule",
+        "instant",
+        "automation",
+        "restore",
+    ]
+    .into_iter()
+    .find(|w| *w == trigger)
+    .unwrap_or("other")
 }
 
 impl Store {
@@ -110,7 +117,8 @@ impl Store {
             // Better added up again at the next status than left old.
             let _ = self.remove_setting(&crate::pairs::folder_bytes_key(&pair));
         }
-        self.log_run_end(id, status, stats, error_kind, ended_at)?;
+        // A log line that can't be made never fails a run that is already recorded.
+        let _ = self.log_run_end(id, status, stats, error_kind, ended_at);
         Ok(())
     }
 

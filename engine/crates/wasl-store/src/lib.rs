@@ -248,6 +248,15 @@ impl Store {
         self.log.as_ref()
     }
 
+    /// Runs `f` with nothing written to the log: for history brought in from elsewhere, which
+    /// would read as if it had just happened.
+    pub fn unlogged<T>(&mut self, f: impl FnOnce(&mut Store) -> T) -> T {
+        let log = self.log.take();
+        let out = f(self);
+        self.log = log;
+        out
+    }
+
     /// Sets the device id (`DeviceKey::id()`, as Wasl writes it) that agent changes are recorded
     /// under in the op-log (ADR-0002: the store doesn't hold the device key, so the engine passes
     /// the id in). `None` turns the op-log writes of agent changes off.

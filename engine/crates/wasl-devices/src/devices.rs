@@ -50,7 +50,7 @@ use wasl_proto::{
     device_status,
     devices::{UNNAMED_DEVICE, fit_name},
 };
-use wasl_store::{NewOffer, OfferState, Pair, RunStats, SharedStore};
+use wasl_store::{LogValue, NewOffer, OfferState, Pair, RunStats, SharedStore};
 
 use crate::addresses::AddressBook;
 use crate::status::{DeviceInfo, DevicePort, LinkPath, OfferInfo, OfferStatus, PairSharing};
@@ -1670,6 +1670,8 @@ impl Devices {
         }
         // News of the group first, so a device removed elsewhere gets nothing from this run.
         self.exchange_groups().await;
+        let started = std::time::Instant::now();
+        self.note("devices.start", &pair.id, &[]);
         let (mut result, mut ignored);
         loop {
             (result, ignored) = self.sync_once(pair).await;
@@ -1684,6 +1686,15 @@ impl Devices {
         }
         // Also when no device answered: the scan alone may have changed what the folder holds.
         let _ = self.store.lock().store_folder_bytes(&pair.id);
+        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.note(
+            "devices.end",
+            &pair.id,
+            &[
+                ("status", LogValue::Word(result.status.as_str())),
+                ("ms", LogValue::Num(ms)),
+            ],
+        );
         if pair.route == wasl_core::Route::Devices {
             self.record(pair, &result, ignored, trigger);
         }
@@ -1727,6 +1738,15 @@ impl Devices {
             }
         }
         None
+    }
+
+    /// A line in the log about a pair's device sync.
+    fn note(&self, what: &'static str, pair_id: &str, more: &[(&'static str, LogValue)]) {
+        if let Some(log) = self.store.lock().log() {
+            let mut fields = vec![("folder", LogValue::folder(pair_id))];
+            fields.extend_from_slice(more);
+            log.event(what, &fields);
+        }
     }
 
     /// A pair synced only with devices records its runs like a Drive pair (a Drive-and-devices

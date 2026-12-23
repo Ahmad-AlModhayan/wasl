@@ -63,15 +63,12 @@ fn main() {
         }
         (paths.clone(), release_config(&paths))
     };
-    let log = wasl_store::Log::in_dir(paths.data.join(wasld::LOG_DIR));
-    log.record_panics();
+    wasl_store::Log::in_dir(paths.data.join(wasld::LOG_DIR)).record_panics();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap_or_else(|e| fail(&e.to_string()));
     if let Err(e) = rt.block_on(wasld::serve(&paths, cfg, Timing::default())) {
-        // Why goes to stderr only: it can name a path.
-        log.event("error.stopped", &[]);
         fail(&e);
     }
 }

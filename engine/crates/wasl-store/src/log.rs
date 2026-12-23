@@ -14,6 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const CURRENT: &str = "wasl.log";
 const OLD: usize = 3;
 const MAX_BYTES: u64 = 512 * 1024;
+/// One line at a time in the whole process: two handles on one folder rotate it once.
+static WRITING: Mutex<()> = Mutex::new(());
 
 /// What a field of a log line can hold.
 #[derive(Debug, Clone, Copy)]
@@ -47,7 +49,7 @@ impl std::fmt::Display for Value {
 
 #[derive(Debug, Clone)]
 pub struct Log {
-    dir: Arc<Mutex<PathBuf>>,
+    dir: Arc<PathBuf>,
     max_bytes: u64,
 }
 
@@ -55,7 +57,7 @@ impl Log {
     /// The log kept in `dir`, which is made at the first line.
     pub fn in_dir(dir: impl Into<PathBuf>) -> Log {
         Log {
-            dir: Arc::new(Mutex::new(dir.into())),
+            dir: Arc::new(dir.into()),
             max_bytes: MAX_BYTES,
         }
     }
@@ -110,14 +112,17 @@ impl Log {
 
     fn write(&self, line: &str) {
         // A panic while writing must not take later lines with it.
-        let dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
-        if fs::create_dir_all(&*dir).is_err() {
+        let _one = WRITING.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = &*self.dir;
+        if fs::create_dir_all(dir).is_err() {
             return;
         }
         let path = dir.join(CURRENT);
         let size = fs::metadata(&path).map_or(0, |m| m.len());
-        if size > 0 && size + line.len() as u64 > self.max_bytes {
-            rotate(&dir);
+        // A log that can't be moved aside grows for a while, then takes no more.
+        if size > 0 && size + line.len() as u64 > self.max_bytes && !rotate(dir) && size > self.max_bytes * 2
+        {
+            return;
         }
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
             let _ = file.write_all(line.as_bytes());
@@ -126,7 +131,8 @@ impl Log {
 
     /// The newest lines, oldest first, in at most `max` bytes of whole lines.
     pub fn tail(&self, max: usize) -> String {
-        let dir = self.dir.lock().unwrap_or_else(|p| p.into_inner());
+        let _one = WRITING.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = &*self.dir;
         let mut text = String::new();
         for n in (0..=OLD).rev() {
             text.push_str(&fs::read_to_string(dir.join(file_name(n))).unwrap_or_default());
@@ -155,10 +161,17 @@ fn file_name(n: usize) -> String {
     }
 }
 
-fn rotate(dir: &Path) {
-    for n in (0..OLD).rev() {
+/// Moves each file one older. The current one goes aside first: when something holds it, the older
+/// ones stay as they are rather than being dropped one by one.
+fn rotate(dir: &Path) -> bool {
+    let aside = dir.join("wasl.rotating");
+    if fs::rename(dir.join(CURRENT), &aside).is_err() {
+        return false;
+    }
+    for n in (1..OLD).rev() {
         let _ = fs::rename(dir.join(file_name(n)), dir.join(file_name(n + 1)));
     }
+    fs::rename(aside, dir.join(file_name(1))).is_ok()
 }
 
 fn now_ms() -> u64 {
@@ -225,6 +238,25 @@ mod tests {
             .collect();
         assert_eq!(Some(&99), ns.last());
         assert!(ns.windows(2).all(|w| w[1] == w[0] + 1), "{ns:?}");
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_moved_aside_keeps_the_older_ones_and_stops_growing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = Log::in_dir(dir.path());
+        log.max_bytes = 200;
+        fs::write(dir.path().join("wasl.3.log"), "oldest\n").unwrap();
+        // A folder in the way of the name the current file is moved to.
+        fs::create_dir(dir.path().join("wasl.rotating")).unwrap();
+        fs::write(dir.path().join("wasl.rotating").join("x"), "x").unwrap();
+        for n in 0..100 {
+            log.event("tick", &[("n", Value::Num(n))]);
+        }
+        assert_eq!(
+            "oldest\n",
+            fs::read_to_string(dir.path().join("wasl.3.log")).unwrap()
+        );
+        assert!(fs::metadata(dir.path().join(CURRENT)).unwrap().len() < 600);
     }
 
     #[test]

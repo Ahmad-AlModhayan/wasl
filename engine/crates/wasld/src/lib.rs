@@ -46,8 +46,11 @@ fn bind<H: Handler>(paths: &Paths, handler: H) -> std::io::Result<Server<H>> {
 pub async fn serve(paths: &Paths, cfg: DaemonConfig, timing: schedule::Timing) -> Result<(), String> {
     let daemon = Daemon::open(cfg)?;
     daemon.keep_out_of_pairs(paths.runtime.clone());
-    let server =
-        bind(paths, Ipc(daemon.clone())).map_err(|e| format!("Cannot open the local socket: {e}"))?;
+    let server = bind(paths, Ipc(daemon.clone())).map_err(|e| {
+        // Why goes to stderr only: it can name a path.
+        daemon.note("error.socket");
+        format!("Cannot open the local socket: {e}")
+    })?;
     daemon.attach_events(server.events());
     let statusing = tokio::spawn(status::run(daemon.clone(), server.events()));
     let serving = tokio::spawn(server.serve());
