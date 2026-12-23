@@ -1314,8 +1314,33 @@ impl DeviceSync {
         let mut leaving = Leaving::new();
         let mut clashing: HashSet<String> = HashSet::new(); // name keys
         let mut waiting: HashSet<String> = HashSet::new(); // name keys
+        // What the peer has in a folder that is a file here, spelled another way (`Docs/a.txt` and the
+        // file `docs`): neither can be made without the other going, so a person has to choose.
+        for s in &steps {
+            let (Step::Take { key, version }
+            | Step::Conflict {
+                key, winner: version, ..
+            }) = s
+            else {
+                continue;
+            };
+            for dir in above(key).filter(|_| !version.deleted) {
+                let nk = local_key(dir);
+                let file = names.get(&nk).and_then(|n| {
+                    n.iter()
+                        .find(|(o, p)| !p && o != dir && index.get(o).is_some_and(|v| !v.is_dir))
+                });
+                // One the peer made a folder of (`docs` is deleted there) is replaced as usual.
+                if let Some((o, _)) = file
+                    && theirs.get(o.as_str()).is_none_or(|t| !t.deleted)
+                {
+                    report.clashes.extend([dir.to_owned(), o.clone()]);
+                    clashing.insert(nk);
+                }
+            }
+        }
         for (nk, spellings) in &names {
-            if above(nk).any(|dir| waiting.contains(dir)) {
+            if above(nk).any(|dir| waiting.contains(dir)) || clashing.contains(nk) {
                 continue;
             }
             let side = |peer: bool| -> Vec<&str> {
@@ -1353,11 +1378,18 @@ impl DeviceSync {
                 let one_folder = parent_of(old) == parent_of(new);
                 let to_file =
                     index.get(old).is_some_and(|v| v.is_dir) && theirs.get(new).is_some_and(|v| !v.is_dir);
+                let from_folder =
+                    index.get(old).is_some_and(|v| !v.is_dir) && theirs.get(new).is_some_and(|v| v.is_dir);
                 // Each side renamed to the name the other left: one of the two follows, the same
                 // one on both. A peer that knew this very version when it left the name has nothing
-                // to follow.
+                // to follow. With a folder on one side and a file on the other, it is the file that
+                // follows: a folder can't become one.
                 let peer_done = how == Some(Causality::DominatedBy);
-                if peer_renamed && one_folder && !to_file && (!we_renamed || peer_done || new > old) {
+                if peer_renamed
+                    && one_folder
+                    && !to_file
+                    && (!we_renamed || peer_done || from_folder || new > old)
+                {
                     match self
                         .follow_rename(index, (old, new), &peer, changed, report)
                         .await
@@ -1377,6 +1409,15 @@ impl DeviceSync {
                         // the two names instead.
                         Follow::CannotTell => {}
                     }
+                } else if to_file
+                    && peer_renamed
+                    && !we_renamed
+                    && !peer.truncated
+                    && self.keeps_something(index, old, theirs)
+                    || from_folder && !peer_renamed && left_above(&left, old).is_none()
+                {
+                    // A file took a folder's place on one device, and the other one's folder is newer
+                    // or holds something of its own. That is no rename to follow or to wait for.
                 } else if we_renamed || left_above(&left, old).is_some() {
                     waiting.insert(nk.clone());
                     continue;
@@ -1428,6 +1469,33 @@ impl DeviceSync {
             });
         }
         (steps, leaving)
+    }
+
+    /// Whether the folder at `dir` holds something here that `theirs` doesn't delete, or that the index
+    /// doesn't know (a rule leaves it out).
+    fn keeps_something(&self, index: &Index, dir: &str, theirs: &HashMap<&str, &Version>) -> bool {
+        let under = format!("{dir}/");
+        let mut known = HashSet::from([self.lp(dir)]);
+        let inside = index.entries.range(under.clone()..);
+        for (k, e) in inside.take_while(|(k, _)| k.starts_with(&under)) {
+            if e.version.deleted {
+                continue;
+            }
+            let goes = theirs
+                .get(k.as_str())
+                .is_some_and(|t| t.deleted && t.vv.descends_from(&e.version.vv));
+            if !goes {
+                return true;
+            }
+            known.insert(self.lp(k));
+        }
+        known.iter().any(|rel| {
+            self.fs.list(rel).is_ok_and(|inside| {
+                inside.iter().any(|c| {
+                    !wasl_fs::is_internal_name(&c.name) && !known.contains(&format!("{rel}/{}", c.name))
+                })
+            })
+        })
     }
 
     /// The deletion of `v`, made now by this device.

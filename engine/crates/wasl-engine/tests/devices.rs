@@ -4352,3 +4352,227 @@ async fn a_folder_made_again_elsewhere_arrives_where_a_stopped_pull_left_an_empt
         assert_eq!(vec!["d/e/x.txt"], a.files().into_keys().collect::<Vec<_>>());
     }
 }
+
+/// A renamed folder sends none of its texts again: the other device has them all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_folder_of_two_hundred_files_sends_no_content() {
+    for to in ["docs", "Papers"] {
+        let (a, b) = (Device::new(1), Device::new(2));
+        for i in 0..200u32 {
+            let text: Vec<u8> = (0..40_000u32)
+                .map(|n| (n * 31 + i * 7919) as u8 ^ (n >> 7) as u8)
+                .collect();
+            a.write(&format!("Docs/{i}.bin"), &text);
+        }
+        a.sync.scan().await.unwrap();
+        let first = b.pull_from(&a).await;
+        std::fs::rename(a.root.join("Docs"), a.root.join(to)).unwrap();
+        a.sync.scan().await.unwrap();
+        let again = b.pull_from(&a).await;
+        println!(
+            "Docs to {to}: {} bytes at first, {} for the rename",
+            first.bytes_fetched, again.bytes_fetched
+        );
+        assert!(first.bytes_fetched > 0);
+        assert_eq!(0, again.bytes_fetched, "Docs to {to}");
+        assert_eq!(a.files(), b.files());
+        assert_eq!(200, b.files().len());
+    }
+}
+
+/// One device deletes a folder and makes a file of that name in another spelling, the other one works in
+/// the folder meanwhile. No rename joins the two, so nobody may wait for the other in silence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_and_a_file_of_one_name_in_two_spellings_never_wait_in_silence() {
+    // What the other device does: edits a file, adds one, or makes the whole folder again.
+    for (what, folding) in [0, 1, 2].into_iter().flat_map(|w| [(w, false), (w, true)]) {
+        let (old, new) = if folding {
+            ("Caf\u{e9}", "Cafe\u{301}")
+        } else {
+            ("Docs", "docs")
+        };
+        let device = |n| {
+            if folding {
+                Device::folding(n)
+            } else {
+                Device::new(n)
+            }
+        };
+        let (a, b) = (device(1), device(2));
+        a.write(&format!("{old}/a.txt"), b"first");
+        a.sync.scan().await.unwrap();
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+        std::fs::remove_dir_all(a.root.join(old)).unwrap();
+        a.sync.scan().await.unwrap();
+        a.write(new, b"a file now");
+        a.sync.scan().await.unwrap();
+        if what == 2 {
+            std::fs::remove_dir_all(b.root.join(old)).unwrap();
+            b.sync.scan().await.unwrap();
+        }
+        b.write(&format!("{old}/{}.txt", ["a", "b", "c"][what]), b"written on B");
+        b.sync.scan().await.unwrap();
+        let mut last = (PullReport::default(), PullReport::default());
+        for _ in 0..5 {
+            last = (b.pull_from(&a).await, a.pull_from(&b).await);
+        }
+        for text in ["a file now", "written on B"] {
+            assert!(
+                a.holds(text.as_bytes()) || b.holds(text.as_bytes()),
+                "{what} {old}: {text} is gone"
+            );
+        }
+        for r in [&last.0, &last.1] {
+            assert!(
+                r.deferred == 0 || !r.clashes.is_empty(),
+                "{what} {old}: waits in silence: {r:?}"
+            );
+        }
+        let told = !last.0.clashes.is_empty() && !last.1.clashes.is_empty();
+        assert!(told || a.files() == b.files(), "{what} {old}: {last:?}");
+    }
+}
+
+/// Everyone pulls from everyone until nothing is left to do.
+async fn until_quiet(d: &[&Device]) {
+    for _ in 0..8 {
+        let mut busy = false;
+        for (i, to) in d.iter().enumerate() {
+            for (j, from) in d.iter().enumerate().filter(|(j, _)| *j != i) {
+                let r = to.pull_from(from).await;
+                assert!(r.clashes.is_empty(), "{i} pulls {j}: {r:?}");
+                busy |= r.taken + r.deferred + r.conflicts > 0;
+            }
+        }
+        if !busy {
+            return;
+        }
+    }
+    panic!(
+        "never quiet: {:?}",
+        d.iter().map(|d| names_of(d)).collect::<Vec<_>>()
+    );
+}
+
+/// The folder also holds a file that a rule leaves out on one device, which no other device knows of.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_left_out_file_keeps_its_place_whatever_becomes_of_its_folder() {
+    for (what, inner) in [("renamed", "Docs/In"), ("renamed", "Docs"), ("a file", "Docs")] {
+        let (a, mut b) = (Device::new(1), Device::new(2));
+        a.write("Docs/In/a.txt", b"shared");
+        a.write("Docs/b.txt", b"shared too");
+        a.sync.scan().await.unwrap();
+        set_rules(&mut b, &["secret.txt"]);
+        b.pull_from(&a).await;
+        b.write(&format!("{inner}/secret.txt"), b"only on B");
+        b.sync.scan().await.unwrap();
+        if what == "renamed" {
+            // The folder inside is deleted, the one around it renamed.
+            std::fs::rename(a.root.join("Docs"), a.root.join("docs")).unwrap();
+            std::fs::remove_dir_all(a.root.join("docs/In")).unwrap();
+        } else {
+            std::fs::remove_dir_all(a.root.join("Docs")).unwrap();
+            a.write("docs", b"a file now");
+        }
+        let mut last = Vec::new();
+        for _ in 0..5 {
+            last = vec![b.pull_from(&a).await, a.pull_from(&b).await];
+        }
+        assert!(b.holds(b"only on B"), "{what} {inner}");
+        assert!(!a.holds(b"only on B"), "{what} {inner}");
+        for r in &last {
+            assert!(
+                r.deferred == 0 || !r.clashes.is_empty(),
+                "{what} {inner}: waits in silence: {r:?}"
+            );
+        }
+        if what == "renamed" {
+            assert_eq!(0, last[0].deferred, "{what} {inner}");
+            assert!(
+                b.files().contains_key("docs/b.txt"),
+                "{what} {inner}: {:?}",
+                names_of(&b)
+            );
+        }
+    }
+}
+
+/// Each device gives the folder another name. Nobody deleted a text, so both names stay, the same everywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_renamed_to_two_names_ends_the_same_on_every_device() {
+    for edit in [false, true] {
+        let (a, b, c) = (Device::new(1), Device::new(2), Device::new(3));
+        a.write("Docs/a.txt", b"one");
+        a.write("Docs/in/b.txt", b"two");
+        a.sync.scan().await.unwrap();
+        until_quiet(&[&a, &b, &c]).await;
+        std::fs::rename(a.root.join("Docs"), a.root.join("Papers")).unwrap();
+        std::fs::rename(b.root.join("Docs"), b.root.join("Notes")).unwrap();
+        if edit {
+            c.write("Docs/a.txt", b"edited on C");
+        }
+        until_quiet(&[&a, &b, &c]).await;
+        assert_eq!(a.files(), b.files());
+        assert_eq!(a.files(), c.files());
+        for name in ["Notes/a.txt", "Notes/in/b.txt", "Papers/a.txt", "Papers/in/b.txt"] {
+            assert!(a.files().contains_key(name), "{name}: {:?}", names_of(&a));
+        }
+        assert_eq!(edit, a.holds(b"edited on C"));
+    }
+}
+
+/// Both devices had the folder before they synced it, as after a change from another sync program.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_both_devices_already_had_is_renamed_without_a_copy() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    for d in [&a, &b] {
+        d.write("Docs/a.txt", b"the same on both");
+        d.write("Docs/in/b.txt", b"this one too");
+    }
+    until_quiet(&[&a, &b]).await;
+    for (from, to) in [("Docs", "docs"), ("docs", "Papers"), ("Papers", "Docs")] {
+        std::fs::rename(a.root.join(from), a.root.join(to)).unwrap();
+        a.sync.scan().await.unwrap();
+        let r = b.pull_from(&a).await;
+        assert_eq!(
+            (0, 0, 0),
+            (r.bytes_fetched, r.conflicts, r.deferred),
+            "{from} to {to}"
+        );
+        assert_eq!(a.files(), b.files(), "{from} to {to}");
+        until_quiet(&[&a, &b]).await;
+        assert_eq!(
+            [format!("{to}/a.txt"), format!("{to}/in/b.txt")],
+            names_of(&b)[..]
+        );
+    }
+}
+
+/// A made a file where its folder was, B gave the same folder's name another spelling. Each deleted the
+/// name the other one has, and a folder can't follow a file: the file follows, and is kept beside.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_and_a_folder_that_each_left_the_others_name_settle() {
+    for holds in [false, true] {
+        let (a, b) = (Device::new(1), Device::new(2));
+        // Neither has heard of the other yet.
+        a.write("D/a.txt", b"old");
+        a.sync.scan().await.unwrap();
+        std::fs::remove_dir_all(a.root.join("D")).unwrap();
+        a.sync.scan().await.unwrap();
+        a.write("d", b"a file now");
+        a.sync.scan().await.unwrap();
+        std::fs::create_dir(b.root.join("d")).unwrap();
+        if holds {
+            b.write("d/b.txt", b"written on B");
+        }
+        b.sync.scan().await.unwrap();
+        std::fs::rename(b.root.join("d"), b.root.join("D")).unwrap();
+        b.sync.scan().await.unwrap();
+        until_quiet(&[&a, &b]).await;
+        assert_eq!(a.files(), b.files());
+        assert!(a.holds(b"a file now"));
+        assert!(a.root.join("D").is_dir() && b.root.join("D").is_dir());
+        assert_eq!(holds, a.holds(b"written on B"));
+    }
+}

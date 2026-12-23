@@ -26,8 +26,14 @@ enum With {
     Swaps,
     /// Swaps, and pulls that are stopped anywhere, as when the process dies.
     Stops,
+    /// Stops, and files and folders renamed, by case only or to another name.
+    Renames,
     /// Swaps, and rules that leave files out here for a while.
     Rules,
+}
+
+fn same(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
 }
 
 /// The files, without what a stopped transfer left.
@@ -71,6 +77,9 @@ struct Run {
     dead: BTreeSet<String>,
     written: BTreeSet<String>,
     log: Vec<String>,
+    /// A renamed text goes from its old name on one device before that device hears of the new one:
+    /// it only has to be on some device then.
+    renames: bool,
     /// The pull that runs may be stopped.
     stopping: bool,
 }
@@ -92,10 +101,13 @@ impl Run {
             Err(e) => return Err(format!("{i} pulls {j}: {e}")),
         };
         self.log.push(format!(
-            "{i} pulls {j}: taken {} deleted {} conflicts {} deferred {}",
-            rep.taken, rep.deleted, rep.conflicts, rep.deferred
+            "{i} pulls {j}: taken {} deleted {} conflicts {} deferred {} clashes {:?}",
+            rep.taken, rep.deleted, rep.conflicts, rep.deferred, rep.clashes
         ));
         let mut after = texts(&self.d[i]);
+        if self.renames {
+            after.extend(self.d.iter().flat_map(texts));
+        }
         if stopped {
             // A stop can come between a text's old place and the copy that keeps it: until the next
             // pull it is in the bin. That it comes back is checked at the end.
@@ -131,7 +143,7 @@ impl Run {
         let under = format!("{rel}/");
         let gone = files(&self.d[i])
             .into_iter()
-            .filter(|(k, _)| k == rel || k.starts_with(&under));
+            .filter(|(k, _)| same(k, rel) || k.to_lowercase().starts_with(&under.to_lowercase()));
         self.dead.extend(gone.map(|(_, t)| t));
         let p = self.d[i].root.join(rel);
         if p.is_dir() {
@@ -142,6 +154,24 @@ impl Run {
             return;
         }
         self.log.push(format!("{i} deletes {rel}"));
+    }
+
+    /// Renames what is at `from`, unless something else has the name `to`.
+    fn rename(&mut self, i: usize, from: &str, to: &str) {
+        let (f, t) = (self.d[i].root.join(from), self.d[i].root.join(to));
+        if f.exists() && t.parent().is_some_and(Path::is_dir) && (same(from, to) || !t.exists()) {
+            std::fs::rename(f, t).unwrap();
+            self.log.push(format!("{i} renames {from} to {to}"));
+        }
+    }
+
+    /// A person settles the names the devices report: every device spells them in lower case.
+    fn settle_names(&mut self, clashes: &[String]) {
+        for i in 0..3 {
+            for name in clashes {
+                self.rename(i, name, &name.to_lowercase());
+            }
+        }
     }
 
     fn write(&mut self, i: usize, rel: &str, text: String, at: u64) {
@@ -186,6 +216,19 @@ impl Run {
                     self.d[i].sync.scan().await.unwrap();
                     self.log.push(format!("{i} scans"));
                 }
+                10 | 11 if with == With::Renames => {
+                    let (from, to) = [
+                        ("d", "D"),
+                        ("D", "d"),
+                        ("d/e", "d/E"),
+                        ("d/a.txt", "d/A.txt"),
+                        ("d", "q"),
+                        ("q", "d"),
+                        ("d/e", "e"),
+                        ("d/a.txt", "d/e/a.txt"),
+                    ][r.below(8)];
+                    self.rename(i, from, to);
+                }
                 10 if with == With::Rules => {
                     let rules: &[&str] = [&["b.txt"][..], &["f.txt"], &[]][r.below(3)];
                     set_rules(&mut self.d[i], rules);
@@ -193,7 +236,7 @@ impl Run {
                 }
                 n => {
                     let j = (i + 1 + r.below(2)) % 3;
-                    if with == With::Stops && n < 13 {
+                    if matches!(with, With::Stops | With::Renames) && n < 13 {
                         let (at, chunks) = (r.below(12), r.below(3) == 0);
                         self.stopped_pull(i, j, at, chunks).await?;
                     } else {
@@ -216,7 +259,8 @@ impl Run {
         {
             return Err(format!("lost {t}"));
         }
-        self.remove(r.below(3), "d");
+        let one = r.below(3);
+        self.remove(one, "d");
         self.quiet().await?;
         match self.d[0].root.join("d").exists() {
             true => Err("the deleted folder is back".into()),
@@ -229,9 +273,14 @@ impl Run {
         self.log.push("quiet from here".into());
         for round in 1.. {
             let mut busy = false;
+            let mut clashes = Vec::new();
             for (i, j) in [(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)] {
                 let p = self.pull(i, j).await?;
                 busy |= p.taken + p.adopted + p.deferred + p.conflicts + p.deleted + p.rejected > 0;
+                clashes.extend(p.clashes);
+            }
+            if round == 5 {
+                self.settle_names(&clashes);
             }
             if !busy {
                 break;
@@ -264,6 +313,7 @@ async fn random_runs(with: With) {
             dead: BTreeSet::new(),
             written: BTreeSet::new(),
             log: Vec::new(),
+            renames: with == With::Renames,
             stopping: false,
         };
         if let Err(e) = run.go(&mut r, with).await {
@@ -300,4 +350,9 @@ async fn random_runs_with_stopped_pulls_settle() {
 #[tokio::test(flavor = "multi_thread")]
 async fn random_runs_with_changing_rules_settle() {
     random_runs(With::Rules).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn random_runs_with_renames_settle() {
+    random_runs(With::Renames).await;
 }
