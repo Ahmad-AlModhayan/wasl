@@ -185,6 +185,8 @@ async fn the_previous_releases_daemon_is_not_asked_to_watch_a_preview() {
     let asked = [
         client.preview_progress("watched").await.map(|_| ()),
         client.cancel_preview("watched").await,
+        client.speed_limits().await.map(|_| ()),
+        client.set_speed_limits(Default::default()).await.map(drop),
     ];
     for answer in asked {
         match answer {

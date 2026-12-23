@@ -263,3 +263,82 @@ async fn a_removed_device_that_never_heard_of_it_pairs_again_as_a_new_one() {
     std::fs::write(b.path("again-from-b.txt"), "thanks").unwrap();
     expect_file(&a, &both, "again-from-b.txt", Some("thanks")).await;
 }
+
+/// `len` bytes that neither compress nor repeat (nor match another `seed`'s), so every one of
+/// them has to be sent.
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(seed + 1);
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// A speed limit holds what the devices send each other: the receiver's limit for receiving, the
+/// sender's for sending. It can be changed while a transfer waits, and the daemon still answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_speed_limit_holds_a_transfer_between_devices() {
+    let (_root, a, b) = two().await;
+    pair(&a, &b).await;
+    share_folder(&a, &b).await;
+    let (ca, cb) = (a.client().await, b.client().await);
+
+    for (n, (limited, key)) in (0..).zip([(&cb, "speed_limit_down"), (&ca, "speed_limit_up")]) {
+        // 2 MiB at 256 KiB/s is about 8 seconds.
+        limited.set_setting(key, "262144").await.unwrap();
+        let body = noise(n, 2 << 20);
+        let name = format!("held-{n}.bin");
+        let started = std::time::Instant::now();
+        std::fs::write(a.path(&name), &body).unwrap();
+        arrives(&a, &b, &name, &body).await;
+        let took = started.elapsed();
+        assert!(took >= Duration::from_secs(6), "{key}: arrived after {took:?}");
+        limited.set_setting(key, "0").await.unwrap();
+
+        // At the lowest limit, 8 MiB takes a minute; the limit is lifted while it waits.
+        limited.set_setting(key, "131072").await.unwrap();
+        let body = noise(n + 2, 8 << 20);
+        let name = format!("lifted-{n}.bin");
+        std::fs::write(a.path(&name), &body).unwrap();
+        for _ in 0..10 {
+            a.sync_now().await;
+            b.sync_now().await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        assert!(!b.path(&name).exists(), "{key}: not through at the lowest limit");
+        let asked = std::time::Instant::now();
+        limited.status().await.unwrap();
+        assert!(
+            asked.elapsed() < Duration::from_secs(2),
+            "{key}: {:?}",
+            asked.elapsed()
+        );
+        limited.set_setting(key, "0").await.unwrap();
+        let lifted = std::time::Instant::now();
+        arrives(&a, &b, &name, &body).await;
+        assert!(
+            lifted.elapsed() < Duration::from_secs(40),
+            "{key}: {:?} after the limit was lifted",
+            lifted.elapsed()
+        );
+    }
+}
+
+/// Waits until `name` on `to` holds `body`, without printing the bytes on a failure.
+async fn arrives(from: &Device, to: &Device, name: &str, body: &[u8]) {
+    support::eventually(&format!("{name} on {}", to.name), &[from, to], || async {
+        if std::fs::read(to.path(name)).ok().as_deref() == Some(body) {
+            return Some(());
+        }
+        from.sync_now().await;
+        to.sync_now().await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        None
+    })
+    .await;
+}

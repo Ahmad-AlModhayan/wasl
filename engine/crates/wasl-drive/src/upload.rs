@@ -109,7 +109,7 @@ impl DriveClient {
         .map_err(|e| DriveError::Unknown(format!("cannot encode metadata: {e}")))?;
 
         if size <= Self::MULTIPART_LIMIT {
-            self.upload_multipart(account, &req, &meta, &mut on_progress)
+            self.upload_multipart(account, &req, &meta, size, &mut on_progress)
                 .await
         } else {
             self.upload_resumable(account, &req, &meta, size, &mut on_progress)
@@ -147,17 +147,25 @@ impl DriveClient {
         account: &str,
         req: &UploadRequest<'_>,
         meta: &str,
+        size: u64,
         on_progress: &mut UploadProgress<'_>,
     ) -> Result<DriveFile> {
         let url = self.upload_url(req.existing_file_id, "multipart")?;
         with_retry!(self, account, 6, |tok| {
+            self.pace(size).await;
             self.multipart_once(&tok, &url, req, meta, &mut *on_progress)
                 .await
         })
     }
 
-    /// Streams `multipart/related` (metadata part, then media part) from the file, throttled and
-    /// with progress, while the request is in flight.
+    /// Waits until `bytes` of an upload fit the limit. Done before the request that carries them:
+    /// one that is slow to send would hit the HTTP client's read timeout.
+    async fn pace(&self, bytes: u64) {
+        self.cfg.upload_limiter.acquire(bytes as usize).await;
+    }
+
+    /// Streams `multipart/related` (metadata part, then media part) from the file, with progress,
+    /// while the request is in flight.
     async fn multipart_once(
         &self,
         token: &str,
@@ -213,7 +221,6 @@ impl DriveClient {
                         return Err(err);
                     }
                 };
-                self.cfg.limiter.acquire(n).await;
                 if tx.send(Ok(Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
                     return Ok(());
                 }
@@ -297,14 +304,9 @@ impl DriveClient {
             file.read_exact(&mut buf).await.map_err(read_err)?;
             let end = offset + len as u64 - 1;
             let body = Bytes::from(buf);
-            let mut throttled = 0;
-            while throttled < len {
-                let slice = SLICE.min(len - throttled);
-                self.cfg.limiter.acquire(slice).await;
-                throttled += slice;
-            }
             let chunk_start = offset;
             let result = with_retry!(self, account, 8, |tok| {
+                self.pace(len as u64).await;
                 self.put_chunk(
                     &tok,
                     &session_url,

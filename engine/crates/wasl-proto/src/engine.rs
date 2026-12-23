@@ -313,3 +313,13 @@ pub struct JournalReport {
     #[serde(default)]
     pub gaps: Vec<WatchGap>,
 }
+
+/// The speed limits on this device's transfers, to Drive and other devices together, in bytes of
+/// file content a second; 0 for none. Compression on the way does not count: a transfer that
+/// compresses uses less of the network than the limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct SpeedLimits {
+    pub up: u64,
+    pub down: u64,
+}
