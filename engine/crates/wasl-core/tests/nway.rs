@@ -529,3 +529,26 @@ fn two_conflicts_lost_by_one_device_get_two_copy_names() {
     assert_eq!("d/f (conflict 0007 aa11bb22).txt", one);
     assert_ne!(one, two);
 }
+
+/// An earlier release could record a file saved during its scan with the old size and the new
+/// content. The others refuse that version, so it is read and made again, once.
+#[test]
+fn a_version_recorded_with_a_wrong_size_is_made_again() {
+    let seen = |size| Scanned {
+        key: "x.txt".into(),
+        is_dir: false,
+        size,
+        mtime: 100,
+        hash: Some("ab".repeat(32)),
+    };
+    let mut index = Index::new(1);
+    index.apply_scan(&[seen(5)], 1000);
+    // That release's next scan: same content, so only what the disk shows was updated.
+    let entry = index.entries.get_mut("x.txt").unwrap();
+    entry.local_size = 13;
+    assert!(index.needs_hash("x.txt", 13, 100));
+    assert_eq!(vec!["x.txt"], index.apply_scan(&[seen(13)], 2000).changed);
+    assert_eq!(13, index.get("x.txt").unwrap().size);
+    assert!(!index.needs_hash("x.txt", 13, 100));
+    assert!(index.apply_scan(&[seen(13)], 3000).changed.is_empty());
+}

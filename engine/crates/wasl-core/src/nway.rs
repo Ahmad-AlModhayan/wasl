@@ -114,11 +114,13 @@ impl Index {
         self.entries.get(key).map(|e| &e.version)
     }
 
-    /// Whether a scanned file must be hashed: unknown, gone before, or size or mtime differ.
+    /// Whether a scanned file must be hashed: unknown, gone before, or size or mtime differ. Also
+    /// one whose version has another size than the file: it was recorded wrongly
+    /// ([`Index::apply_scan`] makes it again).
     pub fn needs_hash(&self, key: &str, size: u64, mtime: i64) -> bool {
         match self.entries.get(key) {
             Some(e) if !e.version.deleted && !e.version.is_dir => {
-                e.local_size != size || e.local_mtime != mtime
+                e.local_size != size || e.local_mtime != mtime || e.version.size != size
             }
             _ => true,
         }
