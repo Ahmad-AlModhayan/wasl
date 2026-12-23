@@ -172,7 +172,7 @@ const REDIAL_GAP: Duration = Duration::from_secs(1);
 /// How long a connection to a device that has just been reached again gets to show that it still
 /// works.
 const OLD_LINK_ANSWERS: Duration = Duration::from_secs(2);
-/// Most offers kept from one device, and in all (docs/INTRODUCTIONS.md §4).
+/// Most offers waiting for an answer from one device, and in all (docs/INTRODUCTIONS.md §4).
 pub const MAX_OFFERS_PER_DEVICE: usize = 64;
 pub const MAX_OFFERS_KEPT: usize = 256;
 
@@ -966,38 +966,40 @@ impl Devices {
 
     /// Asks the member at the other end of `link` for the folders it offers this device and keeps
     /// them (§3.3): under the member's authenticated ID, names cleaned, first seen by this device's
-    /// clock, offers it no longer makes dropped unless accepted (or declined, when the link goes
-    /// beyond the home network), within the limits (§4). True if anything changed.
+    /// clock, offers it no longer makes dropped unless accepted (or declined, when the answer may
+    /// leave folders out), within the limits (§4). True if anything changed.
     pub async fn fetch_offers(&self, link: &QuicLink) -> Result<bool, String> {
         let peer = link.peer();
         if peer == self.key.id() || !self.members().iter().any(|m| m.id == peer) {
             return Ok(false);
         }
         let offers = link.offers().await.map_err(|e| e.to_string())?;
+        // A full answer had no room for more, and one from beyond the home network leaves out the
+        // folders kept to it.
+        let all = self.on_lan(link) && offers.len() < wasl_net::peer::MAX_OFFERS;
         let offers: Vec<NewOffer> = offers
             .into_iter()
             .take(wasl_net::peer::MAX_OFFERS)
-            .filter_map(|o| {
-                Some(NewOffer {
-                    share: o.share.to_hex(),
-                    name: clean_offer_name(&o.name)?,
-                    files: o.files,
-                    bytes: o.bytes,
-                })
+            .map(|o| NewOffer {
+                share: o.share.to_hex(),
+                name: clean_offer_name(&o.name).unwrap_or_default(),
+                files: o.files,
+                bytes: o.bytes,
             })
             .collect();
-        let near = self.on_lan(link);
         let changed = {
             let mut s = self.store.lock();
-            let changed = if near {
+            let before = s.received_offers().map_err(|e| e.to_string())?;
+            if all {
                 s.put_received_offers(&peer.to_string(), &offers, now_ms())
             } else {
-                s.put_received_offers_from_afar(&peer.to_string(), &offers, now_ms())
+                s.put_some_received_offers(&peer.to_string(), &offers, now_ms())
             }
             .map_err(|e| e.to_string())?;
             s.trim_received_offers(MAX_OFFERS_PER_DEVICE, MAX_OFFERS_KEPT)
                 .map_err(|e| e.to_string())?;
-            changed
+            // Not what was put: one that waits for room is put and cut again each time.
+            s.received_offers().map_err(|e| e.to_string())? != before
         };
         if changed {
             self.changed();
@@ -1401,11 +1403,18 @@ impl Devices {
             return Err("That group does not list this computer yet.".into());
         }
         // Before the group is in place: the peer may ask what it is offered as soon as it is in.
-        self.store
-            .lock()
-            .set_device_known(&DeviceId::from_public_key(peer_pk).to_string(), true)
-            .map_err(|e| e.to_string())?;
-        save_group(&self.group_path, &joined)?;
+        let peer = DeviceId::from_public_key(peer_pk).to_string();
+        let before = {
+            let s = self.store.lock();
+            let before = s.device_known(&peer).map_err(|e| e.to_string())?;
+            s.set_device_known(&peer, true).map_err(|e| e.to_string())?;
+            before
+        };
+        if let Err(e) = save_group(&self.group_path, &joined) {
+            // Not joined: should another device bring the peer in later, it is new here.
+            let _ = self.store.lock().restore_device_known(&peer, before);
+            return Err(e);
+        }
         {
             let mut g = self.group();
             *g = joined;

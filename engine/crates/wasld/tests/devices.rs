@@ -3986,3 +3986,118 @@ async fn a_computer_with_no_name_has_one_name_everywhere() {
     let devices = n.daemon.devices.as_ref().unwrap();
     assert_eq!(devices.name(), named["name"].as_str().unwrap());
 }
+
+/// Two of one person's devices, connected at home, with nothing shared yet.
+async fn two_at_home() -> (Node, Node) {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    db.connect(da.local_addr().unwrap()).await.unwrap();
+    (a, b)
+}
+
+/// The person at `n` says no to every offer that waits; how many there were.
+async fn decline_all(n: &Node) -> usize {
+    let waiting = offers(n).await.into_iter();
+    let waiting: Vec<_> = waiting
+        .filter(|o| o.status == wasl_ipc::OfferStatus::New)
+        .collect();
+    for o in &waiting {
+        let decline = wasl_ipc::Request::DeclineOffer {
+            share: o.share.clone(),
+            from: o.from_device.clone(),
+        };
+        n.daemon.handle(decline).await.unwrap();
+    }
+    waiting.len()
+}
+
+/// The folders `n` is asked about, by name.
+async fn asked(n: &Node) -> Vec<String> {
+    let all = offered(n).await.into_iter();
+    all.filter(|(_, _, s)| *s == wasl_ipc::OfferStatus::New)
+        .map(|(name, ..)| name)
+        .collect()
+}
+
+/// An answer holds 64 folders. One that drops out of a full answer was not withdrawn: back in it,
+/// a declined one is not asked about again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_folder_that_drops_out_of_a_full_answer_is_not_asked_about_again() {
+    let (a, b) = two_at_home().await;
+    let db = b.daemon.devices.clone().unwrap();
+    let share = |name: String| {
+        let folder = a.root.parent().unwrap().join(&name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut pair = Pair::new(&name, &name, folder.to_str().unwrap());
+        pair.route = Route::Devices;
+        let s = a.daemon.store.lock();
+        s.create_pair(&pair).unwrap();
+        s.set_share_id(&name, &wasl_net::ShareId::random().to_hex())
+            .unwrap();
+    };
+    for i in 0..70 {
+        share(format!("f{i:02}"));
+    }
+    db.exchange_groups().await;
+    assert_eq!(64, decline_all(&b).await);
+    // One that comes earlier pushes the last one out, then goes again.
+    share("a".into());
+    db.exchange_groups().await;
+    assert_eq!(vec!["a"], asked(&b).await);
+    a.daemon.store.lock().delete_pair("a").unwrap();
+    db.exchange_groups().await;
+    assert_eq!(Vec::<String>::new(), asked(&b).await);
+}
+
+/// A name with nothing to show is no withdrawal: the folder keeps the name and the answer it had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_folder_given_an_invisible_name_is_not_asked_about_again() {
+    let (a, b) = two_at_home().await;
+    let db = b.daemon.devices.clone().unwrap();
+    share_with_all(&a, "Projects").await;
+    db.exchange_groups().await;
+    assert_eq!(1, decline_all(&b).await);
+    for name in ["\u{202e}\u{200f}", "Projects"] {
+        {
+            let s = a.daemon.store.lock();
+            let mut pair = s.get_pair("Projects").unwrap().unwrap();
+            pair.name = name.into();
+            s.update_pair(&pair).unwrap();
+        }
+        db.exchange_groups().await;
+        let row = (
+            "Projects".into(),
+            "Laptop".into(),
+            wasl_ipc::OfferStatus::Declined,
+        );
+        assert_eq!(vec![row], offered(&b).await, "called {name:?}");
+    }
+}
+
+/// A join that can't be saved leaves what was noted about the other device as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_that_cannot_be_saved_leaves_the_other_device_not_known() {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    // A folder where the group is written first.
+    let group = [b.data.join("devices/group.json"), b.data.join("group.json")];
+    let group = group.iter().find(|p| p.exists()).unwrap();
+    std::fs::create_dir(group.with_extension("json.tmp")).unwrap();
+    let note = || b.daemon.store.lock().device_known(&id(&a)).unwrap();
+    for before in [None, Some(false)] {
+        if let Some(known) = before {
+            b.daemon.store.lock().set_device_known(&id(&a), known).unwrap();
+        }
+        assert!(db.join(&da.group_ops(), &da.public_key()).is_err());
+        assert_eq!(before, note());
+    }
+}

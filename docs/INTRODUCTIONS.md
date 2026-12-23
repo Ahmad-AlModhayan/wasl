@@ -87,7 +87,7 @@ The two combine: a pair served to all known devices may also list devices, which
 - A device that arrived through another device is offered nothing until the person here keeps it (§3.1), then the same pairs. Keeping it tells it to ask now. Showing it a pairing code here keeps it too: the words were checked.
 - A pair shared with chosen devices is offered to those and no others.
 - A removed device is offered nothing from that moment: its requests are refused, and its note and its places on lists are gone.
-- With more pairs than one answer holds (64), the ones that list the peer come first.
+- With more pairs than one answer holds (64), the ones that list the peer come first, then the others in a fixed order. Pairs past the 64th are not offered, also not after the first ones were answered: the sender doesn't know the answers. Sharing such a pair with the device by name brings it to the front, and a share code always works.
 
 **On the wire.**
 - A new request, `Request::Offers`, answered with `Response::Offers(Vec<Offer>)`.
@@ -105,9 +105,15 @@ The two combine: a pair served to all known devices may also list devices, which
   - Two devices offering the same share make two offers, shown apart with their senders; accepting or declining names the sender. A member offering another device's share ID (security review 2026-10) adds its own offer beside the real sender's and can never replace it.
 - **Asked once.** Every pair shared with all devices is in each answer, so what the person said has to last:
   - An answer that came from beyond the home network leaves out the pairs the sender keeps to it. A declined offer that is missing from such an answer stays declined; otherwise it would come back as new after every trip.
-  - Several devices can offer one share. Once it is declined, a device that starts offering it later is kept as declined too. Offers of it that are on screen already stay, each with its sender.
+  - A full answer (64) had no room for more, so it is treated the same: what is missing from it was not withdrawn.
+  - An offer whose name has nothing to show (only control or direction characters) keeps the name and the answer it had. The first time, there is nothing to show, and it is left out until it has a name.
+  - Several devices can offer one share. **A no belongs to the device it was said to, and speaks for the folder only as far as the person knew it.** A device that starts offering the share later is kept as declined too, if the no was said to a device that is kept here (§3.1) and the folder has the same name. So a person with five devices is asked about *Family* once, not five times. In all other cases they are asked:
+    - The no was said to a device still new here. It can put any name on any share, so a no to it says nothing about the folder.
+    - The folder has another name now. The person said no to *Old stuff* and was never told of *Family*.
+    - The device the no was said to is removed. Its no goes with it: an offer declined only because of it becomes new, unless the person also said no to another device that is kept here. Withdrawing the offer doesn't end the no.
+  - Offers of the share that are on screen already stay when one of them is declined, each with its sender: the person may be choosing which device to take it from.
   - Removing the pair here, or stopping its share, marks every offer of that share as declined. The other devices still sync the folder and still offer it. It can be accepted again from the declined ones (`wasl device offers --all`).
-- An offer the sender no longer makes, asked at home, is dropped, unless it was accepted. Offered again on purpose, a declined one is new again, unless another device's offer of the same share is still declined. (Not built yet: an accepted pair saying the sharing stopped; its pulls are refused with `NotShared`.)
+- An offer the sender no longer makes, asked at home, is dropped, unless it was accepted. Offered again on purpose, a declined one is new again, unless a no to another device speaks for it (above). (Not built yet: an accepted pair saying the sharing stopped; its pulls are refused with `NotShared`.)
 
 **What the person sees:**
 - "*Laptop* offers you *Projects* (1,240 files, 2.1 GB)".
@@ -169,11 +175,13 @@ Share codes stay available under "More" for devices that can't ask for offers (0
 - **A rogue member can forge little.**
   - It can offer folders, and those are just as visible and still need acceptance.
   - It can make itself "added by" someone, but only within what the group rules already allow (DEVICE_SYNC.md §3 S2-2). The note shows the signer of its `add`, which the group checked.
-- **Limits.** At most 64 offers are kept per peer and 256 in all, cut in two passes (security review 2026-10):
-  1. each device is cut to 64 on its own: its declined offers go first, then its oldest new ones;
-  2. the total is counted again and cut to 256, one offer at a time from the device holding the most, so a device that offers a lot cannot push out other devices' offers.
+- **Limits.** At most 64 offers wait for an answer per peer and 256 in all, cut in two passes (security review 2026-10):
+  1. each device is cut to 64 on its own, its latest offers first;
+  2. the total is counted again and cut to 256, one offer at a time from the device with the most waiting, so a device that offers a lot cannot push out other devices' offers.
 
-  Accepted offers are never cut. "Oldest" is by this device's clock.
+  What was cut is still offered and comes when others were answered. "Latest" is by this device's clock.
+  - Answered offers are neither counted nor cut (2026-12). Before, declined ones went first, so once the space was full a declined folder was asked about again at each exchange, without end. They can't pile up by themselves: a person answered each one, or answered the same folder from another device, and they go when the sender withdraws the offer or is removed.
+  - Offers of folders a pair here already syncs are not counted either: they are in no list, and a person with several devices has one from each for every folder.
 - **Names.** Device names and offer names alike lose control and bidi characters (`clean_name`, now also on device names).
 
 ## 5. Compatibility

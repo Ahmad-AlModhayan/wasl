@@ -264,6 +264,18 @@ impl Store {
             .optional()?)
     }
 
+    /// Puts back what [`Store::device_known`] said about `device` before.
+    pub fn restore_device_known(&self, device: &str, before: Option<bool>) -> Result<()> {
+        match before {
+            Some(known) => self.set_device_known(device, known),
+            None => {
+                self.conn
+                    .execute("DELETE FROM device_notes WHERE device_id = ?1", [device])?;
+                Ok(())
+            }
+        }
+    }
+
     /// Every note: (device, known).
     pub fn device_notes(&self) -> Result<Vec<(String, bool)>> {
         let mut stmt = self
@@ -394,6 +406,25 @@ impl Store {
         ] {
             tx.execute(sql, [device])?;
         }
+        // Offers declined only because of a no to it: another device's no stands for them, or they
+        // are asked about now.
+        let answered: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT o.share, o.from_device FROM received_offers o
+                 JOIN settings n ON n.key = 'offer_answered:' || o.from_device || ':' || o.share
+                 WHERE n.value = ?1",
+            )?;
+            let rows = stmt.query_map([device], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for (share, from) in answered {
+            tx.execute(
+                "UPDATE received_offers SET state = 'new' WHERE share = ?1 AND from_device = ?2",
+                [&share, &from],
+            )?;
+            answer_by_others_no(&tx, &share, &from)?;
+        }
+        drop_notes_of_gone_offers(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -414,6 +445,7 @@ impl Store {
         ] {
             tx.execute(sql, [])?;
         }
+        drop_notes_of_gone_offers(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -448,24 +480,22 @@ impl Store {
     /// Takes in what `from` offers now. `from` is the device the transport authenticated, never a
     /// value from the offer, and each offer is kept under (share, sender): a member offering
     /// another device's share ID adds its own row beside the real sender's, never in its place
-    /// (security review 2026-10). New offers are added as `new`, or as
-    /// declined when the person declined the same folder from another device: each device that has
-    /// it would ask again. They are first seen at `now` (this device's clock); known ones get the latest name and counts, their state and first sighting
-    /// stay; offers from `from` it no longer makes are dropped unless accepted. True if anything
-    /// changed.
+    /// (security review 2026-10). New offers are added as `new`, or as declined when the person
+    /// said no to the same folder, by the same name, from another device kept here
+    /// ([`answer_by_others_no`]). They are first seen at `now` (this device's clock); known ones
+    /// get the latest name and counts, their state and first sighting stay; offers from `from` it
+    /// no longer makes are dropped unless accepted. An empty name means there is none to show: such
+    /// an offer is still made, so it is not dropped, and nothing in it is taken over. True if
+    /// anything changed.
     pub fn put_received_offers(&mut self, from: &str, offers: &[NewOffer], now: i64) -> Result<bool> {
         self.take_offers(from, offers, now, "accepted")
     }
 
-    /// [`Store::put_received_offers`] for an answer that came from beyond the home network, where
-    /// `from` leaves out the folders it keeps to it. One that is missing may only be out of reach,
-    /// so what the person declined stays declined: it would be asked again back home.
-    pub fn put_received_offers_from_afar(
-        &mut self,
-        from: &str,
-        offers: &[NewOffer],
-        now: i64,
-    ) -> Result<bool> {
+    /// [`Store::put_received_offers`] for an answer that may leave folders out: from beyond the home
+    /// network, where `from` leaves out the ones it keeps to it, or a full one, which had no room
+    /// for more. A missing one was not withdrawn, so what the person declined stays declined: it
+    /// would be asked again as soon as it is back.
+    pub fn put_some_received_offers(&mut self, from: &str, offers: &[NewOffer], now: i64) -> Result<bool> {
         self.take_offers(from, offers, now, "declined")
     }
 
@@ -476,16 +506,16 @@ impl Store {
         {
             let mut put = tx.prepare_cached(
                 "INSERT INTO received_offers (share, from_device, name, files, bytes, first_seen, state)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6,
-                         CASE WHEN EXISTS (SELECT 1 FROM received_offers
-                                           WHERE share = ?1 AND state = 'declined')
-                              THEN 'declined' ELSE 'new' END)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'new')
                  ON CONFLICT (share, from_device) DO UPDATE SET
                    name = excluded.name, files = excluded.files, bytes = excluded.bytes
                  WHERE (received_offers.name, received_offers.files, received_offers.bytes)
                        IS NOT (excluded.name, excluded.files, excluded.bytes)",
             )?;
-            for o in offers {
+            let mut held =
+                tx.prepare_cached("SELECT 1 FROM received_offers WHERE share = ?1 AND from_device = ?2")?;
+            for o in offers.iter().filter(|o| !o.name.is_empty()) {
+                let first = !held.exists(params![o.share, from])?;
                 changed += put.execute(params![
                     o.share,
                     from,
@@ -494,6 +524,9 @@ impl Store {
                     to_i64(o.bytes),
                     now
                 ])?;
+                if first {
+                    answer_by_others_no(&tx, &o.share, from)?;
+                }
             }
             let keep: HashSet<&str> = offers.iter().map(|o| o.share.as_str()).collect();
             let mut stmt = tx.prepare_cached(
@@ -509,32 +542,35 @@ impl Store {
                 changed += del.execute(params![share, from])?;
             }
         }
+        drop_notes_of_gone_offers(&tx)?;
         tx.commit()?;
         Ok(changed > 0)
     }
 
-    /// Keeps at most `per_device` offers from each device, then at most `total` in all. Within a
-    /// device, declined offers go before new ones, oldest first; accepted ones always stay. The
-    /// total is cut from the devices holding the most offers, so one device that offers a lot
-    /// cannot push out the others' offers (security review 2026-10).
+    /// Keeps at most `per_device` offers that wait for an answer from each device, then at most
+    /// `total` in all. The latest go first: the sender still makes them, so they come when others
+    /// were answered. The total is cut from the devices with the most waiting, so one device that
+    /// offers a lot cannot push out the others' offers (security review 2026-10).
+    ///
+    /// Not counted and never cut: an answered offer, as a no that is dropped would be asked again,
+    /// and an offer of a folder synced here, which is in no list.
     pub fn trim_received_offers(&mut self, per_device: usize, total: usize) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
-            // Per device: its count, and its removable offers in the order they go.
+            // Per device: its count, and its offers in the order they go.
             let mut stmt = tx.prepare_cached(
-                "SELECT share, from_device, state FROM received_offers
-                 ORDER BY CASE state WHEN 'declined' THEN 0 ELSE 1 END, first_seen, share",
+                "SELECT share, from_device FROM received_offers
+                 WHERE state = 'new' AND share NOT IN (SELECT share_id FROM pair_shares)
+                 ORDER BY first_seen DESC, share DESC",
             )?;
-            let rows: Vec<(String, String, String)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             let mut held: HashMap<String, usize> = HashMap::new();
             let mut removable: HashMap<String, VecDeque<String>> = HashMap::new();
-            for (share, from, state) in rows {
+            for (share, from) in rows {
                 *held.entry(from.clone()).or_default() += 1;
-                if state != OfferState::Accepted.as_str() {
-                    removable.entry(from).or_default().push_back(share);
-                }
+                removable.entry(from).or_default().push_back(share);
             }
             let mut del =
                 tx.prepare_cached("DELETE FROM received_offers WHERE share = ?1 AND from_device = ?2")?;
@@ -579,16 +615,73 @@ impl Store {
             "UPDATE received_offers SET state = 'declined' WHERE share = ?1",
             [share],
         )?;
+        self.conn.execute(
+            "DELETE FROM settings WHERE key GLOB 'offer_answered:*:' || ?1",
+            [share],
+        )?;
         Ok(())
     }
 
     /// Sets the state of `from`'s offer of `share`. False if there is no such offer.
     pub fn set_offer_state(&self, share: &str, from: &str, state: OfferState) -> Result<bool> {
+        self.remove_setting(&answered_key(from, share))?;
         Ok(self.conn.execute(
             "UPDATE received_offers SET state = ?3 WHERE share = ?1 AND from_device = ?2",
             params![share, from, state.as_str()],
         )? > 0)
     }
+}
+
+/// The setting that says whose no declined `from`'s offer of `share`, when it was not said to
+/// `from` itself. A row of the settings for the reason given at [`Store::device_addresses`].
+fn answered_key(from: &str, share: &str) -> String {
+    format!("offer_answered:{from}:{share}")
+}
+
+/// Declines `from`'s offer of `share`, which is new, when the person said no to that folder by that
+/// name from another device kept here, and notes which one: the no is over when that device is
+/// removed. A no to a device that is still new here says nothing about the folder, as it can put
+/// any name on any share. Nor does one to another name: the person never heard of this folder.
+fn answer_by_others_no(tx: &rusqlite::Transaction<'_>, share: &str, from: &str) -> Result<()> {
+    let told: Option<String> = tx
+        .query_row(
+            "SELECT COALESCE(n.value, o.from_device) AS told FROM received_offers o
+             LEFT JOIN settings n ON n.key = 'offer_answered:' || o.from_device || ':' || o.share
+             WHERE o.share = ?1 AND o.from_device <> ?2 AND o.state = 'declined'
+               AND o.name = (SELECT name FROM received_offers WHERE share = ?1 AND from_device = ?2)
+               AND EXISTS (SELECT 1 FROM device_notes WHERE device_id = o.from_device AND known = 1)
+               AND EXISTS (SELECT 1 FROM device_notes
+                           WHERE device_id = COALESCE(n.value, o.from_device) AND known = 1)
+             ORDER BY n.value IS NOT NULL, o.first_seen, o.from_device LIMIT 1",
+            [share, from],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let key = answered_key(from, share);
+    let Some(told) = told else {
+        tx.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        return Ok(());
+    };
+    tx.execute(
+        "UPDATE received_offers SET state = 'declined' WHERE share = ?1 AND from_device = ?2",
+        [share, from],
+    )?;
+    tx.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [key, told],
+    )?;
+    Ok(())
+}
+
+/// Drops what the settings keep about offers that are gone.
+fn drop_notes_of_gone_offers(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute(
+        "DELETE FROM settings WHERE key GLOB 'offer_answered:*' AND NOT EXISTS (
+             SELECT 1 FROM received_offers WHERE key = 'offer_answered:' || from_device || ':' || share)",
+        [],
+    )?;
+    Ok(())
 }
 
 fn offer_row(r: &rusqlite::Row<'_>) -> Result<ReceivedOffer> {
