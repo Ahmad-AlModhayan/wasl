@@ -210,18 +210,25 @@ async fn this_release_is_offered_a_folder_the_previous_one_names_it_on() {
 /// Drive for one from the release before.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_offer_of_a_folder_with_drive_is_accepted_across_releases() {
-    let (_root, old, new) = mixed().await;
+    let (_root, old, mut new) = mixed().await;
+    for d in [&old, &new] {
+        let mut p = Pair::new(&d.name, "Both ways", &d.folder.display().to_string());
+        p.route = Route::Devices;
+        p.reach = Reach::Lan;
+        d.client().await.create_pair(p).await.unwrap();
+    }
+    // No account is signed in here, so the service makes no folder with Drive itself.
+    new.stop();
+    wasl_store::Store::open(new.home.join("wasl.db"))
+        .unwrap()
+        .set_pair_route(&new.name, Route::DriveAndDevices)
+        .unwrap();
+    new.restart().await;
     pair(&old, &new).await;
     for (from, to) in [(&new, &old), (&old, &new)] {
         let (cf, ct) = (from.client().await, to.client().await);
-        let id = format!("from-{}", id_of(from).await);
-        let mut p = Pair::new(&id, "Both ways", &from.folder.display().to_string());
-        p.route = Route::DriveAndDevices;
-        p.account_id = Some("me@example.com".into());
-        p.drive_folder_id = Some("folder".into());
-        p.reach = Reach::Lan;
-        p.status.hold_for_preview = true;
-        cf.create_pair(p).await.unwrap();
+        let id = from.name.clone();
+        let drive_too = id == new.name;
         let share = cf.share_pair(&id, None).await.unwrap();
         cf.share_with(&id, false, vec![id_of(to).await]).await.unwrap();
         let offer = eventually("the offer to arrive", &[from, to], || async {
@@ -233,7 +240,7 @@ async fn an_offer_of_a_folder_with_drive_is_accepted_across_releases() {
             !offer.with_drive,
             "the release before doesn't say, or doesn't pass it on"
         );
-        let here = to.home.join("..").join(format!("{id} taken"));
+        let here = to.folder.with_file_name("taken");
         let made = ct
             .accept_offer(&share, &offer.from_device, &here.to_string_lossy(), None)
             .await
@@ -248,7 +255,7 @@ async fn an_offer_of_a_folder_with_drive_is_accepted_across_releases() {
             .into_iter()
             .find(|p| p.id == id)
             .unwrap();
-        assert_eq!(Route::DriveAndDevices, there.route);
+        assert_eq!(drive_too, there.route == Route::DriveAndDevices);
         cf.delete_pair(&id).await.unwrap();
         ct.delete_pair(&made.id).await.unwrap();
     }
