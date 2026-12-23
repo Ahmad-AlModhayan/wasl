@@ -22,6 +22,8 @@ pub const USAGE: u8 = 2;
 pub const NOT_RUNNING: u8 = 3;
 pub const NOT_FOUND: u8 = 4;
 pub const AUTH: u8 = 5;
+/// `wasl problems` found something for the person to do.
+pub const NEEDS_YOU: u8 = 6;
 
 #[derive(Debug)]
 pub struct Fail {
@@ -204,7 +206,7 @@ pub async fn run(cmd: Cmd) -> R<u8> {
             None => history(pair, limit, json).await,
         },
         Cmd::Problems { json } => problems(json).await,
-        Cmd::Bin(BinCmd::List { pair, json }) => bin_list(pair, json).await,
+        Cmd::Bin(BinCmd::List { pair, limit, json }) => bin_list(pair, limit, json).await,
         Cmd::Bin(BinCmd::Restore { ids }) => bin_restore(ids).await,
         Cmd::Bin(BinCmd::Empty { yes }) => bin_empty(yes).await,
         Cmd::Daemon(DaemonCmd::Start) => daemon_start().await,
@@ -2444,16 +2446,22 @@ async fn problems(json: bool) -> R<u8> {
         conflicts,
         agent_changes,
     };
-    if json {
-        return print_json_safe(&found);
-    }
-    if found.accounts.is_empty()
+    let code = if found.accounts.is_empty()
         && found.pairs.is_empty()
         && found.conflicts.is_empty()
         && found.agent_changes.is_empty()
     {
+        OK
+    } else {
+        NEEDS_YOU
+    };
+    if json {
+        print_json_safe(&found)?;
+        return Ok(code);
+    }
+    if code == OK {
         println!("{}", paint(&t!(NoProblems), Tone::Good));
-        return Ok(OK);
+        return Ok(code);
     }
     for (email, w) in &account_words {
         println!("{}", t!(AccountNeedsSignIn, email));
@@ -2503,19 +2511,22 @@ async fn problems(json: bool) -> R<u8> {
         }
         print!("{}", out::table(&rows));
     }
-    Ok(OK)
+    Ok(code)
 }
 
 // ------------------------------------------------------------------- bin
 
-async fn bin_list(pair: Option<String>, json: bool) -> R<u8> {
+async fn bin_list(pair: Option<String>, limit: Option<u32>, json: bool) -> R<u8> {
     let c = connect().await?;
     let pairs = c.pairs().await?;
     let only = match &pair {
         Some(r) => Some(find_pair(&pairs, r)?.id.clone()),
         None => None,
     };
-    let entries = c.bin_entries(only.as_deref()).await?;
+    let mut entries = c.bin_entries(only.as_deref()).await?;
+    // Newest first, as the daemon sends them.
+    let all = entries.len();
+    entries.truncate(limit.map_or(all, |n| n as usize));
     if json {
         return print_json(&entries);
     }
@@ -2550,6 +2561,9 @@ async fn bin_list(pair: Option<String>, json: bool) -> R<u8> {
         ]);
     }
     print!("{}", out::table(&rows));
+    if entries.len() < all {
+        eprintln!("{}", t!(BinMore, entries.len(), all));
+    }
     Ok(OK)
 }
 
