@@ -270,21 +270,6 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The local file at `key` was removed or replaced by content without a chunk list.
-    pub fn forget_chunks(&mut self, pair_id: &str, key: &str) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM chunk_lists WHERE pair_id = ?1 AND key = ?2",
-            params![pair_id, key],
-        )?;
-        tx.execute(
-            "DELETE FROM chunks WHERE pair_id = ?1 AND key = ?2",
-            params![pair_id, key],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
     /// The whole-file BLAKE3 recorded for `key`.
     pub fn chunked_blake3(&self, pair_id: &str, key: &str) -> Result<Option<[u8; 32]>> {
         let b: Option<Vec<u8>> = self
