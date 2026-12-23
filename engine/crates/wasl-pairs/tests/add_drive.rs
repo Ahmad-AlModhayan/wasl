@@ -688,7 +688,10 @@ async fn a_deletion_between_two_starts_settles() {
         let has = |m: BTreeMap<String, String>| m.contains_key("gone.txt");
         seen.push([has(a.files()), has(b.files()), has(on_drive(&drive))]);
     }
-    assert!(seen[6..].iter().all(|s| s == &seen[6]), "it comes and goes: {seen:?}");
+    assert!(
+        seen[6..].iter().all(|s| s == &seen[6]),
+        "it comes and goes: {seen:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -702,7 +705,12 @@ async fn a_google_document_is_not_doubled_by_the_second_device() {
     b.ok(Trigger::Preview).await;
     settle(&a, &b).await;
     let names: Vec<_> = a.files().into_keys().collect();
-    assert_eq!(vec!["Budget.docx"], names, "on Drive: {:?}", on_drive(&drive).keys());
+    assert_eq!(
+        vec!["Budget.docx"],
+        names,
+        "on Drive: {:?}",
+        on_drive(&drive).keys()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -917,10 +925,7 @@ async fn two_folders_cannot_take_nested_drive_folders_at_once() {
         fn own_dirs(&self) -> Vec<PathBuf> {
             Vec::new()
         }
-        async fn link_vault(
-            &self,
-            _: &mut Pair,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        async fn link_vault(&self, _: &mut Pair) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let inner = self.2.lock().unwrap().take().unwrap();
             let pairs = Pairs::new(self.1.clone(), Arc::new(NoRules));
             pairs.add_drive(&self.0, "q", inner).await.unwrap();
@@ -946,7 +951,10 @@ async fn devices_only_again_while_drive_waits_is_as_before_drive() {
     p.route = Route::Devices;
     a.pairs.update(&a.engine, p).await.unwrap();
     let now = a.pair();
-    assert_eq!((None, None, before), (now.account_id, now.drive_folder_id, now.status));
+    assert_eq!(
+        (None, None, before),
+        (now.account_id, now.drive_folder_id, now.status)
+    );
     assert_eq!(Some(SHARE.to_hex()), a.store.lock().share_id("p").unwrap());
     for key in ["drive_waits:p", "drive_first:p"] {
         assert_eq!(None, a.store.lock().setting(key).unwrap(), "{key}");
@@ -997,4 +1005,20 @@ async fn a_start_that_waits_says_so_at_once_and_stands() {
     a.ok(Trigger::Schedule).await;
     assert_eq!(a.files(), on_drive(&drive));
     assert!(!a.pair().status.hold_for_preview);
+}
+
+/// A version that comes from a device over one here is on Drive after the same run: left for the next
+/// one, two devices can go on exchanging two versions through Drive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_from_a_device_reaches_drive_in_the_same_run() {
+    let (a, b, drive) = two().await;
+    a.write("notes.txt", "first");
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    b.write("notes.txt", "second one");
+    b.devices.sync_pair(&b.pair(), Trigger::Manual).await;
+    a.ok(Trigger::Manual).await;
+    assert_eq!("second one", a.files()["notes.txt"]);
+    assert_eq!("second one", on_drive(&drive)["notes.txt"]);
 }

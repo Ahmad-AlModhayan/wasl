@@ -22,6 +22,7 @@ wasl-net.workspace = true
 wasl-proto.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -77,7 +77,10 @@ impl Pairs {
                 let s = self.store.lock();
                 // Every other pair with Drive as it is now was looked at above. One that isn't was
                 // given its Drive folder meanwhile, and only Drive can say where that is.
-                if with_drive(&s, id)?.iter().all(|p| others.contains_key(&place_key(p))) {
+                if with_drive(&s, id)?
+                    .iter()
+                    .all(|p| others.contains_key(&place_key(p)))
+                {
                     // The pair as it is now: its options may have been changed meanwhile.
                     let mut pair = ready(&s, id, lock.is_some())?;
                     side(&mut pair, &to);

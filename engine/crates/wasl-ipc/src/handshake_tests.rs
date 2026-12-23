@@ -89,7 +89,13 @@ async fn an_older_service_is_not_sent_the_requests_it_cannot_read() {
     };
     behind(c.preview_progress("p").await.unwrap_err());
     behind(c.cancel_preview("p").await.unwrap_err());
-    let added = c.add_drive("p", "me@example.com", "My Drive/Photos", false, wasl_proto::Lang::En);
+    let added = c.add_drive(
+        "p",
+        "me@example.com",
+        "My Drive/Photos",
+        false,
+        wasl_proto::Lang::En,
+    );
     behind(added.await.unwrap_err());
     c.call::<()>(crate::Request::Preview { id: "p".into() })
         .await

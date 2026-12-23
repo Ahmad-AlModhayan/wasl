@@ -7,9 +7,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use wasl_core::docs::export_target;
 use wasl_core::names::NameRules;
 use wasl_core::paths::{name_of, parent_of};
-use wasl_core::planner::{export_local_rel, mapped_local_rel_with};
+use wasl_core::planner::{export_distinct_local_rel, export_local_rel, mapped_local_rel_with};
 use wasl_core::{BaselineEntry, LocalEntry, PlanInput, RemoteEntry};
 
+/// How many of the names an export takes beside a real file of its own name are looked for.
+const OTHER_NAMES: u32 = 3;
 /// How far apart two times of one file may be: some disks keep only every second one.
 const SAME_TIME_MS: u64 = 2_000;
 
@@ -88,7 +90,7 @@ pub(crate) async fn list_the_folder_that_counts(
 /// reads as a file of the person's own, goes to Drive as such, and the document is exported beside it.
 ///
 /// An export carries the time its document was last changed, to the millisecond, and the devices keep
-/// it. That time, the document's own export name, and no other item with that name are what tells it
+/// it. That time, a name its export would get, and no other item with that name are what tells it
 /// from a file of the person's own, which this must never take for an export.
 pub(crate) async fn exports_brought(
     remote: &dyn Remote,
@@ -106,41 +108,52 @@ pub(crate) async fn exports_brought(
     let rows: BTreeSet<&str> = input.baseline.values().map(|b| b.local_rel.as_str()).collect();
     let mut out: Vec<BaselineEntry> = Vec::new();
     for r in input.remote.values() {
-        let google = r.google_mime.as_deref();
-        let Some(target) = google.and_then(|m| export_target(m, prefer_pdf)) else {
+        let Some(google) = r.google_mime.as_deref() else {
+            continue;
+        };
+        let Some(target) = export_target(google, prefer_pdf) else {
             continue;
         };
         let row = input.baseline.get(&r.key);
-        let rel = match row {
-            Some(b) if b.export_mime.as_deref() == Some(target.mime) => b.local_rel.clone(),
+        let names = match row {
+            Some(b) if b.export_mime.as_deref() == Some(target.mime) => vec![b.local_rel.clone()],
             Some(_) => continue,
             None => {
                 let mapped = mapped_local_rel_with(&r.key, input, rules);
-                export_local_rel(parent_of(&mapped), name_of(&r.key), target, rules)
+                let (dir, name) = (parent_of(&mapped), name_of(&r.key));
+                let other = |n| export_distinct_local_rel(dir, name, google, target, n, rules);
+                let plain = export_local_rel(dir, name, target, rules);
+                std::iter::once(plain)
+                    .chain((1..=OTHER_NAMES).map(other))
+                    .collect()
             }
         };
-        let Some(e) = here.get(rel.as_str()) else {
-            continue;
-        };
-        let near = |t: i64| t.abs_diff(e.mtime) <= SAME_TIME_MS;
-        let known = match row {
+        let known = |rel: &str, e: &LocalEntry| match row {
             Some(b) => (b.local_size, b.local_mtime) == (e.size, e.mtime),
             None => {
-                let real = key_of(&rel);
-                rows.contains(rel.as_str())
+                let real = key_of(rel);
+                rows.contains(rel)
                     || (real != r.key && input.remote.contains_key(&real))
                     || out.iter().any(|o| o.local_rel == rel)
             }
         };
-        if known {
+        let near = |t: i64, e: &LocalEntry| t.abs_diff(e.mtime) <= SAME_TIME_MS;
+        let mut found: Vec<(String, &LocalEntry)> = names
+            .into_iter()
+            .filter_map(|rel| here.get(rel.as_str()).map(|e| (rel, *e)))
+            .filter(|(rel, e)| !known(rel, e))
+            .collect();
+        // A file of the person's own may have the first name.
+        found.sort_by_key(|(_, e)| !near(r.mtime, e));
+        let Some((rel, e)) = found.into_iter().next() else {
             continue;
-        }
-        let (remote_mtime, remote_version) = if near(r.mtime) {
+        };
+        let (remote_mtime, remote_version) = if near(r.mtime, e) {
             (r.mtime, r.version)
         } else if row.is_none()
             && e.mtime < r.mtime
             && let Ok(earlier) = remote.list_revisions(&r.id).await
-            && earlier.iter().any(|v| near(v.modified_ms))
+            && earlier.iter().any(|v| near(v.modified_ms, e))
         {
             // The document as it was before its last change: this run exports it again.
             (e.mtime, None)

@@ -62,9 +62,10 @@ impl Pairs {
 
     /// Runs the pair once by its route: through Drive, with the connected devices, or both, Drive
     /// first. Until the first sync with a Drive side added beside devices went through, the devices
-    /// go before it too: what they deleted is not sent to Drive. `devices` is this device in the group, `None` while it takes no part. A pair held for
-    /// its preview runs only on [`Trigger::Preview`] (or an approval given before); while only its
-    /// Drive side waits for it, the devices part runs alone.
+    /// go before it too: what they deleted is not sent to Drive. `devices` is this device in the
+    /// group, `None` while it takes no part. A pair held for its preview runs only on
+    /// [`Trigger::Preview`] (or an approval given before); while only its Drive side waits for it,
+    /// the devices part runs alone.
     pub async fn run(
         &self,
         engine: &Engine,
@@ -74,7 +75,8 @@ impl Pairs {
     ) -> PairRun {
         let pair = self.store.lock().get_pair(pair_id).ok().flatten();
         if let Some(pair) = pair {
-            let starts = trigger == Trigger::Preview && pair.status.hold_for_preview && pair.status.drive_waits;
+            let starts =
+                trigger == Trigger::Preview && pair.status.hold_for_preview && pair.status.drive_waits;
             if pair.route == Route::Devices || (pair.status.only_drive_waits() && !starts) {
                 return self.run_with_devices_only(devices, &pair, trigger).await;
             }
@@ -137,12 +139,17 @@ impl Pairs {
             return PairRun::drive(drive);
         };
         let with_devices = devices.sync_pair(&pair, trigger).await;
-        // What the devices deleted here leaves Drive in this same run. Left for the next one, it would
-        // be undone by a device that starts with this Drive folder meanwhile, and the two could go on
-        // deleting and sending the file by turns.
-        let deleted = with_devices.summary.as_ref().is_some_and(|s| s.delete_local > 0);
-        let follows = pair.propagate_deletions && matches!(pair.method, SyncMode::TwoWay | SyncMode::UploadMirror);
-        if deleted && follows && drive.status == RunStatus::Success {
+        // What the devices deleted or replaced here reaches Drive in this same run. Left for the next
+        // one, it would be undone by a device that starts with this Drive folder meanwhile, and the two
+        // could go on deleting and sending the file, or exchanging its two versions, by turns.
+        let (deleted, received) = with_devices
+            .summary
+            .as_ref()
+            .map_or((false, false), |s| (s.delete_local > 0, s.downloads > 0));
+        let deleted = deleted
+            && pair.propagate_deletions
+            && matches!(pair.method, SyncMode::TwoWay | SyncMode::UploadMirror);
+        if drive.status == RunStatus::Success && (deleted || (received && self.replaced_here(&pair).await)) {
             // Not as a start from the preview: that would approve deletions nobody has seen.
             let again = match trigger {
                 Trigger::Preview => Trigger::Manual,
@@ -159,6 +166,32 @@ impl Pairs {
             waits_for_devices: false,
             outcome: merge(drive, with_devices),
         }
+    }
+
+    /// Whether a file here is another one than was last synced with Drive. Files that only came new
+    /// don't count: the device they come from sends them, and sent from here in the same moment they
+    /// could end up on Drive twice.
+    async fn replaced_here(&self, pair: &Pair) -> bool {
+        let uploads = !matches!(
+            pair.method,
+            SyncMode::DownloadOnly | SyncMode::DownloadThenDelete | SyncMode::DownloadMirror
+        );
+        let Ok(rows) = self.store.lock().load_baseline(&pair.id) else {
+            return false;
+        };
+        let root = std::path::PathBuf::from(&pair.local_root);
+        let looked = tokio::task::spawn_blocking(move || {
+            rows.values().filter(|b| !b.is_dir).any(|b| {
+                std::fs::metadata(root.join(&b.local_rel)).is_ok_and(|m| {
+                    let changed = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                    m.len() != b.local_size || changed.is_some_and(|t| t.as_millis() as i64 != b.local_mtime)
+                })
+            })
+        });
+        uploads && looked.await.unwrap_or(false)
     }
 
     /// The dry run of a pair by its route. One that syncs only with devices is compared with the

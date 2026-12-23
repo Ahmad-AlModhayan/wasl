@@ -438,6 +438,14 @@ falling back to English.
 - English: Look over what Wasl will do between {folder} and Google Drive, then start syncing with it. Your devices don't wait for this.
 - Arabic: راجع ما سيفعله وصل بين {folder} وGoogle Drive ثم ابدأ المزامنة معه. أجهزتك لا تنتظر ذلك.
 
+## `folder.drive_starts_next`
+
+- Note: The person started the Google Drive side of a folder that also syncs with devices. It begins now, or as soon as the run with the devices ends.
+- Values: folder
+- Fix: none
+- English: {folder} is starting with Google Drive. If your devices are syncing it now, Drive comes right after them.
+- Arabic: يبدأ {folder} المزامنة مع Google Drive. إن كانت أجهزتك تزامنه الآن فسيأتي دور Drive بعدها مباشرة.
+
 ## `folder.needs_approval`
 
 - Note: A safety guard (many deletions, for example) stopped the run and waits for the person's yes.
