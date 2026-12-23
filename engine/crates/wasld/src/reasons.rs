@@ -39,9 +39,9 @@ const STARTS: &[(&str, &str)] = &[
         "That group does not list this computer yet.",
         "refused.group_not_ready",
     ),
-    ("A pairing is already open.", "pair.already_open"),
+    ("A device is already being added.", "pair.already_open"),
     ("This computer has no network address", "pair.no_network"),
-    ("No pairing is waiting for you.", "pair.none_waiting"),
+    ("No device is waiting to be added.", "pair.none_waiting"),
     ("no watch ", "refused.no_watch"),
     ("Choose a port from ", "refused.bad_port"),
     ("This folder isn't shared yet.", "refused.share_first"),
@@ -130,6 +130,11 @@ mod tests {
         for (message, key) in [
             (wasl_devices::NO_LONGER_OFFERED, "refused.offer_gone"),
             (wasl_devices::NOT_SHARED, "refused.not_shared"),
+            (
+                "A device is already being added. Finish or cancel that first.",
+                "pair.already_open",
+            ),
+            ("No device is waiting to be added.", "pair.none_waiting"),
             (
                 "That folder already syncs here. Remove its pair to stop it.",
                 "refused.already_syncs_here",

@@ -84,10 +84,10 @@ fn telling(a: (usize, ConnectError), b: (usize, ConnectError)) -> (usize, Connec
 
 /// `dial` for each of `addrs`, each begun a moment after the one before without waiting for it: an
 /// address that leads nowhere stays silent for half a minute.
-pub(crate) fn one_after_another<T, F: Future<Output = T>>(
+pub(crate) fn one_after_another<T, F: Future<Output = T>, D: Fn(SocketAddr) -> F>(
     addrs: &[SocketAddr],
-    dial: impl Fn(SocketAddr) -> F,
-) -> FuturesUnordered<impl Future<Output = T>> {
+    dial: D,
+) -> FuturesUnordered<impl Future<Output = T> + use<T, F, D>> {
     let dial = |(addr, i): (&SocketAddr, u32)| {
         let begun = dial(*addr);
         async move {
@@ -362,7 +362,8 @@ pub struct Devices {
     group_path: PathBuf,
     /// How fast each signer's operations are taken in (S2-2).
     throttle: Mutex<SignerThrottle>,
-    endpoint: Endpoint,
+    /// Shared with dials that go on by themselves ([`Devices::go_on_nearer`]).
+    endpoint: Arc<Endpoint>,
     nets: Nets,
     /// Where the other devices are.
     addresses: Arc<AddressBook>,
@@ -518,7 +519,7 @@ impl Devices {
             group,
             group_path,
             throttle: Mutex::new(SignerThrottle::default()),
-            endpoint,
+            endpoint: Arc::new(endpoint),
             nets: cfg.nets.clone(),
             addresses,
             kind: cfg.kind,
@@ -1307,34 +1308,53 @@ impl Devices {
     /// made. True once the device is connected. Only `id` is accepted, and only as a member:
     /// whoever else has the address now never sees this device's certificate.
     async fn dial_first(&self, id: DeviceId, addrs: &[SocketAddr], internet: bool) -> bool {
-        let mut dials = one_after_another(addrs, |addr| async move {
-            // Asked again now: Tailscale may have gone down since the list was made.
-            if !internet && self.nets.kind(addr.ip()) == NetKind::Public {
-                return None;
-            }
-            let member = self.members_only();
-            let only: Trust =
-                Arc::new(move |pk: &[u8; 32]| DeviceId::from_public_key(pk) == id && member(pk));
-            let dial = self.endpoint.connect_trusting(addr, only);
-            let link = tokio::time::timeout(DISCOVERY_DIAL_TIMEOUT, dial).await;
-            Some((addr, link.ok()?.ok()?))
-        });
+        let mut dials = self.dials(id, addrs, internet);
         while let Some(dialed) = dials.next().await {
             let Some((addr, link)) = dialed else { continue };
-            let Some(link) = self.keep_link(&link, self.path_to(addr)).await else {
-                return false;
-            };
-            // On its own, and not for long: a member that answers slowly must not keep the others
-            // from being dialed. The next exchange is a minute away.
-            let me = self.me.clone();
-            tokio::spawn(async move {
-                if let Some(d) = me.upgrade() {
-                    let _ = tokio::time::timeout(FIRST_EXCHANGE, d.exchange_group(&link)).await;
-                }
-            });
-            return true;
+            return self.keep_dialed(&link, addr).await;
         }
         false
+    }
+
+    /// The dials of [`Devices::dial_first`]. They hold the endpoint and not the devices, whose end
+    /// closes it, and them with it.
+    fn dials(
+        &self,
+        id: DeviceId,
+        addrs: &[SocketAddr],
+        internet: bool,
+    ) -> FuturesUnordered<impl Future<Output = Option<(SocketAddr, QuicLink)>> + Send + 'static> {
+        let member = self.members_only();
+        let only: Trust = Arc::new(move |pk: &[u8; 32]| DeviceId::from_public_key(pk) == id && member(pk));
+        let (endpoint, nets) = (self.endpoint.clone(), self.nets.clone());
+        one_after_another(addrs, move |addr| {
+            let (endpoint, nets, only) = (endpoint.clone(), nets.clone(), only.clone());
+            async move {
+                // Asked again now: Tailscale may have gone down since the list was made.
+                if !internet && nets.kind(addr.ip()) == NetKind::Public {
+                    return None;
+                }
+                let dial = endpoint.connect_trusting(addr, only);
+                let link = tokio::time::timeout(DISCOVERY_DIAL_TIMEOUT, dial).await;
+                Some((addr, link.ok()?.ok()?))
+            }
+        })
+    }
+
+    /// Keeps `link`, just made to a saved address, if its device is still a member.
+    async fn keep_dialed(&self, link: &QuicLink, addr: SocketAddr) -> bool {
+        let Some(link) = self.keep_link(link, self.path_to(addr)).await else {
+            return false;
+        };
+        // On its own, and not for long: a member that answers slowly must not keep the others
+        // from being dialed. The next exchange is a minute away.
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            if let Some(d) = me.upgrade() {
+                let _ = tokio::time::timeout(FIRST_EXCHANGE, d.exchange_group(&link)).await;
+            }
+        });
+        true
     }
 
     /// [`Devices::exchange_group`] with every connected member.
@@ -1568,14 +1588,19 @@ impl Devices {
 
     /// `id` answered at a public address of its name first. Goes on dialing the home and Tailscale
     /// ones among `addrs`: one may only be slow, and a device from before addresses were told does
-    /// not tell it.
+    /// not tell it. Holds the devices only once one answered: whoever lets go of them wants the port
+    /// back.
     fn go_on_nearer(&self, id: DeviceId, addrs: &[SocketAddr]) {
         let mut near = addrs.to_vec();
         near.retain(|a| self.nets.kind(a.ip()) != NetKind::Public);
-        let me = self.me.clone();
+        let (me, mut dials) = (self.me.clone(), self.dials(id, &near, false));
         tokio::spawn(async move {
-            if let Some(d) = me.upgrade() {
-                d.dial_first(id, &near, false).await;
+            while let Some(dialed) = dials.next().await {
+                let Some((addr, link)) = dialed else { continue };
+                if let Some(d) = me.upgrade() {
+                    d.keep_dialed(&link, addr).await;
+                }
+                return;
             }
         });
     }
@@ -1744,9 +1769,15 @@ impl Devices {
     }
 
     /// Tries the addresses of a device found on the LAN, each with a short handshake timeout,
-    /// until one is a member. Only LAN addresses are dialed. Returns who it is.
+    /// until one is a member. Only LAN addresses are dialed: not one of Tailscale's while it is off
+    /// here, which leads out to the internet. Anyone on the network can announce one, again and
+    /// again, and a link beyond home starts a round of dials ([`AddressBook::look_nearer`]).
+    /// Returns who it is.
     pub async fn connect_found(&self, addrs: &[SocketAddr]) -> Option<DeviceId> {
         for addr in wasl_net::discover::lan_addrs(addrs.iter().copied()) {
+            if self.nets.kind(addr.ip()) == NetKind::Public {
+                continue;
+            }
             let dial = self.endpoint.connect_trusting(addr, self.members_only());
             if let Ok(Ok(link)) = tokio::time::timeout(DISCOVERY_DIAL_TIMEOUT, dial).await
                 && let Some(id) = self.settle(link, addr).await
@@ -2408,8 +2439,9 @@ fn load_group(path: &Path) -> Result<Option<GroupOps>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
-    let damaged =
-        |why: String| format!("The device group file is damaged ({why}). Pair this computer again.");
+    let damaged = |why: String| {
+        format!("The device group file is damaged ({why}). Add this computer to your devices again.")
+    };
     let doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| damaged(e.to_string()))?;
     let genesis: OpId = serde_json::from_value(doc["genesis"].clone()).map_err(|e| damaged(e.to_string()))?;
     let ops = serde_json::to_vec(&doc["ops"]).map_err(|e| damaged(e.to_string()))?;
