@@ -468,9 +468,11 @@ impl WaslDevices {
             .iter()
             .map(|d| wasl_net::DeviceId::parse(d).map_err(other))
             .collect::<Result<Vec<_>, _>>()?;
+        let given = code.is_some();
         let (share, _) = share_to_use(&self.engine.engine.store().lock(), &pair_id, code)?;
-        self.devices
-            .share_pair_with(&pair_id, share, all_devices, &ids)
+        let share = self
+            .devices
+            .share_pair_with(&pair_id, given.then_some(share), all_devices, &ids)
             .map_err(other)?;
         Ok(share.to_hex())
     }

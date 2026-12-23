@@ -4603,6 +4603,14 @@ async fn a_folder_shared_with_chosen_devices_in_one_call_is_seen_by_no_other() {
     };
     assert_eq!(Some(sharing), da.sharing("Projects").unwrap());
     assert_eq!(0, asking.await.unwrap(), "C was never shown it");
+    // What `wasl pair share` asks for without devices: it leaves the choice as it is.
+    let plain = Request::SharePair {
+        id: "Projects".into(),
+        share: None,
+    };
+    a.daemon.handle(plain).await.unwrap();
+    let left = da.sharing("Projects").unwrap().unwrap();
+    assert_eq!((false, vec![id(&b)]), (left.all_devices, left.devices));
 
     // With all devices, by a code of another device: told at once too, no device named.
     let code = wasl_net::ShareId::random().to_hex();
@@ -4619,4 +4627,24 @@ async fn a_folder_shared_with_chosen_devices_in_one_call_is_seen_by_no_other() {
     };
     a.daemon.handle(with_all).await.unwrap();
     offers_until(&b, "B is told at once", |o| o.iter().any(|o| o.share == code)).await;
+}
+
+/// A join stopped between its two saves leaves a note on a device that is not in the group. It says
+/// nothing when another device brings that one in later: it is new here until it is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_stopped_half_way_leaves_the_other_device_not_known() {
+    let (a, b, d) = (node("Laptop"), node("Desktop"), node("Phone"));
+    let devices = |n: &Node| n.daemon.devices.clone().unwrap();
+    b.daemon.store.lock().set_device_known(&id(&a), true).unwrap();
+    let again = restarted(&b, "Desktop", |_| {});
+    let db = again.devices.clone().unwrap();
+    db.add_member(devices(&d).public_key(), "Phone", 2).unwrap();
+    devices(&d).join(&db.group_ops(), &db.public_key()).unwrap();
+    devices(&d)
+        .add_member(devices(&a).public_key(), "Laptop", 3)
+        .unwrap();
+    db.receive_ops(&devices(&d).group_ops()).unwrap();
+    assert_eq!(Some(false), again.store.lock().device_known(&id(&a)).unwrap());
+    let own = db.id().to_string();
+    assert_eq!(Some(true), again.store.lock().device_known(&own).unwrap());
 }

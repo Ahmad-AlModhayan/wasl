@@ -1805,12 +1805,9 @@ async fn pair_share(reference: &str, code: Option<&str>, with: &[String]) -> R<u
         println!("{}", t!(PairOffered, p.name, names_of(&devices)));
         return Ok(OK);
     }
-    let share = if c.sharing(&p.id).await?.is_none() {
-        c.share_pair_with(&p.id, code, true, Vec::new()).await?
-    } else {
-        // Shared already: with whom stays as it was chosen.
-        c.share_pair(&p.id, code).await?
-    };
+    // With all devices, or, shared already, with whom it was chosen: decided in the service, so a
+    // choice made at this moment stays.
+    let share = c.share_pair(&p.id, code).await?;
     if code.is_some() {
         println!("{}", t!(PairJoinedShare, p.name));
     } else {

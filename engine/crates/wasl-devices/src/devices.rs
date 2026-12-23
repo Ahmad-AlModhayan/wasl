@@ -574,6 +574,7 @@ impl Devices {
             on_change,
         });
         devices.note_members();
+        devices.forget_strangers_notes();
         devices.forget_strangers_addresses();
         let exchange = tokio::spawn(exchange_groups(Arc::downgrade(&devices), group_rx));
         let redial = tokio::spawn(redial_saved(Arc::downgrade(&devices), devices.addresses.clone()));
@@ -835,6 +836,14 @@ impl Devices {
         }
         let _ = s.set_device_known(&self.key.id().to_string(), true);
         arrived
+    }
+
+    /// Drops the notes on devices that aren't in the group: a join notes the other device just
+    /// before the group is saved, and stopped in between it leaves such a note. The device would
+    /// then be known here, without the person keeping it, once another one brings it in.
+    fn forget_strangers_notes(&self) {
+        let members: Vec<String> = self.members().iter().map(|m| m.id.to_string()).collect();
+        let _ = self.store.lock().keep_device_notes_of(&members);
     }
 
     /// The person here keeps a member another device added: it is known on this device and is
@@ -1182,23 +1191,31 @@ impl Devices {
         Ok(())
     }
 
-    /// Shares the pair `pair_id` as `share` and says with whom ([`Devices::share_with`]) in one step,
-    /// saved together: a device that isn't chosen never sees it shared. The connected devices ask
-    /// for their offers now.
+    /// Shares the pair `pair_id` and says with whom ([`Devices::share_with`]) in one step, saved
+    /// together: a device that isn't chosen never sees it shared. The connected devices ask for
+    /// their offers now. Without a `share` to use, the pair keeps the one it has or gets a new one,
+    /// chosen in the same step: two calls at once return the same one. Returns the pair's share.
     pub fn share_pair_with(
         &self,
         pair_id: &str,
-        share: ShareId,
+        share: Option<ShareId>,
         all_devices: bool,
         devices: &[DeviceId],
-    ) -> Result<(), String> {
+    ) -> Result<ShareId, String> {
         let ids = self.other_members(devices)?;
-        self.store
-            .lock()
-            .share_pair_with(pair_id, &share.to_hex(), all_devices, &ids)
-            .map_err(|e| e.to_string())?;
+        let share = {
+            let mut s = self.store.lock();
+            let share = match (share, s.share_id(pair_id).map_err(|e| e.to_string())?) {
+                (Some(given), _) => given,
+                (None, Some(has)) => ShareId::from_hex(&has).ok_or("This pair's share code is damaged.")?,
+                (None, None) => ShareId::random(),
+            };
+            s.share_pair_with(pair_id, &share.to_hex(), all_devices, &ids)
+                .map_err(|e| e.to_string())?;
+            share
+        };
         self.announce_group(None);
-        Ok(())
+        Ok(share)
     }
 
     /// The IDs of `devices`, each once, all of them other members of the group.

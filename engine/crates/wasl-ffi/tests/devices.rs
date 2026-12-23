@@ -699,3 +699,21 @@ async fn a_code_for_one_way_is_refused_with_words_when_that_way_is_not_there() {
     assert_eq!("127.0.0.1", made.find_by.as_str());
     assert!(made.code.is_some());
 }
+
+/// Two calls at once on a folder that isn't shared yet: both return the code it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_calls_at_once_give_the_code_the_folder_has() {
+    let a = phone("Phone").await;
+    for _ in 0..50 {
+        let calls: Vec<_> = (0..2)
+            .map(|_| {
+                let d = a.devices.clone();
+                std::thread::spawn(move || d.share_pair_with("p".into(), None, false, vec![]).unwrap())
+            })
+            .collect();
+        let codes: Vec<String> = calls.into_iter().map(|c| c.join().unwrap()).collect();
+        let now = a.devices.share_pair("p".into(), None).unwrap();
+        assert_eq!(vec![now.clone(), now], codes);
+        a.devices.unshare_pair("p".into()).unwrap();
+    }
+}

@@ -1453,8 +1453,11 @@ impl Daemon {
                     .iter()
                     .map(|s| device_id(s))
                     .collect::<Result<Vec<_>, _>>()?;
+                let given = share.is_some();
                 let (share, _) = self.share_to_use(&id, share)?;
-                d.share_pair_with(&id, share, all, &ids).map_err(refusal)?;
+                let share = d
+                    .share_pair_with(&id, given.then_some(share), all, &ids)
+                    .map_err(refusal)?;
                 self.emit(Event::Changed);
                 ok(share.to_hex())
             }

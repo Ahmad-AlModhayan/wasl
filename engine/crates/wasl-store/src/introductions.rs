@@ -307,6 +307,17 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Drops the notes on every device not in `devices`.
+    pub fn keep_device_notes_of(&self, devices: &[String]) -> Result<()> {
+        for (device, _) in self.device_notes()? {
+            if !devices.contains(&device) {
+                self.conn
+                    .execute("DELETE FROM device_notes WHERE device_id = ?1", [&device])?;
+            }
+        }
+        Ok(())
+    }
+
     /// Keeps what `device` says it is in its note. True if that is new here; a device with no note
     /// keeps none.
     pub fn set_device_kind(&self, device: &str, kind: &str) -> Result<bool> {
@@ -739,13 +750,17 @@ fn answer_by_others_no(tx: &rusqlite::Transaction<'_>, share: &str, from: &str) 
     Ok(())
 }
 
-/// Drops what the settings keep about offers that are gone.
+/// Drops what the settings keep about offers that are gone. Each key (`<what>:<from>:<share>`) is
+/// taken apart and its offer looked up: comparing every key with every offer took over a second
+/// with many devices.
 fn drop_notes_of_gone_offers(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     tx.execute(
         "DELETE FROM settings WHERE (key GLOB 'offer_answered:*' OR key GLOB 'offer_refused:*')
          AND NOT EXISTS (SELECT 1 FROM received_offers
-                         WHERE key IN ('offer_answered:' || from_device || ':' || share,
-                                       'offer_refused:' || from_device || ':' || share))",
+                         WHERE from_device = substr(key, instr(key, ':') + 1,
+                                                    instr(substr(key, instr(key, ':') + 1), ':') - 1)
+                           AND share = substr(key, instr(key, ':') + 1
+                                                   + instr(substr(key, instr(key, ':') + 1), ':')))",
         [],
     )?;
     Ok(())
