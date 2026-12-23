@@ -2435,7 +2435,7 @@ mod tests {
     /// ended is what tells it from one that merely goes on sending.
     #[tokio::test(start_paused = true)]
     async fn a_member_whose_connection_ended_is_looked_for_when_it_is_back() {
-        let store = SharedStore::new(Store::open_in_memory().unwrap());
+        let store = SharedStore::new(wasl_store::Store::open_in_memory().unwrap());
         let key = DeviceKey::generate().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let group = fresh_group(&key, "Phone", &dir.path().join("group.json")).unwrap();

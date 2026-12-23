@@ -250,7 +250,9 @@ impl AddressBook {
         rounds.heard(id, now);
         // While it stays connected the same message comes every minute, and says nothing new.
         let back = rounds.came_back(id);
-        heard.insert(id, (now, back));
+        // What was new before stays new until it is looked at.
+        let new = back || heard.get(&id).is_some_and(|(_, new)| *new);
+        heard.insert(id, (now, new));
         if back {
             self.news.notify_one();
         }
