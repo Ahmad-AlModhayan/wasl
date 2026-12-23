@@ -611,6 +611,11 @@ pub struct RemoteError {
     /// every `ClientError` carries a `RemoteError`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_update: Option<Box<wasl_proto::DeviceNeedsUpdate>>,
+    /// Set when a device connection was refused and one of the two devices was reset since they
+    /// were paired: which one, and the entry to offer to remove. Beside `kind` and `message` as
+    /// `needs_update` is, and never set with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was_reset: Option<Box<wasl_proto::DeviceWasReset>>,
     /// Set when the request was refused by a pair rule (a folder that overlaps another, a view, a
     /// sync running, an agent's changes waiting; wasl#61): the catalogue's entry for the refusal,
     /// with its stable `key`, the folders in its `values` and the sentence in the language the
@@ -635,6 +640,7 @@ impl RemoteError {
             kind,
             message: message.into(),
             needs_update: None,
+            was_reset: None,
             pair_rule: None,
             entry: None,
         }
@@ -662,11 +668,13 @@ impl RemoteError {
     /// This failure with its `entry` filled and in `lang`; without a `lang` in the words it
     /// already has (a pair rule's are in the language its request named).
     pub fn worded(mut self, lang: Option<Lang>) -> RemoteError {
-        let entry = match (self.entry.take(), &self.pair_rule, &self.needs_update) {
-            (Some(entry), ..) => *entry,
-            (None, Some(rule), _) => (**rule).clone(),
-            (None, None, Some(update)) => update.words.clone(),
-            (None, None, None) => wasl_proto::words::render(
+        let typed = (self.pair_rule.as_deref())
+            .or(self.needs_update.as_deref().map(|n| &n.words))
+            .or(self.was_reset.as_deref().map(|r| &r.words));
+        let entry = match (self.entry.take(), typed) {
+            (Some(entry), _) => *entry,
+            (None, Some(typed)) => typed.clone(),
+            (None, None) => wasl_proto::words::render(
                 self.kind.key(),
                 &Default::default(),
                 Lang::En,
@@ -1181,6 +1189,7 @@ mod tests {
             kind: ErrorKind::Network,
             message: "Couldn't reach a device of your group at x: Phone needs an update".into(),
             needs_update: Some(Box::new(n.clone())),
+            was_reset: None,
             pair_rule: None,
             entry: None,
         };
@@ -1199,6 +1208,7 @@ mod tests {
         // An answer without the reason is the old shape on the wire, and reads back without one.
         let plain = RemoteError {
             needs_update: None,
+            was_reset: None,
             pair_rule: None,
             entry: None,
             ..err
@@ -1227,6 +1237,7 @@ mod tests {
             kind: ErrorKind::Invalid,
             message: words.text.clone(),
             needs_update: None,
+            was_reset: None,
             pair_rule: Some(Box::new(words.clone())),
             entry: None,
         };

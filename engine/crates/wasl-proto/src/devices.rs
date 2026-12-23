@@ -434,6 +434,68 @@ impl DeviceNeedsUpdate {
     }
 }
 
+/// Which of the two devices was reset, seen from this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum ResetSide {
+    /// This device: it has a new key, and the other one knows only its old one.
+    This,
+    /// The other device: a device with another key answered at an address saved for it.
+    Peer,
+}
+
+impl ResetSide {
+    /// The catalogue entry that words it.
+    pub fn key(self) -> &'static str {
+        match self {
+            ResetSide::This => "device.this_was_reset",
+            ResetSide::Peer => "device.peer_was_reset",
+        }
+    }
+}
+
+/// A device that couldn't be connected because one of the two was reset and has a new key: the
+/// key was refused, and this names the likely reason (docs/STATUS_WORDS.md,
+/// `device.this_was_reset` and `device.peer_was_reset`). It is read from the addresses saved for
+/// the device, so another device that took that address reads the same: an app offers to
+/// remove the old entry and asks first, and never removes or trusts anything by this alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct DeviceWasReset {
+    /// Who was reset.
+    pub side: ResetSide,
+    /// The other device's ID as it was known here (`WASL-XXXX-…`). For [`ResetSide::Peer`] this is
+    /// the old entry, still in the group, that an app can offer to remove; for
+    /// [`ResetSide::This`] this device's list no longer has it.
+    pub device: String,
+    /// Its name.
+    pub name: String,
+    /// The words, in the language asked for (English until [`DeviceWasReset::in_lang`]).
+    pub words: Rendered,
+}
+
+impl DeviceWasReset {
+    pub fn new(side: ResetSide, device: impl Into<String>, name: impl Into<String>, lang: Lang) -> Self {
+        let name = name.into();
+        let values = Values::default().device(&name);
+        DeviceWasReset {
+            side,
+            device: device.into(),
+            words: words::render(side.key(), &values, lang, None, &[], &mut |_| {}),
+            name,
+        }
+    }
+
+    /// The same reason in another language: its side, device and name stay.
+    pub fn in_lang(&self, lang: Lang) -> Self {
+        DeviceWasReset {
+            words: self.words.in_lang(lang),
+            ..self.clone()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,6 +541,26 @@ mod tests {
         assert_eq!(
             (en.behind, &en.device, &en.words.key, &en.words.values),
             (ar.behind, &ar.device, &ar.words.key, &ar.words.values)
+        );
+    }
+
+    #[test]
+    fn a_reset_is_worded_by_the_side_it_happened_on_in_both_languages() {
+        let peer = DeviceWasReset::new(ResetSide::Peer, ID, "Pixel", Lang::En);
+        assert_eq!(
+            ("device.peer_was_reset", "Pixel was reset. Pair it again."),
+            (peer.words.key.as_str(), peer.words.text.as_str())
+        );
+        let this = DeviceWasReset::new(ResetSide::This, ID, "Pixel", Lang::En);
+        assert_eq!(
+            ("device.this_was_reset", "This device was reset. Pair it again."),
+            (this.words.key.as_str(), this.words.text.as_str())
+        );
+        let ar = peer.in_lang(Lang::Ar);
+        assert_eq!("أعيد ضبط Pixel. اقرنه من جديد.", ar.words.text);
+        assert_eq!(
+            (ID, "Pixel", None),
+            (ar.device.as_str(), ar.name.as_str(), ar.words.fix)
         );
     }
 

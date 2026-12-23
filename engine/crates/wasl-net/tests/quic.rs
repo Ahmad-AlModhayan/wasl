@@ -303,7 +303,11 @@ async fn an_untrusted_server_is_refused() {
     let srv = server(&impostor, trusting(&[&b]), fake.clone());
     let client = Endpoint::bind(loopback(), &b, trusting(&[&key(1)])).unwrap();
     let result = client.connect(srv.local_addr().unwrap(), None).await;
-    assert!(matches!(result, Err(QuicError::Connect(_))), "{result:?}");
+    // The refusal names the key it was shown, and nothing was asked of that device.
+    match result {
+        Err(QuicError::NotTrusted { found, .. }) => assert_eq!(impostor.id(), found),
+        other => panic!("{other:?}"),
+    }
     assert!(fake.asked_by.lock().unwrap().is_empty());
 }
 

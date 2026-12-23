@@ -1215,6 +1215,7 @@ impl Daemon {
                     .collect();
                 let mut last = format!("Can't find {address}");
                 let mut needs_update = None;
+                let mut was_reset = None;
                 for a in addrs {
                     match d.connect(a).await {
                         Ok(id) => {
@@ -1227,7 +1228,12 @@ impl Daemon {
                             last = n.words.text.clone();
                             needs_update = Some(n);
                         }
-                        Err(e) if needs_update.is_none() => last = e.to_string(),
+                        Err(e) if needs_update.is_some() => drop(e),
+                        Err(wasl_devices::ConnectError::WasReset(r)) => {
+                            last = r.words.text.clone();
+                            was_reset = Some(r);
+                        }
+                        Err(e) if was_reset.is_none() => last = e.to_string(),
                         Err(_) => {}
                     }
                 }
@@ -1242,6 +1248,9 @@ impl Daemon {
                     // The update's own words are the reason then.
                     err.entry = None;
                     err.needs_update = needs_update;
+                } else if was_reset.is_some() {
+                    err.entry = None;
+                    err.was_reset = was_reset;
                 }
                 Err(err)
             }
@@ -1618,6 +1627,7 @@ fn pair_err(e: wasl_pairs::PairError, lang: Lang) -> RemoteError {
             },
             message: p.to_string(),
             needs_update: None,
+            was_reset: None,
             pair_rule: Some(Box::new(p.words(lang))),
             entry: None,
         },
@@ -1682,6 +1692,7 @@ fn drive_err_ref(d: &DriveError, message: String) -> RemoteError {
         kind,
         message,
         needs_update: None,
+        was_reset: None,
         pair_rule: None,
         entry: None,
     }
