@@ -1918,7 +1918,7 @@ falling back to English.
 - Values: none
 - Fix: none
 - English: This folder isn't offered to any device. Add a device, or offer it to one.
-- Arabic: هذا المجلد غير معروض على أي جهاز. أضف جهازًا، أو اعرضه على أحدها.
+- Arabic: هذا المجلد غير معروض على أي جهاز. أضف جهازًا، أو اعرضه على أحد الأجهزة.
 
 ## `note.names_read_the_same`
 
@@ -2388,7 +2388,7 @@ falling back to English.
 - Values: none
 - Fix: none
 - English: The same name is spelled in two ways, so it doesn't sync until one is renamed
-- Arabic: الاسم نفسه مكتوب بطريقتين، فلا يُزامَن حتى يُعاد تسمية أحدهما
+- Arabic: الاسم نفسه مكتوب بطريقتين، فلا يُزامَن حتى تُعاد تسمية أحدهما
 
 ## `reason.other`
 
