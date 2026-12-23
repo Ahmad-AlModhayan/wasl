@@ -3099,6 +3099,30 @@ async fn a_device_on_another_protocol_version_is_refused_with_a_typed_reason() {
     assert!(err.needs_update.is_none());
 }
 
+/// Pairing with a device on another protocol version says which of the two needs an update, in
+/// words that name no device: neither has said its name by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_with_a_device_on_another_protocol_version_says_which_one_to_update() {
+    use wasl_net::proto::VersionRange;
+    let (a, other) = (node("Laptop"), node("Tablet"));
+    let code = other.daemon.pairing.clone().unwrap().invite().unwrap();
+    let pairing = a.daemon.pairing.clone().unwrap();
+    for (range, seed, key) in [
+        (VersionRange { min: 2, max: 3 }, 74, "pair.this_needs_update"),
+        (VersionRange { min: 0, max: 0 }, 75, "pair.other_needs_update"),
+    ] {
+        let (peer, _) = peer_speaking(range, seed);
+        let at = peer.local_addr().unwrap().to_string();
+        pairing
+            .join_at(code.short_code.as_deref().unwrap(), &[at])
+            .unwrap();
+        let failed = until(&a, wasl_ipc::PairingStage::Failed).await;
+        assert_eq!(Some(key), failed.failure.as_deref());
+        let said = failed.message.unwrap();
+        assert!(said.contains("Update Wasl on") && !said.contains('{'), "{said}");
+    }
+}
+
 async fn rename(n: &Node, name: &str) {
     n.daemon
         .handle(wasl_ipc::Request::SetDeviceName { name: name.into() })
