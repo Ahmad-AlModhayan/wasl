@@ -224,14 +224,17 @@ impl Store {
     }
 
     /// Files and bytes in this device's index of a pair (deleted entries and folders left out).
-    pub fn index_totals(&self, pair_id: &str) -> Result<(u64, u64)> {
-        let (files, bytes): (i64, i64) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM device_index
-             WHERE pair_id = ?1 AND deleted = 0 AND is_dir = 0",
+    ///
+    /// `None` when the pair has no index at all: it was never synced with a device, or always empty.
+    pub fn index_totals(&self, pair_id: &str) -> Result<Option<(u64, u64)>> {
+        let (rows, files, bytes): (i64, i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COUNT(live), COALESCE(SUM(live), 0) FROM
+             (SELECT CASE WHEN deleted = 0 AND is_dir = 0 THEN COALESCE(size, 0) END AS live
+              FROM device_index WHERE pair_id = ?1)",
             [pair_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        Ok((to_u64(files), to_u64(bytes)))
+        Ok((rows > 0).then(|| (to_u64(files), to_u64(bytes))))
     }
 
     /// Whether this device has any note on members yet (none before introductions first ran).

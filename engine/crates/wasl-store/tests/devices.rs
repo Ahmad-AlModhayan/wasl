@@ -393,12 +393,15 @@ fn one_device_flooding_offers_does_not_push_out_the_others() {
 #[test]
 fn index_totals_count_live_files() {
     let mut s = store();
-    assert_eq!((0, 0), s.index_totals("p").unwrap());
+    assert_eq!(None, s.index_totals("p").unwrap());
     let mut idx = Index::new(1);
     idx.apply_scan(&[file("a.txt", "h1", 10), file("b.txt", "h2", 20)], 100);
     idx.apply_scan(&[file("a.txt", "h1", 10)], 200);
     s.save_index("p", &idx, None, &[]).unwrap();
-    assert_eq!((1, 3), s.index_totals("p").unwrap());
+    assert_eq!(Some((1, 3)), s.index_totals("p").unwrap());
+    idx.apply_scan(&[], 300);
+    s.save_index("p", &idx, None, &[]).unwrap();
+    assert_eq!(Some((0, 0)), s.index_totals("p").unwrap(), "emptied, not new");
 }
 
 #[test]

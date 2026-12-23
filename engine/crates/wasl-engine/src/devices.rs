@@ -1424,6 +1424,58 @@ pub struct DeviceService {
     /// Where the request being answered came from (`None`: in process, or not known).
     remote: Option<SocketAddr>,
     nets: wasl_net::Nets,
+    counts: Arc<FolderCounts>,
+}
+
+/// What is in the folders offered before their first sync, when there is no index to ask, by pair
+/// ID.
+type FolderCounts = std::sync::Mutex<HashMap<String, Arc<FolderCount>>>;
+
+#[derive(Default)]
+struct FolderCount {
+    last: std::sync::Mutex<Option<Counted>>,
+    /// Held while the folder is counted: once at a time, however many devices ask.
+    counting: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Clone)]
+struct Counted {
+    /// The pair as it was then: other ignore rules or another folder are another count.
+    settings: Pair,
+    at: std::time::Instant,
+    /// Files and their bytes; `None` when the folder could not be read in full.
+    found: Option<(u64, u64)>,
+}
+
+/// How long a count stands before the folder is looked through again: a device asks every minute.
+const COUNT_STANDS: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long an answer to "what do you offer me" waits for folders to be counted. The count goes on
+/// after that, and a later answer has it. The asker gives its first exchange 10 seconds in all.
+const COUNT_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+impl FolderCount {
+    fn last(&self) -> Option<Counted> {
+        self.last.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn stands_for(&self, settings: &Pair) -> bool {
+        self.last()
+            .is_some_and(|c| c.settings == *settings && c.at.elapsed() < COUNT_STANDS)
+    }
+}
+
+/// The files a sync of `pair` would send from this device's folder, and their bytes. A folder that
+/// can't be read in full is an error, as it is for the sync.
+fn count_folder(fs: &dyn LocalFs, pair: &Pair) -> std::io::Result<(u64, u64)> {
+    let scan = wasl_fs::scan(fs, crate::engine::rules_builder(pair), &str::to_owned, || false)?;
+    if !scan.unreadable.is_empty() {
+        return Err(std::io::Error::other("a folder in it can't be read"));
+    }
+    let files = scan
+        .entries
+        .iter()
+        .filter(|e| !e.is_dir && !wasl_fs::is_internal_name(name_of(&e.rel)));
+    Ok(files.fold((0, 0), |(n, bytes), e| (n + 1, bytes + e.size)))
 }
 
 impl DeviceService {
@@ -1440,6 +1492,7 @@ impl DeviceService {
             on_notify: Arc::new(on_notify),
             remote: None,
             nets: wasl_net::Nets::system(),
+            counts: Arc::default(),
         }
     }
 
@@ -1457,7 +1510,51 @@ impl DeviceService {
             on_notify: self.on_notify.clone(),
             remote: Some(remote),
             nets: self.nets.clone(),
+            counts: self.counts.clone(),
         }
+    }
+
+    /// Files and bytes `pair` holds here: from the index, or, before the first sync has made one,
+    /// counted in the folder. A count not done by `until` answers with the last one of the same
+    /// folder and rules, else nothing.
+    async fn totals(&self, pair: &Pair, until: tokio::time::Instant) -> (u64, u64) {
+        if let Ok(Some(indexed)) = self.store.lock().index_totals(&pair.id) {
+            return indexed;
+        }
+        let settings = Pair {
+            status: Default::default(),
+            ..pair.clone()
+        };
+        let count = {
+            let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+            counts.entry(pair.id.clone()).or_default().clone()
+        };
+        if !count.stands_for(&settings)
+            && tokio::time::Instant::now() < until
+            // One already on its way is not waited for: a folder that hangs would use up the wait
+            // of every folder after it.
+            && let Ok(one) = count.counting.clone().try_lock_owned()
+        {
+            let (count, open, settings) = (count.clone(), self.local_fs.clone(), settings.clone());
+            // Its own thread, so it goes on when the wait below is over.
+            let counted = tokio::task::spawn_blocking(move || {
+                let _one = one;
+                let found = open(&settings)
+                    .ok()
+                    .and_then(|fs| count_folder(fs.as_ref(), &settings).ok());
+                *count.last.lock().unwrap_or_else(|p| p.into_inner()) = Some(Counted {
+                    settings,
+                    at: std::time::Instant::now(),
+                    found,
+                });
+            });
+            let _ = tokio::time::timeout_at(until, counted).await;
+        }
+        count
+            .last()
+            .filter(|c| c.settings == settings)
+            .and_then(|c| c.found)
+            .unwrap_or((0, 0))
     }
 
     /// The pair shared as `share`, if `peer` may sync it. The transport only lets members
@@ -1515,7 +1612,7 @@ impl PeerService for DeviceService {
     }
 
     /// The pairs that list `peer` by name and would be served to it now (§3.3): their name, and
-    /// files and bytes from this device's index.
+    /// files and bytes on this device ([`DeviceService::totals`]).
     async fn offers(&self, peer: DeviceId) -> Vec<Offer> {
         let listed = self
             .store
@@ -1523,6 +1620,7 @@ impl PeerService for DeviceService {
             .shares_offered_to(&peer.to_string())
             .unwrap_or_default();
         let mut out = Vec::new();
+        let until = tokio::time::Instant::now() + COUNT_WAIT;
         for (_, share) in listed {
             let Some(share) = ShareId::from_hex(&share) else {
                 continue;
@@ -1530,7 +1628,11 @@ impl PeerService for DeviceService {
             let Ok(pair) = self.pair(share, peer) else {
                 continue;
             };
-            let (files, bytes) = self.store.lock().index_totals(&pair.id).unwrap_or((0, 0));
+            let (files, bytes) = self.totals(&pair, until).await;
+            // The person may have stopped sharing it while it was counted.
+            if self.pair(share, peer).is_err() {
+                continue;
+            }
             out.push(Offer {
                 share,
                 name: wasl_net::peer::offer_name(&pair.name),

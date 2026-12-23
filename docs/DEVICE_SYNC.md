@@ -54,7 +54,8 @@ research only. Each section names the crate that implements it.
   same network. A device that answers but never shows the words gets 15 seconds before the
   joiner moves on. The inviter's screen does not show an `ip:port`, so where discovery is off
   the address must come from elsewhere (the other device's network settings). The Drive rendezvous-file route for a typed code is not built. Failures are
-  catalogue entries (`pair.bad_code`, `pair.wrong_code`, `pair.code_expired`, `pair.code_used`,
+  catalogue entries (`pair.bad_code`, `pair.wrong_code`, `pair.code_expired`, `pair.your_code_expired` on the
+  device that showed the code, `pair.code_used`, `pair.this_needs_update`, `pair.other_needs_update`,
   `pair.not_found`, `pair.device_removed`, `pair.cancelled`, `pair.timed_out`, `pair.own_code`,
   `pair.other`), carried in `PairingStatus.failure`.
 
