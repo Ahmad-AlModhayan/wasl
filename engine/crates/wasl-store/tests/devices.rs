@@ -903,14 +903,13 @@ fn a_pair_is_shared_with_its_devices_in_one_step() {
     s.set_device_known("WASL-B", true).unwrap();
     let route = |s: &Store| s.get_pair("p").unwrap().unwrap().route;
     assert_eq!(Route::Drive, route(&s));
-    let share = s.share_pair_with("p", "aa", false, &["WASL-A".into()]).unwrap();
-    assert_eq!("aa", share);
+    s.share_pair_with("p", "aa", false, &["WASL-A".into()]).unwrap();
+    assert_eq!(Some("aa".into()), s.share_id("p").unwrap());
     assert!(s.share_allows("p", "WASL-A").unwrap());
     assert!(!s.share_allows("p", "WASL-B").unwrap());
     assert_eq!(Route::Devices, route(&s), "it has no Drive folder");
-    // Again: the share stays, the devices are replaced.
-    let share = s.share_pair_with("p", "bb", true, &[]).unwrap();
-    assert_eq!("aa", share);
+    // Again: the devices are replaced.
+    s.share_pair_with("p", "aa", true, &[]).unwrap();
     assert!(s.share_devices("p").unwrap().is_empty());
     assert!(s.share_allows("p", "WASL-B").unwrap());
     // A Drive folder keeps syncing with Drive.
@@ -919,7 +918,10 @@ fn a_pair_is_shared_with_its_devices_in_one_step() {
     s.update_pair(&q).unwrap();
     s.share_pair_with("q", "cc", false, &[]).unwrap();
     assert_eq!(Route::DriveAndDevices, s.get_pair("q").unwrap().unwrap().route);
-    // Nothing is left behind when it can't be saved.
+    // Nothing is left behind when it can't be saved: a share is one pair's, and the pair is there.
+    assert!(s.share_pair_with("q", "aa", true, &["WASL-A".into()]).is_err());
+    assert_eq!(Some(false), s.share_all_devices("q").unwrap());
+    assert!(s.share_devices("q").unwrap().is_empty());
     assert!(
         s.share_pair_with("nobody", "dd", true, &["WASL-A".into()])
             .is_err()

@@ -117,24 +117,22 @@ impl Store {
         Ok(())
     }
 
-    /// Shares a pair and sets who it is served to, in one transaction: no device can see it shared
-    /// with anyone else in between. A pair shared already keeps its share ID, another one gets
-    /// `new_share`. A pair that syncs only with Drive syncs with devices too from now on. Returns
-    /// the share ID.
+    /// Shares a pair as `share` and sets who it is served to, in one transaction: no device can see
+    /// it shared with anyone else in between. A pair that syncs only with Drive syncs with devices
+    /// too from now on.
     pub fn share_pair_with(
         &mut self,
         pair_id: &str,
-        new_share: &str,
+        share: &str,
         all: bool,
         devices: &[String],
-    ) -> Result<String> {
+    ) -> Result<()> {
         let tx = self.conn.transaction()?;
-        let share = tx.query_row(
+        tx.execute(
             "INSERT INTO pair_shares (pair_id, share_id, all_devices) VALUES (?1, ?2, ?3)
-             ON CONFLICT (pair_id) DO UPDATE SET all_devices = excluded.all_devices
-             RETURNING share_id",
-            params![pair_id, new_share, all],
-            |r| r.get(0),
+             ON CONFLICT (pair_id) DO UPDATE SET
+               share_id = excluded.share_id, all_devices = excluded.all_devices",
+            params![pair_id, share, all],
         )?;
         put_share_devices(&tx, pair_id, devices)?;
         tx.execute(
@@ -143,7 +141,7 @@ impl Store {
             [pair_id],
         )?;
         tx.commit()?;
-        Ok(share)
+        Ok(())
     }
 
     /// Whether the shared pair `pair_id` may be synced with `device`, either way

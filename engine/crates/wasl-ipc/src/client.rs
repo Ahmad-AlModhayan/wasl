@@ -603,11 +603,13 @@ impl Client {
     pub async fn share_pair_with(
         &self,
         id: &str,
+        share: Option<&str>,
         all: bool,
         devices: Vec<String>,
     ) -> Result<String, ClientError> {
         self.call(Request::SharePairWith {
             id: id.into(),
+            share: share.map(Into::into),
             all,
             devices,
         })

@@ -35,6 +35,8 @@ struct Fake {
     alone: std::sync::atomic::AtomicBool,
     /// When set, sharing with devices is refused.
     share_refused: std::sync::atomic::AtomicBool,
+    /// Every folder is shared with one device already.
+    shared: std::sync::atomic::AtomicBool,
     /// When set, removing a pair is refused.
     delete_refused: std::sync::atomic::AtomicBool,
     /// Introductions requests, as text (docs/INTRODUCTIONS.md).
@@ -527,15 +529,28 @@ impl Handler for Fake {
                 self.introductions.lock().unwrap().push(format!("share {id}"));
                 ok("00112233445566778899aabbccddeeff")
             }
-            Request::Sharing { .. } => ok(None::<wasl_proto::devices::PairSharing>),
+            Request::Sharing { .. } => {
+                let shared = self.shared.load(std::sync::atomic::Ordering::SeqCst);
+                ok(shared.then(|| wasl_proto::devices::PairSharing {
+                    share: "00112233445566778899aabbccddeeff".into(),
+                    all_devices: false,
+                    devices: vec!["WASL-BBBB".into()],
+                }))
+            }
             Request::SharePairWith { .. } if self.share_refused.load(std::sync::atomic::Ordering::SeqCst) => {
                 Err(RemoteError::new(ErrorKind::Invalid, "not a device of yours"))
             }
-            Request::SharePairWith { id, all, devices } => {
+            Request::SharePairWith {
+                id,
+                share,
+                all,
+                devices,
+            } => {
+                let code = share.map(|c| format!(" {c}")).unwrap_or_default();
                 self.introductions
                     .lock()
                     .unwrap()
-                    .push(format!("share {id} {all} {}", devices.join(",")));
+                    .push(format!("share {id}{code} {all} {}", devices.join(",")));
                 ok("00112233445566778899aabbccddeeff")
             }
             Request::OpenConflicts { .. } => ok(Vec::<wasl_proto::ConflictRecord>::new()),
@@ -2152,6 +2167,23 @@ async fn a_pair_is_shared_with_chosen_devices() {
     // Without --with: as before, a share code.
     let r = wasl(d.dir.path(), "en", &["pair", "share", "Photos"]).await;
     assert!(r.stdout.contains("--code 00112233"), "{}", r.stdout);
+    let last = || d.fake.introductions.lock().unwrap().last().unwrap().clone();
+    assert!(last().ends_with(" true "), "{}", last());
+    // Another device's code and a device, in one step too.
+    let code = "ffeeddccbbaa99887766554433221100";
+    let args = ["pair", "share", "Photos", "--code", code, "--with", "هاتفي"];
+    let r = wasl(d.dir.path(), "en", &args).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert!(
+        last().ends_with(&format!(" {code} false WASL-BBBB")),
+        "{}",
+        last()
+    );
+    // Shared already: the devices chosen for it stay.
+    d.fake.shared.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = wasl(d.dir.path(), "en", &["pair", "share", "Photos"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert_eq!(2, last().split(' ').count(), "no devices with it: {}", last());
 }
 
 #[tokio::test(flavor = "multi_thread")]

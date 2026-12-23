@@ -1182,26 +1182,23 @@ impl Devices {
         Ok(())
     }
 
-    /// Shares the pair `pair_id` and says with whom ([`Devices::share_with`]) in one step, saved
-    /// together: a device that isn't chosen never sees it shared. A pair shared already keeps its
-    /// share code. The connected devices ask for their offers now. Returns the share code.
+    /// Shares the pair `pair_id` as `share` and says with whom ([`Devices::share_with`]) in one step,
+    /// saved together: a device that isn't chosen never sees it shared. The connected devices ask
+    /// for their offers now.
     pub fn share_pair_with(
         &self,
         pair_id: &str,
+        share: ShareId,
         all_devices: bool,
         devices: &[DeviceId],
-    ) -> Result<String, String> {
+    ) -> Result<(), String> {
         let ids = self.other_members(devices)?;
-        let share = {
-            let mut s = self.store.lock();
-            if s.get_pair(pair_id).map_err(|e| e.to_string())?.is_none() {
-                return Err(format!("No pair {pair_id}"));
-            }
-            s.share_pair_with(pair_id, &ShareId::random().to_hex(), all_devices, &ids)
-                .map_err(|e| e.to_string())?
-        };
+        self.store
+            .lock()
+            .share_pair_with(pair_id, &share.to_hex(), all_devices, &ids)
+            .map_err(|e| e.to_string())?;
         self.announce_group(None);
-        Ok(share)
+        Ok(())
     }
 
     /// The IDs of `devices`, each once, all of them other members of the group.

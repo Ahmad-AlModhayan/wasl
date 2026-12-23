@@ -386,22 +386,7 @@ impl WaslDevices {
         let _rt = self.rt.enter();
         let store = self.engine.engine.store().clone();
         let s = store.lock();
-        let pair = s.get_pair(&pair_id)?.ok_or_else(|| WaslError::NotFound {
-            detail: format!("No pair {pair_id}"),
-        })?;
-        let existing = s.share_id(&pair_id)?;
-        let share = match (code, existing) {
-            (Some(c), _) => wasl_net::ShareId::from_hex(c.trim()).ok_or_else(|| other("Not a share code"))?,
-            (None, Some(old)) => {
-                wasl_net::ShareId::from_hex(&old).ok_or_else(|| other("This pair's share code is damaged"))?
-            }
-            (None, None) => wasl_net::ShareId::random(),
-        };
-        if let Some(other_pair) = s.pair_for_share(&share.to_hex())?
-            && other_pair != pair_id
-        {
-            return Err(other("Another pair on this phone already uses that share code."));
-        }
+        let (share, pair) = share_to_use(&s, &pair_id, code)?;
         s.set_share_id(&pair_id, &share.to_hex())?;
         if pair.route == wasl_core::Route::Drive {
             let route = if pair.drive_folder_id.is_some() {
@@ -467,12 +452,14 @@ impl WaslDevices {
     }
 
     /// Shares a pair and says with whom, like `share_pair` and then `share_with` but in one step:
-    /// a device that isn't chosen never sees it, and the connected devices are told at once. A pair
-    /// shared already keeps its code and only its devices change. With `all_devices` false and no
+    /// a device that isn't chosen never sees it, and the connected devices are told at once.
+    /// `code` is as for `share_pair`; without it a pair shared already keeps its code and only its
+    /// devices change. With `all_devices` false and no
     /// `devices` it is shared, with no device yet. Returns the code.
     pub fn share_pair_with(
         &self,
         pair_id: String,
+        code: Option<String>,
         all_devices: bool,
         devices: Vec<String>,
     ) -> Result<String, WaslError> {
@@ -481,14 +468,11 @@ impl WaslDevices {
             .iter()
             .map(|d| wasl_net::DeviceId::parse(d).map_err(other))
             .collect::<Result<Vec<_>, _>>()?;
-        if self.engine.engine.store().lock().get_pair(&pair_id)?.is_none() {
-            return Err(WaslError::NotFound {
-                detail: format!("No pair {pair_id}"),
-            });
-        }
+        let (share, _) = share_to_use(&self.engine.engine.store().lock(), &pair_id, code)?;
         self.devices
-            .share_pair_with(&pair_id, all_devices, &ids)
-            .map_err(other)
+            .share_pair_with(&pair_id, share, all_devices, &ids)
+            .map_err(other)?;
+        Ok(share.to_hex())
     }
 
     /// The folders the group's devices offer this phone (§3.3), each sender apart.
@@ -589,4 +573,30 @@ fn offer_ids(share: &str, from: &str) -> Result<(wasl_net::ShareId, wasl_net::De
         wasl_net::ShareId::from_hex(share.trim()).ok_or_else(|| other("Not a share code"))?,
         wasl_net::DeviceId::parse(from).map_err(other)?,
     ))
+}
+
+/// The code to share a pair as: `code` when given, else the one it has, else a new one. Refused when
+/// it is no code or another pair here uses it. And the pair.
+fn share_to_use(
+    s: &wasl_store::Store,
+    pair_id: &str,
+    code: Option<String>,
+) -> Result<(wasl_net::ShareId, wasl_store::Pair), WaslError> {
+    let pair = s.get_pair(pair_id)?.ok_or_else(|| WaslError::NotFound {
+        detail: format!("No pair {pair_id}"),
+    })?;
+    let existing = s.share_id(pair_id)?;
+    let share = match (code, existing) {
+        (Some(c), _) => wasl_net::ShareId::from_hex(c.trim()).ok_or_else(|| other("Not a share code"))?,
+        (None, Some(old)) => {
+            wasl_net::ShareId::from_hex(&old).ok_or_else(|| other("This pair's share code is damaged"))?
+        }
+        (None, None) => wasl_net::ShareId::random(),
+    };
+    if let Some(other_pair) = s.pair_for_share(&share.to_hex())?
+        && other_pair != pair_id
+    {
+        return Err(other("Another pair on this phone already uses that share code."));
+    }
+    Ok((share, pair))
 }

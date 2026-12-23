@@ -4496,6 +4496,7 @@ async fn a_folder_shared_with_chosen_devices_in_one_call_is_seen_by_no_other() {
     a.daemon.store.lock().create_pair(&pair).unwrap();
     let share_with = |id: &str, devices: Vec<String>| Request::SharePairWith {
         id: id.into(),
+        share: None,
         all: false,
         devices,
     };
@@ -4504,6 +4505,18 @@ async fn a_folder_shared_with_chosen_devices_in_one_call_is_seen_by_no_other() {
         assert!(a.daemon.handle(share_with("Projects", devices)).await.is_err());
     }
     assert!(a.daemon.handle(share_with("nope", vec![id(&b)])).await.is_err());
+    for code in ["junk".to_string(), SHARE.to_hex()] {
+        let with_code = Request::SharePairWith {
+            id: "Projects".into(),
+            share: Some(code),
+            all: true,
+            devices: vec![],
+        };
+        assert!(
+            a.daemon.handle(with_code).await.is_err(),
+            "no code, or another folder's"
+        );
+    }
     assert_eq!(None, da.sharing("Projects").unwrap());
 
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -4518,4 +4531,20 @@ async fn a_folder_shared_with_chosen_devices_in_one_call_is_seen_by_no_other() {
     };
     assert_eq!(Some(sharing), da.sharing("Projects").unwrap());
     assert_eq!(0, asking.await.unwrap(), "C was never shown it");
+
+    // With all devices, by a code of another device: told at once too, no device named.
+    let code = wasl_net::ShareId::random().to_hex();
+    let folder = a.root.parent().unwrap().join("Photos");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut pair = Pair::new("Photos", "Photos", folder.to_str().unwrap());
+    pair.route = Route::Devices;
+    a.daemon.store.lock().create_pair(&pair).unwrap();
+    let with_all = Request::SharePairWith {
+        id: "Photos".into(),
+        share: Some(code.clone()),
+        all: true,
+        devices: vec![],
+    };
+    a.daemon.handle(with_all).await.unwrap();
+    offers_until(&b, "B is told at once", |o| o.iter().any(|o| o.share == code)).await;
 }

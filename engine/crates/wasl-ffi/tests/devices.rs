@@ -261,7 +261,7 @@ async fn a_folder_is_offered_and_accepted_through_the_binding() {
     std::fs::write(a.root.join("photo.jpg"), b"pixels").unwrap();
     let with_b = || {
         a.devices
-            .share_pair_with("p".into(), false, vec![b_id.clone()])
+            .share_pair_with("p".into(), None, false, vec![b_id.clone()])
             .unwrap()
     };
     let share = with_b();

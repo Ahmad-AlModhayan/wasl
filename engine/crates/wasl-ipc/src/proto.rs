@@ -342,11 +342,13 @@ pub enum Request {
     },
     /// Shares a pair and says with whom, like `SharePair` and then `ShareWith` but in one step
     /// (docs/INTRODUCTIONS.md §3.2): a device that isn't chosen never sees it, and the connected
-    /// devices are told at once. A pair shared already keeps its share code and only its devices
-    /// change. With `all` false and no `devices` it is shared, with no device yet. Returns the
-    /// share code.
+    /// devices are told at once. `share` is as for `SharePair`; without it a pair shared already
+    /// keeps its code and only its devices change. With `all` false and no `devices` it is shared,
+    /// with no device yet. Returns the share code.
     SharePairWith {
         id: String,
+        #[serde(default)]
+        share: Option<String>,
         #[serde(default)]
         all: bool,
         #[serde(default)]

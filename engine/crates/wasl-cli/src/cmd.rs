@@ -962,11 +962,16 @@ async fn pair_add(
     c.create_pair(pair.clone()).await?;
     if shared
         && let Err(e) = c
-            .share_pair_with(&pair.id, to.all_devices, ids_of(&devices))
+            .share_pair_with(&pair.id, None, to.all_devices, ids_of(&devices))
             .await
     {
-        // A folder that reaches no device is not what was asked for: taken back.
-        if c.delete_pair(&pair.id).await.is_err() {
+        // A folder that reaches no device is not what was asked for: taken back. On a connection of
+        // its own, as a service from before this call ends the one it came over.
+        let taken_back = match connect().await {
+            Ok(c) => c.delete_pair(&pair.id).await.is_ok(),
+            Err(_) => false,
+        };
+        if !taken_back {
             eprintln!("{}", t!(PairStays, pair.name));
         }
         return Err(e.into());
@@ -1506,7 +1511,7 @@ async fn named_devices(c: &Client, with: &[String]) -> R<Vec<(String, String)>> 
 type Named = Vec<(String, String)>;
 
 /// The devices `--all-devices` offers the folder to now: every other one kept here. They are also
-/// named on the folder, for a background service from before it offered such a folder by itself.
+/// named on the folder, which puts it first when there are more than one answer holds.
 /// Second, the ones not kept yet.
 async fn other_devices(c: &Client) -> R<(Named, Named)> {
     let info = c.devices().await?;
@@ -1798,17 +1803,14 @@ async fn pair_share(reference: &str, code: Option<&str>, with: &[String]) -> R<u
     let p = resolve(&c, reference).await?;
     let devices = named_devices(&c, with).await?;
     if !devices.is_empty() {
-        if code.is_some() {
-            // Another device made the share: its code first, then with whom it goes on.
-            c.share_pair(&p.id, code).await?;
-        }
-        c.share_pair_with(&p.id, false, ids_of(&devices)).await?;
+        c.share_pair_with(&p.id, code, false, ids_of(&devices)).await?;
         println!("{}", t!(PairOffered, p.name, names_of(&devices)));
         return Ok(OK);
     }
-    let share = if code.is_none() && c.sharing(&p.id).await?.is_none() {
-        c.share_pair_with(&p.id, true, Vec::new()).await?
+    let share = if c.sharing(&p.id).await?.is_none() {
+        c.share_pair_with(&p.id, code, true, Vec::new()).await?
     } else {
+        // Shared already: with whom stays as it was chosen.
         c.share_pair(&p.id, code).await?
     };
     if code.is_some() {

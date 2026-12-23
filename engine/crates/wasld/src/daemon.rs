@@ -456,6 +456,58 @@ impl Daemon {
         })
     }
 
+    /// The code to share the pair `id` as: `share` when given, else the one it has, else a new one.
+    /// Refused when it is no code or another pair here uses it. And the pair.
+    fn share_to_use(
+        &self,
+        id: &str,
+        share: Option<String>,
+    ) -> Result<(wasl_net::ShareId, Pair), RemoteError> {
+        // Without a code, a pair already shared keeps its code: a new one would cut off
+        // the devices using it.
+        let existing = self.store.lock().share_id(id).map_err(store_err)?;
+        let share = match (share, existing) {
+            (Some(code), _) => wasl_net::ShareId::from_hex(code.trim()).ok_or_else(|| {
+                RemoteError::refused(
+                    ErrorKind::Invalid,
+                    "refused.bad_share_code",
+                    Values::default(),
+                    format!("Not a share code: {code}"),
+                )
+            })?,
+            (None, Some(old)) => wasl_net::ShareId::from_hex(&old).ok_or_else(|| {
+                RemoteError::refused(
+                    ErrorKind::Invalid,
+                    "refused.share_code_damaged",
+                    Values::default(),
+                    "This pair's share code is damaged.",
+                )
+            })?,
+            (None, None) => wasl_net::ShareId::random(),
+        };
+        let s = self.store.lock();
+        let pair = s.get_pair(id).map_err(store_err)?.ok_or_else(|| {
+            RemoteError::refused(
+                ErrorKind::NotFound,
+                "refused.no_pair",
+                Values::default(),
+                format!("No pair {id}"),
+            )
+        })?;
+        if let Some(other) = s.pair_for_share(&share.to_hex()).map_err(store_err)?
+            && other != id
+        {
+            return Err(RemoteError::refused(
+                ErrorKind::Invalid,
+                "refused.share_in_use",
+                Values::default(),
+                "Another pair on this computer already uses that share code.",
+            ));
+        }
+        drop(s);
+        Ok((share, pair))
+    }
+
     fn devices_or_off(&self) -> Result<&Arc<Devices>, RemoteError> {
         self.devices.as_ref().ok_or_else(|| {
             RemoteError::refused(
@@ -1333,47 +1385,8 @@ impl Daemon {
             Request::SharePair { id, share } => {
                 let _edit = self.editing(&id).await;
                 self.devices_or_off()?;
-                // Without a code, a pair already shared keeps its code: a new one would cut off
-                // the devices using it.
-                let existing = self.store.lock().share_id(&id).map_err(store_err)?;
-                let share = match (share, existing) {
-                    (Some(code), _) => wasl_net::ShareId::from_hex(code.trim()).ok_or_else(|| {
-                        RemoteError::refused(
-                            ErrorKind::Invalid,
-                            "refused.bad_share_code",
-                            Values::default(),
-                            format!("Not a share code: {code}"),
-                        )
-                    })?,
-                    (None, Some(old)) => wasl_net::ShareId::from_hex(&old).ok_or_else(|| {
-                        RemoteError::refused(
-                            ErrorKind::Invalid,
-                            "refused.share_code_damaged",
-                            Values::default(),
-                            "This pair's share code is damaged.",
-                        )
-                    })?,
-                    (None, None) => wasl_net::ShareId::random(),
-                };
+                let (share, pair) = self.share_to_use(&id, share)?;
                 let s = self.store.lock();
-                let pair = s.get_pair(&id).map_err(store_err)?.ok_or_else(|| {
-                    RemoteError::refused(
-                        ErrorKind::NotFound,
-                        "refused.no_pair",
-                        Values::default(),
-                        format!("No pair {id}"),
-                    )
-                })?;
-                if let Some(other) = s.pair_for_share(&share.to_hex()).map_err(store_err)?
-                    && other != id
-                {
-                    return Err(RemoteError::refused(
-                        ErrorKind::Invalid,
-                        "refused.share_in_use",
-                        Values::default(),
-                        "Another pair on this computer already uses that share code.",
-                    ));
-                }
                 s.set_share_id(&id, &share.to_hex()).map_err(store_err)?;
                 if pair.route == wasl_core::Route::Drive {
                     let route = if pair.drive_folder_id.is_some() {
@@ -1423,24 +1436,22 @@ impl Daemon {
                 self.emit(Event::Changed);
                 ok(())
             }
-            Request::SharePairWith { id, all, devices } => {
+            Request::SharePairWith {
+                id,
+                share,
+                all,
+                devices,
+            } => {
                 let _edit = self.editing(&id).await;
                 let d = self.devices_or_off()?;
                 let ids = devices
                     .iter()
                     .map(|s| device_id(s))
                     .collect::<Result<Vec<_>, _>>()?;
-                if self.store.lock().get_pair(&id).map_err(store_err)?.is_none() {
-                    return Err(RemoteError::refused(
-                        ErrorKind::NotFound,
-                        "refused.no_pair",
-                        Values::default(),
-                        format!("No pair {id}"),
-                    ));
-                }
-                let share = d.share_pair_with(&id, all, &ids).map_err(refusal)?;
+                let (share, _) = self.share_to_use(&id, share)?;
+                d.share_pair_with(&id, share, all, &ids).map_err(refusal)?;
                 self.emit(Event::Changed);
-                ok(share)
+                ok(share.to_hex())
             }
             Request::Offers => ok(self.devices.as_ref().map(|d| d.offers()).unwrap_or_default()),
             Request::DeclineOffer { share, from } => {
