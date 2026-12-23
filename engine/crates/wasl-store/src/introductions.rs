@@ -225,7 +225,7 @@ impl Store {
 
     /// Files and bytes in this device's index of a pair (deleted entries and folders left out).
     ///
-    /// `None` when the pair has no index at all: it was never synced with a device.
+    /// `None` when the pair has no index at all: it was never synced with a device, or always empty.
     pub fn index_totals(&self, pair_id: &str) -> Result<Option<(u64, u64)>> {
         let (rows, files, bytes): (i64, i64, i64) = self.conn.query_row(
             "SELECT COUNT(*), COUNT(live), COALESCE(SUM(live), 0) FROM

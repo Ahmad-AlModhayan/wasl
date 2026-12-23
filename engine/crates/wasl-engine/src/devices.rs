@@ -1375,7 +1375,8 @@ impl DeviceService {
     }
 
     /// Files and bytes `pair` holds here: from the index, or, before the first sync has made one,
-    /// counted in the folder. A count not done by `until` answers with the last one, else nothing.
+    /// counted in the folder. A count not done by `until` answers with the last one of the same
+    /// folder and rules, else nothing.
     async fn totals(&self, pair: &Pair, until: tokio::time::Instant) -> (u64, u64) {
         if let Ok(Some(indexed)) = self.store.lock().index_totals(&pair.id) {
             return indexed;
@@ -1389,11 +1390,12 @@ impl DeviceService {
             counts.entry(pair.id.clone()).or_default().clone()
         };
         if !count.stands_for(&settings)
-            && let Ok(one) = tokio::time::timeout_at(until, count.counting.clone().lock_owned()).await
-            && !count.stands_for(&settings)
             && tokio::time::Instant::now() < until
+            // One already on its way is not waited for: a folder that hangs would use up the wait
+            // of every folder after it.
+            && let Ok(one) = count.counting.clone().try_lock_owned()
         {
-            let (count, open) = (count.clone(), self.local_fs.clone());
+            let (count, open, settings) = (count.clone(), self.local_fs.clone(), settings.clone());
             // Its own thread, so it goes on when the wait below is over.
             let counted = tokio::task::spawn_blocking(move || {
                 let _one = one;
@@ -1408,7 +1410,11 @@ impl DeviceService {
             });
             let _ = tokio::time::timeout_at(until, counted).await;
         }
-        count.last().and_then(|c| c.found).unwrap_or((0, 0))
+        count
+            .last()
+            .filter(|c| c.settings == settings)
+            .and_then(|c| c.found)
+            .unwrap_or((0, 0))
     }
 
     /// The pair shared as `share`, if `peer` may sync it. The transport only lets members
