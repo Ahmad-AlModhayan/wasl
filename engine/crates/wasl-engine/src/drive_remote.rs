@@ -151,8 +151,9 @@ impl Remote for DriveRemote {
 
     async fn folders_above(&self, id: &str) -> Result<Vec<String>> {
         let mut above: Vec<String> = Vec::new();
-        let mut next = Some(id.to_owned());
-        while let Some(id) = next {
+        // Some old folders are in several others: what is above each of them is above this one.
+        let mut next = std::collections::VecDeque::from([id.to_owned()]);
+        while let Some(id) = next.pop_front() {
             let f = match self.client.get_file(&self.account, &id).await {
                 // A folder shared with this account: what is above it can't be read, but its ID
                 // is known, and it is a folder above all the same.
@@ -160,7 +161,7 @@ impl Remote for DriveRemote {
                     if !above.contains(&id) {
                         above.push(id);
                     }
-                    break;
+                    continue;
                 }
                 other => other?,
             };
@@ -168,10 +169,10 @@ impl Remote for DriveRemote {
                 return Err(wasl_drive::DriveError::NotFound(format!("the folder {}", f.name)));
             }
             if above.contains(&f.id) {
-                break;
+                continue;
             }
             above.push(f.id);
-            next = f.parents.and_then(|p| p.into_iter().next());
+            next.extend(f.parents.unwrap_or_default());
         }
         Ok(above)
     }
@@ -226,12 +227,20 @@ impl Remote for DriveRemote {
     }
 
     async fn whereabouts(&self, id: &str) -> Result<Whereabouts> {
-        let fields = "id,name,mimeType,parents,trashed";
-        match self.client.get_file_fields(&self.account, id, fields).await {
-            Err(wasl_drive::DriveError::NotFound(_)) => Ok(Whereabouts::Gone),
-            Ok(f) if f.trashed => Ok(Whereabouts::Gone),
-            other => Ok(Whereabouts::In(other?.parents.and_then(|p| p.into_iter().next()))),
+        let f = match self.client.get_file(&self.account, id).await {
+            Err(wasl_drive::DriveError::NotFound(_)) => return Ok(Whereabouts::Gone),
+            other => other?,
+        };
+        if f.trashed {
+            return Ok(Whereabouts::Gone);
         }
+        let folders = f.parents.clone().unwrap_or_default();
+        if folders.len() > 1 {
+            // A cache from before every folder was kept knows only the first one. The next listing
+            // has the item in all of them.
+            self.cache.remember(&self.account, &f).await?;
+        }
+        Ok(Whereabouts::In(folders))
     }
 
     async fn create_folder(&self, parent_id: &str, name: &str) -> Result<RemoteInfo> {

@@ -50,8 +50,9 @@ pub enum Whereabouts {
     Unknown,
     /// In the bin, or no longer there for this account.
     Gone,
-    /// There, in this folder. `None`: in no folder this account can see.
-    In(Option<String>),
+    /// There, in these folders: one, or several for some old items on Drive. None: in no folder this
+    /// account can see.
+    In(Vec<String>),
 }
 
 /// One upload.

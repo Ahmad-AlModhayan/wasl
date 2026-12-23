@@ -890,6 +890,111 @@ async fn a_file_moved_to_a_folder_not_listed_yet_is_not_deleted_here() {
     assert_eq!(map(&[("b.txt", "b"), ("new/deeper/a.txt", "a")]), w.local_files());
 }
 
+/// An old item can be in several folders on Drive. It counts as in the synced one whichever of them
+/// Drive names first, for a listing that knows the first folder only too, until it leaves it.
+#[tokio::test]
+async fn a_file_that_is_in_another_folder_too_stays_until_it_leaves_this_one() {
+    let w = World::new();
+    w.drive.put_file("Sync/mine.txt", b"mine");
+    w.drive.put_file("Elsewhere/both.txt", b"both");
+    assert!(w.drive.also_in("Elsewhere/both.txt", "Sync"));
+    w.sync().await;
+    let both = map(&[("both.txt", "both"), ("mine.txt", "mine")]);
+    assert_eq!(both, w.local_files());
+
+    w.drive.list_first_folder_only(true);
+    let run = w.sync().await;
+    assert_eq!(both, w.local_files(), "{:?}", run.message);
+    assert_eq!((0, 0), (stats(&w, &run).deleted_local, stats(&w, &run).errors));
+    w.drive.list_first_folder_only(false);
+
+    assert!(w.drive.leave_folder("Sync/both.txt"));
+    let run = w.sync().await;
+    assert_eq!(map(&[("mine.txt", "mine")]), w.local_files(), "{:?}", run.message);
+    assert_eq!(Some(b"both".to_vec()), w.drive.content("Elsewhere/both.txt"));
+}
+
+/// The same for a folder, and for all that is inside it: Drive says of those only that they are in
+/// the folder.
+#[tokio::test]
+async fn a_folder_that_is_in_another_folder_too_stays_with_what_is_inside_it() {
+    let w = World::new();
+    w.drive.put_file("Sync/keep.txt", b"keep");
+    w.drive.put_file("Elsewhere/deep/D/f.txt", b"f");
+    w.drive.put_file("Elsewhere/deep/D/sub/g.txt", b"g");
+    assert!(w.drive.also_in("Elsewhere/deep/D", "Sync/in"));
+    w.sync().await;
+    let all = map(&[("in/D/f.txt", "f"), ("in/D/sub/g.txt", "g"), ("keep.txt", "keep")]);
+    assert_eq!(all, w.local_files());
+
+    w.drive.list_first_folder_only(true);
+    let run = w.sync().await;
+    assert_eq!(all, w.local_files(), "{:?}", run.message);
+    // A file in it that moved up, to a place this listing doesn't show either.
+    w.drive.lag_listing(true);
+    assert!(w.drive.move_path("Sync/in/D/sub/g.txt", "Sync/in/D/g.txt"));
+    w.sync().await;
+    assert_eq!(all, w.local_files());
+    w.drive.lag_listing(false);
+    w.drive.list_first_folder_only(false);
+    w.sync().await;
+    let moved = map(&[("in/D/f.txt", "f"), ("in/D/g.txt", "g"), ("keep.txt", "keep")]);
+    assert_eq!(moved, w.local_files());
+
+    assert!(w.drive.leave_folder("Sync/in/D"));
+    let run = w.sync().await;
+    assert_eq!(map(&[("keep.txt", "keep")]), w.local_files(), "{:?}", run.message);
+    assert_eq!(Some(b"f".to_vec()), w.drive.content("Elsewhere/deep/D/f.txt"));
+}
+
+/// Both of an item's folders are synced, by one pair: it is here twice, and each place follows
+/// Drive by itself.
+#[tokio::test]
+async fn an_item_in_two_folders_of_one_pair_is_in_both_here() {
+    let w = World::new();
+    w.drive.put_file("Sync/one/x.txt", b"x");
+    w.drive.put_file("Sync/one/D/f.txt", b"f");
+    w.drive.put_file("Sync/two/y.txt", b"y");
+    assert!(w.drive.also_in("Sync/one/x.txt", "Sync/two"));
+    assert!(w.drive.also_in("Sync/one/D", "Sync/two"));
+    w.sync().await;
+    let all = map(&[
+        ("one/D/f.txt", "f"),
+        ("one/x.txt", "x"),
+        ("two/D/f.txt", "f"),
+        ("two/x.txt", "x"),
+        ("two/y.txt", "y"),
+    ]);
+    assert_eq!(all, w.local_files());
+
+    w.drive.list_first_folder_only(true);
+    let run = w.sync().await;
+    assert_eq!(all, w.local_files(), "{:?}", run.message);
+    w.drive.list_first_folder_only(false);
+
+    // A new name on Drive is the new name in both places.
+    assert!(w.drive.move_path("Sync/one/x.txt", "Sync/one/z.txt"));
+    for _ in 0..2 {
+        let run = w.sync().await;
+        assert_eq!(0, stats(&w, &run).errors, "{:?}", run.message);
+    }
+    let mut all = all;
+    for dir in ["one", "two"] {
+        let x = all.remove(&format!("{dir}/x.txt")).unwrap();
+        all.insert(format!("{dir}/z.txt"), x);
+    }
+    assert_eq!(all, w.local_files());
+
+    // It leaves one of the two.
+    assert!(w.drive.leave_folder("Sync/one/z.txt"));
+    assert!(w.drive.leave_folder("Sync/two/D"));
+    let run = w.sync().await;
+    all.remove("one/z.txt");
+    all.remove("two/D/f.txt");
+    assert_eq!(all, w.local_files(), "{:?}", run.message);
+    assert_eq!(all, w.drive_files());
+}
+
 /// Drive can't be asked: nothing is deleted this time, and the run says so.
 #[tokio::test]
 async fn nothing_is_deleted_here_while_drive_cannot_be_asked() {

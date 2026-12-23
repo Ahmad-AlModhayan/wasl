@@ -572,6 +572,7 @@ async fn drive_says_where_an_item_is_by_its_id() {
     for (id, more) in [
         ("here", r#""trashed":false,"parents":["DIR"]"#),
         ("binned", r#""trashed":true,"parents":["DIR"]"#),
+        ("both", r#""trashed":false,"parents":["ELSEWHERE","DIR"]"#),
         ("shared", r#""trashed":false"#),
     ] {
         Mock::given(method("GET"))
@@ -609,10 +610,15 @@ async fn drive_says_where_an_item_is_by_its_id() {
     };
 
     let here = remote.whereabouts("here").await.unwrap();
-    assert_eq!(Whereabouts::In(Some("DIR".into())), here);
+    assert_eq!(Whereabouts::In(vec!["DIR".into()]), here);
+    let both = Whereabouts::In(vec!["ELSEWHERE".into(), "DIR".into()]);
+    assert_eq!(both, remote.whereabouts("both").await.unwrap());
     assert_eq!(Whereabouts::Gone, remote.whereabouts("binned").await.unwrap());
     assert_eq!(Whereabouts::Gone, remote.whereabouts("nothing").await.unwrap());
-    assert_eq!(Whereabouts::In(None), remote.whereabouts("shared").await.unwrap());
+    assert_eq!(
+        Whereabouts::In(Vec::new()),
+        remote.whereabouts("shared").await.unwrap()
+    );
     assert!(remote.whereabouts("refused").await.is_err());
 }
 
@@ -714,4 +720,273 @@ async fn an_encrypted_my_drive_named_by_its_alias_lists_the_same() {
             cache.refresh(ACCOUNT, None, false).await.unwrap();
         }
     }
+}
+
+/// A Drive with the items it is given: `(id, name, folders it is in, content)`, a folder without
+/// content. Answers the crawl, live listings, the change feed and downloads.
+#[derive(Default)]
+struct FakeDrive {
+    items: Mutex<
+        Vec<(
+            &'static str,
+            &'static str,
+            Vec<&'static str>,
+            Option<&'static str>,
+        )>,
+    >,
+    changed: Mutex<Vec<&'static str>>,
+}
+
+impl FakeDrive {
+    fn item(&self, id: &str) -> Option<String> {
+        let items = self.items.lock().unwrap();
+        let (id, name, folders, content) = items.iter().find(|i| i.0 == id)?;
+        let more = content.map_or(
+            r#""mimeType":"application/vnd.google-apps.folder""#.to_owned(),
+            |c| {
+                let md5 = md5(c);
+                format!(
+                    r#""mimeType":"text/plain","size":"{}","md5Checksum":"{md5}""#,
+                    c.len()
+                )
+            },
+        );
+        Some(format!(
+            r#"{{"id":"{id}","name":"{name}","parents":{folders:?},"modifiedTime":"2020-01-02T03:04:05.000Z","version":"3",{more}}}"#
+        ))
+    }
+
+    /// Puts the item in these folders and says so in the change feed.
+    fn now_in(&self, id: &'static str, folders: &[&'static str]) {
+        let mut items = self.items.lock().unwrap();
+        items.iter_mut().find(|i| i.0 == id).unwrap().2 = folders.to_vec();
+        self.changed.lock().unwrap().push(id);
+    }
+
+    fn answer(&self, req: &Request) -> ResponseTemplate {
+        let query = |k: &str| req.url.query_pairs().find(|q| q.0 == k).map(|q| q.1.into_owned());
+        let what = req.url.path().strip_prefix("/drive/v3/").unwrap();
+        match what {
+            "changes/startPageToken" => json(r#"{"startPageToken":"100"}"#.into()),
+            "changes" => {
+                let changed: Vec<String> = std::mem::take(&mut *self.changed.lock().unwrap())
+                    .iter()
+                    .map(|id| format!(r#"{{"fileId":"{id}","file":{}}}"#, self.item(id).unwrap()))
+                    .collect();
+                json(format!(
+                    r#"{{"newStartPageToken":"100","changes":[{}]}}"#,
+                    changed.join(",")
+                ))
+            }
+            "files" => {
+                let q = query("q").unwrap();
+                let folder = q.strip_prefix('\'').and_then(|q| q.split('\'').next());
+                let ids: Vec<&str> = self
+                    .items
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|i| folder.is_none_or(|f| i.2.contains(&f)))
+                    .map(|i| i.0)
+                    .collect();
+                let files: Vec<String> = ids.iter().map(|id| self.item(id).unwrap()).collect();
+                json(format!(r#"{{"files":[{}]}}"#, files.join(",")))
+            }
+            "files/root" => json(
+                r#"{"id":"ROOT","name":"My Drive","mimeType":"application/vnd.google-apps.folder"}"#.into(),
+            ),
+            file => {
+                let id = file.strip_prefix("files/").unwrap();
+                match self.item(id) {
+                    None => ResponseTemplate::new(404),
+                    Some(_) if query("alt").is_some() => {
+                        let items = self.items.lock().unwrap();
+                        let content = items.iter().find(|i| i.0 == id).unwrap().3.unwrap();
+                        ResponseTemplate::new(200).set_body_bytes(content.as_bytes().to_vec())
+                    }
+                    Some(i) => json(i),
+                }
+            }
+        }
+    }
+}
+
+/// The engine over `server`, with the pair `p` between `root` and the Drive folder A.
+fn engine_on(store: &SharedStore, server: &MockServer, dir: &std::path::Path) -> (Engine, Arc<DriveRemote>) {
+    let client = Arc::new(DriveClient::with_http(
+        DriveClient::http_client_builder().build().unwrap(),
+        Arc::new(Tokens),
+        DriveClientConfig {
+            endpoints: DriveEndpoints {
+                base: format!("{}/drive/v3", server.uri()),
+                upload: format!("{}/upload/drive/v3", server.uri()),
+            },
+            ..DriveClientConfig::default()
+        },
+    ));
+    let remote = Arc::new(DriveRemote {
+        account: ACCOUNT.into(),
+        client: client.clone(),
+        cache: Arc::new(DriveNodeCache::new(client, Arc::new(store.clone()))),
+        sessions: Arc::new(store.clone()),
+        flagged: Default::default(),
+    });
+    let env = Arc::new(Env {
+        root: dir.join("pair"),
+        bin: dir.join("bin"),
+        remote: remote.clone(),
+    });
+    let config = EngineConfig::default();
+    let engine = Engine::new(store.clone(), env, Arc::new(SystemClock), config, None);
+    (engine, remote)
+}
+
+/// Old items on Drive can be in several folders. A cache written before all of them were kept knows
+/// the first one only: such a file, and what is in such a folder, stays here all the same, and Drive
+/// isn't read from the start again for it. From then on the change feed says when it leaves the
+/// folder and when it is back.
+#[tokio::test]
+async fn an_item_in_several_folders_stays_after_an_upgrade_and_follows_the_change_feed() {
+    let drive = Arc::new(FakeDrive::default());
+    drive.items.lock().unwrap().extend([
+        ("A", "Sync", vec!["ROOT"], None),
+        ("E", "Elsewhere", vec!["ROOT"], None),
+        ("K1", "keep1.txt", vec!["A"], Some("keep 1")),
+        ("K2", "keep2.txt", vec!["A"], Some("keep 2")),
+        ("K3", "keep3.txt", vec!["A"], Some("keep 3")),
+        ("B", "both.txt", vec!["E", "A"], Some("in both")),
+        ("D", "shared", vec!["E", "A"], None),
+        ("F", "inside.txt", vec!["D"], Some("inside")),
+    ]);
+    let server = MockServer::builder().start().await;
+    let answers = drive.clone();
+    Mock::given(method("GET"))
+        .respond_with(move |req: &Request| answers.answer(req))
+        .mount(&server)
+        .await;
+    // How often Drive was read from the start, and asked about B itself.
+    let asked = async || {
+        let all = server.received_requests().await.unwrap();
+        let crawls = all.iter().filter(|r| {
+            let mut q = r.url.query_pairs();
+            r.url.path() == "/drive/v3/files" && q.any(|(k, v)| k == "q" && v == "trashed = false")
+        });
+        let about = all.iter().filter(|r| r.url.path() == "/drive/v3/files/B");
+        (crawls.count(), about.count())
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("pair");
+    std::fs::create_dir_all(&root).unwrap();
+    let here =
+        || ["both.txt", "shared/inside.txt", "keep1.txt"].map(|f| std::fs::read_to_string(root.join(f)).ok());
+    let all = ["in both", "inside", "keep 1"].map(|s| Some(s.to_owned()));
+
+    // The version before: the first listing is live and shows every item, the crawl fills the cache.
+    let old = dir.path().join("old.db");
+    {
+        let store = SharedStore::new(Store::open(dir.path().join("first.db")).unwrap());
+        let mut pair = Pair::new("p", "Sync", root.to_str().unwrap());
+        pair.account_id = Some(ACCOUNT.into());
+        pair.drive_folder_id = Some("A".into());
+        pair.conditions = Conditions::none();
+        store.lock().create_pair(&pair).unwrap();
+        let (engine, remote) = engine_on(&store, &server, dir.path());
+        let run = engine.sync("p", Trigger::Manual).await;
+        assert_eq!(RunStatus::Success, run.status, "{:?}", run.message);
+        assert_eq!(all, here());
+        remote.cache.refresh(ACCOUNT, None, false).await.unwrap();
+        assert!(!store.lock().drive_nodes(ACCOUNT).unwrap().is_empty());
+        let conn = rusqlite::Connection::open(dir.path().join("first.db")).unwrap();
+        conn.execute("VACUUM INTO ?1", [old.to_str().unwrap()]).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&old).unwrap();
+        // Refused when the column isn't there.
+        let _ = conn.execute("ALTER TABLE drive_nodes DROP COLUMN other_parents_json", []);
+        conn.pragma_update(None, "user_version", 18).unwrap();
+    }
+
+    let store = SharedStore::new(Store::open(&old).unwrap());
+    let (engine, _) = engine_on(&store, &server, dir.path());
+    let sync = async || {
+        let run = engine.sync("p", Trigger::Manual).await;
+        assert_eq!(RunStatus::Success, run.status, "{:?}", run.message);
+    };
+    let (crawls, about) = asked().await;
+    sync().await;
+    assert_eq!(all, here());
+    assert_eq!((crawls, about + 1), asked().await);
+    // Drive's answer is in the cache: the listing has them, and nothing is asked again.
+    sync().await;
+    assert_eq!(all, here());
+    assert_eq!((crawls, about + 1), asked().await);
+
+    drive.now_in("B", &["E"]);
+    drive.now_in("D", &["E"]);
+    sync().await;
+    assert_eq!([None, None, all[2].clone()], here());
+    drive.now_in("B", &["E", "A"]);
+    drive.now_in("D", &["E", "A"]);
+    sync().await;
+    assert_eq!(all, here());
+    assert_eq!(crawls, asked().await.0);
+}
+
+/// The first listing is read live, the later ones come from the cache. Both have an item in each of
+/// its folders with all that is inside it, and neither loops when folders are inside each other.
+#[tokio::test]
+async fn a_live_and_a_cached_listing_have_an_item_in_each_of_its_folders() {
+    let drive = Arc::new(FakeDrive::default());
+    drive.items.lock().unwrap().extend([
+        ("A", "Sync", vec!["ROOT"], None),
+        ("E", "Elsewhere", vec!["ROOT"], None),
+        ("1", "one", vec!["A", "L"], None),
+        ("2", "two", vec!["A"], None),
+        ("L", "loop", vec!["1"], None),
+        ("X", "x.txt", vec!["E", "1", "2"], Some("x")),
+        ("D", "D", vec!["E", "1", "2"], None),
+        ("F", "f.txt", vec!["D"], Some("f")),
+    ]);
+    let server = MockServer::builder().start().await;
+    let answers = drive.clone();
+    Mock::given(method("GET"))
+        .respond_with(move |req: &Request| answers.answer(req))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = SharedStore::new(Store::open(dir.path().join("wasl.db")).unwrap());
+    store.lock().set_account_email(ACCOUNT, ACCOUNT).unwrap();
+    let (_, remote) = engine_on(&store, &server, dir.path());
+    let keys = async || {
+        let listed = remote.list_subtree("A", None).await.unwrap();
+        assert!(listed.duplicates.is_empty());
+        let mut keys: Vec<String> = listed.entries.into_iter().map(|e| e.key).collect();
+        keys.sort();
+        keys
+    };
+    let all = vec![
+        "one",
+        "one/D",
+        "one/D/f.txt",
+        "one/loop",
+        "one/loop/one",
+        "one/x.txt",
+        "two",
+        "two/D",
+        "two/D/f.txt",
+        "two/x.txt",
+    ];
+    assert_eq!(all, keys().await, "live");
+    remote.cache.refresh(ACCOUNT, None, false).await.unwrap();
+    let live = server.received_requests().await.unwrap().len();
+    assert_eq!(all, keys().await, "from the cache");
+    let after = server.received_requests().await.unwrap();
+    assert!(after[live..].iter().all(|r| r.url.path() == "/drive/v3/changes"));
+
+    // What is above a folder is above each of its folders.
+    let mut above = remote.folders_above("D").await.unwrap();
+    assert_eq!("D", above[0]);
+    above.sort();
+    assert_eq!(vec!["1", "2", "A", "D", "E", "L", "ROOT"], above);
 }

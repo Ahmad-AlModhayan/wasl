@@ -1749,11 +1749,14 @@ impl Engine {
             b.local_rel == b.key || b.local_rel == mapped_local_rel_with(&b.key, &base_input, name_rules)
         };
         let listed: std::collections::HashSet<&str> = remote.iter().map(|e| e.key.as_str()).collect();
-        let by_id: HashMap<&str, &wasl_core::BaselineEntry> = baseline
-            .values()
-            .filter(|b| !b.is_dir && own_name(b))
-            .filter_map(|b| b.remote_id.as_deref().map(|id| (id, b)))
-            .collect();
+        // An item in several folders on Drive is synced in each of them.
+        let mut by_id: HashMap<&str, Vec<&wasl_core::BaselineEntry>> = HashMap::new();
+        for b in baseline.values().filter(|b| !b.is_dir && own_name(b)) {
+            if let Some(id) = b.remote_id.as_deref() {
+                by_id.entry(id).or_default().push(b);
+            }
+        }
+        let dir = |k: &str| k.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
         // A synced name Drive now spells differently (case, accents) is the same file even under a
         // new id: a device that renamed it uploaded it again (#137).
         let by_name: HashMap<String, &wasl_core::BaselineEntry> = baseline
@@ -1764,10 +1767,13 @@ impl Engine {
         // (the row as it was, the new local name, the new Drive key)
         let mut moves: Vec<(wasl_core::BaselineEntry, String, String)> = Vec::new();
         for e in remote.iter().filter(|e| !e.is_dir) {
-            let Some(b) = by_id
-                .get(e.id.as_str())
-                .or_else(|| by_name.get(&name_key(&e.key)))
-            else {
+            // The copy in the same folder is the one that has the new name; without one, any whose
+            // old place is gone.
+            let same = by_id.get(e.id.as_str()).and_then(|rows| {
+                rows.iter()
+                    .min_by_key(|b| (dir(&b.key) != dir(&e.key), listed.contains(b.key.as_str())))
+            });
+            let Some(b) = same.or_else(|| by_name.get(&name_key(&e.key))) else {
                 continue;
             };
             if b.key == e.key
