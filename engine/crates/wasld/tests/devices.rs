@@ -2717,10 +2717,6 @@ async fn a_folder_is_offered_declined_withdrawn_and_accepted() {
         .await
         .unwrap();
     a.daemon.run("projects", Trigger::Manual).await; // indexes it
-    assert!(
-        offers(&b).await.is_empty(),
-        "shared with all devices: offered to nobody"
-    );
 
     // Offering it to B: B hears at once (A says its group changed) and sees name and counts.
     let share_with = |devices: Vec<String>| Request::ShareWith {
@@ -2852,6 +2848,180 @@ async fn a_folder_is_offered_declined_withdrawn_and_accepted() {
     a.daemon.handle(share_with(vec![])).await.unwrap();
     db.exchange_groups().await;
     assert_eq!(OfferStatus::Accepted, offers(&b).await[0].status);
+}
+
+/// `n` shares a folder `name` of its own, with one file, with all its devices.
+async fn share_with_all(n: &Node, name: &str) {
+    let folder = n.root.parent().unwrap().join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("plan.md"), b"twelve bytes").unwrap();
+    let mut pair = Pair::new(name, name, folder.to_str().unwrap());
+    pair.route = Route::Devices;
+    n.daemon.store.lock().create_pair(&pair).unwrap();
+    n.daemon
+        .handle(wasl_ipc::Request::SharePair {
+            id: name.into(),
+            share: None,
+        })
+        .await
+        .unwrap();
+}
+
+fn id(n: &Node) -> String {
+    n.daemon.devices.as_ref().unwrap().id().to_string()
+}
+
+/// Name, sender and state of every offer `n` holds.
+async fn offered(n: &Node) -> Vec<(String, String, wasl_ipc::OfferStatus)> {
+    let all = offers(n).await.into_iter();
+    all.map(|o| (o.name, o.from_name, o.status)).collect()
+}
+
+/// Each side of a pairing, the one that showed the code and the one that read it, offers the other
+/// its folders for all devices, at once and with no device named on them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_added_later_is_offered_the_folders_for_all_devices() {
+    use wasl_ipc::OfferStatus::New;
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    share_with_all(&a, "Projects").await;
+    share_with_all(&b, "Photos").await;
+    pair_with_code(&a, &b).await;
+    // A finds the device it added on the network, which is off in these tests.
+    let (da, db) = (
+        a.daemon.devices.as_ref().unwrap(),
+        b.daemon.devices.as_ref().unwrap(),
+    );
+    da.connect(db.local_addr().unwrap()).await.unwrap();
+    offers_until(&b, "B is offered A's folder", |o| !o.is_empty()).await;
+    offers_until(&a, "A is offered B's folder", |o| !o.is_empty()).await;
+    let row = |name: &str, from: &str| vec![(name.to_owned(), from.to_owned(), New)];
+    assert_eq!(row("Projects", "Laptop"), offered(&b).await);
+    assert_eq!(row("Photos", "Desktop"), offered(&a).await);
+}
+
+/// Three devices: A added B and C, so C is new on B. B offers it nothing until B's person keeps it,
+/// then the folders for all devices, once, and never one for chosen devices.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_another_one_added_is_offered_folders_once_it_is_kept() {
+    use wasl_ipc::{OfferStatus::*, Request};
+    let (a, b, c) = three_with_a_apart().await;
+    let (db, dc) = (
+        b.daemon.devices.clone().unwrap(),
+        c.daemon.devices.clone().unwrap(),
+    );
+    share_with_all(&b, "Everyone").await;
+    share_with_all(&b, "Chosen").await;
+    let scope = |pair: &str, all, devices| Request::ShareWith {
+        id: pair.into(),
+        all,
+        devices,
+    };
+    b.daemon
+        .handle(scope("Chosen", false, vec![id(&a)]))
+        .await
+        .unwrap();
+    dc.exchange_groups().await;
+    assert_eq!(0, offered(&c).await.len(), "not kept yet");
+
+    b.daemon.handle(Request::KeepDevice { id: id(&c) }).await.unwrap();
+    let got = offers_until(&c, "C is offered the folder", |o| !o.is_empty()).await;
+    let everyone = |state| vec![("Everyone".to_owned(), "Desktop".to_owned(), state)];
+    assert_eq!(everyone(New), offered(&c).await);
+
+    // Declined, it isn't asked again, also when an app names the device on the folder too.
+    let decline = Request::DeclineOffer {
+        share: got[0].share.clone(),
+        from: id(&b),
+    };
+    c.daemon.handle(decline).await.unwrap();
+    for named in [vec![id(&c)], vec![]] {
+        b.daemon.handle(scope("Everyone", true, named)).await.unwrap();
+        dc.exchange_groups().await;
+        assert_eq!(everyone(Declined), offered(&c).await);
+    }
+
+    // Removed: nothing from that moment.
+    db.remove_member(dc.id()).unwrap();
+    assert!(
+        b.daemon
+            .store
+            .lock()
+            .shares_offered_to(&id(&c))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A device another one added is new here. Pairing with it here too says it is ours: the words were
+/// checked on both.
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_with_a_new_device_keeps_it() {
+    let (_a, b, c) = three_with_a_apart().await;
+    share_with_all(&b, "Everyone").await;
+    pair_with_code(&b, &c).await;
+    assert!(devices_info(&b).await.devices.iter().all(|d| d.known));
+    offers_until(&c, "C is offered the folder", |o| !o.is_empty()).await;
+}
+
+/// Asked over the internet, a device leaves out the folders it keeps to the home network. That is
+/// no withdrawal: back home, a folder declined before is not asked about again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_folder_is_not_asked_about_again_after_a_trip() {
+    use wasl_ipc::{OfferStatus::*, Request};
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    share_with_all(&a, "Projects").await;
+    da.share_with("Projects", false, &[db.id()]).unwrap();
+    link(&b, &a, wasl_devices::LinkPath::Punched).await;
+    let got = offers_until(&b, "B sees the offer", |o| !o.is_empty()).await;
+    let decline = Request::DeclineOffer {
+        share: got[0].share.clone(),
+        from: id(&a),
+    };
+    b.daemon.handle(decline).await.unwrap();
+
+    // Left out of the answer for a while, as a folder kept to the home network is.
+    for enabled in [false, true] {
+        {
+            let s = a.daemon.store.lock();
+            let mut pair = s.get_pair("Projects").unwrap().unwrap();
+            pair.enabled = enabled;
+            s.update_pair(&pair).unwrap();
+        }
+        db.exchange_groups().await;
+        let states: Vec<_> = offers(&b).await.iter().map(|o| o.status).collect();
+        assert_eq!(vec![Declined], states, "offered: {enabled}");
+    }
+
+    // At home, a folder that is not offered any more was withdrawn.
+    db.connect(da.local_addr().unwrap()).await.unwrap();
+    da.share_with("Projects", false, &[]).unwrap();
+    db.exchange_groups().await;
+    offers_until(&b, "the offer is withdrawn", <[_]>::is_empty).await;
+}
+
+/// Two devices sync one folder for all devices. One removes it, and is not asked to take it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_removed_a_folder_for_all_devices_is_not_asked_to_take_it_back() {
+    let (_a, b) = pair_up().await;
+    let db = b.daemon.devices.clone().unwrap();
+    db.exchange_groups().await;
+    b.daemon
+        .handle(wasl_ipc::Request::DeletePair {
+            id: "p".into(),
+            lang: None,
+        })
+        .await
+        .unwrap();
+    db.exchange_groups().await;
+    let now = offers(&b).await;
+    assert_eq!(1, now.len(), "still there to accept: {now:?}");
+    assert_eq!(wasl_ipc::OfferStatus::Declined, now[0].status);
 }
 
 /// A offers B a folder of its own, "Projects" with one file: its share.
@@ -3887,6 +4057,142 @@ async fn a_computer_with_no_name_has_one_name_everywhere() {
     let named = n.daemon.handle(wasl_ipc::Request::DeviceName).await.unwrap();
     let devices = n.daemon.devices.as_ref().unwrap();
     assert_eq!(devices.name(), named["name"].as_str().unwrap());
+}
+
+/// Two of one person's devices, connected at home, with nothing shared yet.
+async fn two_at_home() -> (Node, Node) {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    db.connect(da.local_addr().unwrap()).await.unwrap();
+    (a, b)
+}
+
+/// The person at `n` says no to every offer that waits; how many there were.
+async fn decline_all(n: &Node) -> usize {
+    let waiting = offers(n).await.into_iter();
+    let waiting: Vec<_> = waiting
+        .filter(|o| o.status == wasl_ipc::OfferStatus::New)
+        .collect();
+    for o in &waiting {
+        let decline = wasl_ipc::Request::DeclineOffer {
+            share: o.share.clone(),
+            from: o.from_device.clone(),
+        };
+        n.daemon.handle(decline).await.unwrap();
+    }
+    waiting.len()
+}
+
+/// The folders `n` is asked about, by name.
+async fn asked(n: &Node) -> Vec<String> {
+    let all = offered(n).await.into_iter();
+    all.filter(|(_, _, s)| *s == wasl_ipc::OfferStatus::New)
+        .map(|(name, ..)| name)
+        .collect()
+}
+
+/// An answer holds 64 folders. One that drops out of a full answer was not withdrawn: back in it,
+/// a declined one is not asked about again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_folder_that_drops_out_of_a_full_answer_is_not_asked_about_again() {
+    let (a, b) = two_at_home().await;
+    let db = b.daemon.devices.clone().unwrap();
+    let share = |name: String| {
+        let folder = a.root.parent().unwrap().join(&name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut pair = Pair::new(&name, &name, folder.to_str().unwrap());
+        pair.route = Route::Devices;
+        let s = a.daemon.store.lock();
+        s.create_pair(&pair).unwrap();
+        s.set_share_id(&name, &wasl_net::ShareId::random().to_hex())
+            .unwrap();
+    };
+    for i in 0..70 {
+        share(format!("f{i:02}"));
+    }
+    db.exchange_groups().await;
+    assert_eq!(64, decline_all(&b).await);
+    // One that comes earlier pushes the last one out, then goes again.
+    share("a".into());
+    db.exchange_groups().await;
+    assert_eq!(vec!["a"], asked(&b).await);
+    a.daemon.store.lock().delete_pair("a").unwrap();
+    db.exchange_groups().await;
+    assert_eq!(Vec::<String>::new(), asked(&b).await);
+}
+
+/// A name with nothing to show is no withdrawal: the folder keeps the name and the answer it had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_folder_given_an_invisible_name_is_not_asked_about_again() {
+    let (a, b) = two_at_home().await;
+    let db = b.daemon.devices.clone().unwrap();
+    share_with_all(&a, "Projects").await;
+    db.exchange_groups().await;
+    assert_eq!(1, decline_all(&b).await);
+    for name in ["\u{202e}\u{200f}", "Projects"] {
+        {
+            let s = a.daemon.store.lock();
+            let mut pair = s.get_pair("Projects").unwrap().unwrap();
+            pair.name = name.into();
+            s.update_pair(&pair).unwrap();
+        }
+        db.exchange_groups().await;
+        let row = (
+            "Projects".into(),
+            "Laptop".into(),
+            wasl_ipc::OfferStatus::Declined,
+        );
+        assert_eq!(vec![row], offered(&b).await, "called {name:?}");
+    }
+}
+
+/// A join that can't be saved leaves what was noted about the other device as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_that_cannot_be_saved_leaves_the_other_device_not_known() {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    // A folder where the group is written first.
+    let group = [b.data.join("devices/group.json"), b.data.join("group.json")];
+    let group = group.iter().find(|p| p.exists()).unwrap();
+    std::fs::create_dir(group.with_extension("json.tmp")).unwrap();
+    let note = || b.daemon.store.lock().device_known(&id(&a)).unwrap();
+    for before in [None, Some(false)] {
+        if let Some(known) = before {
+            b.daemon.store.lock().set_device_known(&id(&a), known).unwrap();
+        }
+        assert!(db.join(&da.group_ops(), &da.public_key()).is_err());
+        assert_eq!(before, note());
+    }
+}
+
+/// Joining another group leaves the devices of the old one behind, and what was noted about them:
+/// a no said to one of them would otherwise hide a folder for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_of_the_group_left_for_another_are_forgotten() {
+    let (a, b, c) = (node("Laptop"), node("Desktop"), node("Phone"));
+    let [da, db, dc] = [&a, &b, &c].map(|n| n.daemon.devices.clone().unwrap());
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    let known = |n: &Node| b.daemon.store.lock().device_known(&id(n)).unwrap();
+    // The same group once more, from a member that hasn't heard of the device added here.
+    let d = node("Tablet");
+    let dd = d.daemon.devices.clone().unwrap();
+    db.add_member(dd.public_key(), "Tablet", 2).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    assert_eq!((Some(true), Some(true)), (known(&a), known(&d)));
+
+    dc.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&dc.group_ops(), &dc.public_key()).unwrap();
+    assert_eq!((None, Some(true), Some(true)), (known(&a), known(&b), known(&c)));
 }
 
 /// Sets how the folder's devices find each other on `n`, as an app does.

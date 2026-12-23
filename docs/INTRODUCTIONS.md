@@ -49,7 +49,7 @@ Every member already carries `added_by` and `added_at` in its signed group opera
   - the device this one joined through;
   - every member present when this design first runs, so upgrading changes nothing for devices that already sync.
 - **New (`known = 0`):** any other member that arrives through the group. The device's list shows it under "New" with "Added by *Phone* · 29 Oct". Pairs and Problems show one notice: "*Phone* added *Work laptop* to your devices. If it isn't yours, remove it."
-  - **Keep** marks it known, on this device only. Each device's person decides for that device.
+  - **Keep** marks it known, on this device only, and offers it the folders shared with all devices here (§3.3). Each device's person decides for that device.
   - **Remove** signs the group removal, which reaches every member as today.
 
 **What "new" changes.** A new device is a full group member for the transport and the group (removals keep working). It just gets no folder from this device yet:
@@ -65,9 +65,9 @@ This is what closes problem 2. A device added through a lost phone reaches nothi
 A shared pair now has a scope, stored with its share (`pair_shares.all_devices`, `pair_share_devices(pair_id, device_id)`):
 
 - **Chosen devices (new shares).** The pair is served only to the devices on its list.
-- **All my devices (shares made before this design).** The pair is served to every member that is known on this device (§3.1). The UI shows this as "All my devices" and offers to switch to chosen devices.
+- **All my devices (shares made before this design).** The pair is served and offered to every member that is known on this device (§3.1), also one added later. The UI shows this as "All my devices" and offers to switch to chosen devices.
 
-The two combine: a pair served to all known devices may also list devices, which are then offered it and served it even while new here. In the store a share starts as "all my devices" (`all_devices` defaults to 1), so a share made by code, by `wasl pair share` without `--with`, or by a client from before this design keeps today's meaning; choosing devices is a second step (`ShareWith`), which the screens take at once when they share with chosen devices. As built (2026-10).
+The two combine: a pair served to all known devices may also list devices, which are then offered it and served it even while new here. A device that is both known and listed is offered it once, so an app that names each device on such a pair does no harm. In the store a share starts as "all my devices" (`all_devices` defaults to 1), so a share made by code, by `wasl pair share` without `--with`, or by a client from before this design keeps today's meaning; choosing devices is a second step (`ShareWith`), which the screens take at once when they share with chosen devices. As built (2026-10).
 
 `DeviceService` checks the asking device on every request:
 - `shared`, `changes_since`, `chunk_list`, `chunk` and `notify`: the peer must be allowed for that pair, besides the existing reach and route checks;
@@ -81,7 +81,13 @@ The two combine: a pair served to all known devices may also list devices, which
 
 ### 3.3 Offers instead of codes
 
-**Offering.** Sharing a pair with a device adds that device to the pair's list. That list *is* the offer: an offer is a pair this device would serve to that peer.
+**Offering.** An offer is a pair this device would serve to that peer, by the one rule of §3.2: the peer is on the pair's list, or the pair is shared with all devices and the peer is known here. Nothing else is kept about it. So (2026-12; before, only the list counted, and a device added later was served the pair but never told of it):
+
+- A device added later is offered every pair shared with all devices, whichever of the two showed the pairing code: each knows the other once the words were checked.
+- A device that arrived through another device is offered nothing until the person here keeps it (§3.1), then the same pairs. Keeping it tells it to ask now. Showing it a pairing code here keeps it too: the words were checked.
+- A pair shared with chosen devices is offered to those and no others.
+- A removed device is offered nothing from that moment: its requests are refused, and its note and its places on lists are gone.
+- With more pairs than one answer holds (64), the ones that list the peer come first, then the others in a fixed order. Pairs past the 64th are not offered, also not after the first ones were answered: the sender doesn't know the answers. Sharing such a pair with the device by name brings it to the front, and a share code always works.
 
 **On the wire.**
 - A new request, `Request::Offers`, answered with `Response::Offers(Vec<Offer>)`.
@@ -97,7 +103,17 @@ The two combine: a pair served to all known devices may also list devices, which
   - `from_device` is the peer the transport authenticated on the link the offer came over, never a value in the offer.
   - `first_seen` is this device's clock when the offer first arrived.
   - Two devices offering the same share make two offers, shown apart with their senders; accepting or declining names the sender. A member offering another device's share ID (security review 2026-10) adds its own offer beside the real sender's and can never replace it.
-- An offer the sender no longer makes is dropped, unless it was accepted. (Not built yet: an accepted pair saying the sharing stopped; its pulls are refused with `NotShared`.)
+- **Asked once.** Every pair shared with all devices is in each answer, so what the person said has to last:
+  - An answer that came from beyond the home network leaves out the pairs the sender keeps to it. A declined offer that is missing from such an answer stays declined; otherwise it would come back as new after every trip.
+  - A full answer (64) had no room for more, so it is treated the same: what is missing from it was not withdrawn.
+  - An offer whose name has nothing to show (only control or direction characters) keeps the name and the answer it had. The first time, there is nothing to show, and it is left out until it has a name.
+  - Several devices can offer one share. **A no belongs to the device it was said to, and speaks for the folder only as far as the person knew it.** A device that starts offering the share later is kept as declined too, if the no was said to a device that is kept here (§3.1) and the folder has the same name. So once a person has said no to *Family*, the next devices that have it don't ask again. In all other cases they are asked:
+    - The no was said to a device still new here. It can put any name on any share, so a no to it says nothing about the folder.
+    - The folder has another name than the one the person said no to. They refused *Old stuff* and were never told of *Family*. A device that was told no itself and then renames the folder doesn't ask again.
+    - The device the no was said to is removed. Its no goes with it: an offer declined only because of it becomes new, unless the person also said no to another device that is kept here. The same goes for the devices of a group this one left for another. A device that withdraws its offer takes the no along for devices that start offering the folder later; the offers already declined because of it stay declined.
+  - Offers of the share that are on screen already stay when one of them is declined, each with its sender: the person may be choosing which device to take it from.
+  - Removing the pair here, or stopping its share, marks every offer of that share as declined. The other devices still sync the folder and still offer it. It can be accepted again from the declined ones (`wasl device offers --all`).
+- An offer the sender no longer makes, asked at home, is dropped, unless it was accepted. Offered again on purpose, a declined one is new again, unless a no to another device speaks for it (above). (Not built yet: an accepted pair saying the sharing stopped; its pulls are refused with `NotShared`.)
 
 **What the person sees:**
 - "*Laptop* offers you *Projects* (1,240 files, 2.1 GB)".
@@ -128,11 +144,11 @@ Share codes stay available under "More" for devices that can't ask for offers (0
 - Each ticked folder is offered (§3.3).
 - The new device sees the offers at once, since it is connected, and accepts each one or not.
 - The device that showed the code is the introducer, for this device only, and only for what its person ticked.
-- Nothing is offered by default. No device keeps an "introducer" flag that could act later without a person.
+- The pairs shared with all devices are offered without a tick (§3.3): that is what their person chose for every device, "now and later". Nothing else is offered by default. No device keeps an "introducer" flag that could act later without a person.
 
 **Arrivals are visible everywhere.**
 - The other devices see the new device as new (§3.1), with who introduced it.
-- If they share folders with "all my devices", it gets them only once their person keeps it.
+- If they share folders with "all my devices", it is offered them only once their person keeps it.
 - Their person can also offer it folders of their own.
 
 **Compared with Syncthing's introducer:**
@@ -141,7 +157,7 @@ Share codes stay available under "More" for devices that can't ask for offers (0
 |---|---|---|
 | Who can bring in a device | Devices marked introducer, forever | The person pairing, once, after checking four words |
 | Other devices learn of it | Silently added | Shown as new, with who added it and when |
-| Folder access of the new device | Whatever it is offered, auto-accepted if set | Only folders offered to it by name, accepted there; on other devices, nothing until kept |
+| Folder access of the new device | Whatever it is offered, auto-accepted if set | Only folders offered to it by name or shared with all devices, accepted there; on other devices, nothing until kept |
 | Undo | Remove on the introducer, may come back | Stop sharing, withdraw, decline, or remove (signed, permanent, reaches all) |
 | Words | Introducer, auto accept, device ID | "Added by", "offers you", "Keep / Remove" |
 
@@ -159,11 +175,13 @@ Share codes stay available under "More" for devices that can't ask for offers (0
 - **A rogue member can forge little.**
   - It can offer folders, and those are just as visible and still need acceptance.
   - It can make itself "added by" someone, but only within what the group rules already allow (DEVICE_SYNC.md §3 S2-2). The note shows the signer of its `add`, which the group checked.
-- **Limits.** At most 64 offers are kept per peer and 256 in all, cut in two passes (security review 2026-10):
-  1. each device is cut to 64 on its own: its declined offers go first, then its oldest new ones;
-  2. the total is counted again and cut to 256, one offer at a time from the device holding the most, so a device that offers a lot cannot push out other devices' offers.
+- **Limits.** At most 64 offers wait for an answer per peer and 256 in all, cut in two passes (security review 2026-10):
+  1. each device is cut to 64 on its own, its latest offers first;
+  2. the total is counted again and cut to 256, one offer at a time from the device with the most waiting, so a device that offers a lot cannot push out other devices' offers.
 
-  Accepted offers are never cut. "Oldest" is by this device's clock.
+  What was cut is still offered and comes when others were answered. "Latest" is by this device's clock.
+  - Answered offers are neither counted nor cut (2026-12). Before, declined ones went first, so once the space was full a declined folder was asked about again at each exchange, without end. They can't pile up by themselves: a person answered each one, or answered the same folder from another device, and they go when the sender withdraws the offer or is removed.
+  - Offers of folders a pair here already syncs are not counted either: they are in no list, and a person with several devices has one from each for every folder.
 - **Names.** Device names and offer names alike lose control and bidi characters (`clean_name`, now also on device names).
 
 ## 5. Compatibility
@@ -175,6 +193,7 @@ Share codes stay available under "More" for devices that can't ask for offers (0
 - **An upgraded device sharing with an older one:**
   - the older one asks `Shared` and gets the pairs it is allowed;
   - it can't see offers, so its person uses a share code (still available under "More").
+- **A device from before offers followed "all my devices"** (2026-12) offers only the pairs that list the peer, so its app names each device on them; that works with every version. As a receiver it shows the new offers like any other, but asks again about a declined one after a trip, and about one it removed.
 - **Store migration 0010** (the next free number; 0006 was taken by the time this was built) adds `pair_shares.all_devices` (default 1), `pair_share_devices`, `device_notes` and `received_offers`.
   - The store does not know the group, so `device_notes` is filled where the group is loaded (`wasl-devices`, `Devices::open`): when there are no notes at all, every member present is noted as known; afterwards each member without a note is noted as new. This device is always known.
   - Unsharing a pair drops its device list with its share; sharing it again starts from "all my devices".
