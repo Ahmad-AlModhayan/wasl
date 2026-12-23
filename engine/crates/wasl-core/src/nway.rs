@@ -69,7 +69,8 @@ pub struct IndexEntry {
 pub struct Index {
     /// The participant this index's own changes are counted under. One per index, not per device: a
     /// device that starts a new index counts from 1 again, and under its old id its first versions
-    /// would look older than the ones others remember.
+    /// would look older than the ones others remember. It changes when files stop being left out by
+    /// a rule ([`Index::start_over`]), for the same reason.
     pub me: ShortId,
     pub seq: u64,
     pub entries: BTreeMap<String, IndexEntry>,
@@ -138,6 +139,52 @@ impl Index {
     /// Records a version received from another participant (or resolved with it).
     pub fn record(&mut self, key: &str, version: Version) {
         self.put(key, version);
+    }
+
+    /// Keeps the entry at `key` as it is without reporting it to anyone (sequence 0): a rule leaves
+    /// it out now. Once the rule goes, [`Index::count_on`] or [`Index::start_over`] ends that.
+    /// Returns whether that changed anything.
+    pub fn set_aside(&mut self, key: &str) -> bool {
+        self.entries
+            .get_mut(key)
+            .is_some_and(|e| std::mem::replace(&mut e.seq, 0) != 0)
+    }
+
+    /// Goes on with the entry at `key`: no rule leaves it out any more, and what is here still has
+    /// the content the entry names. It gets one more version of this participant, reported to all.
+    ///
+    /// That version replaces only the ones this participant saw before the rule, so a later deletion
+    /// here is one for them too. It isn't older than what others made meanwhile, so a deletion there
+    /// doesn't reach what the rule kept here.
+    pub fn count_on(&mut self, key: &str) {
+        let (me, seq) = (self.me, self.seq + 1);
+        if let Some(e) = self.entries.get_mut(key) {
+            e.version.vv = e.version.vv.ticked(me);
+            e.version.author = me;
+            e.seq = seq;
+            self.seq = seq;
+        }
+    }
+
+    /// Drops the entries of `keys`, which no rule leaves out any more and which aren't here as the
+    /// entries name them, and counts this participant's changes under the new id `me` from here on.
+    /// What is there now gets a first version at the next [`Index::apply_scan`], and what isn't comes
+    /// from whoever has it.
+    ///
+    /// The old history can't go on: nobody was told what happened here under the rule, and a version
+    /// that continued it would replace the others' text without a conflict. The same goes for the
+    /// old id: its count on a dropped entry would start at 1 again, and look like a change others
+    /// already have.
+    pub fn start_over(&mut self, keys: &[String], me: ShortId) {
+        for k in keys {
+            self.entries.remove(k);
+        }
+        self.me = me;
+    }
+
+    /// Whether the entry at `key` was [set aside](Index::set_aside).
+    pub fn is_aside(&self, key: &str) -> bool {
+        self.entries.get(key).is_some_and(|e| e.seq == 0)
     }
 
     /// Entries changed after `seq` (what a peer asks for).

@@ -36,7 +36,7 @@ use futures_util::stream::{self, FuturesUnordered};
 use tokio::sync::mpsc;
 use wasl_chunk::{ChunkList, Hash};
 use wasl_core::{PlanSummary, RunStatus};
-use wasl_engine::{DeviceService, DeviceSync, EngineError, RunOutcome, SystemClock, Trigger};
+use wasl_engine::{DeviceService, DeviceSync, EngineError, Preview, RunOutcome, SystemClock, Trigger};
 use wasl_fs::LocalFs;
 use wasl_net::compress;
 use wasl_net::discover::{Lan, Token};
@@ -2011,6 +2011,80 @@ impl Devices {
         let _ = s.set_pair_status(&pair.id, &st);
     }
 
+    /// The connected devices this pair syncs with.
+    fn links_for(&self, pair: &Pair) -> Vec<QuicLink> {
+        let members: HashSet<DeviceId> = self.members().iter().map(|m| m.id).collect();
+        // A pair kept to the LAN is never synced over a link beyond it (security review 2026-10,
+        // FR-N11).
+        let links: Vec<QuicLink> = self
+            .links()
+            .values()
+            .filter(|l| members.contains(&l.peer()))
+            .cloned()
+            .collect();
+        // (A statement of its own: `on_lan` takes the links lock again.)
+        let links: Vec<QuicLink> = links
+            .into_iter()
+            .filter(|l| pair.reach != wasl_core::Reach::Lan || self.on_lan(l))
+            .collect();
+        // Only the devices this pair is shared with here, by the rule that decides whom it is
+        // served to (docs/INTRODUCTIONS.md §3.2): nothing is taken from, or announced to, a
+        // device off its list or still new here (security review 2026-10).
+        let s = self.store.lock();
+        links
+            .into_iter()
+            .filter(|l| s.share_allows(&pair.id, &l.peer().to_string()).unwrap_or(false))
+            .collect()
+    }
+
+    /// What the pair's next sync with the connected devices would do: this folder is scanned and
+    /// compared with what each device that shares the pair reports. No file is moved, changed or
+    /// asked for. Refused, in the words a run uses, when there is no device to compare with.
+    pub async fn preview(&self, pair: &Pair) -> wasl_engine::Result<Preview> {
+        let refused = |why: &str| EngineError::Other(why.to_owned());
+        let share = self
+            .store
+            .lock()
+            .share_id(&pair.id)?
+            .ok_or_else(|| refused(NOT_SHARED))?;
+        let share =
+            ShareId::from_hex(&share).ok_or_else(|| refused("This pair's device share is damaged."))?;
+        let Some(_pair_lock) = self.pair_locks().acquire_within(&pair.id, LOCK_WAIT).await else {
+            return Err(refused("Already syncing"));
+        };
+        let sync = DeviceSync::new(
+            self.store.clone(),
+            (self.open_folder)(pair)?,
+            pair.clone(),
+            share,
+            self.key.id(),
+            Arc::new(SystemClock),
+        );
+        let mut links = Vec::new();
+        for link in self.links_for(pair) {
+            if link.shared().await.is_ok_and(|s| s.contains(&share)) {
+                links.push(link);
+            }
+        }
+        if links.is_empty() {
+            return Err(refused(NO_PEER));
+        }
+        sync.scan().await?;
+        let peers: Vec<&dyn PeerLink> = links.iter().map(|l| l as &dyn PeerLink).collect();
+        let (mut preview, silent) = sync.preview(&peers).await?;
+        if preview.plan.summary.local_files > 0 {
+            for m in self.members().iter().filter(|m| silent.contains(&m.id)) {
+                let note = format!(
+                    "{} reports no files in this folder yet. If the folder waits for its preview there, start it there first, then look here again.",
+                    m.name
+                );
+                preview.plan.summary.warnings.push(note.clone());
+                preview.notes.push(note);
+            }
+        }
+        Ok(preview)
+    }
+
     async fn sync_once(&self, pair: &Pair) -> (RunOutcome, u32) {
         let stored = self.store.lock().share_id(&pair.id);
         let share = match stored {
@@ -2047,30 +2121,7 @@ impl Devices {
             Ok(s) => s,
             Err(e) => return (failed(e), 0),
         };
-        let members: HashSet<DeviceId> = self.members().iter().map(|m| m.id).collect();
-        // A pair kept to the LAN is never synced over a link beyond it (security review 2026-10,
-        // FR-N11).
-        let links: Vec<QuicLink> = self
-            .links()
-            .values()
-            .filter(|l| members.contains(&l.peer()))
-            .cloned()
-            .collect();
-        // (A statement of its own: `on_lan` takes the links lock again.)
-        let links: Vec<QuicLink> = links
-            .into_iter()
-            .filter(|l| pair.reach != wasl_core::Reach::Lan || self.on_lan(l))
-            .collect();
-        // Only the devices this pair is shared with here, by the rule that decides whom it is
-        // served to (docs/INTRODUCTIONS.md §3.2): nothing is taken from, or announced to, a
-        // device off its list or still new here (security review 2026-10).
-        let links: Vec<QuicLink> = {
-            let s = self.store.lock();
-            links
-                .into_iter()
-                .filter(|l| s.share_allows(&pair.id, &l.peer().to_string()).unwrap_or(false))
-                .collect()
-        };
+        let links = self.links_for(pair);
         let (mut taken, mut deferred, mut failures) = (0, 0, Vec::new());
         let (mut synced_with, mut summary) = (0usize, PlanSummary::default());
         let mut clashes: Vec<String> = Vec::new();
@@ -2154,10 +2205,7 @@ impl Devices {
         clashes.dedup();
         if !clashes.is_empty() {
             // ADR-0004 rule 2: named until one of them is renamed.
-            let note = format!(
-                "These names are the same name, so they don't sync until one is renamed: {}",
-                clashes.join(", ")
-            );
+            let note = wasl_engine::same_names_note(&clashes);
             message = format!("{message}. {note}");
             summary.warn(Note::about("note.names_read_the_same", &clashes, note));
         }

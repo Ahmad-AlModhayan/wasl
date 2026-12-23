@@ -529,3 +529,29 @@ fn two_conflicts_lost_by_one_device_get_two_copy_names() {
     assert_eq!("d/f (conflict 0007 aa11bb22).txt", one);
     assert_ne!(one, two);
 }
+
+#[test]
+fn a_file_no_rule_leaves_out_any_more_goes_on_from_what_was_seen_before_the_rule() {
+    use wasl_core::vv::Causality::{Concurrent, Dominates};
+    let mut a = Device::new(1);
+    a.write("x.txt", "text");
+    a.scan();
+    let before = a.idx.get("x.txt").unwrap().vv.clone();
+    assert!(a.idx.set_aside("x.txt"));
+    let (deleted_there, seq) = (before.ticked(2), a.idx.seq);
+    a.idx.count_on("x.txt");
+    assert_eq!(1, a.idx.changes_since(seq).len());
+    let back = a.idx.get("x.txt").unwrap().vv.clone();
+    assert_eq!(
+        (Dominates, Concurrent),
+        (back.compare(&before), back.compare(&deleted_there))
+    );
+    a.delete("x.txt");
+    a.scan();
+    let gone = a.idx.get("x.txt").unwrap();
+    assert!(gone.deleted);
+    assert_eq!(
+        (Dominates, Concurrent),
+        (gone.vv.compare(&before), gone.vv.compare(&deleted_there))
+    );
+}
