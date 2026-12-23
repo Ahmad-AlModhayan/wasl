@@ -4110,8 +4110,15 @@ async fn devices_of_the_group_left_for_another_are_forgotten() {
     let [da, db, dc] = [&a, &b, &c].map(|n| n.daemon.devices.clone().unwrap());
     da.add_member(db.public_key(), "Desktop", 1).unwrap();
     db.join(&da.group_ops(), &da.public_key()).unwrap();
+    let known = |n: &Node| b.daemon.store.lock().device_known(&id(n)).unwrap();
+    // The same group once more, from a member that hasn't heard of the device added here.
+    let d = node("Tablet");
+    let dd = d.daemon.devices.clone().unwrap();
+    db.add_member(dd.public_key(), "Tablet", 2).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    assert_eq!((Some(true), Some(true)), (known(&a), known(&d)));
+
     dc.add_member(db.public_key(), "Desktop", 1).unwrap();
     db.join(&dc.group_ops(), &dc.public_key()).unwrap();
-    let known = |n: &Node| b.daemon.store.lock().device_known(&id(n)).unwrap();
     assert_eq!((None, Some(true), Some(true)), (known(&a), known(&b), known(&c)));
 }
