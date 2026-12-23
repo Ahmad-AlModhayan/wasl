@@ -593,7 +593,7 @@ pub const ENTRIES: &[Entry] = &[
     e(
         "pair.cancelled",
         Forms::single(
-            "Adding the device was stopped on one of the two. A mistyped code stops it too. Make a new code to try again.",
+            "Adding the device was stopped on one of the two devices. A mistyped code stops it too. Make a new code to try again.",
         ),
         Forms::single(
             "أُوقفت إضافة الجهاز على أحد الجهازين. وإدخال رمز خاطئ يوقفها أيضًا. أنشئ رمزًا جديدًا للمحاولة مجددًا.",

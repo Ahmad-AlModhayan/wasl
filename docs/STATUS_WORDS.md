@@ -307,7 +307,7 @@ falling back to English.
 - Note: The person said the words don't match, cancelled, or the other device stopped pairing.
 - Values: none
 - Fix: none
-- English: Adding the device was stopped on one of the two. A mistyped code stops it too. Make a new code to try again.
+- English: Adding the device was stopped on one of the two devices. A mistyped code stops it too. Make a new code to try again.
 - Arabic: أُوقفت إضافة الجهاز على أحد الجهازين. وإدخال رمز خاطئ يوقفها أيضًا. أنشئ رمزًا جديدًا للمحاولة مجددًا.
 
 ## `pair.timed_out`

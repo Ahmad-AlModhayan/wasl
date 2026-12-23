@@ -2479,7 +2479,9 @@ async fn a_folder_that_comes_back_is_synced_at_once_and_watched_again() {
     };
     let d = start_timed(&g, true, None, None, None, timing).await;
     let c = Client::connect(&d.paths).await.unwrap();
-    std::fs::write(d.root.join("notes.txt"), "one").unwrap();
+    let notes = d.root.join("notes.txt");
+    std::fs::write(&notes, "one").unwrap();
+    let written = std::fs::metadata(&notes).unwrap().modified().unwrap();
     let mut p = pair(&d.root);
     p.instant_sync = true;
     c.create_pair(p).await.unwrap();
@@ -2490,7 +2492,7 @@ async fn a_folder_that_comes_back_is_synced_at_once_and_watched_again() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
 
     // An edit is still waiting to be synced when the folder goes, so the next run finds it gone.
-    std::fs::write(d.root.join("notes.txt"), "one and two").unwrap();
+    std::fs::write(&notes, "one and two").unwrap();
     let away = d.root.with_file_name("unplugged");
     std::fs::rename(&d.root, &away).unwrap();
     let missing = async {
@@ -2513,6 +2515,10 @@ async fn a_folder_that_comes_back_is_synced_at_once_and_watched_again() {
         "no run while it is away"
     );
 
+    // The edit is taken back, as this stand-in for Drive has no file to change.
+    std::fs::write(away.join("notes.txt"), "one").unwrap();
+    let f = std::fs::File::options().write(true).open(away.join("notes.txt"));
+    f.unwrap().set_modified(written).unwrap();
     std::fs::write(away.join("while-away.txt"), "edited elsewhere").unwrap();
     std::fs::rename(&away, &d.root).unwrap();
     assert!(
@@ -2525,5 +2531,41 @@ async fn a_folder_that_comes_back_is_synced_at_once_and_watched_again() {
         uploaded(&g, "later.txt", Duration::from_secs(20)).await,
         "its changes are seen again"
     );
+    c.shutdown().await.unwrap();
+}
+
+/// The same for a pair that syncs on its interval only (ten hours), gone since before the daemon started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_that_comes_back_is_synced_at_once_also_on_an_interval() {
+    let g = google().await;
+    let timing = Timing {
+        skip_wait: Duration::from_secs(300),
+        ..test_timing()
+    };
+    let gone = |store: &wasl_store::Store, root: &std::path::Path| {
+        std::fs::remove_dir(root).unwrap();
+        let mut p = pair(root);
+        p.status.hold_for_preview = false;
+        store.create_pair(&p).unwrap();
+    };
+    let d = start_timed(&g, true, None, None, Some(&gone), timing).await;
+    let c = Client::connect(&d.paths).await.unwrap();
+    let missing = async {
+        while c.pair("p1").await.unwrap().unwrap().status.last_error_kind
+            != Some(wasl_proto::ErrorKind::FolderMissing)
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), missing)
+        .await
+        .unwrap();
+    std::fs::create_dir(&d.root).unwrap();
+    std::fs::write(d.root.join("here.txt"), "copied back").unwrap();
+    assert!(uploaded(&g, "here.txt", Duration::from_secs(20)).await);
+    // It is watched only until it was quiet.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    std::fs::write(d.root.join("later.txt"), "waits for the interval").unwrap();
+    assert!(!uploaded(&g, "later.txt", Duration::from_secs(3)).await);
     c.shutdown().await.unwrap();
 }
