@@ -943,12 +943,20 @@ pub(crate) fn confirm(question: &str) -> R<bool> {
     if !std::io::stdin().is_terminal() {
         return Err(Fail::new(USAGE, t!(NeedsYes)));
     }
-    print!("{question} {} ", t!(YesNo));
-    let _ = std::io::stdout().flush();
+    asked(std::io::stdout(), std::io::stdin().lock(), question)
+}
+
+/// The question, written to `to`, and whether what `from` answers is a yes. A question that could
+/// not be shown is not answered: whatever is typed was not typed to it.
+fn asked(mut to: impl Write, mut from: impl BufRead, question: &str) -> R<bool> {
+    if write!(to, "{question} {} ", t!(YesNo))
+        .and_then(|()| to.flush())
+        .is_err()
+    {
+        return Ok(false);
+    }
     let mut answer = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut answer)
+    from.read_line(&mut answer)
         .map_err(|e| Fail::new(GENERAL, e.to_string()))?;
     let a = answer.trim().to_lowercase();
     Ok(matches!(a.as_str(), "y" | "yes" | "ن" | "نعم"))
@@ -2683,6 +2691,23 @@ fn service_status() -> R<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_question_nobody_can_see_is_answered_no() {
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        assert!(!super::asked(Closed, &b"y\n"[..], "Remove it?").unwrap());
+        let mut seen = Vec::new();
+        assert!(super::asked(&mut seen, &b"y\n"[..], "Remove it?").unwrap());
+        assert!(String::from_utf8(seen).unwrap().starts_with("Remove it? "));
+    }
+
     use super::*;
 
     fn pair(id: &str, name: &str) -> Pair {

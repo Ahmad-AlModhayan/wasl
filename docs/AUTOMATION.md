@@ -49,9 +49,11 @@ it. It ends with one of these codes:
 | 5 | a sign-in is needed |
 | 6 | something needs you |
 
+`wasl agent run` is the exception: it ends with the code of the program it ran.
+
 `wasl problems` (and `wasl problems --json`) ends with 6 when it lists anything: a sign-in that
 ended, a folder that stopped or failed, a conflict, or an agent's changes waiting for you. It ends
-with 0 when there is nothing to do, so a script can ask with the code alone:
+with 0 when it lists nothing, so a script can ask with the code alone:
 
 ```bash
 wasl problems > /dev/null
