@@ -49,6 +49,9 @@ pub struct PairingStatus {
     /// agents read this, not the sentence.
     #[serde(default)]
     pub failure: Option<String>,
+    /// How the other device is to reach this one, as chosen when the code was made (inviter).
+    #[serde(default)]
+    pub find_by: crate::FindBy,
 }
 
 /// What a device is, for the icon and the word beside its name.
@@ -203,6 +206,12 @@ pub struct OfferInfo {
     /// When this device first saw it, Unix ms.
     pub first_seen: i64,
     pub status: OfferStatus,
+    /// Whether that device also syncs the folder with Google Drive (words: `offer.also_with_drive`).
+    /// A device with no Google account can take it all the same, to sync with devices only. False
+    /// too when the device is on an earlier version, which doesn't say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ffi", uniffi(default = false))]
+    pub with_drive: bool,
 }
 
 /// Who a shared pair is served to (docs/INTRODUCTIONS.md §3.2).
@@ -215,6 +224,12 @@ pub struct PairSharing {
     pub all_devices: bool,
     /// The devices it is shared with by name (`WASL-…`); each is offered the pair.
     pub devices: Vec<String>,
+    /// The name of the device that keeps the Drive copy, for a pair that syncs only with devices
+    /// here and was accepted from one that also syncs it with Drive (words: `folder.drive_kept_by`).
+    /// `None` when there is nothing to say.
+    #[serde(default)]
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub drive_kept_by: Option<String>,
 }
 
 /// How a connection to a device was made.

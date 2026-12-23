@@ -73,7 +73,7 @@ The command line does not open the database. It asks `wasld`.
 
 ## The two sync pipelines
 
-The route picks the pipeline. On a computer, `wasld` reads it. A pair with both routes runs Drive first, then devices, and reports one result. On a phone, the app reads the route, runs each pipeline and joins the results.
+The route picks the pipeline. On a computer, `wasld` reads it. A pair with both routes runs Drive first, then devices, and reports one result. If the devices deleted or replaced files here, the Drive part runs once more in the same run; and until the first sync with a Drive folder added later has gone through, the devices go before Drive too. On a phone, the app reads the route, runs each pipeline and joins the results.
 
 ### Drive
 
@@ -93,7 +93,8 @@ A vault pair uses the same pipeline. Its remote encrypts names and contents with
 
 Devices find each other in these ways:
 
-- mDNS and a UDP broadcast on the local network.
+- mDNS on the local network.
+- The addresses each device saved of the others: home network and Tailscale, IPv4 and IPv6.
 - Signed records in the Drive app-data folder, with STUN, gateway port mapping (PCP, NAT-PMP) and hole punching to reach across the internet.
 
 Each synced folder has a reach: the home network only, or the home network and the internet. A home-only folder also syncs over the person's own Tailscale network.
@@ -110,7 +111,7 @@ Both pipelines change local files through `wasl-engine`'s apply module. New cont
 
 ## The local protocol
 
-`wasl-ipc` is one JSON value per line, over a Unix domain socket or a Windows named pipe. Only the current user can reach either one: the socket is private to the user in a private folder, and `wasld` gives the pipe an access rule for that user and SYSTEM. Before anything else, both ends prove they know the per-user token, which only the current user can read. The protocol has a version number, so a client and a daemon can check they understand each other.
+`wasl-ipc` is one JSON value per line, over a Unix domain socket or a Windows named pipe. Only the current user can reach either one: the socket is private to the user in a private folder, and `wasld` gives the pipe an access rule for that user and SYSTEM. Before anything else, both ends prove they know the per-user token, which only the current user can read. The protocol has a version number, so a client and a daemon can check they understand each other. Every request names the version it came with (`Request::since`): a client doesn't send one to a daemon that is too old for it, and a daemon answers one it can't read with "needs an update" and reads on.
 
 ## The command line
 

@@ -69,6 +69,10 @@ pub struct IndexPage {
     pub next_since: u64,
     /// More entries follow.
     pub more: bool,
+    /// The answering device's folder waits for its first preview, so it gives no file list. False is
+    /// "not said": a device from before this field neither sends nor reads it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_for_preview: bool,
 }
 
 /// Most group heads one device sends when asking for the operations it lacks (security review
@@ -114,7 +118,7 @@ pub struct About {
 pub const MAX_KIND_BYTES: usize = 32;
 
 /// A pair a device offers another (Introductions, 2026-10): one it would serve to that device,
-/// because the device is on the pair's list. Data to show, never a command: accepting it is the
+/// which is on the pair's list, or known there while the pair is for all devices. Data to show, never a command: accepting it is the
 /// person's choice on the receiving device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
@@ -124,6 +128,10 @@ pub struct Offer {
     /// Files and bytes in the sender's index of the pair (informational).
     pub files: u64,
     pub bytes: u64,
+    /// Whether the sender also syncs the pair with Google Drive. An earlier version doesn't say,
+    /// which reads as no.
+    #[serde(default)]
+    pub with_drive: bool,
 }
 
 /// `name` cut to at most [`MAX_OFFER_NAME_BYTES`], on a character boundary.
@@ -230,6 +238,21 @@ pub trait PeerService: Send + Sync {
     fn for_remote(&self, _remote: SocketAddr) -> Option<Arc<dyn PeerService>> {
         None
     }
+
+    /// Whether `pair` is kept from `peer` only because of the way this request came
+    /// ([`crate::proto::Request::OtherWay`]).
+    async fn other_way(&self, _peer: DeviceId, _pair: ShareId) -> bool {
+        false
+    }
+
+    /// Ends once `pair` may no longer go to `peer` the way this request came, because its person
+    /// chose another one meanwhile: what is still on its way out is cut then.
+    async fn way_left(&self, _peer: DeviceId, _pair: ShareId) {
+        std::future::pending().await
+    }
+
+    /// A connection `peer` made itself, and asked something over, has ended.
+    fn disconnected(&self, _peer: DeviceId) {}
 }
 
 /// How a device asks one connected peer. Implemented by the transport.
@@ -256,6 +279,11 @@ pub trait PeerLink: Send + Sync {
     async fn addresses(&self, ours: Vec<SocketAddr>) -> PeerResult<Vec<SocketAddr>>;
     /// What the peer says it is. A device from before this request answers with a protocol error.
     async fn about(&self) -> PeerResult<About>;
+    /// Whether the peer keeps `pair` from this device only because of the way this link goes. A
+    /// device from before this request answers with a protocol error.
+    async fn other_way(&self, _pair: ShareId) -> PeerResult<bool> {
+        Ok(false)
+    }
 }
 
 /// A link that calls the other device's service directly, as `me`.
@@ -338,6 +366,10 @@ impl PeerLink for LocalLink {
 
     async fn addresses(&self, ours: Vec<SocketAddr>) -> PeerResult<Vec<SocketAddr>> {
         Ok(self.service.addresses(self.me, ours).await)
+    }
+
+    async fn other_way(&self, pair: ShareId) -> PeerResult<bool> {
+        Ok(self.service.other_way(self.me, pair).await)
     }
 
     async fn about(&self) -> PeerResult<About> {

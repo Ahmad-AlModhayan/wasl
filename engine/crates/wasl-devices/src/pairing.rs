@@ -19,14 +19,18 @@ use std::time::Duration;
 
 use crate::status::{PairingStage, PairingStatus};
 use async_trait::async_trait;
+use futures_util::StreamExt as _;
 use wasl_net::pairing::{Invitation, JoinCode, PairingCode, Session, ShortCode, State};
 use wasl_net::{
     DeviceId, Endpoint, IndexPage, PairReply, PairRound, PeerError, PeerLink, PeerResult, PeerService,
     ShareId, Trust,
 };
 
-use crate::devices::{Devices, clean_name};
-use wasl_proto::UpdateSide;
+use crate::devices::{Devices, clean_name, one_after_another};
+use wasl_core::FindBy;
+use wasl_net::pairing::MAX_ADDRS;
+use wasl_proto::words::{Rendered, Values, render};
+use wasl_proto::{Lang, UpdateSide};
 
 /// How often the joiner asks the inviter for news.
 const POLL: Duration = Duration::from_millis(300);
@@ -37,7 +41,6 @@ const CANDIDATE_WAIT: Duration = Duration::from_secs(15);
 
 /// The catalogue words of a pairing failure, in English: what `PairingStatus::message` carries.
 fn words_en(key: &str) -> String {
-    use wasl_proto::words::{Lang, Values, render};
     render(key, &Values::default(), Lang::En, None, &[], &mut |_| {}).text
 }
 
@@ -70,8 +73,38 @@ fn idle() -> PairingStatus {
         confirmed_here: false,
         message: None,
         failure: None,
+        find_by: FindBy::Automatic,
     }
 }
+
+/// Why no pairing code was made: a catalogue entry (`pair.*`) and its values. Its `Display` is the
+/// English.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotInvited {
+    pub key: &'static str,
+    pub values: Box<Values>,
+}
+
+impl NotInvited {
+    fn new(key: &'static str) -> Self {
+        Self {
+            key,
+            values: Box::default(),
+        }
+    }
+
+    pub fn words(&self, lang: Lang) -> Rendered {
+        render(self.key, &self.values, lang, None, &[], &mut |_| {})
+    }
+}
+
+impl std::fmt::Display for NotInvited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.words(Lang::En).text)
+    }
+}
+
+impl std::error::Error for NotInvited {}
 
 /// The one pairing this daemon runs at a time, and what the screens show about it.
 pub struct Pairing {
@@ -112,23 +145,29 @@ impl Pairing {
         matches!(self.status().stage, PairingStage::Waiting | PairingStage::Confirm)
     }
 
-    /// Opens an invitation: a pairing endpoint on every interface, and the code to show.
-    pub fn invite(&self) -> Result<PairingStatus, String> {
+    /// [`Pairing::invite_by`] with the way left to the devices.
+    pub fn invite(&self) -> Result<PairingStatus, NotInvited> {
+        self.invite_by(&FindBy::Automatic)
+    }
+
+    /// Opens an invitation: a pairing endpoint on every interface, and the code to show. The code
+    /// (not the 8 characters, which carry no address) holds the addresses that fit `find_by`: all
+    /// of this device's by default, at home first and then over Tailscale. Without one that fits
+    /// nothing is opened. Who is answered does not depend on it.
+    pub fn invite_by(&self, find_by: &FindBy) -> Result<PairingStatus, NotInvited> {
         if self.busy() {
-            return Err("A device is already being added. Finish or cancel that first.".into());
+            return Err(NotInvited::new("pair.already_open"));
         }
+        let addrs = self.devices.invite_addrs(find_by, MAX_ADDRS).map_err(|key| {
+            let mut e = NotInvited::new(key);
+            if let FindBy::Address { address } = find_by {
+                *e.values = Values::default().device(address.clone());
+            }
+            e
+        })?;
         self.epoch.fetch_add(1, Ordering::SeqCst);
-        let bound = self.devices.local_addr().map_err(|e| e.to_string())?;
-        // Listening everywhere: every LAN address; listening on one address: that one.
-        let addrs = if bound.ip().is_unspecified() {
-            wasl_net::holepunch::local_addrs(bound.port(), wasl_core::Reach::Lan).lan
-        } else {
-            vec![bound]
-        };
-        if addrs.is_empty() {
-            return Err("This computer has no network address other devices could reach.".into());
-        }
-        let mut invitation = Invitation::new(self.devices.id(), addrs, now()).map_err(|e| e.to_string())?;
+        let mut invitation =
+            Invitation::new(self.devices.id(), addrs, now()).map_err(|_| NotInvited::new("pair.other"))?;
         // The same invitation also reads as 8 characters a person can type.
         let short = invitation.enable_short_code().to_string();
         let code = invitation.code().to_qr();
@@ -171,6 +210,7 @@ impl Pairing {
             code: Some(code),
             short_code: Some(short),
             expires_at: Some(expires_at),
+            find_by: find_by.clone(),
             ..idle()
         };
         *self.status.lock().unwrap_or_else(|p| p.into_inner()) = status.clone();
@@ -281,7 +321,7 @@ impl Pairing {
                 let trust: Trust = Arc::new(move |pk| DeviceId::from_public_key(pk) == inviter);
                 let endpoint = self.dialing_endpoint(trust)?;
                 let result = self
-                    .try_inviter(&endpoint, &code.addrs, Some(inviter), epoch, None)
+                    .try_inviter(&endpoint, &code.addrs, Some(inviter), epoch, None, false)
                     .await;
                 endpoint.close();
                 result.map_err(|e| e.unwrap_or(Stop::Failed("pair.not_found")))
@@ -298,7 +338,9 @@ impl Pairing {
         let endpoint = self.dialing_endpoint(Arc::new(|_| true))?;
         let mut browser = self.devices.browse_pairing();
         let mut end = tokio::time::Instant::now() + FIND_WAIT;
-        let mut queue: VecDeque<Vec<SocketAddr>> = hints.into_iter().map(|h| vec![h]).collect();
+        // With each, whether the person here typed it.
+        let mut queue: VecDeque<(Vec<SocketAddr>, bool)> =
+            hints.into_iter().map(|h| (vec![h], true)).collect();
         let mut seen: HashSet<SocketAddr> = HashSet::new();
         let mut answered: Option<&'static str> = None;
         // A device too old for this one (or the other way round): said if nothing else answers.
@@ -307,7 +349,7 @@ impl Pairing {
             if !self.busy() || !self.current(epoch) {
                 break Err(Stop::Cancelled);
             }
-            let Some(addrs) = queue.pop_front() else {
+            let Some((addrs, typed)) = queue.pop_front() else {
                 let Some(b) = browser.as_mut() else {
                     break Err(none_fit(answered, outdated));
                 };
@@ -315,7 +357,7 @@ impl Pairing {
                     Ok(Some(found)) if found.token != self.devices.token() => {
                         let fresh: Vec<_> = found.addrs.into_iter().filter(|a| seen.insert(*a)).collect();
                         if !fresh.is_empty() {
-                            queue.push_back(fresh);
+                            queue.push_back((fresh, false));
                         }
                         continue;
                     }
@@ -327,7 +369,7 @@ impl Pairing {
                 break Err(stop);
             }
             match self
-                .try_inviter(&endpoint, &addrs, None, epoch, Some(CANDIDATE_WAIT))
+                .try_inviter(&endpoint, &addrs, None, epoch, Some(CANDIDATE_WAIT), typed)
                 .await
             {
                 Ok(()) => break Ok(()),
@@ -354,7 +396,8 @@ impl Pairing {
         result
     }
 
-    /// Reaches the inviter at the first of `addrs` that answers and runs the rounds to the end.
+    /// Reaches the inviter at whichever of `addrs` answers first and runs the rounds to the end.
+    /// `typed`: the person here typed them, so the one that answers is kept.
     /// `Err(None)`: no address answered at all, so nothing was used up anywhere.
     async fn try_inviter(
         &self,
@@ -363,11 +406,13 @@ impl Pairing {
         pinned: Option<DeviceId>,
         epoch: u64,
         budget: Option<Duration>,
+        typed: bool,
     ) -> Result<(), Option<Stop>> {
         let mut link = None;
         let mut update = None;
-        for addr in addrs {
-            match endpoint.connect(*addr, pinned).await {
+        let mut dials = one_after_another(addrs, |addr| endpoint.connect(addr, pinned));
+        while let Some(dialed) = dials.next().await {
+            match dialed {
                 Ok(l) => {
                     link = Some(l);
                     break;
@@ -382,10 +427,11 @@ impl Pairing {
                 Err(_) => {}
             }
         }
+        drop(dials);
         let Some(link) = link else {
             return Err(update.map(Stop::Update));
         };
-        let result = self.rounds(&link, epoch, budget).await;
+        let result = self.rounds(&link, epoch, budget, typed).await;
         link.close();
         result.map_err(Some)
     }
@@ -397,6 +443,7 @@ impl Pairing {
         link: &wasl_net::QuicLink,
         epoch: u64,
         budget: Option<Duration>,
+        typed: bool,
     ) -> Result<(), Stop> {
         let inviter = link.peer();
         let deadline = now() + wasl_net::pairing::CODE_TTL_SECS;
@@ -464,7 +511,7 @@ impl Pairing {
                     self.devices
                         .join(&reply.ops, &inviter_pk)
                         .map_err(|_| Stop::Failed("pair.other"))?;
-                    let _ = self.devices.dial(link.remote_addr()).await;
+                    let _ = self.devices.dial(link.remote_addr(), typed).await;
                     let name = self
                         .devices
                         .members()
@@ -778,7 +825,10 @@ impl PeerService for Host {
             .as_ref()
             .and_then(|(_, n)| n.clone())
             .unwrap_or_else(|| "New device".into());
-        if !self.devices.members().iter().any(|d| d.id == paired.id) {
+        if self.devices.members().iter().any(|d| d.id == paired.id) {
+            // Added by another device before: the words checked here say it is this person's.
+            self.devices.keep_device(paired.id).map_err(PeerError::Remote)?;
+        } else {
             self.devices
                 .add_member(paired.pk, &name, now())
                 .map_err(PeerError::Remote)?;

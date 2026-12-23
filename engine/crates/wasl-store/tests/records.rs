@@ -52,6 +52,7 @@ fn full_pair() -> Pair {
         drive_id: Some("D1".into()),
         route: Route::DriveAndDevices,
         reach: Reach::LanAndInternet,
+        find_by: "192.168.1.5:4242".to_owned().into(),
         method: SyncMode::UploadMirror,
         conflict_policy: ConflictPolicy::NewerWins,
         enabled: false,
@@ -95,6 +96,7 @@ fn full_pair() -> Pair {
             pending_approval: true,
             approve_once: true,
             hold_for_preview: true,
+            drive_waits: false,
         },
     }
 }
@@ -524,7 +526,7 @@ fn a_v1_database_upgrades_without_losing_its_baseline() {
         .unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(16, s.schema_version().unwrap());
+    assert_eq!(17, s.schema_version().unwrap());
     let p = s.get_pair("p").unwrap().unwrap();
     assert_eq!(
         ("P", true, StorageMode::Files),

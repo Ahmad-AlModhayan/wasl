@@ -15,7 +15,66 @@ const COLUMNS: &str =
     gitignore, presets_json, interval_minutes, instant_sync, created_at, updated_at,
     last_run_at, last_success_at, last_status, last_error, last_error_kind, consecutive_failures,
     pending_approval, approve_once, hold_for_preview,
-    ordered_rules";
+    ordered_rules, find_by";
+
+/// [`COLUMNS`] as read back, with whether only the Drive side waits for the first preview: the
+/// mark [`Store::add_drive`] left, as long as the folder is still the one it was left for (the same
+/// share, account and Drive folder). A row of `settings`, not a column, so a build without it opens
+/// the database unchanged and holds the whole folder. Such a build leaves the mark behind when it
+/// lifts the hold; one for another share or Drive folder says nothing.
+fn read_columns() -> String {
+    format!(
+        "{COLUMNS}, hold_for_preview AND EXISTS (SELECT 1 FROM settings
+            WHERE key = 'drive_waits:' || pairs.id AND value = {DRIVE_WAITS_FOR}) AS drive_waits"
+    )
+}
+
+/// What the mark of a waiting Drive side names; NULL, which matches nothing, for a pair without a
+/// share or without a Drive folder.
+const DRIVE_WAITS_FOR: &str = "((SELECT share_id FROM pair_shares WHERE pair_id = pairs.id)
+    || '|' || account_id || '|' || drive_folder_id)";
+
+/// The settings row that says only the Drive side of a pair waits.
+pub(crate) fn drive_waits_key(pair_id: &str) -> String {
+    format!("drive_waits:{pair_id}")
+}
+
+/// The settings row of a pair Drive was added to, until its first sync with Drive went through
+/// ([`Store::first_drive_sync`]).
+fn first_drive_key(pair_id: &str) -> String {
+    format!("drive_first:{pair_id}")
+}
+
+/// Drops what says that Drive was added to a pair beside its devices.
+pub(crate) fn forget_drive_marks(conn: &rusqlite::Connection, pair_id: &str) -> Result<()> {
+    for key in [drive_waits_key(pair_id), first_drive_key(pair_id)] {
+        conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+    }
+    Ok(())
+}
+
+/// What this device recorded about the Drive side of a pair: the baseline, the vault's version and
+/// orphan records, conflicts, and a stopped plan.
+const DRIVE_TABLES: [&str; 5] = [
+    "file_state",
+    "vault_versions",
+    "vault_orphans",
+    "conflicts",
+    "blocked_plans",
+];
+
+/// Drops a pair's rows in `tables` and its resumable uploads.
+fn forget(conn: &rusqlite::Connection, pair_id: &str, tables: &[&str]) -> Result<()> {
+    for table in tables {
+        conn.execute(&format!("DELETE FROM {table} WHERE pair_id = ?1"), [pair_id])?;
+    }
+    // Session keys are `pair|key|md5` (wasl-engine's executor).
+    conn.execute(
+        "DELETE FROM upload_sessions WHERE substr(session_key, 1, length(?1) + 1) = ?1 || '|'",
+        [pair_id],
+    )?;
+    Ok(())
+}
 
 fn lines(v: &[String]) -> String {
     v.join("\n")
@@ -68,6 +127,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Pair> {
         } else {
             Reach::Lan
         },
+        find_by: r.get::<_, String>(43)?.into(),
         method: parse_mode(&method).ok_or_else(|| corrupt("method", &method))?,
         conflict_policy: parse_policy(&policy).ok_or_else(|| corrupt("policy", &policy))?,
         enabled: r.get(12)?,
@@ -105,6 +165,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Pair> {
             pending_approval: r.get(39)?,
             approve_once: r.get(40)?,
             hold_for_preview: r.get(41)?,
+            drive_waits: r.get("drive_waits")?,
         },
         ordered_rules: r.get::<_, Option<String>>(42)?.map(unlines),
     })
@@ -143,7 +204,7 @@ impl Store {
         self.conn.execute(
             &format!("INSERT INTO pairs ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
                 ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
-                ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43)"),
+                ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44)"),
             rusqlite::params_from_iter(values(p)),
         )?;
         Ok(())
@@ -171,7 +232,7 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         let before = tx
             .query_row(
-                &format!("SELECT {COLUMNS} FROM pairs WHERE id = ?1"),
+                &format!("SELECT {} FROM pairs WHERE id = ?1", read_columns()),
                 [&p.id],
                 from_row,
             )
@@ -179,6 +240,21 @@ impl Store {
         let moved = before.as_ref().is_some_and(|b| repointed(b, p));
         if !moved {
             save_options(&tx, p)?;
+            if p.route != Route::DriveAndDevices {
+                forget_drive_marks(&tx, &p.id)?;
+            }
+            let waited = |b: &Pair| b.status.hold_for_preview && b.status.drive_waits;
+            if p.route == Route::Devices && before.as_ref().is_some_and(waited) {
+                // Only the Drive side waited, and it goes before it began: the pair is again what it
+                // was before Drive was added. Drive chosen again later is new, and waits again.
+                tx.execute(
+                    "UPDATE pairs SET account_id = NULL, drive_folder_id = NULL, drive_id = NULL,
+                        remote_path = '', vault_id = NULL,
+                        hold_for_preview = 0, pending_approval = 0, approve_once = 0
+                     WHERE id = ?1",
+                    [&p.id],
+                )?;
+            }
             tx.commit()?;
             return Ok(false);
         }
@@ -195,28 +271,22 @@ impl Store {
             p.route = Route::Drive;
         }
         save_options(&tx, &p)?;
-        for table in [
-            "file_state",
-            "device_index",
-            "device_index_meta",
-            "peer_progress",
-            "chunk_lists",
-            "chunks",
-            "vault_versions",
-            "vault_orphans",
-            "conflicts",
-            "blocked_plans",
-            "ignore_hits",
-            "pair_shares",
-            "pair_share_devices",
-        ] {
-            tx.execute(&format!("DELETE FROM {table} WHERE pair_id = ?1"), [&p.id])?;
-        }
-        // Session keys are `pair|key|md5` (wasl-engine's executor).
-        tx.execute(
-            "DELETE FROM upload_sessions WHERE substr(session_key, 1, length(?1) + 1) = ?1 || '|'",
-            [&p.id],
+        forget(&tx, &p.id, &DRIVE_TABLES)?;
+        forget(
+            &tx,
+            &p.id,
+            &[
+                "device_index",
+                "device_index_meta",
+                "peer_progress",
+                "chunk_lists",
+                "chunks",
+                "ignore_hits",
+                "pair_shares",
+                "pair_share_devices",
+            ],
         )?;
+        forget_drive_marks(&tx, &p.id)?;
         tx.execute(
             "UPDATE pairs SET hold_for_preview = 1, pending_approval = 0, approve_once = 0 WHERE id = ?1",
             [&p.id],
@@ -224,6 +294,83 @@ impl Store {
         tx.execute("DELETE FROM settings WHERE key = ?1", [folder_bytes_key(&p.id)])?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Adds a Drive side to a pair that syncs with devices only: saves `p`'s account, Drive folder
+    /// and vault, and its route. Nothing of the devices side is touched: the folder, the share and
+    /// its device list, this device's index and what it read of the others' stay, so the devices
+    /// go on as before and nothing is sent again.
+    ///
+    /// The Drive side starts with no record (one left from an earlier Drive folder would read every
+    /// old file as deleted) and waits for its preview. The devices side waits with it only where it
+    /// was waiting already, or where the pair isn't shared. A pair that isn't shared takes the
+    /// Drive route, as one that stops being shared does; sharing it adds devices again.
+    pub fn add_drive(&self, p: &Pair) -> Result<()> {
+        self.ensure_account(p)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let before = tx.query_row(
+            &format!("SELECT {} FROM pairs WHERE id = ?1", read_columns()),
+            [&p.id],
+            from_row,
+        )?;
+        let shared: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pair_shares WHERE pair_id = ?1)",
+            [&p.id],
+            |r| r.get(0),
+        )?;
+        let route = if shared {
+            Route::DriveAndDevices
+        } else {
+            Route::Drive
+        };
+        tx.execute(
+            "UPDATE pairs SET account_id = ?2, drive_folder_id = ?3, drive_id = ?4, remote_path = ?5,
+                vault_id = ?6, route = ?7, updated_at = ?8,
+                hold_for_preview = 1, pending_approval = 0, approve_once = 0
+             WHERE id = ?1",
+            params![
+                p.id,
+                p.account_id,
+                p.drive_folder_id,
+                p.drive_id,
+                p.remote_path,
+                p.vault_id,
+                route.as_str(),
+                p.updated_at,
+            ],
+        )?;
+        forget(&tx, &p.id, &DRIVE_TABLES)?;
+        let key = drive_waits_key(&p.id);
+        tx.execute("DELETE FROM settings WHERE key = ?1", [&key])?;
+        if shared {
+            tx.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, '1')",
+                [first_drive_key(&p.id)],
+            )?;
+        }
+        if shared && !before.status.waits_for_preview() {
+            tx.execute(
+                &format!(
+                    "INSERT INTO settings (key, value) SELECT ?2, {DRIVE_WAITS_FOR} FROM pairs WHERE id = ?1"
+                ),
+                [&p.id, &key],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether Drive was added to a pair that syncs with devices ([`Store::add_drive`]) and no run
+    /// has brought the whole folder in line with Drive yet. Its other devices hold the same files,
+    /// and may be putting them on Drive at the same time.
+    pub fn first_drive_sync(&self, pair_id: &str) -> Result<bool> {
+        Ok(self.setting(&first_drive_key(pair_id))?.is_some())
+    }
+
+    /// A run brought the whole folder in line with Drive ([`Store::first_drive_sync`]).
+    pub fn end_first_drive_sync(&self, pair_id: &str) -> Result<()> {
+        self.remove_setting(&first_drive_key(pair_id))?;
+        Ok(())
     }
 
     /// Bytes in the pair's folder at its last sync, as stored when that run ended
@@ -308,7 +455,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                &format!("SELECT {COLUMNS} FROM pairs WHERE id = ?1"),
+                &format!("SELECT {} FROM pairs WHERE id = ?1", read_columns()),
                 [id],
                 from_row,
             )
@@ -316,9 +463,10 @@ impl Store {
     }
 
     pub fn list_pairs(&self) -> Result<Vec<Pair>> {
-        let mut stmt = self
-            .conn
-            .prepare(&format!("SELECT {COLUMNS} FROM pairs ORDER BY created_at, name"))?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM pairs ORDER BY created_at, name",
+            read_columns()
+        ))?;
         let rows = stmt.query_map([], from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -328,7 +476,10 @@ impl Store {
     /// again on the same folders would sync the agent's files with no hold (security review M1,
     /// #134). The check is part of the delete statement, so nothing can open a changeset between
     /// the two.
+    ///
+    /// Other devices' offers of the same folder count as declined.
     pub fn delete_pair(&self, pair_id: &str) -> Result<()> {
+        let share = self.share_id(pair_id)?;
         let deleted = self.conn.execute(
             "DELETE FROM pairs WHERE id = ?1 AND NOT EXISTS (
                  SELECT 1 FROM agent_changesets WHERE pair_id = ?1 AND status IN ('open', 'held'))",
@@ -337,8 +488,11 @@ impl Store {
         if deleted == 0 && self.pair_has_agent_changes(pair_id)? {
             return Err(StoreError::AgentChangesPending);
         }
+        if let Some(share) = share {
+            self.decline_offers_of(&share)?;
+        }
         self.remove_setting(&folder_bytes_key(pair_id))?;
-        Ok(())
+        forget_drive_marks(&self.conn, pair_id)
     }
 
     /// Whether an agent's changeset on the pair is open or held.
@@ -363,6 +517,17 @@ impl Store {
     pub fn set_approve_once(&self, pair_id: &str) -> Result<()> {
         self.conn
             .execute("UPDATE pairs SET approve_once = 1 WHERE id = ?1", [pair_id])?;
+        Ok(())
+    }
+
+    /// Takes back the start of a Drive side that waits for its turn
+    /// ([`wasl_proto::PairStatus::drive_start_waits`]); it waits for its preview again.
+    pub fn drop_waiting_start(&self, pair_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pairs SET approve_once = 0 WHERE id = ?1 AND hold_for_preview = 1
+                AND EXISTS (SELECT 1 FROM settings WHERE key = ?2)",
+            [pair_id, &drive_waits_key(pair_id)],
+        )?;
         Ok(())
     }
 
@@ -395,6 +560,9 @@ impl Store {
                 s.hold_for_preview,
             ],
         )?;
+        if !(s.hold_for_preview && s.drive_waits) {
+            self.remove_setting(&drive_waits_key(pair_id))?;
+        }
         Ok(())
     }
 
@@ -429,10 +597,11 @@ impl Store {
 /// Writes the options columns of `pairs` (everything but the status) from `p`.
 fn save_options(conn: &rusqlite::Connection, p: &Pair) -> Result<()> {
     let mut v = values(p);
-    // The ordered rules are the last value; `None` keeps the stored ones.
-    let rules = v.pop().unwrap_or(rusqlite::types::Value::Null);
+    // After the options come the status, then the ordered rules (`None` keeps the stored ones) and
+    // the way the devices find each other.
+    let last = v.split_off(v.len() - 2);
     v.truncate(33);
-    v.push(rules);
+    v.extend(last);
     conn.execute(
         "UPDATE pairs SET name = ?2, account_id = ?3, local_root = ?4, storage_mode = ?5, drive_folder_id = ?6,
             remote_path = ?7, drive_id = ?8, route = ?9, reach = ?10, method = ?11, conflict_policy = ?12,
@@ -441,7 +610,7 @@ fn save_options(conn: &rusqlite::Connection, p: &Pair) -> Result<()> {
             propagate_deletions = ?22, mass_delete_guard = ?23, docs_export = ?24, docs_format = ?25,
             preserve_mtime = ?26, vault_id = ?27, gitignore = ?28, presets_json = ?29, interval_minutes = ?30,
             instant_sync = ?31, updated_at = ?33,
-            ordered_rules = COALESCE(?34, ordered_rules)
+            ordered_rules = COALESCE(?34, ordered_rules), find_by = ?35
          WHERE id = ?1",
         rusqlite::params_from_iter(v),
     )?;
@@ -504,6 +673,7 @@ fn values(p: &Pair) -> Vec<rusqlite::types::Value> {
         flag(s.approve_once),
         flag(s.hold_for_preview),
         p.ordered_rules.as_deref().map_or(Null, |r| Text(lines(r))),
+        text(p.find_by.as_str()),
     ];
     v
 }

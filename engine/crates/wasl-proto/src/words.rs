@@ -423,6 +423,74 @@ pub const ENTRIES: &[Entry] = &[
         &[Folder, Device],
         "A folder that syncs only between devices has a device Wasl hasn't reached for a long time (or never). {device} is that device's name.",
     ),
+    e(
+        "folder.none_at_home",
+        Forms::single("None of the devices {folder} syncs with is on your home network now."),
+        Forms::single("لا يوجد الآن على شبكة منزلك أي من الأجهزة التي تتزامن معها {folder}."),
+        None,
+        &[Folder],
+        "The folder's devices are to find each other on the home network only, and none is there.",
+    ),
+    e(
+        "folder.none_on_tailscale",
+        Forms::single("None of the devices {folder} syncs with can be reached over Tailscale now."),
+        Forms::single("لا يمكن الآن الوصول عبر Tailscale إلى أي من الأجهزة التي تتزامن معها {folder}."),
+        None,
+        &[Folder],
+        "The folder's devices are to find each other over Tailscale only, and none is reached that way: Tailscale is off here or there, or the device is.",
+    ),
+    e(
+        "folder.none_at_address",
+        Forms::single("No device answers at {device}, so {folder} isn't syncing with your devices."),
+        Forms::single("لا يستجيب أي جهاز على العنوان {device}، لذلك لا تتم مزامنة {folder} مع أجهزتك."),
+        None,
+        &[Folder, Device],
+        "The folder's devices are to find each other at a typed address, and nobody is reached there. `{device}` is the address.",
+    ),
+    e(
+        "folder.asked_another_way",
+        Forms::single(
+            "{device} looks for {folder} another way than you chose here, so your files don't reach it. Choose the same way on both devices.",
+        ),
+        Forms::single(
+            "يبحث {device} عن {folder} بطريقة غير التي اخترتها هنا، لذلك لا تصل إليه ملفاتك. اختر الطريقة نفسها على الجهازين.",
+        ),
+        None,
+        &[Folder, Device],
+        "Beside a folder's status on the device whose person chose how the folder's devices find each other. {device} asked for the folder another way and was refused, so this device's changes don't get there. It goes away when {device} syncs the folder again.",
+    ),
+    e(
+        "folder.refused_way",
+        Forms::single(
+            "{device} shares {folder} only the way chosen there, so its files don't reach this device. Choose the same way on both devices.",
+        ),
+        Forms::single(
+            "يشارك {device} المجلد {folder} بالطريقة المختارة عليه فقط، لذلك لا تصل ملفاته إلى هذا الجهاز. اختر الطريقة نفسها على الجهازين.",
+        ),
+        None,
+        &[Folder, Device],
+        "Beside a folder's status on the device that was refused: the person of {device} chose another way for the folder's devices to find each other than the one this device uses. It goes away when the folder syncs again.",
+    ),
+    e(
+        "folder.drive_kept_by",
+        Forms::single("Syncs with your devices; Drive copy is kept by {device}"),
+        Forms::single("يتزامن مع أجهزتك، ويتولى {device} النسخة المحفوظة على Drive"),
+        None,
+        &[Device],
+        "A line that says how a folder syncs, on a device where it syncs only with the person's other devices. {device} is the name of the one that also syncs it with Google Drive.",
+    ),
+    e(
+        "offer.also_with_drive",
+        Forms::single(
+            "{device} also syncs this folder with Google Drive. You don't need a Google account here: it can sync with your devices only.",
+        ),
+        Forms::single(
+            "يزامن {device} هذا المجلد مع Google Drive أيضًا. لا تحتاج إلى حساب Google هنا، إذ يمكن أن يتزامن المجلد مع أجهزتك فقط.",
+        ),
+        None,
+        &[Device],
+        "Beside a folder another device offers, before the person accepts it, on a device with no Google account. {device} is the name of the device that offers it.",
+    ),
     // ---- a device in "my devices"
     e(
         "device.online",
@@ -687,6 +755,30 @@ pub const ENTRIES: &[Entry] = &[
         Some(Review),
         &[Folder],
         "A new folder waits for the person to start it from the first preview. Nothing moves until then.",
+    ),
+    e(
+        "folder.drive_first_preview",
+        Forms::single(
+            "Look over what Wasl will do between {folder} and Google Drive, then start syncing with it. Your devices don't wait for this.",
+        ),
+        Forms::single(
+            "راجع ما سيفعله وصل بين {folder} وGoogle Drive ثم ابدأ المزامنة معه. أجهزتك لا تنتظر ذلك.",
+        ),
+        Some(Review),
+        &[Folder],
+        "Google Drive was added to a folder that syncs with devices. The devices go on; only the Drive side waits for the person to start it from the first preview.",
+    ),
+    e(
+        "folder.drive_starts_next",
+        Forms::single(
+            "{folder} is starting with Google Drive. If your devices are syncing it now, Drive comes right after them.",
+        ),
+        Forms::single(
+            "يبدأ {folder} المزامنة مع Google Drive. إن كانت أجهزتك تزامنه الآن فسيأتي دور Drive بعدها مباشرة.",
+        ),
+        None,
+        &[Folder],
+        "The person started the Google Drive side of a folder that also syncs with devices. It begins now, or as soon as the run with the devices ends.",
     ),
     e(
         "folder.needs_approval",
@@ -1073,6 +1165,69 @@ pub const ENTRIES: &[Entry] = &[
         Some(Review),
         &[],
         "Refusing to remove a folder, or point it at other files, while an agent's changes on it wait. Review is where the person accepts or reverts them.",
+    ),
+    // Adding Google Drive to a folder that syncs with devices only.
+    e(
+        "pair.has_drive",
+        Forms::single("{folder} already syncs with Google Drive."),
+        Forms::single("{folder} يتزامن مع Google Drive بالفعل."),
+        None,
+        &[Folder],
+        "Refusing to add Google Drive to a folder that already syncs with it. `{folder}` is the synced folder's name.",
+    ),
+    e(
+        "pair.drive_syncing",
+        Forms::single("{folder} is syncing right now. Let it finish or stop it, then add Google Drive."),
+        Forms::single("{folder} قيد المزامنة الآن. دعه ينتهِ أو أوقفه، ثم أضف Google Drive."),
+        None,
+        &[Folder],
+        "Refusing to add Google Drive to a folder while it syncs. `{folder}` is the synced folder's name.",
+    ),
+    e(
+        "pair.drive_agent_changes",
+        Forms::single(
+            "{folder} has an agent's changes waiting for your review. Accept or revert them, then add Google Drive.",
+        ),
+        Forms::single(
+            "في {folder} تغييرات من وكيل بانتظار مراجعتك. اقبلها أو تراجع عنها، ثم أضف Google Drive.",
+        ),
+        Some(Review),
+        &[Folder],
+        "Refusing to add Google Drive to a folder while an agent's changes on it wait. Review is where the person accepts or reverts them.",
+    ),
+    e(
+        "pair.drive_signed_out",
+        Forms::single(
+            "Wasl isn't signed in to this Google account. Sign in, then add Google Drive to {folder}.",
+        ),
+        Forms::single("لم يُسجَّل دخول وصل إلى حساب Google هذا. سجّل الدخول، ثم أضف Google Drive إلى {folder}."),
+        Some(SignInAgain),
+        &[Folder],
+        "Refusing to add Google Drive to a folder when the chosen account isn't signed in, or its sign-in has ended.",
+    ),
+    e(
+        "pair.drive_no_access",
+        Forms::single(
+            "This Google account can't open the Drive folder you chose. It may be deleted or not shared with this account. Choose another Drive folder.",
+        ),
+        Forms::single(
+            "لا يستطيع حساب Google هذا فتح مجلد Drive الذي اخترته. ربما حُذف أو لم يُشارَك مع هذا الحساب. اختر مجلدًا آخر على Drive.",
+        ),
+        None,
+        &[],
+        "Refusing to add Google Drive to a folder when the account can't open the chosen Drive folder: gone, in the bin, not shared with it, or access to Drive wasn't given.",
+    ),
+    e(
+        "pair.drive_overlaps",
+        Forms::single(
+            "{folder} on Drive is the same as, inside or around the Drive folder Wasl already syncs as {other}. Choose another Drive folder.",
+        ),
+        Forms::single(
+            "المجلد {folder} على Drive هو نفسه مجلد Drive الذي يزامنه وصل باسم {other} أو داخله أو حوله. اختر مجلدًا آخر على Drive.",
+        ),
+        None,
+        &[Folder, Other],
+        "Refusing a Drive folder that another synced folder on this device uses. `{folder}` is the chosen Drive folder; `{other}` is the other synced folder's name.",
     ),
     // ---- refusing to accept another device's offer (ADR-0001): `{folder}` is the pair on this device.
     e(
@@ -1689,6 +1844,52 @@ pub const ENTRIES: &[Entry] = &[
         None,
         &[Device],
         "A typed address that cannot be read. `{device}` is what was typed.",
+    ),
+    e(
+        "pair.tailscale_off",
+        Forms::single(
+            "Tailscale isn't on here. Turn it on and try again, or choose another way to reach this device.",
+        ),
+        Forms::single(
+            "Tailscale غير مفعّل هنا. فعّله وأعد المحاولة، أو اختر طريقة أخرى للوصول إلى هذا الجهاز.",
+        ),
+        Some(Retry),
+        &[],
+        "Making a code to add a device over Tailscale while Tailscale is off on this device.",
+    ),
+    e(
+        "pair.not_at_home",
+        Forms::single(
+            "This device isn't on a home network now. Connect it to one and try again, or choose another way to reach it.",
+        ),
+        Forms::single(
+            "هذا الجهاز غير متصل بشبكة منزلية الآن. صِله بواحدة وأعد المحاولة، أو اختر طريقة أخرى للوصول إليه.",
+        ),
+        Some(Retry),
+        &[],
+        "Making a code to add a device over the home network while this device is on none.",
+    ),
+    e(
+        "pair.address_too_far",
+        Forms::single(
+            "{device} is outside your home network and Tailscale, so a new device can't be added there.",
+        ),
+        Forms::single("{device} خارج شبكة منزلك وخارج Tailscale، لذلك لا يمكن إضافة جهاز جديد عبره."),
+        None,
+        &[Device],
+        "Making a code with a typed address on the internet while no folder uses the internet. `{device}` is the address.",
+    ),
+    e(
+        "pair.address_needs_internet",
+        Forms::single(
+            "{device} is outside your home network and Tailscale. Let {folder} sync over the internet first, or type another address.",
+        ),
+        Forms::single(
+            "{device} خارج شبكة منزلك وخارج Tailscale. اسمح أولًا بمزامنة {folder} عبر الإنترنت، أو اكتب عنوانًا آخر.",
+        ),
+        None,
+        &[Folder, Device],
+        "Saving a typed address on the internet for a folder that is kept to the home network. `{device}` is the address.",
     ),
     e(
         "plan.held_delete_drive",
@@ -2370,6 +2571,124 @@ pub const ENTRIES: &[Entry] = &[
         "A line under a run between devices. {file} is up to five names, separated by commas; {count} is how many there are.",
     ),
     e(
+        "note.cant_hold_names",
+        Forms::one_other(
+            "This device can't hold this name, so it is left out: {file}",
+            "This device can't hold these names, so they are left out: {file}",
+        ),
+        Forms::six(
+            "لا يوجد اسم لا يستطيع هذا الجهاز حفظه: {file}",
+            "لا يستطيع هذا الجهاز حفظ هذا الاسم، لذلك يُترك خارج المزامنة: {file}",
+            "لا يستطيع هذا الجهاز حفظ هذين الاسمين، لذلك يُتركان خارج المزامنة: {file}",
+            "لا يستطيع هذا الجهاز حفظ هذه الأسماء، لذلك تُترك خارج المزامنة: {file}",
+            "لا يستطيع هذا الجهاز حفظ هذه الأسماء، لذلك تُترك خارج المزامنة: {file}",
+            "لا يستطيع هذا الجهاز حفظ هذه الأسماء، لذلك تُترك خارج المزامنة: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a preview between devices. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
+        "note.other_device_partly_compared",
+        Forms::one_other(
+            "Only the first {other} items on the other device were compared. {count} more item here isn't counted.",
+            "Only the first {other} items on the other device were compared. {count} more items here aren't counted.",
+        ),
+        Forms::six(
+            "قورنت أول {other} من العناصر على الجهاز الآخر فقط. لا عناصر أخرى هنا خارج العدّ.",
+            "قورنت أول {other} من العناصر على الجهاز الآخر فقط. عنصر واحد آخر هنا غير محسوب.",
+            "قورنت أول {other} من العناصر على الجهاز الآخر فقط. عنصران آخران هنا غير محسوبين.",
+            "قورنت أول {other} من العناصر على الجهاز الآخر فقط. {count} عناصر أخرى هنا غير محسوبة.",
+            "قورنت أول {other} من العناصر على الجهاز الآخر فقط. {count} عنصرًا آخر هنا غير محسوب.",
+            "قورنت أول {other} من العناصر على الجهاز الآخر فقط. {count} عنصر آخر هنا غير محسوب.",
+        ),
+        None,
+        &[Count, Other],
+        "A line under a preview between devices that holds more items than one preview reads. {other} is how many were compared; {count} is how many here are not counted.",
+    ),
+    e(
+        "wait.start_there_first",
+        Forms::single(
+            "{device} reports no files in this folder yet. If the folder waits for its preview there, start it there first, then look here again.",
+        ),
+        Forms::single(
+            "لا يذكر {device} أي ملفات في هذا المجلد بعد. إن كان المجلد ينتظر معاينته هناك، فابدأه هناك أولًا، ثم انظر هنا من جديد.",
+        ),
+        Some(Retry),
+        &[Device],
+        "A line under a preview between devices: wait for the other device, then look again. {device} is its name.",
+    ),
+    e(
+        "wait.not_compared_yet",
+        Forms::one_other(
+            "{device} still waits for its preview of this folder, so the one file here isn't compared with it yet. Files that are the same on both aren't copied again. Start the folder on either device first.",
+            "{device} still waits for its preview of this folder, so the {count} files here aren't compared with it yet. Files that are the same on both aren't copied again. Start the folder on either device first.",
+        ),
+        Forms::six(
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، ولا ملفات هنا للمقارنة. ابدأ المجلد على أيٍّ من الجهازين أولًا.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد الملف الموجود هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد الملفان الموجودان هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم تُقارَن معه بعد {count} ملفات موجودة هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد {count} ملفًا موجودًا هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد {count} ملف موجود هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.",
+        ),
+        Some(Retry),
+        &[Count, Device],
+        "A line under a preview between devices: the other device still waits for its own preview, so the files here aren't counted as to be sent to it. {device} is its name; {count} is how many files are here.",
+    ),
+    e(
+        "wait.start_on_that_device",
+        Forms::one_other(
+            "{device} still waits for its preview of this folder, so the one file here isn't compared with it yet. Files that are the same on both aren't copied again. Start the folder on {device}.",
+            "{device} still waits for its preview of this folder, so the {count} files here aren't compared with it yet. Files that are the same on both aren't copied again. Start the folder on {device}.",
+        ),
+        Forms::six(
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، ولا ملفات هنا للمقارنة. ابدأ المجلد على {device}.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد الملف الموجود هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد الملفان الموجودان هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم تُقارَن معه بعد {count} ملفات موجودة هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد {count} ملفًا موجودًا هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد {count} ملف موجود هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.",
+        ),
+        Some(Retry),
+        &[Count, Device],
+        "A line under a preview between devices: this folder is started here and the other device still waits for its own preview, so the files here aren't counted as to be sent to it. {device} is its name; {count} is how many files are here.",
+    ),
+    e(
+        "wait.device_not_connected",
+        Forms::single("Not connected: {device}. Open Wasl there, then look again."),
+        Forms::single("غير متصل: {device}. افتح وصل هناك، ثم انظر من جديد."),
+        Some(Retry),
+        &[Device],
+        "No preview yet, wait: the devices that sync the folder are not connected. {device} is their names, separated by commas.",
+    ),
+    e(
+        "wait.folder_not_accepted",
+        Forms::single(
+            "Waiting for this folder to be accepted on {device}. Accept it there, then look again.",
+        ),
+        Forms::single("بانتظار قبول هذا المجلد على {device}. اقبله هناك، ثم انظر من جديد."),
+        Some(Retry),
+        &[Device],
+        "No preview yet, wait: a connected device has not accepted the folder. {device} is the names of the devices, separated by commas.",
+    ),
+    e(
+        "wait.already_syncing",
+        Forms::single("{folder} is syncing right now. Look again when it finishes."),
+        Forms::single("{folder} قيد المزامنة الآن. انظر من جديد عند انتهائها."),
+        Some(Retry),
+        &[Folder],
+        "No preview yet, wait: the folder is syncing or saving.",
+    ),
+    e(
+        "refused.no_device_for_folder",
+        Forms::single("This folder isn't offered to any device. Add a device, or offer it to one."),
+        Forms::single("هذا المجلد غير معروض على أي جهاز. أضف جهازًا، أو اعرضه على أحد الأجهزة."),
+        None,
+        &[],
+        "No preview, and none will come until the person adds or picks a device.",
+    ),
+    e(
         "note.names_read_the_same",
         Forms::one_other(
             "{count} name wasn't synced, because your devices can't tell it apart from another name in the same folder. Rename one of them, and the next sync picks them up: {file}",
@@ -2826,6 +3145,46 @@ pub const ENTRIES: &[Entry] = &[
         None,
         &[],
         "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.deleted_on_other_device",
+        Forms::single("Deleted on the other device"),
+        Forms::single("حُذف من الجهاز الآخر"),
+        None,
+        &[],
+        "Beside a file or folder in the first preview of a folder that syncs between devices.",
+    ),
+    e(
+        "reason.changed_on_other_device",
+        Forms::single("Changed on the other device"),
+        Forms::single("عُدّل على الجهاز الآخر"),
+        None,
+        &[],
+        "Beside a file in the preview of a folder that syncs between devices.",
+    ),
+    e(
+        "reason.new_on_other_device",
+        Forms::single("New on the other device"),
+        Forms::single("جديد على الجهاز الآخر"),
+        None,
+        &[],
+        "Beside a file in the preview of a folder that syncs between devices.",
+    ),
+    e(
+        "reason.deleted_here_changed_there",
+        Forms::single("Deleted here and changed on the other device, so it comes back"),
+        Forms::single("حُذف من هنا وعُدّل على الجهاز الآخر، فيعود"),
+        None,
+        &[],
+        "Beside a file in the preview of a folder that syncs between devices.",
+    ),
+    e(
+        "reason.same_name_two_spellings",
+        Forms::single("The same name is spelled in two ways, so it doesn't sync until one is renamed"),
+        Forms::single("الاسم نفسه مكتوب بطريقتين، فلا يُزامَن حتى تُعاد تسمية أحدهما"),
+        None,
+        &[],
+        "Beside a skipped item in the preview of a folder that syncs between devices.",
     ),
     e(
         "reason.other",

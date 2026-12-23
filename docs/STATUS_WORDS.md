@@ -156,6 +156,62 @@ falling back to English.
 - English: Wasl can't reach {device}, so {folder} isn't synced there.
 - Arabic: لا يستطيع وصل الوصول إلى {device}، لذلك لم تتم مزامنة {folder} هناك.
 
+## `folder.none_at_home`
+
+- Note: The folder's devices are to find each other on the home network only, and none is there.
+- Values: folder
+- Fix: none
+- English: None of the devices {folder} syncs with is on your home network now.
+- Arabic: لا يوجد الآن على شبكة منزلك أي من الأجهزة التي تتزامن معها {folder}.
+
+## `folder.none_on_tailscale`
+
+- Note: The folder's devices are to find each other over Tailscale only, and none is reached that way: Tailscale is off here or there, or the device is.
+- Values: folder
+- Fix: none
+- English: None of the devices {folder} syncs with can be reached over Tailscale now.
+- Arabic: لا يمكن الآن الوصول عبر Tailscale إلى أي من الأجهزة التي تتزامن معها {folder}.
+
+## `folder.none_at_address`
+
+- Note: The folder's devices are to find each other at a typed address, and nobody is reached there. `{device}` is the address.
+- Values: folder, device
+- Fix: none
+- English: No device answers at {device}, so {folder} isn't syncing with your devices.
+- Arabic: لا يستجيب أي جهاز على العنوان {device}، لذلك لا تتم مزامنة {folder} مع أجهزتك.
+
+## `folder.asked_another_way`
+
+- Note: Beside a folder's status on the device whose person chose how the folder's devices find each other. {device} asked for the folder another way and was refused, so this device's changes don't get there. It goes away when {device} syncs the folder again.
+- Values: folder, device
+- Fix: none
+- English: {device} looks for {folder} another way than you chose here, so your files don't reach it. Choose the same way on both devices.
+- Arabic: يبحث {device} عن {folder} بطريقة غير التي اخترتها هنا، لذلك لا تصل إليه ملفاتك. اختر الطريقة نفسها على الجهازين.
+
+## `folder.refused_way`
+
+- Note: Beside a folder's status on the device that was refused: the person of {device} chose another way for the folder's devices to find each other than the one this device uses. It goes away when the folder syncs again.
+- Values: folder, device
+- Fix: none
+- English: {device} shares {folder} only the way chosen there, so its files don't reach this device. Choose the same way on both devices.
+- Arabic: يشارك {device} المجلد {folder} بالطريقة المختارة عليه فقط، لذلك لا تصل ملفاته إلى هذا الجهاز. اختر الطريقة نفسها على الجهازين.
+
+## `folder.drive_kept_by`
+
+- Note: A line that says how a folder syncs, on a device where it syncs only with the person's other devices. {device} is the name of the one that also syncs it with Google Drive.
+- Values: device
+- Fix: none
+- English: Syncs with your devices; Drive copy is kept by {device}
+- Arabic: يتزامن مع أجهزتك، ويتولى {device} النسخة المحفوظة على Drive
+
+## `offer.also_with_drive`
+
+- Note: Beside a folder another device offers, before the person accepts it, on a device with no Google account. {device} is the name of the device that offers it.
+- Values: device
+- Fix: none
+- English: {device} also syncs this folder with Google Drive. You don't need a Google account here: it can sync with your devices only.
+- Arabic: يزامن {device} هذا المجلد مع Google Drive أيضًا. لا تحتاج إلى حساب Google هنا، إذ يمكن أن يتزامن المجلد مع أجهزتك فقط.
+
 ## `device.online`
 
 - Note: Status of a device in the list of the person's devices: connected now and not syncing.
@@ -389,6 +445,22 @@ falling back to English.
 - Fix: `review`
 - English: Look over what Wasl will do in {folder}, then start syncing.
 - Arabic: راجع ما سيفعله وصل في {folder} ثم ابدأ المزامنة.
+
+## `folder.drive_first_preview`
+
+- Note: Google Drive was added to a folder that syncs with devices. The devices go on; only the Drive side waits for the person to start it from the first preview.
+- Values: folder
+- Fix: `review`
+- English: Look over what Wasl will do between {folder} and Google Drive, then start syncing with it. Your devices don't wait for this.
+- Arabic: راجع ما سيفعله وصل بين {folder} وGoogle Drive ثم ابدأ المزامنة معه. أجهزتك لا تنتظر ذلك.
+
+## `folder.drive_starts_next`
+
+- Note: The person started the Google Drive side of a folder that also syncs with devices. It begins now, or as soon as the run with the devices ends.
+- Values: folder
+- Fix: none
+- English: {folder} is starting with Google Drive. If your devices are syncing it now, Drive comes right after them.
+- Arabic: يبدأ {folder} المزامنة مع Google Drive. إن كانت أجهزتك تزامنه الآن فسيأتي دور Drive بعدها مباشرة.
 
 ## `folder.needs_approval`
 
@@ -729,6 +801,54 @@ falling back to English.
 - Fix: `review`
 - English: This folder has an agent's changes waiting for your review. Accept or revert them in the Wasl app first.
 - Arabic: لدى هذا المجلد تغييرات من وكيل بانتظار مراجعتك. اقبلها أو تراجع عنها في تطبيق وصل أولًا.
+
+## `pair.has_drive`
+
+- Note: Refusing to add Google Drive to a folder that already syncs with it. `{folder}` is the synced folder's name.
+- Values: folder
+- Fix: none
+- English: {folder} already syncs with Google Drive.
+- Arabic: {folder} يتزامن مع Google Drive بالفعل.
+
+## `pair.drive_syncing`
+
+- Note: Refusing to add Google Drive to a folder while it syncs. `{folder}` is the synced folder's name.
+- Values: folder
+- Fix: none
+- English: {folder} is syncing right now. Let it finish or stop it, then add Google Drive.
+- Arabic: {folder} قيد المزامنة الآن. دعه ينتهِ أو أوقفه، ثم أضف Google Drive.
+
+## `pair.drive_agent_changes`
+
+- Note: Refusing to add Google Drive to a folder while an agent's changes on it wait. Review is where the person accepts or reverts them.
+- Values: folder
+- Fix: `review`
+- English: {folder} has an agent's changes waiting for your review. Accept or revert them, then add Google Drive.
+- Arabic: في {folder} تغييرات من وكيل بانتظار مراجعتك. اقبلها أو تراجع عنها، ثم أضف Google Drive.
+
+## `pair.drive_signed_out`
+
+- Note: Refusing to add Google Drive to a folder when the chosen account isn't signed in, or its sign-in has ended.
+- Values: folder
+- Fix: `sign_in_again`
+- English: Wasl isn't signed in to this Google account. Sign in, then add Google Drive to {folder}.
+- Arabic: لم يُسجَّل دخول وصل إلى حساب Google هذا. سجّل الدخول، ثم أضف Google Drive إلى {folder}.
+
+## `pair.drive_no_access`
+
+- Note: Refusing to add Google Drive to a folder when the account can't open the chosen Drive folder: gone, in the bin, not shared with it, or access to Drive wasn't given.
+- Values: none
+- Fix: none
+- English: This Google account can't open the Drive folder you chose. It may be deleted or not shared with this account. Choose another Drive folder.
+- Arabic: لا يستطيع حساب Google هذا فتح مجلد Drive الذي اخترته. ربما حُذف أو لم يُشارَك مع هذا الحساب. اختر مجلدًا آخر على Drive.
+
+## `pair.drive_overlaps`
+
+- Note: Refusing a Drive folder that another synced folder on this device uses. `{folder}` is the chosen Drive folder; `{other}` is the other synced folder's name.
+- Values: folder, other
+- Fix: none
+- English: {folder} on Drive is the same as, inside or around the Drive folder Wasl already syncs as {other}. Choose another Drive folder.
+- Arabic: المجلد {folder} على Drive هو نفسه مجلد Drive الذي يزامنه وصل باسم {other} أو داخله أو حوله. اختر مجلدًا آخر على Drive.
 
 ## `pair.offer_synced`
 
@@ -1287,6 +1407,38 @@ falling back to English.
 - Fix: none
 - English: {device} is not an address like 192.168.1.5:4242.
 - Arabic: {device} ليس عنوانًا على صورة 192.168.1.5:4242.
+
+## `pair.tailscale_off`
+
+- Note: Making a code to add a device over Tailscale while Tailscale is off on this device.
+- Values: none
+- Fix: `retry`
+- English: Tailscale isn't on here. Turn it on and try again, or choose another way to reach this device.
+- Arabic: Tailscale غير مفعّل هنا. فعّله وأعد المحاولة، أو اختر طريقة أخرى للوصول إلى هذا الجهاز.
+
+## `pair.not_at_home`
+
+- Note: Making a code to add a device over the home network while this device is on none.
+- Values: none
+- Fix: `retry`
+- English: This device isn't on a home network now. Connect it to one and try again, or choose another way to reach it.
+- Arabic: هذا الجهاز غير متصل بشبكة منزلية الآن. صِله بواحدة وأعد المحاولة، أو اختر طريقة أخرى للوصول إليه.
+
+## `pair.address_too_far`
+
+- Note: Making a code with a typed address on the internet while no folder uses the internet. `{device}` is the address.
+- Values: device
+- Fix: none
+- English: {device} is outside your home network and Tailscale, so a new device can't be added there.
+- Arabic: {device} خارج شبكة منزلك وخارج Tailscale، لذلك لا يمكن إضافة جهاز جديد عبره.
+
+## `pair.address_needs_internet`
+
+- Note: Saving a typed address on the internet for a folder that is kept to the home network. `{device}` is the address.
+- Values: folder, device
+- Fix: none
+- English: {device} is outside your home network and Tailscale. Let {folder} sync over the internet first, or type another address.
+- Arabic: {device} خارج شبكة منزلك وخارج Tailscale. اسمح أولًا بمزامنة {folder} عبر الإنترنت، أو اكتب عنوانًا آخر.
 
 ## `plan.held_delete_drive`
 
@@ -1852,6 +2004,102 @@ falling back to English.
 - Arabic (many): تغيّر {count} ملفًا على هذا الجهاز أثناء تحضير المزامنة، فتأجل ذلك إلى المزامنة التالية: {file}
 - Arabic (other): تغيّر {count} ملف على هذا الجهاز أثناء تحضير المزامنة، فتأجل ذلك إلى المزامنة التالية: {file}
 
+## `note.cant_hold_names`
+
+- Note: A line under a preview between devices. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): This device can't hold this name, so it is left out: {file}
+- English (other): This device can't hold these names, so they are left out: {file}
+- Arabic (zero): لا يوجد اسم لا يستطيع هذا الجهاز حفظه: {file}
+- Arabic (one): لا يستطيع هذا الجهاز حفظ هذا الاسم، لذلك يُترك خارج المزامنة: {file}
+- Arabic (two): لا يستطيع هذا الجهاز حفظ هذين الاسمين، لذلك يُتركان خارج المزامنة: {file}
+- Arabic (few): لا يستطيع هذا الجهاز حفظ هذه الأسماء، لذلك تُترك خارج المزامنة: {file}
+- Arabic (many): لا يستطيع هذا الجهاز حفظ هذه الأسماء، لذلك تُترك خارج المزامنة: {file}
+- Arabic (other): لا يستطيع هذا الجهاز حفظ هذه الأسماء، لذلك تُترك خارج المزامنة: {file}
+
+## `note.other_device_partly_compared`
+
+- Note: A line under a preview between devices that holds more items than one preview reads. {other} is how many were compared; {count} is how many here are not counted.
+- Values: count, other
+- Fix: none
+- English (one): Only the first {other} items on the other device were compared. {count} more item here isn't counted.
+- English (other): Only the first {other} items on the other device were compared. {count} more items here aren't counted.
+- Arabic (zero): قورنت أول {other} من العناصر على الجهاز الآخر فقط. لا عناصر أخرى هنا خارج العدّ.
+- Arabic (one): قورنت أول {other} من العناصر على الجهاز الآخر فقط. عنصر واحد آخر هنا غير محسوب.
+- Arabic (two): قورنت أول {other} من العناصر على الجهاز الآخر فقط. عنصران آخران هنا غير محسوبين.
+- Arabic (few): قورنت أول {other} من العناصر على الجهاز الآخر فقط. {count} عناصر أخرى هنا غير محسوبة.
+- Arabic (many): قورنت أول {other} من العناصر على الجهاز الآخر فقط. {count} عنصرًا آخر هنا غير محسوب.
+- Arabic (other): قورنت أول {other} من العناصر على الجهاز الآخر فقط. {count} عنصر آخر هنا غير محسوب.
+
+## `wait.start_there_first`
+
+- Note: A line under a preview between devices: wait for the other device, then look again. {device} is its name.
+- Values: device
+- Fix: `retry`
+- English: {device} reports no files in this folder yet. If the folder waits for its preview there, start it there first, then look here again.
+- Arabic: لا يذكر {device} أي ملفات في هذا المجلد بعد. إن كان المجلد ينتظر معاينته هناك، فابدأه هناك أولًا، ثم انظر هنا من جديد.
+
+## `wait.not_compared_yet`
+
+- Note: A line under a preview between devices: the other device still waits for its own preview, so the files here aren't counted as to be sent to it. {device} is its name; {count} is how many files are here.
+- Values: count, device
+- Fix: `retry`
+- English (one): {device} still waits for its preview of this folder, so the one file here isn't compared with it yet. Files that are the same on both aren't copied again. Start the folder on either device first.
+- English (other): {device} still waits for its preview of this folder, so the {count} files here aren't compared with it yet. Files that are the same on both aren't copied again. Start the folder on either device first.
+- Arabic (zero): لا يزال {device} ينتظر معاينته لهذا المجلد، ولا ملفات هنا للمقارنة. ابدأ المجلد على أيٍّ من الجهازين أولًا.
+- Arabic (one): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد الملف الموجود هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.
+- Arabic (two): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد الملفان الموجودان هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.
+- Arabic (few): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم تُقارَن معه بعد {count} ملفات موجودة هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.
+- Arabic (many): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد {count} ملفًا موجودًا هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.
+- Arabic (other): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد {count} ملف موجود هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.
+
+## `wait.start_on_that_device`
+
+- Note: A line under a preview between devices: this folder is started here and the other device still waits for its own preview, so the files here aren't counted as to be sent to it. {device} is its name; {count} is how many files are here.
+- Values: count, device
+- Fix: `retry`
+- English (one): {device} still waits for its preview of this folder, so the one file here isn't compared with it yet. Files that are the same on both aren't copied again. Start the folder on {device}.
+- English (other): {device} still waits for its preview of this folder, so the {count} files here aren't compared with it yet. Files that are the same on both aren't copied again. Start the folder on {device}.
+- Arabic (zero): لا يزال {device} ينتظر معاينته لهذا المجلد، ولا ملفات هنا للمقارنة. ابدأ المجلد على {device}.
+- Arabic (one): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد الملف الموجود هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.
+- Arabic (two): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد الملفان الموجودان هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.
+- Arabic (few): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم تُقارَن معه بعد {count} ملفات موجودة هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.
+- Arabic (many): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد {count} ملفًا موجودًا هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.
+- Arabic (other): لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد {count} ملف موجود هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.
+
+## `wait.device_not_connected`
+
+- Note: No preview yet, wait: the devices that sync the folder are not connected. {device} is their names, separated by commas.
+- Values: device
+- Fix: `retry`
+- English: Not connected: {device}. Open Wasl there, then look again.
+- Arabic: غير متصل: {device}. افتح وصل هناك، ثم انظر من جديد.
+
+## `wait.folder_not_accepted`
+
+- Note: No preview yet, wait: a connected device has not accepted the folder. {device} is the names of the devices, separated by commas.
+- Values: device
+- Fix: `retry`
+- English: Waiting for this folder to be accepted on {device}. Accept it there, then look again.
+- Arabic: بانتظار قبول هذا المجلد على {device}. اقبله هناك، ثم انظر من جديد.
+
+## `wait.already_syncing`
+
+- Note: No preview yet, wait: the folder is syncing or saving.
+- Values: folder
+- Fix: `retry`
+- English: {folder} is syncing right now. Look again when it finishes.
+- Arabic: {folder} قيد المزامنة الآن. انظر من جديد عند انتهائها.
+
+## `refused.no_device_for_folder`
+
+- Note: No preview, and none will come until the person adds or picks a device.
+- Values: none
+- Fix: none
+- English: This folder isn't offered to any device. Add a device, or offer it to one.
+- Arabic: هذا المجلد غير معروض على أي جهاز. أضف جهازًا، أو اعرضه على أحد الأجهزة.
+
 ## `note.names_read_the_same`
 
 - Note: A line under a run between devices. {file} is up to five names, separated by commas; {count} is how many there are.
@@ -2281,6 +2529,46 @@ falling back to English.
 - Fix: none
 - English: Changed on this device while Wasl was getting ready. The next sync picks it up
 - Arabic: عُدّل على هذا الجهاز أثناء تحضير المزامنة. ستشمله المزامنة التالية
+
+## `reason.deleted_on_other_device`
+
+- Note: Beside a file or folder in the first preview of a folder that syncs between devices.
+- Values: none
+- Fix: none
+- English: Deleted on the other device
+- Arabic: حُذف من الجهاز الآخر
+
+## `reason.changed_on_other_device`
+
+- Note: Beside a file in the preview of a folder that syncs between devices.
+- Values: none
+- Fix: none
+- English: Changed on the other device
+- Arabic: عُدّل على الجهاز الآخر
+
+## `reason.new_on_other_device`
+
+- Note: Beside a file in the preview of a folder that syncs between devices.
+- Values: none
+- Fix: none
+- English: New on the other device
+- Arabic: جديد على الجهاز الآخر
+
+## `reason.deleted_here_changed_there`
+
+- Note: Beside a file in the preview of a folder that syncs between devices.
+- Values: none
+- Fix: none
+- English: Deleted here and changed on the other device, so it comes back
+- Arabic: حُذف من هنا وعُدّل على الجهاز الآخر، فيعود
+
+## `reason.same_name_two_spellings`
+
+- Note: Beside a skipped item in the preview of a folder that syncs between devices.
+- Values: none
+- Fix: none
+- English: The same name is spelled in two ways, so it doesn't sync until one is renamed
+- Arabic: الاسم نفسه مكتوب بطريقتين، فلا يُزامَن حتى تُعاد تسمية أحدهما
 
 ## `reason.other`
 

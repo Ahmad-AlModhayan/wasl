@@ -24,6 +24,7 @@
 //! The whole-app state ([`overall_status`]) is worked out from the folder statuses by the same rules.
 
 use crate::conditions::Blocker;
+use crate::model::FindBy;
 use crate::plan_words::failure_values;
 use crate::retry::{self, RetryInfo};
 use crate::run::{ErrorKind, RunStatus};
@@ -140,6 +141,15 @@ pub struct FolderStatus {
     /// that isn't shared. Added by [`with_peers`], never by [`folder_status`] (which knows no devices).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<FolderPeer>,
+    /// How the folder's devices find each other. Set by [`with_route`]; automatic otherwise.
+    #[serde(default, skip_serializing_if = "FindBy::is_automatic")]
+    pub find_by: FindBy,
+    /// One sentence for a folder whose chosen way leads to none of its devices now
+    /// (`folder.none_at_home`, `folder.none_on_tailscale`, `folder.none_at_address`),
+    /// or that one of them is kept from it by the way chosen on one side only
+    /// (`folder.asked_another_way`, `folder.refused_way`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_note: Option<Rendered>,
 }
 
 impl FolderStatus {
@@ -150,6 +160,7 @@ impl FolderStatus {
         s.words = self.words.in_lang(lang);
         s.short = self.short.as_ref().map(|r| r.in_lang(lang));
         s.needs_you = self.needs_you.iter().map(|r| r.in_lang(lang)).collect();
+        s.route_note = self.route_note.as_ref().map(|r| r.in_lang(lang));
         for run in &mut s.last_runs {
             run.words = run.words.as_ref().map(|r| r.in_lang(lang));
         }
@@ -239,6 +250,8 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
         last_synced_at: st.last_success_at,
         last_runs: Vec::new(),
         peers: Vec::new(),
+        find_by: FindBy::Automatic,
+        route_note: None,
     };
     let raw = st.last_error.as_deref();
     let ran = st.last_status;
@@ -327,8 +340,18 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
             raw.filter(|_| kind == ErrorKind::Auth),
         ));
     }
-    if st.hold_for_preview && !st.approve_once {
+    if st.waits_for_preview() {
         needs.push(say("folder.first_preview", &values, None));
+    }
+    if st.only_drive_waits() {
+        needs.push(say("folder.drive_first_preview", &values, None));
+        // The devices side runs meanwhile: what stopped it is the person's to see too.
+        if ran == Some(RunStatus::Failed) && !kind.transient() {
+            let key = failed_key.unwrap_or(words::FALLBACK);
+            needs.push(say(key, &failure_values(&values, raw), raw));
+        } else if ran == Some(RunStatus::Partial) {
+            needs.push(partial_words(&mut say, &values, partial_count, raw));
+        }
     }
     if st.pending_approval {
         needs.push(say("folder.needs_approval", &values, None));
@@ -357,6 +380,17 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
     if facts.running {
         status.state = FolderState::Syncing;
         status.words = say("folder.syncing", &values, None);
+    }
+    if st.drive_start_waits() && !pair.paused {
+        // Said at once: the devices' run it waits for can be a long one.
+        if !facts.running {
+            status.state = FolderState::Waiting;
+            status.wait = Some(WaitReason::Schedule);
+        }
+        status.words = say("folder.drive_starts_next", &values, None);
+        return status;
+    }
+    if facts.running {
         return status;
     }
 
@@ -717,6 +751,80 @@ pub fn with_peers(
             status.short = Some(short_words(&status, lang));
         }
     }
+    status
+}
+
+/// One of a folder's devices is kept from it only by the way its devices are to find each other
+/// (`Pair::find_by`), which a person chose on one of the two alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtherWay {
+    /// This device refuses the other one: its changes don't get there.
+    RefusedHere,
+    /// The other device refuses this one: its changes don't come here.
+    RefusedThere,
+}
+
+/// Adds, after [`with_route`], that `device` and this one are to find each other another way. Says
+/// nothing where the folder already says something about its way, is off or paused.
+pub fn with_other_way(
+    mut status: FolderStatus,
+    device: &str,
+    which: OtherWay,
+    only_devices: bool,
+    lang: Lang,
+) -> FolderStatus {
+    let off = status.state == FolderState::Off || status.wait == Some(WaitReason::Paused);
+    if off || status.route_note.is_some() {
+        return status;
+    }
+    let key = match which {
+        OtherWay::RefusedHere => "folder.asked_another_way",
+        OtherWay::RefusedThere => "folder.refused_way",
+    };
+    let values = Values::default().folder(status.name.clone()).device(device);
+    let note = words::render(key, &values, lang, None, &[], &mut |_| {});
+    waits_with(&mut status, &note, only_devices, lang);
+    status.route_note = Some(note);
+    status
+}
+
+/// A folder that syncs only between devices and would read synced waits with `note` instead.
+fn waits_with(status: &mut FolderStatus, note: &Rendered, only_devices: bool, lang: Lang) {
+    if status.state == FolderState::Synced && only_devices {
+        status.words = note.clone();
+        status.state = FolderState::Waiting;
+        status.wait = Some(WaitReason::Device);
+        status.short = Some(short_words(status, lang));
+    }
+}
+
+/// Adds how the folder's devices find each other, after [`with_peers`]. With a chosen way that
+/// leads to none of them now (`reached` is false) the status says so in one sentence, and a folder
+/// that syncs only between devices and would read synced waits with that sentence instead.
+pub fn with_route(
+    mut status: FolderStatus,
+    find_by: FindBy,
+    reached: bool,
+    only_devices: bool,
+    lang: Lang,
+) -> FolderStatus {
+    let key = match &find_by {
+        FindBy::HomeNetwork => Some("folder.none_at_home"),
+        FindBy::Tailscale => Some("folder.none_on_tailscale"),
+        FindBy::Address { .. } => Some("folder.none_at_address"),
+        FindBy::Automatic => None,
+    };
+    let off = status.state == FolderState::Off || status.wait == Some(WaitReason::Paused);
+    if let Some(key) = key.filter(|_| !reached && !off && !status.peers.is_empty()) {
+        let mut values = Values::default().folder(status.name.clone());
+        if let FindBy::Address { address } = &find_by {
+            values = values.device(address.clone());
+        }
+        let note = words::render(key, &values, lang, None, &[], &mut |_| {});
+        waits_with(&mut status, &note, only_devices, lang);
+        status.route_note = Some(note);
+    }
+    status.find_by = find_by;
     status
 }
 
@@ -1655,6 +1763,86 @@ mod tests {
         );
         assert_eq!("folder.waiting_device", both.words.key);
         assert_eq!(Some("Laptop"), both.words.values.device.as_deref());
+    }
+
+    #[test]
+    fn a_chosen_way_with_no_device_on_it_says_so_in_one_sentence() {
+        let p = pair();
+        let laptop = || vec![peer("Laptop", DevicePresence::Online)];
+        let online = || with_peers(decide(&facts(&p)), laptop(), true, Lang::En);
+        let typed = || FindBy::from("192.168.1.5:4242".to_owned());
+        for (by, key) in [
+            (FindBy::HomeNetwork, "folder.none_at_home"),
+            (FindBy::Tailscale, "folder.none_on_tailscale"),
+            (typed(), "folder.none_at_address"),
+        ] {
+            let s = with_route(online(), by.clone(), false, true, Lang::En);
+            assert_eq!(
+                (FolderState::Waiting, Some(WaitReason::Device)),
+                (s.state, s.wait)
+            );
+            assert_eq!(key, s.words.key);
+            assert_eq!(by, s.find_by);
+            let ar = s.in_lang(Lang::Ar).route_note.unwrap();
+            assert_eq!(key, ar.key);
+            assert_ne!(s.route_note.unwrap().text, ar.text);
+            // Drive keeps the folder current: still synced, with the note beside it.
+            let drive = with_route(online(), by.clone(), false, false, Lang::En);
+            assert_eq!(FolderState::Synced, drive.state);
+            assert_eq!(key, drive.route_note.unwrap().key);
+            // A device is there: nothing to say.
+            let there = with_route(online(), by, true, true, Lang::En);
+            assert_eq!((FolderState::Synced, None), (there.state, there.route_note));
+        }
+        let at = with_route(online(), typed(), false, true, Lang::En);
+        assert_eq!(
+            "No device answers at 192.168.1.5:4242, so Photos isn't syncing with your devices.",
+            at.words.text
+        );
+        let auto = with_route(online(), FindBy::Automatic, false, true, Lang::En);
+        assert_eq!(None, auto.route_note);
+        // A folder that is off, or shared with nobody, has nothing to look for.
+        let mut off = p.clone();
+        off.enabled = false;
+        let off = with_peers(decide(&facts(&off)), laptop(), true, Lang::En);
+        for s in [off, decide(&facts(&p))] {
+            let s = with_route(s, FindBy::Tailscale, false, true, Lang::En);
+            assert_eq!(None, s.route_note);
+        }
+    }
+
+    #[test]
+    fn a_folder_says_that_only_one_of_two_devices_chose_the_way() {
+        let p = pair();
+        let laptop = || vec![peer("Laptop", DevicePresence::Online)];
+        let online = |only| with_peers(decide(&facts(&p)), laptop(), only, Lang::En);
+        for (which, key) in [
+            (OtherWay::RefusedHere, "folder.asked_another_way"),
+            (OtherWay::RefusedThere, "folder.refused_way"),
+        ] {
+            let s = with_other_way(online(true), "Laptop", which, true, Lang::En);
+            let note = s.route_note.clone().unwrap();
+            assert_eq!((key, &note), (note.key.as_str(), &s.words));
+            assert_eq!(
+                (FolderState::Waiting, Some(WaitReason::Device)),
+                (s.state, s.wait)
+            );
+            assert!(note.text.contains("Laptop") && note.text.contains("Photos"));
+            let ar = s.in_lang(Lang::Ar).route_note.unwrap();
+            assert!(ar.text.contains("Laptop") && ar.text.contains("اختر الطريقة نفسها"));
+            // Drive keeps the folder current: still synced, with the note beside it.
+            let drive = with_other_way(online(false), "Laptop", which, false, Lang::En);
+            assert_eq!(FolderState::Synced, drive.state);
+            assert_eq!(key, drive.route_note.unwrap().key);
+            // What the folder already says about its way stays.
+            let none = with_route(online(true), FindBy::Tailscale, false, true, Lang::En);
+            let none = with_other_way(none, "Laptop", which, true, Lang::En);
+            assert_eq!("folder.none_on_tailscale", none.route_note.unwrap().key);
+            let mut off = p.clone();
+            off.enabled = false;
+            let off = with_other_way(decide(&facts(&off)), "Laptop", which, true, Lang::En);
+            assert_eq!(None, off.route_note);
+        }
     }
 
     #[test]

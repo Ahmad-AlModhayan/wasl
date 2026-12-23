@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use async_trait::async_trait;
 
 use crate::client::{DriveClient, ListPage};
-use crate::models::{DriveFile, GOOGLE_APPS_PREFIX};
+use crate::models::{DriveFile, GOOGLE_APPS_PREFIX, MY_DRIVE};
 use crate::time::parse_rfc3339;
 use crate::{DriveError, Result};
 
@@ -253,7 +253,10 @@ impl Snapshot {
         self.by_id.get(id)
     }
 
+    /// What is directly in the folder. My Drive can be named by its alias too: its items name it
+    /// by its ID, so looked up by the alias it would seem empty.
     pub fn children_of(&self, id: &str) -> &[DriveNode] {
+        let id = if id == MY_DRIVE { &self.root_id } else { id };
         self.children
             .get(&Some(id.to_string()))
             .map(Vec::as_slice)
@@ -331,6 +334,8 @@ pub struct RemoteEntry {
     pub version: Option<u64>,
     /// The Google-native MIME type of a document that must be exported.
     pub google_mime: Option<String>,
+    /// The folder it is in. What is directly in the listed folder names it by the ID it was listed
+    /// by, so My Drive listed as [`MY_DRIVE`] is `root` here and not Drive's own ID for it.
     pub parent_id: Option<String>,
     /// Drive `appProperties`, when the item has any.
     pub app_properties: Option<std::collections::BTreeMap<String, String>>,
@@ -623,7 +628,7 @@ impl DriveNodeCache {
         }
         Ok(Snapshot {
             account_id: account.to_string(),
-            root_id: acct.root_folder_id.unwrap_or_else(|| "root".into()),
+            root_id: acct.root_folder_id.unwrap_or_else(|| MY_DRIVE.into()),
             by_id: all.into_iter().map(|n| (n.id.clone(), n)).collect(),
             children,
         })
@@ -673,7 +678,7 @@ impl DriveNodeCache {
         self.refresh(account, drive_id, false).await?;
         let snap = self.snapshot(account).await?;
         if root_id != snap.root_id
-            && root_id != "root"
+            && root_id != MY_DRIVE
             && Some(root_id) != drive_id
             && snap.node(root_id).is_none()
         {
@@ -704,14 +709,15 @@ impl DriveNodeCache {
         self.refresh(account, drive_id, false).await?;
         let snap = self.snapshot(account).await?;
         if folder_id != snap.root_id
-            && folder_id != "root"
+            && folder_id != MY_DRIVE
             && Some(folder_id) != drive_id
             && snap.node(folder_id).is_none()
         {
             return self.live_read(account, folder_id, drive_id, false).await;
         }
         let mut out = SubtreeListing::default();
-        take_children(snap.children_of(folder_id).iter().collect(), "", &mut out);
+        let kids = snap.children_of(folder_id);
+        take_children(folder_id, kids.iter().collect(), "", &mut out);
         Ok(out)
     }
 }
@@ -786,7 +792,7 @@ impl DriveNodeCache {
         drive_id: Option<&str>,
         deep: bool,
     ) -> Result<SubtreeListing> {
-        if root_id != "root" && Some(root_id) != drive_id {
+        if root_id != MY_DRIVE && Some(root_id) != drive_id {
             let gone = || {
                 DriveError::NotFound(
                     "The Drive folder is gone (deleted, in the bin, or no longer shared)".into(),
@@ -825,16 +831,16 @@ impl DriveNodeCache {
                 results.sort_by_key(|(i, _, _, _)| *i);
                 for (_, folder, prefix, files) in results {
                     self.pages_read.fetch_add(1, Ordering::Relaxed);
-                    // Only what names this folder as its parent ("root" is My Drive's alias).
+                    // Only what names this folder as its parent (by its ID, never by the alias).
                     let nodes: Vec<DriveNode> = files?
                         .iter()
                         .filter(|f| !f.trashed)
                         .filter(|f| {
-                            folder == "root" || f.parents.as_ref().is_none_or(|ps| ps.contains(&folder))
+                            folder == MY_DRIVE || f.parents.as_ref().is_none_or(|ps| ps.contains(&folder))
                         })
                         .map(|f| DriveNode::from_file(f, account))
                         .collect();
-                    for (id, key) in take_children(nodes.iter().collect(), &prefix, &mut out) {
+                    for (id, key) in take_children(&folder, nodes.iter().collect(), &prefix, &mut out) {
                         if deep && visited.insert(id.clone()) {
                             next.push((id, key));
                         }
@@ -849,7 +855,7 @@ impl DriveNodeCache {
 
 fn walk(snap: &Snapshot, folder_id: &str, prefix: &str, out: &mut SubtreeListing) {
     let kids: Vec<&DriveNode> = snap.children_of(folder_id).iter().collect();
-    for (id, key) in take_children(kids, prefix, out) {
+    for (id, key) in take_children(folder_id, kids, prefix, out) {
         walk(snap, &id, &key, out);
     }
 }
@@ -857,7 +863,12 @@ fn walk(snap: &Snapshot, folder_id: &str, prefix: &str, out: &mut SubtreeListing
 /// Adds one folder's children to `out`; returns the child folders to descend into, as
 /// (id, key). Among same-named siblings (case-insensitive) the most recently modified wins and
 /// the others are reported as duplicates; shortcuts are reported, not followed.
-fn take_children(mut kids: Vec<&DriveNode>, prefix: &str, out: &mut SubtreeListing) -> Vec<(String, String)> {
+fn take_children(
+    folder_id: &str,
+    mut kids: Vec<&DriveNode>,
+    prefix: &str,
+    out: &mut SubtreeListing,
+) -> Vec<(String, String)> {
     // Prefer the most recently modified among duplicates so the newest content wins.
     kids.sort_by_key(|n| std::cmp::Reverse(n.modified_time));
     let mut seen: HashSet<String> = HashSet::new();
@@ -887,7 +898,7 @@ fn take_children(mut kids: Vec<&DriveNode>, prefix: &str, out: &mut SubtreeListi
             version: n.version,
             google_mime: (n.mime_type.starts_with(GOOGLE_APPS_PREFIX) && !n.is_folder)
                 .then(|| n.mime_type.clone()),
-            parent_id: n.parent_id.clone(),
+            parent_id: Some(folder_id.to_owned()),
             app_properties: n.app_properties.clone(),
         });
         if n.is_folder {

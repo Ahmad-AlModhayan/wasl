@@ -50,6 +50,44 @@ pub trait LocalFs: Send + Sync {
     /// installed entry.
     fn install(&self, staged: &Path, rel: &str, mtime_ms: Option<i64>) -> io::Result<FsEntry>;
 
+    /// [`LocalFs::install`] where nothing was found: never over a file somebody made in the
+    /// meantime. An error of kind `AlreadyExists` means the name is taken and nothing has changed.
+    /// The entry returned is the installed file's, not that of a file saved over it since.
+    ///
+    /// This default looks right before it installs, and a file made between the two is still
+    /// replaced. A file system that can do both in one step overrides it.
+    fn install_new(&self, staged: &Path, rel: &str, mtime_ms: Option<i64>) -> io::Result<FsEntry> {
+        if self.stat(rel)?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{rel} exists"),
+            ));
+        }
+        self.install(staged, rel, mtime_ms)
+    }
+
+    /// [`LocalFs::install`] over the file the caller saw as `seen`, whose bin copy
+    /// ([`LocalFs::bin_copy`]) is at `copy`. `None`: somebody saved it since, their file is at
+    /// `rel`, and nothing was installed.
+    ///
+    /// This default looks right before it installs, and a file saved between the two is still
+    /// replaced.
+    fn install_over(
+        &self,
+        staged: &Path,
+        rel: &str,
+        mtime_ms: Option<i64>,
+        seen: &FsEntry,
+        _copy: Option<&str>,
+    ) -> io::Result<Option<FsEntry>> {
+        match self.stat(rel)? {
+            Some(now) if (now.is_dir, now.size, now.mtime_ms) == (seen.is_dir, seen.size, seen.mtime_ms) => {
+                self.install(staged, rel, mtime_ms).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Creates folder `rel` and any missing parents.
     fn mkdir(&self, rel: &str) -> io::Result<()>;
 
@@ -89,6 +127,32 @@ pub trait LocalFs: Send + Sync {
 
     /// Moves the file at `rel` to the recycle bin. Returns an opaque location for restoring it.
     fn move_to_bin(&self, rel: &str) -> io::Result<String>;
+
+    /// [`LocalFs::move_to_bin`] for the file the caller saw as `seen`. `None`: somebody saved it
+    /// since, and it stays.
+    ///
+    /// This default looks right before it moves the file. One saved between the two is in the bin.
+    fn bin_unless_saved(&self, rel: &str, seen: &FsEntry) -> io::Result<Option<String>> {
+        match self.stat(rel)? {
+            Some(now) if (now.is_dir, now.size, now.mtime_ms) == (seen.is_dir, seen.size, seen.mtime_ms) => {
+                self.move_to_bin(rel).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// [`LocalFs::remove_file`] for the file the caller saw as `seen`. `false`: somebody saved it
+    /// since, and it stays.
+    ///
+    /// This default looks right before it removes the file. One saved between the two is lost.
+    fn remove_unless_saved(&self, rel: &str, seen: &FsEntry) -> io::Result<bool> {
+        match self.stat(rel)? {
+            Some(now) if (now.is_dir, now.size, now.mtime_ms) == (seen.is_dir, seen.size, seen.mtime_ms) => {
+                self.remove_file(rel).map(|()| true)
+            }
+            _ => Ok(false),
+        }
+    }
 
     /// Puts a binned file back at `rel` (which must not exist).
     fn restore_from_bin(&self, location: &str, rel: &str) -> io::Result<()>;

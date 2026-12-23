@@ -12,7 +12,7 @@ use wasl_ipc::{
     RemoteError,
 };
 use wasl_proto::{
-    Action, BinSide, Pair, Phase, PlanSummary, Progress, RunOutcome, RunStatus, SyncMode, Trigger,
+    Action, BinSide, Pair, Phase, PlanSummary, Progress, Route, RunOutcome, RunStatus, SyncMode, Trigger,
 };
 use wasl_proto::{Rendered, Values};
 
@@ -166,6 +166,8 @@ pub async fn run(cmd: Cmd) -> R<u8> {
         Cmd::Pair(PairCmd::Add {
             local_folder,
             drive_path,
+            with,
+            all_devices,
             account,
             name,
             method,
@@ -179,17 +181,21 @@ pub async fn run(cmd: Cmd) -> R<u8> {
                 presets,
                 hidden,
             };
-            pair_add(
-                &local_folder,
-                &drive_path,
-                account.as_deref(),
-                name,
-                method.mode(),
-                create_drive_folder,
-                rules,
-            )
-            .await
+            let to = Destination {
+                drive_path,
+                account,
+                create: create_drive_folder,
+                with,
+                all_devices,
+            };
+            pair_add(&local_folder, to, name, method.mode(), rules).await
         }
+        Cmd::Pair(PairCmd::AddDrive {
+            pair,
+            drive_path,
+            account,
+            create_drive_folder,
+        }) => pair_add_drive(&pair, &drive_path, account.as_deref(), create_drive_folder).await,
         Cmd::Pair(PairCmd::Remove { pair, yes }) => pair_remove(&pair, yes).await,
         Cmd::Pair(PairCmd::Preview { pair, limit, start }) => pair_preview(&pair, limit, start).await,
         Cmd::Ignore { explain, pair, path } => ignore(explain, &pair, &path).await,
@@ -353,7 +359,12 @@ fn arrow(m: SyncMode) -> &'static str {
 }
 
 fn folders(p: &Pair) -> String {
-    format!("{} {} {}", p.local_root, arrow(p.method), p.remote_path)
+    let other = if p.remote_path.is_empty() {
+        t!(YourDevices)
+    } else {
+        p.remote_path.clone()
+    };
+    format!("{} {} {}", p.local_root, arrow(p.method), other)
 }
 
 fn overall_label(o: Overall) -> (String, Tone) {
@@ -474,6 +485,9 @@ fn pair_state(ps: &PairState, accounts: &[Account]) -> (String, Tone) {
     }
     if ps.open_conflicts > 0 {
         return (t!(StateConflicts, ps.open_conflicts), Tone::Bad);
+    }
+    if p.status.only_drive_waits() {
+        return (t!(StateDriveWaitingPreview), Tone::Quiet);
     }
     if p.status.hold_for_preview {
         return (t!(StateWaitingPreview), Tone::Quiet);
@@ -600,6 +614,8 @@ fn outcome_code(o: &RunOutcome) -> u8 {
 /// A run's line and, behind `--details`, the redacted cause: the raw text stays out of the line.
 fn outcome_line(name: &str, o: &RunOutcome) -> (String, Option<String>) {
     let (msg, details) = match &o.message {
+        // A successful run's message counts what moved between devices; nothing went wrong.
+        Some(raw) if o.status == RunStatus::Success => (String::new(), Some(words::plain(raw))),
         Some(raw) => {
             let r = words::run_cause(o.status == RunStatus::Partial, o.error_kind, raw, name);
             (r.text, r.details)
@@ -822,7 +838,12 @@ async fn pair_list(json: bool) -> R<u8> {
             p.name.clone(),
             method_label(p.method),
             p.local_root.clone(),
-            p.remote_path.clone(),
+            // A folder of your devices alone has none.
+            if p.remote_path.is_empty() {
+                "-".to_owned()
+            } else {
+                p.remote_path.clone()
+            },
             state,
         ]);
     }
@@ -887,13 +908,20 @@ struct Rules {
     hidden: bool,
 }
 
+/// Where `pair add` syncs the folder to.
+struct Destination {
+    drive_path: Option<String>,
+    account: Option<String>,
+    create: bool,
+    with: Vec<String>,
+    all_devices: bool,
+}
+
 async fn pair_add(
     local: &str,
-    drive_path: &str,
-    account: Option<&str>,
+    to: Destination,
     name: Option<String>,
     method: SyncMode,
-    create: bool,
     rules: Rules,
 ) -> R<u8> {
     for p in &rules.presets {
@@ -906,10 +934,13 @@ async fn pair_add(
     if !folder.is_dir() {
         return Err(Fail::new(NOT_FOUND, t!(NoSuchFolder, folder.display())));
     }
-    let accounts = c.accounts().await?;
-    let account = pick_account(&accounts, account)?;
-    let drive_path = normalise_drive_path(drive_path);
-    let drive = c.resolve_drive_path(&account.id, &drive_path, create).await?;
+    // Before anything is made, so that a wrong name leaves nothing behind.
+    let shared = to.all_devices || !to.with.is_empty();
+    let (devices, waiting) = if to.all_devices {
+        other_devices(&c).await?
+    } else {
+        (named_devices(&c, &to.with).await?, Vec::new())
+    };
     let name = name.unwrap_or_else(|| {
         folder
             .file_name()
@@ -918,10 +949,18 @@ async fn pair_add(
     });
     let root = folder.display().to_string();
     let mut pair = Pair::new(&new_id()?, &name, &root);
-    pair.account_id = Some(account.id.clone());
-    pair.drive_folder_id = Some(drive.id);
-    pair.drive_id = drive.drive_id;
-    pair.remote_path = drive_path;
+    if let Some(drive_path) = &to.drive_path {
+        let accounts = c.accounts().await?;
+        let account = pick_account(&accounts, to.account.as_deref())?;
+        let drive_path = normalise_drive_path(drive_path);
+        let drive = c.resolve_drive_path(&account.id, &drive_path, to.create).await?;
+        pair.account_id = Some(account.id.clone());
+        pair.drive_folder_id = Some(drive.id);
+        pair.drive_id = drive.drive_id;
+        pair.remote_path = drive_path;
+    } else {
+        pair.route = Route::Devices;
+    }
     pair.method = method;
     pair.honor_gitignore = rules.gitignore;
     pair.presets = rules.presets;
@@ -930,11 +969,44 @@ async fn pair_add(
     pair.created_at = now;
     pair.updated_at = now;
     c.create_pair(pair.clone()).await?;
+    if shared
+        && let Err(e) = c
+            .share_pair_with(&pair.id, None, to.all_devices, ids_of(&devices))
+            .await
+    {
+        // A folder that reaches no device is not what was asked for: taken back.
+        if c.delete_pair(&pair.id).await.is_err() {
+            eprintln!("{}", t!(PairStays, pair.name));
+        }
+        return Err(e.into());
+    }
     println!(
         "{}",
         t!(PairAdded, pair.name, folders(&pair), method_label(method))
     );
+    if to.all_devices {
+        println!("{}", t!(PairForAll, pair.name, names_of(&devices)));
+        if !waiting.is_empty() {
+            println!("{}", t!(PairNotForNew, names_of(&waiting)));
+        }
+    } else if shared {
+        println!("{}", t!(PairOffered, pair.name, names_of(&devices)));
+    }
     println!("{}", t!(PairAddedNext, pair.name));
+    Ok(OK)
+}
+
+async fn pair_add_drive(reference: &str, drive_path: &str, account: Option<&str>, create: bool) -> R<u8> {
+    let c = connect().await?;
+    let p = resolve(&c, reference).await?;
+    let accounts = c.accounts().await?;
+    let account = pick_account(&accounts, account)?;
+    let path = normalise_drive_path(drive_path);
+    let p = c
+        .add_drive(&p.id, &account.id, &path, create, words::lang())
+        .await?;
+    println!("{}", t!(DriveAdded, p.name, path));
+    println!("{}", t!(PairAddedNext, p.name));
     Ok(OK)
 }
 
@@ -976,10 +1048,14 @@ async fn pair_remove(reference: &str, yes: bool) -> R<u8> {
     Ok(OK)
 }
 
-fn action_line(a: &Action, sizes: &HashMap<String, u64>) -> Option<(String, String, String)> {
+/// `devices`: a pair synced with devices only, whose other side is not Drive.
+fn action_line(a: &Action, sizes: &HashMap<String, u64>, devices: bool) -> Option<(String, String, String)> {
     let size_of = |key: &str| sizes.get(key).map(|s| out::size(*s)).unwrap_or_default();
     Some(match a {
-        Action::Upload { key, local, .. } => (t!(ActUpload), key.clone(), out::size(local.size)),
+        Action::Upload { key, local, .. } => {
+            let act = if devices { t!(ActSend) } else { t!(ActUpload) };
+            (act, key.clone(), out::size(local.size))
+        }
         Action::Download { key, remote, .. } => (
             t!(ActDownload),
             key.clone(),
@@ -987,10 +1063,24 @@ fn action_line(a: &Action, sizes: &HashMap<String, u64>) -> Option<(String, Stri
         ),
         Action::Export { key, .. } => (t!(ActExport), key.clone(), String::new()),
         Action::DeleteLocal { key, .. } => (t!(ActDeleteLocal), key.clone(), size_of(key)),
-        Action::DeleteRemote { key, .. } => (t!(ActDeleteRemote), key.clone(), size_of(key)),
+        Action::DeleteRemote { key, .. } => {
+            let act = if devices {
+                t!(ActDeleteThere)
+            } else {
+                t!(ActDeleteRemote)
+            };
+            (act, key.clone(), size_of(key))
+        }
         Action::Conflict { key, .. } => (t!(ActConflict), key.clone(), String::new()),
         Action::MkdirLocal { key, .. } => (t!(ActMkdirLocal), key.clone(), String::new()),
-        Action::MkdirRemote { key, .. } => (t!(ActMkdirRemote), key.clone(), String::new()),
+        Action::MkdirRemote { key, .. } => {
+            let act = if devices {
+                t!(ActMkdirThere)
+            } else {
+                t!(ActMkdirRemote)
+            };
+            (act, key.clone(), String::new())
+        }
         Action::Skip { key, reason, why, .. } => {
             let why = why
                 .filter(|w| *w != wasl_proto::PlanReason::Other)
@@ -1024,26 +1114,40 @@ fn in_words(texts: &[String], entries: &[wasl_proto::Rendered]) -> Vec<String> {
 async fn pair_preview(reference: &str, limit: usize, start: bool) -> R<u8> {
     let c = connect().await?;
     let p = resolve(&c, reference).await?;
-    if p.route == wasl_proto::Route::Devices {
-        // No Drive plan to show: a pair synced with devices only (an accepted offer) starts here.
-        println!("{}", t!(PreviewDevicesOnly, p.name));
-        return start_after_preview(reference, start).await;
-    }
+    let devices = p.route == wasl_proto::Route::Devices;
     let pv = c.preview(&p.id).await?;
     let s = &pv.plan.summary;
     println!("{}", t!(PreviewOf, p.name, folders(&p)));
+    if devices {
+        println!("{}", t!(PreviewDevicesOnly, p.name));
+    }
     println!();
     let rows = vec![
         vec![
-            t!(SumUploads),
+            if devices {
+                t!(SumSendDevices)
+            } else {
+                t!(SumUploads)
+            },
             t!(FilesSized, s.uploads, out::size(s.upload_bytes)),
         ],
         vec![
-            t!(SumDownloads),
+            if devices {
+                t!(SumFromDevices)
+            } else {
+                t!(SumDownloads)
+            },
             t!(FilesSized, s.downloads + s.exports, out::size(s.download_bytes)),
         ],
         vec![t!(SumDeleteLocal), s.delete_local.to_string()],
-        vec![t!(SumDeleteRemote), s.delete_remote.to_string()],
+        vec![
+            if devices {
+                t!(SumDeleteThere)
+            } else {
+                t!(SumDeleteRemote)
+            },
+            s.delete_remote.to_string(),
+        ],
         vec![t!(SumConflicts), s.conflicts.to_string()],
         vec![t!(SumUnchanged), s.unchanged.to_string()],
     ];
@@ -1084,21 +1188,27 @@ async fn pair_preview(reference: &str, limit: usize, start: bool) -> R<u8> {
             )
         );
     }
-    for w in in_words(&s.warnings, &s.warning_words) {
+    let warnings = in_words(&s.warnings, &s.warning_words);
+    for w in &warnings {
         println!("{}", t!(Warning, w));
     }
-    for n in in_words(&pv.notes, &pv.note_words).iter().chain(&pv.infos) {
+    // The warnings are among the notes too: each is said once.
+    let notes = in_words(&pv.notes, &pv.note_words);
+    for n in notes.iter().filter(|n| !warnings.contains(n)).chain(&pv.infos) {
         println!("{}", t!(Note, n));
     }
     let lines: Vec<(String, String, String)> = pv
         .plan
         .actions
         .iter()
-        .filter_map(|a| action_line(a, &pv.sizes))
+        .filter_map(|a| action_line(a, &pv.sizes, devices))
         .collect();
     println!();
     if lines.is_empty() {
-        println!("{}", t!(NothingToDo));
+        // Not so while files wait to be compared: the note above says it.
+        if s.not_compared == 0 {
+            println!("{}", t!(NothingToDo));
+        }
         return start_after_preview(reference, start).await;
     }
     println!("{}", t!(FirstChanges, lines.len().min(limit), lines.len()));
@@ -1257,20 +1367,7 @@ async fn device_list(json: bool) -> R<u8> {
         return Ok(OK);
     }
     let mut rows = vec![vec![t!(ColName), t!(ColKind), t!(ColId), t!(ColState)]];
-    let name_of = |id: &str| {
-        info.devices
-            .iter()
-            .find(|d| d.id == id)
-            .map_or_else(|| id.to_string(), |d| i18n::clean(&d.name))
-    };
-    let mut arrivals = Vec::new();
     for d in &info.devices {
-        if !d.known && !d.this_device {
-            arrivals.push((
-                i18n::clean(&d.name),
-                d.added_by.as_deref().map(name_of).unwrap_or_else(|| "?".into()),
-            ));
-        }
         let state = if !d.known && !d.this_device {
             out::styled(&t!(DeviceNew), Tone::Bad)
         } else if d.this_device {
@@ -1322,10 +1419,30 @@ async fn device_list(json: bool) -> R<u8> {
     if info.devices.len() == 1 {
         println!("{}", t!(OnlyThisDevice));
     }
-    for (name, by) in arrivals {
-        println!("{}", t!(DeviceArrived, by, name));
+    for d in not_kept(&info) {
+        println!("{}", arrival(&info, d));
     }
     Ok(OK)
+}
+
+/// The devices another one added that this computer hasn't kept yet.
+fn not_kept(info: &wasl_ipc::DevicesInfo) -> impl Iterator<Item = &wasl_ipc::DeviceInfo> {
+    info.devices.iter().filter(|d| !d.known && !d.this_device)
+}
+
+/// Who added `d`, and what to do about it.
+fn arrival(info: &wasl_ipc::DevicesInfo, d: &wasl_ipc::DeviceInfo) -> String {
+    let name = i18n::clean(&d.name);
+    // The device that started the group was added by none.
+    let Some(id) = d.added_by.as_deref() else {
+        return t!(DeviceWaiting, name);
+    };
+    let by = info
+        .devices
+        .iter()
+        .find(|by| by.id == id)
+        .map_or_else(|| id.to_string(), |by| i18n::clean(&by.name));
+    t!(DeviceArrived, by, name)
 }
 
 async fn device_name(typed: Option<&str>, json: bool) -> R<u8> {
@@ -1392,6 +1509,59 @@ fn find_device<'a>(info: &'a wasl_ipc::DevicesInfo, reference: &str) -> R<&'a wa
             ))
         }
     }
+}
+
+/// The devices a `--with` names, as (ID, name to print).
+async fn named_devices(c: &Client, with: &[String]) -> R<Vec<(String, String)>> {
+    if with.is_empty() {
+        return Ok(Vec::new());
+    }
+    let info = c.devices().await?;
+    with.iter()
+        .map(|w| {
+            let d = find_device(&info, w)?;
+            if d.this_device {
+                return Err(Fail::new(USAGE, t!(PickOtherDevice)));
+            }
+            Ok((d.id.clone(), i18n::clean(&d.name)))
+        })
+        .collect()
+}
+
+/// Devices by ID and name.
+type Named = Vec<(String, String)>;
+
+/// The devices `--all-devices` offers the folder to now: every other one kept here. They are also
+/// named on the folder, which puts it first when there are more than one answer holds.
+/// Second, the ones not kept yet.
+async fn other_devices(c: &Client) -> R<(Named, Named)> {
+    let info = c.devices().await?;
+    let named = |d: &wasl_ipc::DeviceInfo| (d.id.clone(), i18n::clean(&d.name));
+    let others: Named = info
+        .devices
+        .iter()
+        .filter(|d| !d.this_device && d.known)
+        .map(named)
+        .collect();
+    let waiting: Named = not_kept(&info).map(named).collect();
+    if others.is_empty() {
+        let why = if waiting.is_empty() {
+            t!(OnlyThisDevice)
+        } else {
+            t!(NoDeviceKept, names_of(&waiting))
+        };
+        return Err(Fail::new(NOT_FOUND, why));
+    }
+    Ok((others, waiting))
+}
+
+fn ids_of(devices: &[(String, String)]) -> Vec<String> {
+    devices.iter().map(|(id, _)| id.clone()).collect()
+}
+
+fn names_of(devices: &[(String, String)]) -> String {
+    let names: Vec<&str> = devices.iter().map(|(_, n)| n.as_str()).collect();
+    names.join(", ")
 }
 
 async fn device_keep(reference: &str) -> R<u8> {
@@ -1495,6 +1665,10 @@ async fn device_accept(reference: &str, folder: &str, from: Option<&str>, name: 
             pair.id
         )
     );
+    if o.with_drive && pair.route == wasl_proto::Route::Devices {
+        let from = Values::default().device(i18n::clean(&o.from_name));
+        println!("{}", words::say("folder.drive_kept_by", &from, None).text);
+    }
     Ok(OK)
 }
 
@@ -1652,22 +1826,15 @@ async fn device_connect(address: &str) -> R<u8> {
 async fn pair_share(reference: &str, code: Option<&str>, with: &[String]) -> R<u8> {
     let c = connect().await?;
     let p = resolve(&c, reference).await?;
-    let devices = if with.is_empty() {
-        Vec::new()
-    } else {
-        let info = c.devices().await?;
-        with.iter()
-            .map(|w| find_device(&info, w).map(|d| (d.id.clone(), i18n::clean(&d.name))))
-            .collect::<R<Vec<_>>>()?
-    };
-    let share = c.share_pair(&p.id, code).await?;
+    let devices = named_devices(&c, with).await?;
     if !devices.is_empty() {
-        let ids = devices.iter().map(|(id, _)| id.clone()).collect();
-        c.share_with(&p.id, false, ids).await?;
-        let names: Vec<&str> = devices.iter().map(|(_, n)| n.as_str()).collect();
-        println!("{}", t!(PairOffered, p.name, names.join(", ")));
+        c.share_pair_with(&p.id, code, false, ids_of(&devices)).await?;
+        println!("{}", t!(PairOffered, p.name, names_of(&devices)));
         return Ok(OK);
     }
+    // With all devices, or, shared already, with whom it was chosen: decided in the service, so a
+    // choice made at this moment stays.
+    let share = c.share_pair(&p.id, code).await?;
     if code.is_some() {
         println!("{}", t!(PairJoinedShare, p.name));
     } else {
@@ -2386,6 +2553,8 @@ struct Problems {
     conflicts: Vec<wasl_proto::ConflictRecord>,
     /// Agent changesets waiting for a decision (docs/AGENT_CHANGES.md).
     agent_changes: Vec<wasl_proto::Changeset>,
+    /// Devices another one added, waiting to be kept here.
+    new_devices: Vec<wasl_ipc::DeviceInfo>,
 }
 
 /// The engine is still retrying this folder's passing failure: it isn't a problem for the person
@@ -2444,6 +2613,7 @@ async fn problems(json: bool) -> R<u8> {
         .into_iter()
         .filter(|cs| cs.status == wasl_proto::ChangesetStatus::Held)
         .collect();
+    let devices = c.devices().await?;
     let account_words: Vec<(String, Option<wasl_proto::Rendered>)> = accounts
         .iter()
         .map(|a| (a.email.clone(), words::account_problem(a)))
@@ -2453,11 +2623,13 @@ async fn problems(json: bool) -> R<u8> {
         pairs,
         conflicts,
         agent_changes,
+        new_devices: not_kept(&devices).cloned().collect(),
     };
     let code = if found.accounts.is_empty()
         && found.pairs.is_empty()
         && found.conflicts.is_empty()
         && found.agent_changes.is_empty()
+        && found.new_devices.is_empty()
     {
         OK
     } else {
@@ -2496,6 +2668,9 @@ async fn problems(json: bool) -> R<u8> {
     }
     if !found.agent_changes.is_empty() {
         println!("{}", t!(ProblemAgentChanges, found.agent_changes.len()));
+    }
+    for d in &found.new_devices {
+        println!("{}", arrival(&devices, d));
     }
     if !found.conflicts.is_empty() {
         let names: HashMap<&str, &str> = st

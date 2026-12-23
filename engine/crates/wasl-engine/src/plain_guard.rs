@@ -107,6 +107,27 @@ impl Remote for PlainGuard {
         self.inner.prepare(root_id, drive_id).await
     }
 
+    async fn folders_above(&self, id: &str) -> DriveResult<Vec<String>> {
+        self.inner.folders_above(id).await
+    }
+
+    async fn named(
+        &self,
+        parent_id: &str,
+        name: &str,
+        drive_id: Option<&str>,
+    ) -> DriveResult<Vec<crate::remote::Named>> {
+        self.inner.named(parent_id, name, drive_id).await
+    }
+
+    async fn take_in(&self, parent_id: &str, id: &str) -> DriveResult<Option<crate::RemoteInfo>> {
+        self.inner.take_in(parent_id, id).await
+    }
+
+    async fn is_empty_folder(&self, id: &str, drive_id: Option<&str>) -> DriveResult<bool> {
+        self.inner.is_empty_folder(id, drive_id).await
+    }
+
     async fn list_subtree(&self, root_id: &str, drive_id: Option<&str>) -> DriveResult<crate::Listing> {
         let listing = self.inner.list_subtree(root_id, drive_id).await?;
         for entry in manifests(&listing) {
@@ -171,6 +192,14 @@ impl Remote for PlainGuard {
 
     async fn current(&self, id: &str) -> DriveResult<Option<crate::RemoteInfo>> {
         self.inner.current(id).await
+    }
+
+    async fn real_id(&self, folder_id: &str) -> DriveResult<String> {
+        self.inner.real_id(folder_id).await
+    }
+
+    async fn whereabouts(&self, id: &str) -> DriveResult<crate::Whereabouts> {
+        self.inner.whereabouts(id).await
     }
 
     async fn create_folder(&self, parent_id: &str, name: &str) -> DriveResult<crate::RemoteInfo> {

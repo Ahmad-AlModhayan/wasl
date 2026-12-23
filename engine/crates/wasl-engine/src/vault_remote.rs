@@ -12,7 +12,7 @@
 //!
 //! [`ensure_manifest`] checks or creates `vault.json` before an encrypted pair's first sync.
 
-use crate::remote::{Listing, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec};
+use crate::remote::{Listing, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec, Whereabouts};
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -327,6 +327,15 @@ impl Remote for VaultRemote {
                 Err(e)
             }
         }
+    }
+
+    /// Items keep their Drive ids in a vault.
+    async fn real_id(&self, folder_id: &str) -> Result<String> {
+        self.inner.real_id(folder_id).await
+    }
+
+    async fn whereabouts(&self, id: &str) -> Result<Whereabouts> {
+        self.inner.whereabouts(id).await
     }
 
     async fn create_folder(&self, parent_id: &str, name: &str) -> Result<RemoteInfo> {

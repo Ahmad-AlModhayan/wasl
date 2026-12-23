@@ -200,6 +200,11 @@ pub enum Request {
     /// What the answering device is ([`About`]). A device that predates it answers with a protocol
     /// error, as for [`Request::Offers`].
     About,
+    /// Whether the answering device keeps this pair from the asker only because its person chose
+    /// another way for the devices to find each other than the one this request came. Asked when
+    /// [`Request::Shared`] leaves the pair out. A device that predates it answers with a protocol
+    /// error, as for [`Request::Offers`].
+    OtherWay(ShareId),
 }
 
 /// The answer to a [`Request`].
@@ -229,6 +234,8 @@ pub enum Response {
     Addresses(Vec<SocketAddr>),
     /// The answer to [`Request::About`].
     About(About),
+    /// The answer to [`Request::OtherWay`].
+    OtherWay(bool),
 }
 
 impl Request {
@@ -596,7 +603,8 @@ mod tests {
                 .prop_map(|(entries, next_since, more)| Response::Page(IndexPage {
                     entries,
                     next_since,
-                    more
+                    more,
+                    waits_for_preview: false,
                 })),
             chunk_list().prop_map(Response::ChunkList),
             proptest::collection::vec(any::<u8>(), 0..2000).prop_map(Response::Chunk),
@@ -613,6 +621,34 @@ mod tests {
         let len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
         assert_eq!(len, frame.len() - 4);
         &frame[4..]
+    }
+
+    /// That a folder waits for its preview is an optional field: a device from before it neither says
+    /// it nor trips on it.
+    #[test]
+    fn waiting_for_a_preview_is_optional_on_a_page() {
+        #[derive(Serialize, Deserialize)]
+        struct Before {
+            entries: Vec<(String, Version)>,
+            next_since: u64,
+            more: bool,
+        }
+        let before = encode(&Before {
+            entries: Vec::new(),
+            next_since: 7,
+            more: false,
+        });
+        let mut page: IndexPage = decode(body(&before)).unwrap();
+        assert!(!page.waits_for_preview, "not said");
+        assert_eq!(before, encode(&page), "a page that doesn't wait reads as it did");
+        page.waits_for_preview = true;
+        let read: Before = decode(body(&encode(&page))).unwrap();
+        assert_eq!(7, read.next_since);
+        assert!(
+            decode::<IndexPage>(body(&encode(&page)))
+                .unwrap()
+                .waits_for_preview
+        );
     }
 
     proptest! {
@@ -672,6 +708,14 @@ mod tests {
     }
 
     #[test]
+    fn whether_a_pair_goes_another_way_round_trips() {
+        let asked = Request::OtherWay(ShareId([7; 16]));
+        assert_eq!(asked, decode_request(body(&encode(&asked))).unwrap());
+        let told = Response::OtherWay(true);
+        assert_eq!(told, decode_response(body(&encode(&told))).unwrap());
+    }
+
+    #[test]
     fn what_a_device_is_round_trips_and_is_bounded() {
         assert_eq!(
             decode_request(body(&encode(&Request::About))).unwrap(),
@@ -700,6 +744,7 @@ mod tests {
             name: name.into(),
             files: 1_240,
             bytes: 2_100_000_000,
+            with_drive: i == 1,
         };
         let answer = Response::Offers(vec![offer(1, "Projects"), offer(2, "صور العائلة")]);
         assert_eq!(decode_response(body(&encode(&answer))).unwrap(), answer);
@@ -720,6 +765,39 @@ mod tests {
             decode_response(body(&encode(&long_name))),
             Err(ProtoError::Limit(_))
         ));
+    }
+
+    /// Versions before `with_drive` send offers without it and are sent offers with it.
+    #[test]
+    fn an_offer_is_read_with_and_without_what_it_says_about_drive() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Before {
+            share: ShareId,
+            name: String,
+            files: u64,
+            bytes: u64,
+        }
+        fn read<T: serde::de::DeserializeOwned>(sent: &impl Serialize) -> T {
+            let mut bytes = Vec::new();
+            ciborium::into_writer(sent, &mut bytes).unwrap();
+            ciborium::from_reader(bytes.as_slice()).unwrap()
+        }
+        let before = || Before {
+            share: ShareId([1; 16]),
+            name: "Projects".into(),
+            files: 2,
+            bytes: 15,
+        };
+        let now = |with_drive| Offer {
+            share: ShareId([1; 16]),
+            name: "Projects".into(),
+            files: 2,
+            bytes: 15,
+            with_drive,
+        };
+        assert_eq!(now(false), read::<Offer>(&before()));
+        assert_eq!(before(), read::<Before>(&now(true)));
+        assert_eq!(now(true), read::<Offer>(&now(true)));
     }
 
     #[test]
@@ -771,6 +849,7 @@ mod tests {
             entries: vec![("a".into(), v); MAX_PAGE_ENTRIES + 1],
             next_since: 0,
             more: false,
+            waits_for_preview: false,
         });
         assert!(matches!(
             decode_response(body(&encode(&big_page))),

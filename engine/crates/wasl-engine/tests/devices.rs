@@ -2,18 +2,25 @@
 //! QUIC), chunked deltas, moves, deletions, conflicts and a local edit racing a pull.
 
 mod common;
+#[path = "random/settle.rs"]
+mod settle;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use wasl_core::Route;
+use wasl_core::{Action, Route};
 use wasl_engine::fault::{FaultPlan, Point};
-use wasl_engine::{Clock, DeviceService, DeviceSync, MAX_LOCAL_VERSIONS, PullReport};
+use wasl_engine::{
+    CancelToken, Clock, DeviceService, DeviceSync, EngineError, MAX_LOCAL_VERSIONS, Phase, Preview,
+    PreviewWatch, Progress, PullReport,
+};
 use wasl_fs::{LocalFs, StdFs};
 use wasl_net::{DeviceId, DeviceKey, Endpoint, LocalLink, PeerLink, PeerService, ShareId, Trust};
+use wasl_proto::{Lang, PlanReason};
 use wasl_store::{Pair, SharedStore, Store};
 
 const SHARE: ShareId = ShareId([7; 16]);
@@ -34,6 +41,8 @@ enum Disk {
     Refusing,
     /// Any name, and the store is a file another connection can open.
     Stored,
+    /// Somebody saves files here while a pull puts others in place.
+    Saved(Arc<common::SlowOpens>),
 }
 
 struct Device {
@@ -85,7 +94,7 @@ impl Device {
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
-        let store = SharedStore::new(match disk {
+        let store = SharedStore::new(match &disk {
             Disk::Stored => Store::open(dir.path().join("wasl.db")).unwrap(),
             _ => Store::open_in_memory().unwrap(),
         });
@@ -103,6 +112,7 @@ impl Device {
             None => match disk {
                 Disk::Windows => common::windows_names_fs(Arc::new(StdFs::new(&root, &bin))),
                 Disk::Refusing => common::refusing_windows_names_fs(Arc::new(StdFs::new(&root, &bin))),
+                Disk::Saved(saves) => common::slow_opens_fs(Arc::new(StdFs::new(&root, &bin)), saves),
                 Disk::Plain | Disk::Stored => Arc::new(StdFs::new(&root, &bin)),
             },
         };
@@ -291,6 +301,84 @@ async fn a_moved_file_costs_no_transfer_and_a_deletion_goes_to_the_bin() {
         b.bin_count(),
         "the deleted file and the moved file's old place"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_saved_in_the_moment_another_arrives_under_its_name_is_never_lost() {
+    // The two texts have one size, so only the time can tell them apart.
+    let (sent, saved) = ("sent from A", "saved on B.");
+    for (had_it, before) in [(false, true), (true, true), (false, false), (true, false)] {
+        let what = format!("had it: {had_it}, before the swap: {before}");
+        let saves = Arc::new(common::SlowOpens::default());
+        let a = Device::new(1);
+        let b = Device::build(2, None, Disk::Saved(saves.clone()));
+        if had_it {
+            a.write("n.txt", b"the first");
+            a.sync.scan().await.unwrap();
+            b.pull_from(&a).await;
+        }
+        a.write("n.txt", sent.as_bytes());
+        let time = filetime::FileTime::from_last_modification_time(
+            &std::fs::metadata(a.root.join("n.txt")).unwrap(),
+        );
+        a.sync.scan().await.unwrap();
+        b.sync.scan().await.unwrap();
+        let place = b.root.join("n.txt");
+        let save = Box::new(move || {
+            std::fs::write(&place, saved).unwrap();
+            if !before {
+                // A coarse clock: the new text has the time of the file that just arrived.
+                let ms = time.unix_seconds() * 1000 + i64::from(time.nanoseconds() / 1_000_000);
+                let same = filetime::FileTime::from_unix_time(ms / 1000, (ms % 1000 * 1_000_000) as u32);
+                filetime::set_file_mtime(&place, same).unwrap();
+            }
+        });
+        let moment = if before {
+            &saves.before_swap
+        } else {
+            &saves.after_swap
+        };
+        *moment.lock().unwrap() = Some(save);
+        let r = b.sync.pull(&b.link_to(&a)).await.unwrap();
+        assert!(moment.lock().unwrap().is_none(), "{what}");
+        assert_eq!(usize::from(before), r.deferred, "{what}");
+        assert_eq!(saved.as_bytes(), b.files()["n.txt"], "{what}");
+
+        for _ in 0..2 {
+            b.pull_from(&a).await;
+            a.pull_from(&b).await;
+        }
+        assert_eq!(a.files(), b.files(), "{what}");
+        let texts: Vec<_> = b.files().into_values().collect();
+        assert!(texts.contains(&saved.as_bytes().to_vec()), "{what}: {texts:?}");
+        assert!(
+            !before || texts.contains(&sent.as_bytes().to_vec()),
+            "{what}: {texts:?}"
+        );
+        assert_eq!(0, b.pull_from(&a).await.deferred, "{what}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_saved_in_the_moment_its_deletion_arrives_stays() {
+    let saves = Arc::new(common::SlowOpens::default());
+    let a = Device::new(1);
+    let b = Device::build(2, None, Disk::Saved(saves.clone()));
+    a.write("n.txt", b"the first");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    std::fs::remove_file(a.root.join("n.txt")).unwrap();
+    a.sync.scan().await.unwrap();
+    b.sync.scan().await.unwrap();
+    let place = b.root.join("n.txt");
+    *saves.before_swap.lock().unwrap() = Some(Box::new(move || std::fs::write(place, "saved on B").unwrap()));
+    let r = b.sync.pull(&b.link_to(&a)).await.unwrap();
+    assert!(saves.before_swap.lock().unwrap().is_none());
+    assert_eq!((1, 0), (r.deferred, b.bin_count()));
+    b.pull_from(&a).await;
+    a.pull_from(&b).await;
+    assert_eq!(b"saved on B".to_vec(), b.files()["n.txt"]);
+    assert_eq!(a.files(), b.files());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -873,6 +961,7 @@ impl PeerService for Endless {
                 .collect(),
             next_since: since + limit as u64,
             more: true,
+            waits_for_preview: false,
         })
     }
     async fn chunk_list(
@@ -1096,20 +1185,14 @@ async fn a_folder_offered_before_its_first_sync_says_how_much_is_coming() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn offers_are_the_pairs_that_list_the_asker() {
+async fn offers_are_the_pairs_shared_with_the_asker() {
     let a = Device::new(1);
     a.write("one.txt", b"12345");
     a.write("sub/two.txt", b"678");
     a.sync.scan().await.unwrap();
     let (b, c) = (stranger(2), stranger(3));
-    assert!(
-        a.service.offers(b).await.is_empty(),
-        "all devices: offered to nobody"
-    );
-    a.store
-        .lock()
-        .set_share_scope("p", true, &[b.to_string()])
-        .unwrap();
+    // For all devices: offered to each one known here.
+    a.store.lock().set_device_known(&c.to_string(), false).unwrap();
     let offers = a.service.offers(b).await;
     assert_eq!(1, offers.len());
     assert_eq!(
@@ -1121,12 +1204,24 @@ async fn offers_are_the_pairs_that_list_the_asker() {
             offers[0].bytes
         )
     );
-    assert!(a.service.offers(c).await.is_empty());
-    // A pair that would not be served is not offered either.
+    assert!(a.service.offers(c).await.is_empty(), "new here");
+    // For chosen devices: to those and no others, known or new.
+    a.store
+        .lock()
+        .set_share_scope("p", false, &[c.to_string()])
+        .unwrap();
+    assert_eq!(1, a.service.offers(c).await.len());
+    assert!(a.service.offers(b).await.is_empty());
+    // Kept to Tailscale, it is still offered to a device that asks from the home network.
     let mut pair = a.store.lock().get_pair("p").unwrap().unwrap();
+    pair.find_by = wasl_proto::FindBy::Tailscale;
+    a.store.lock().update_pair(&pair).unwrap();
+    let near = a.service.from_remote("192.168.1.9:4000".parse().unwrap());
+    assert_eq!(1, near.offers(c).await.len());
+    // A pair that would not be served is not offered either.
     pair.enabled = false;
     a.store.lock().update_pair(&pair).unwrap();
-    assert!(a.service.offers(b).await.is_empty());
+    assert!(a.service.offers(c).await.is_empty());
 }
 
 impl Device {
@@ -1403,6 +1498,36 @@ async fn device_pull_and_drive_share_one_bin_policy_and_its_version_cap() {
     // What the cap dropped is gone from the bin folder too.
     let on_disk = std::fs::read_dir(b._dir.path().join("bin")).unwrap().count();
     assert_eq!(MAX_LOCAL_VERSIONS as usize, on_disk);
+}
+
+/// A file put together from one here that turns out to have changed is asked for from the other device.
+/// When that one has it no more either, nothing of the try stays in the folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_cannot_be_put_together_leaves_no_part_file() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("doc.txt", &noise(50_000, 1));
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    a.write("copy.txt", &noise(50_000, 1));
+    a.sync.scan().await.unwrap();
+    b.write("doc.txt", &noise(50_000, 2));
+    let gone = a.root.clone();
+    let link = HookLink {
+        inner: b.link_to(&a),
+        hook: Mutex::new(Some(Box::new(move || {
+            for name in ["doc.txt", "copy.txt"] {
+                std::fs::remove_file(gone.join(name)).unwrap();
+            }
+        }))),
+    };
+    let r = b.sync.pull(&link).await.unwrap();
+    assert!(link.hook.lock().unwrap().is_none(), "the other device was asked");
+    assert_eq!((0, 1), (r.received, r.deferred), "{r:?}");
+    assert_eq!(
+        ["doc.txt"],
+        b.files().keys().collect::<Vec<_>>()[..],
+        "no part file"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2045,6 +2170,34 @@ async fn a_file_deleted_while_its_folder_was_renamed_does_not_come_back() {
     }
 }
 
+/// The same with a file B leaves out in the folder, so its old name can't simply go: the folder
+/// waits for its rename, it is not brought back under the old name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_renamed_with_a_deletion_and_a_left_out_file_in_it_is_renamed() {
+    for (old, new) in FOLDER_RENAMES {
+        let (a, b) = (Device::folding(1), Device::folding(2));
+        a.write(".waslignore", b"*.tmp\n");
+        a.write(&format!("{old}/a.txt"), b"a");
+        a.write(&format!("{old}/c.txt"), b"c");
+        a.sync.scan().await.unwrap();
+        b.pull_from(&a).await;
+        b.write(&format!("{old}/mine.tmp"), b"left out");
+        std::fs::remove_file(a.root.join(old).join("c.txt")).unwrap();
+        std::fs::rename(a.root.join(old), a.root.join(new)).unwrap();
+        a.sync.scan().await.unwrap();
+        for _ in 0..3 {
+            b.pull_from(&a).await;
+            a.pull_from(&b).await;
+        }
+        let at = format!("{old} -> {new}");
+        let here = [".waslignore".to_owned(), format!("{new}/a.txt")];
+        assert_eq!(here.to_vec(), names_of(&a), "{at}");
+        assert!(b.pull_from(&a).await.clashes.is_empty(), "{at}");
+        assert!(names_of(&b).contains(&here[1]), "{at}: {:?}", names_of(&b));
+        assert!(b.files().values().any(|t| t == b"left out"), "{at}");
+    }
+}
+
 /// Every folder under `d`'s folder, by relative path.
 fn dirs(d: &Device) -> Vec<String> {
     fn walk_dirs(root: &Path, dir: &Path, out: &mut Vec<String>) {
@@ -2447,6 +2600,187 @@ async fn a_name_the_disk_refuses_is_skipped_and_named_and_not_tried_again() {
     assert_eq!((0, 0), (again.deferred, again.received), "{again:?}");
 }
 
+/// A's text won over B's, then went before B had read it: B's is the one left, so A takes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_that_lost_is_read_again_when_the_one_that_won_is_deleted() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    b.write("x.txt", b"older on B");
+    b.sync.scan().await.unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    a.write("x.txt", b"newer on A");
+    a.pull_from(&b).await;
+    std::fs::remove_file(a.root.join("x.txt")).unwrap();
+    a.sync.scan().await.unwrap();
+    for _ in 0..3 {
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+    }
+    let left = BTreeMap::from([("x.txt".to_owned(), b"older on B".to_vec())]);
+    assert_eq!((&left, &left), (&a.files(), &b.files()));
+}
+
+/// The same without a deletion: A's text won over B's, then A put one with an older time in its
+/// place before B had read it. Now B's wins, and both end with both texts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_that_lost_is_read_again_when_the_one_that_won_gets_an_older_time() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    let put = |d: &Device, text: &str, at: u64| {
+        d.write("x.txt", text.as_bytes());
+        let f = std::fs::File::options()
+            .write(true)
+            .open(d.root.join("x.txt"))
+            .unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at))
+            .unwrap();
+    };
+    put(&b, "on B", 1_700_000_500);
+    b.sync.scan().await.unwrap();
+    put(&a, "newer on A", 1_700_000_900);
+    a.pull_from(&b).await;
+    put(&a, "older on A", 1_700_000_100);
+    a.sync.scan().await.unwrap();
+    for _ in 0..3 {
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+    }
+    assert_eq!(a.files(), b.files());
+    assert_eq!(a.files()["x.txt"], b"on B");
+    assert!(a.files().values().any(|t| t == b"older on A"), "kept as a copy");
+}
+
+/// A file saved again after the scan listed it and before the scan read it: the other device gets
+/// the text that was read, or the one after it, and is not left without the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_saved_while_the_scan_reads_it_still_reaches_the_other_device() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    let bin = tempfile::tempdir().unwrap();
+    let slow = Arc::new(common::SlowOpens {
+        delay: std::time::Duration::from_millis(600),
+        ..Default::default()
+    });
+    let slow_scan = DeviceSync::new(
+        a.store.clone(),
+        common::slow_opens_fs(Arc::new(StdFs::new(&a.root, bin.path())), slow),
+        a.pair.clone(),
+        SHARE,
+        a.key.id(),
+        a.clock.clone(),
+    );
+    a.write("x.txt", b"short");
+    let save = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        a.write("x.txt", b"a longer text");
+    };
+    let (scanned, ()) = tokio::join!(slow_scan.scan(), save);
+    scanned.unwrap();
+    for _ in 0..3 {
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+    }
+    let both = BTreeMap::from([("x.txt".to_owned(), b"a longer text".to_vec())]);
+    assert_eq!((&both, &both), (&a.files(), &b.files()));
+}
+
+/// A puts a file where a folder was while B edits a file in the folder: both texts stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_replaced_by_a_file_while_a_file_in_it_is_edited_keeps_both() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("d/f.txt", b"one");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    b.write("d/f.txt", b"edited on B");
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    a.write("d", b"a file now");
+    a.sync.scan().await.unwrap();
+    for _ in 0..3 {
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+    }
+    assert_eq!(a.pull_from(&b).await, PullReport::default());
+    assert_eq!(a.files(), b.files());
+    let texts: Vec<Vec<u8>> = a.files().into_values().collect();
+    assert_eq!(texts, [b"a file now".to_vec(), b"edited on B".to_vec()]);
+}
+
+/// A puts a file where a folder was and nobody else changed anything: that is what everyone gets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_replaced_by_a_file_is_replaced_everywhere() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("d/f.txt", b"one");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    a.write("d", b"a file now");
+    for _ in 0..2 {
+        a.sync.scan().await.unwrap();
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+    }
+    let left = BTreeMap::from([("d".to_owned(), b"a file now".to_vec())]);
+    assert_eq!((&left, &left), (&a.files(), &b.files()));
+}
+
+/// A folder deleted on A holds a file that B leaves out: the folder stays on B and comes
+/// back on A, without what was deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_folder_that_still_holds_a_left_out_file_settles() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("d/f.txt", b"one");
+    a.write("d/e/g.txt", b"two");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    b.write(".waslignore", b"*.tmp\n");
+    b.write("d/e/mine.tmp", b"left out");
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    a.sync.scan().await.unwrap();
+    for _ in 0..3 {
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+    }
+    assert_eq!(b.pull_from(&a).await, PullReport::default());
+    assert_eq!(a.pull_from(&b).await, PullReport::default());
+    assert!(
+        a.root.join("d/e").is_dir(),
+        "it stays on B, so it is back on A, empty"
+    );
+    assert!(!a.root.join("d/e/mine.tmp").exists() && !b.root.join("d/f.txt").exists());
+    assert_eq!(b.files()["d/e/mine.tmp"], b"left out");
+}
+
+/// A deletes a folder while B edits a file in it. The edit wins: the file and its folders come
+/// back on both, the rest of the folder stays deleted (in the bin on B).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_deleted_while_a_file_in_it_is_edited_settles() {
+    for a_first in [false, true] {
+        let (a, b) = (Device::new(1), Device::new(2));
+        a.write("d/e/f.txt", b"one");
+        a.write("d/e/other.txt", b"other");
+        a.write("d/g/h.txt", b"more");
+        a.sync.scan().await.unwrap();
+        b.pull_from(&a).await;
+        b.write("d/e/f.txt", b"edited on B");
+        std::fs::remove_dir_all(a.root.join("d")).unwrap();
+        a.sync.scan().await.unwrap();
+        b.sync.scan().await.unwrap();
+        if a_first {
+            a.pull_from(&b).await;
+        }
+        for _ in 0..3 {
+            b.pull_from(&a).await;
+            a.pull_from(&b).await;
+        }
+        for (x, y) in [(&a, &b), (&b, &a)] {
+            assert_eq!(x.pull_from(y).await, PullReport::default(), "A first: {a_first}");
+            assert_eq!(
+                x.files(),
+                BTreeMap::from([("d/e/f.txt".to_owned(), b"edited on B".to_vec())])
+            );
+            assert!(!x.root.join("d/g").exists(), "an untouched folder stays deleted");
+        }
+        assert_eq!(b.bin_count(), 2, "what was deleted is in the bin");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_added_later_deletes_nothing_on_the_other_device() {
     // SRS FR-G5: what the new rule covers stays where it is on every device.
@@ -2575,7 +2909,7 @@ async fn a_rule_that_goes_brings_back_what_the_other_device_has() {
     a.sync.scan().await.unwrap();
     let r = b.pull_from(&a).await;
     assert_eq!((0, 0), (r.deleted, b.bin_count()), "{r:?}");
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     let s = p.plan.summary;
     assert_eq!((3, 0, 0), (s.downloads, s.conflicts, s.delete_local), "{s:?}");
     a.pull_from(&b).await;
@@ -2922,7 +3256,7 @@ async fn files_a_rule_kept_here_come_back_to_the_others_once_it_goes() {
     assert_eq!(0, a.pull_from(&b).await.deleted);
     set_rules(&mut a, &[]);
     a.sync.scan().await.unwrap();
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     let s = &p.plan.summary;
     assert_eq!((20, 0, 0), (s.uploads, s.delete_local, s.delete_remote), "{s:?}");
     assert_eq!(0, a.pull_from(&b).await.deleted);
@@ -2944,7 +3278,7 @@ async fn a_file_deleted_here_under_a_rule_comes_back_even_if_only_an_older_one_i
     std::fs::remove_file(a.root.join("song.tmp")).unwrap();
     set_rules(&mut a, &[]);
     a.sync.scan().await.unwrap();
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     assert_eq!(1, p.plan.summary.downloads, "{:?}", p.plan.actions);
     settle(&[&a, &b]).await;
     assert_eq!(b"first".to_vec(), a.files()["song.tmp"]);
@@ -2995,14 +3329,14 @@ async fn the_preview_shows_what_will_be_deleted_on_the_other_device() {
         std::fs::remove_file(d.root.join("gone there too.txt")).unwrap();
         d.sync.scan().await.unwrap();
     }
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     let s = &p.plan.summary;
     assert_eq!((5, 0, 5), (s.delete_remote, s.delete_local, p.plan.actions.len()));
     assert_eq!(5, b.pull_from(&a).await.deleted);
     // Changed there meanwhile: it comes back instead.
     b.write("0.txt", b"made again");
     b.sync.scan().await.unwrap();
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     let s = &p.plan.summary;
     assert_eq!((0, 1), (s.delete_remote, s.downloads), "{:?}", p.plan.actions);
 }
@@ -3018,7 +3352,7 @@ async fn the_preview_counts_files_that_are_the_same_as_unchanged_whoever_synced_
     a.sync.scan().await.unwrap();
     b.sync.scan().await.unwrap();
     b.pull_from(&a).await; // B took the folder over: nothing is copied.
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     let s = &p.plan.summary;
     assert_eq!((0, 0, 30), (s.downloads, s.download_bytes, s.unchanged), "{s:?}");
     assert!(p.plan.actions.is_empty(), "{:?}", p.plan.actions);
@@ -3045,7 +3379,7 @@ async fn a_preview_that_reads_only_part_says_nothing_about_the_rest() {
     );
     let sync = new.with_pull_limit(20, usize::MAX);
     sync.scan().await.unwrap();
-    let (p, _) = sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = sync.preview(&[&a.link_to(&b)]).await.unwrap();
     let s = &p.plan.summary;
     assert_eq!((0, 0), (s.uploads, p.plan.actions.len()), "{s:?}");
     assert_eq!((1024, 1100), (s.unchanged, s.local_files), "{s:?}");
@@ -3092,7 +3426,7 @@ async fn what_is_deleted_after_its_rule_went_stays_deleted() {
         std::fs::remove_file(a.root.join("x.tmp")).unwrap();
         std::fs::remove_dir_all(a.root.join("d")).unwrap();
         a.sync.scan().await.unwrap();
-        let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+        let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
         let s = &p.plan.summary;
         assert_eq!((3, 0), (s.delete_remote, s.downloads), "{:?}", p.plan.actions);
         settle(&[&a, &b]).await;
@@ -3120,7 +3454,7 @@ async fn a_file_deleted_after_its_rule_went_comes_back_only_as_a_text_this_devic
         a.sync.scan().await.unwrap();
         std::fs::remove_file(a.root.join("x.tmp")).unwrap();
         a.sync.scan().await.unwrap();
-        let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+        let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
         assert!(
             matches!(&p.plan.actions[..], [wasl_core::Action::Download { key, reason, .. }]
                 if key == "x.tmp" && reason == "deleted here, still on the other device"),
@@ -3158,14 +3492,14 @@ async fn the_preview_shows_a_deletion_there_of_what_a_rule_leaves_out_by_now() {
     a.sync.scan().await.unwrap(); // The others are told.
     set_rules(&mut a, &["*.tmp", "/d"]);
     a.sync.scan().await.unwrap();
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     assert_eq!(3, p.plan.actions.len(), "{:?}", p.plan.actions);
     assert_eq!(3, p.plan.summary.delete_remote);
     assert_eq!(3, b.pull_from(&a).await.deleted);
     // Made again there: the rule leaves it out here, and nothing is deleted.
     b.write("x.tmp", b"new");
     b.sync.scan().await.unwrap();
-    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
     assert!(p.plan.actions.is_empty(), "{:?}", p.plan.actions);
 }
 
@@ -3318,4 +3652,703 @@ async fn whatever_happened_under_a_rule_no_text_is_lost_and_a_later_deletion_sta
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A transfer that was stopped leaves Wasl's own part folder. The folder it is in can still be deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_with_what_a_stopped_transfer_left_can_be_deleted() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("d/one.txt", b"one");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    b.write("d/two.txt.wasl-part.1.wasl-part/00", b"a chunk");
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    for _ in 0..3 {
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+    }
+    assert_eq!(0, b.pull_from(&a).await.deferred);
+    assert!(!b.root.join("d").exists());
+}
+
+/// A conflict that only waits (the file that is to take a folder's place can't be read on B now) is
+/// not counted as one that was resolved: it would be news for the others at every pull.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conflict_that_waits_is_no_news() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("d/x.txt", b"one");
+    a.sync.scan().await.unwrap();
+    b.write_at("d", b"a file", 1_000);
+    b.sync.scan().await.unwrap();
+    std::fs::remove_file(b.root.join("d")).unwrap();
+    for _ in 0..3 {
+        let r = a.pull_from(&b).await;
+        assert_eq!((1, 0, 0), (r.deferred, r.conflicts, r.taken), "{r:?}");
+    }
+    b.write_at("d", b"a file", 1_000);
+    let r = a.pull_from(&b).await;
+    assert_eq!((0, 1), (r.deferred, r.conflicts), "{r:?}");
+    settle(&[&a, &b]).await;
+    assert_eq!(texts(&a), ["one".into(), "a file".into()].into());
+}
+
+/// A deleted the folder, B edited a file in it, A stopped before that file was in place, B then deleted
+/// the folder too: it stays deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_deleted_on_both_stays_deleted_after_a_stop() {
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("d/x.txt", b"one");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    a.sync.scan().await.unwrap();
+    b.write("d/x.txt", b"edited on B");
+    b.sync.scan().await.unwrap();
+    a.restart(Some(FaultPlan::stop_at(0)));
+    a.sync.scan().await.unwrap();
+    assert!(a.sync.pull(&a.link_to(&b)).await.is_err());
+    a.restart(None);
+    std::fs::remove_dir_all(b.root.join("d")).unwrap();
+    for _ in 0..3 {
+        a.pull_from(&b).await;
+        b.pull_from(&a).await;
+    }
+    assert_eq!(
+        (false, false),
+        (a.root.join("d").exists(), b.root.join("d").exists())
+    );
+}
+
+/// A and C deleted a folder, B edited files in it and made a new folder there (`file`: or put a file
+/// under the name of one). A, then C, then B are stopped anywhere while they pull that. What a person
+/// does next holds everywhere: no edit is gone, and a folder deleted then stays deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_anywhere_while_a_folder_is_made_again_changes_nothing() {
+    /// The device pulls and is stopped at its `at`th point. Whether it was.
+    async fn stop(d: &mut Device, from: &Device, at: Option<usize>) -> bool {
+        let Some(at) = at else { return true };
+        d.restart(Some(FaultPlan::stop_at(at)));
+        d.sync.scan().await.unwrap();
+        let stopped = d.sync.pull(&d.link_to(from)).await.is_err();
+        d.restart(None);
+        stopped
+    }
+    /// A pull of this passes at most so many points.
+    const STOPS: usize = 21;
+    #[derive(Clone, Copy, Debug)]
+    struct Case {
+        stops: [Option<usize>; 3],
+        file: bool,
+        then: &'static str,
+    }
+    /// Whether every stop asked for was there to stop at.
+    async fn run(case: Case) -> bool {
+        let (mut a, mut b, mut c) = (Device::new(1), Device::new(2), Device::new(3));
+        a.write("keep.txt", b"kept");
+        a.write("d/x.txt", b"one");
+        a.write("d/e/y.txt", b"two");
+        a.write("d/f/old.txt", b"old");
+        for _ in 0..2 {
+            for (x, y) in [(&b, &a), (&c, &a), (&a, &b), (&a, &c)] {
+                x.pull_from(y).await;
+            }
+        }
+        std::fs::remove_dir_all(a.root.join("d")).unwrap();
+        a.sync.scan().await.unwrap();
+        c.pull_from(&a).await;
+        b.write("d/x.txt", b"edited on B");
+        b.write("d/e/y.txt", b"edited on B too");
+        b.write("d/new/z.txt", b"made on B");
+        if case.file {
+            std::fs::remove_dir_all(b.root.join("d/f")).unwrap();
+            b.write("d/f", b"a file now");
+        }
+        b.sync.scan().await.unwrap();
+        let mut all = stop(&mut a, &b, case.stops[0]).await;
+        all &= stop(&mut c, &b, case.stops[1]).await;
+        all &= stop(&mut b, &a, case.stops[2]).await;
+        // wasl#126, with or without a stop: B deletes a file before it hears that A or C, who had
+        // deleted what was there, have it now.
+        let edited = ["d/x.txt", "d/e/y.txt", "d/f"];
+        let there = |d: &Device, f: &&str| d.root.join(f).is_file();
+        let known: Vec<&str> = edited
+            .into_iter()
+            .filter(|f| there(&a, f) || there(&c, f))
+            .collect();
+        let mut edits = ["edited on B", "edited on B too", "made on B"];
+        match case.then {
+            "deleted" => std::fs::remove_dir_all(b.root.join("d")).unwrap(),
+            "edited" if a.root.join("d/x.txt").exists() => {
+                a.write("d/x.txt", b"edited on A after the stop");
+                edits[0] = "edited on A after the stop";
+            }
+            _ => {}
+        }
+        settle(&[&a, &b, &c]).await;
+        let end = settle::everything(&a);
+        for d in [&b, &c] {
+            assert_eq!(end, settle::everything(d), "{case:?}");
+        }
+        if case.then == "deleted" {
+            for back in end.keys().filter(|k| *k != "keep.txt") {
+                assert!(
+                    known.iter().any(|f| f.starts_with(back)),
+                    "{case:?}: {back} of {end:?}"
+                );
+            }
+        } else {
+            let texts = texts(&a);
+            assert!(edits.iter().all(|t| texts.contains(*t)), "{case:?}: {end:?}");
+        }
+        all
+    }
+    let mut cases = Vec::new();
+    for file in [false, true] {
+        for then in ["", "deleted", "edited"] {
+            for i in 0..STOPS {
+                let some = [
+                    [Some(i), None, None],
+                    [Some(i), Some(i), None],
+                    [Some(i), Some(i / 2), Some(i % 5)],
+                ];
+                cases.extend(some.map(|stops| Case { stops, file, then }));
+            }
+        }
+    }
+    let mut cases = cases.into_iter();
+    let (mut running, mut stopped, mut wrong) = (tokio::task::JoinSet::new(), 0, Vec::new());
+    loop {
+        while running.len() < 8
+            && let Some(case) = cases.next()
+        {
+            running.spawn(run(case));
+        }
+        match running.join_next().await {
+            Some(Ok(all)) => stopped += usize::from(all),
+            Some(Err(e)) => wrong.push(e.to_string()),
+            None => break,
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(6)].join("\n")
+    );
+    assert!(
+        stopped > 150,
+        "only {stopped} runs were stopped where they should be"
+    );
+}
+
+/// An answer on its way ends once the folder is no longer served, not while the store can't be read.
+#[tokio::test]
+async fn an_answer_goes_on_while_the_store_is_busy_and_ends_with_a_no() {
+    let (a, b) = (Device::build(1, None, Disk::Stored), Device::new(2));
+    let db = rusqlite::Connection::open(a.root.parent().unwrap().join("wasl.db")).unwrap();
+    db.execute_batch("ALTER TABLE pairs RENAME TO away").unwrap();
+    assert!(a.service.chunk(b.key.id(), SHARE, [0; 32]).await.is_err());
+    let mut left = a.service.way_left(b.key.id(), SHARE);
+    let ended = tokio::time::timeout(Duration::from_millis(500), &mut left).await;
+    assert!(ended.is_err(), "a store that can't be read is no answer");
+    db.execute_batch("ALTER TABLE away RENAME TO pairs; UPDATE pairs SET enabled = 0")
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), left).await;
+    assert!(ended.is_ok(), "it is asked again");
+}
+
+/// B deleted the file and A took that. Then a new file of that name is made on B.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_file_there_is_not_called_deleted_here() {
+    let (a, b) = in_step().await;
+    std::fs::remove_file(b.root.join("x.tmp")).unwrap();
+    settle(&[&a, &b]).await;
+    b.write("x.tmp", b"a new file");
+    b.sync.scan().await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    assert_eq!(vec![(PlanReason::NewThere, "x.tmp")], reasons(&p.plan.actions));
+}
+
+fn reasons(actions: &[Action]) -> Vec<(PlanReason, &str)> {
+    actions.iter().filter_map(|a| Some((a.why()?, a.key()))).collect()
+}
+
+/// Every note and every reason of a preview between devices is a catalogue entry with words in
+/// both languages, in the order the older English notes have.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_between_devices_is_said_in_both_languages() {
+    let (a, b) = in_step().await;
+    a.write("x.tmp", b"changed on A");
+    a.write("new here.txt", b"1");
+    std::fs::remove_file(a.root.join("z.txt")).unwrap();
+    std::fs::remove_file(a.root.join("d/y.tmp")).unwrap();
+    a.write("Twice.txt", b"A");
+    b.write("d/y.tmp", b"changed on B after A deleted it");
+    b.write("new there.txt", b"2");
+    b.write("twice.txt", b"B");
+    a.sync.scan().await.unwrap();
+    b.sync.scan().await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let said: BTreeMap<&str, PlanReason> = reasons(&p.plan.actions)
+        .into_iter()
+        .map(|(r, k)| (k, r))
+        .collect();
+    assert_eq!(Some(&PlanReason::ChangedHere), said.get("x.tmp"), "{said:?}");
+    assert_eq!(Some(&PlanReason::NewHere), said.get("new here.txt"), "{said:?}");
+    assert_eq!(Some(&PlanReason::DeletedHere), said.get("z.txt"), "{said:?}");
+    assert_eq!(
+        Some(&PlanReason::DeletedHereChangedThere),
+        said.get("d/y.tmp"),
+        "{said:?}"
+    );
+    assert_eq!(Some(&PlanReason::NewThere), said.get("new there.txt"), "{said:?}");
+    assert_eq!(
+        Some(&PlanReason::SameNameTwoSpellings),
+        said.get("twice.txt"),
+        "{said:?}"
+    );
+    assert_both_languages(&p);
+    // Every reason an item gives has its words, once.
+    let listed: BTreeSet<&str> = p.reason_words.iter().map(|r| r.reason.code()).collect();
+    let given: BTreeSet<&str> = said.values().map(|r| r.code()).collect();
+    assert_eq!(given, listed);
+    assert_eq!(listed.len(), p.reason_words.len());
+    assert!(
+        p.note_words.iter().any(|w| w.key == "note.names_read_the_same"),
+        "{:?}",
+        p.note_words
+    );
+
+    // B deleted it, or changed it.
+    let (a, b) = in_step().await;
+    std::fs::remove_file(b.root.join("x.tmp")).unwrap();
+    b.write("z.txt", b"changed on B");
+    b.sync.scan().await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let said: BTreeMap<&str, PlanReason> = reasons(&p.plan.actions)
+        .into_iter()
+        .map(|(r, k)| (k, r))
+        .collect();
+    assert_eq!(Some(&PlanReason::DeletedThere), said.get("x.tmp"), "{said:?}");
+    assert_eq!(Some(&PlanReason::ChangedThere), said.get("z.txt"), "{said:?}");
+    assert_both_languages(&p);
+}
+
+fn assert_both_languages(p: &Preview) {
+    assert_eq!(p.notes.len(), p.note_words.len(), "{:?}", p.notes);
+    assert_eq!(p.plan.summary.warnings.len(), p.plan.summary.warning_words.len());
+    let ar = p.clone().in_lang(Lang::Ar);
+    for (en, ar) in p.note_words.iter().zip(&ar.note_words) {
+        assert!(
+            en.key.starts_with("note.") || en.key.starts_with("wait."),
+            "{en:?}"
+        );
+        assert_ne!(en.text, ar.text, "{en:?}");
+    }
+    for (en, ar) in p.reason_words.iter().zip(&ar.reason_words) {
+        assert_ne!(en.words.text, ar.words.text, "{en:?}");
+    }
+    for a in &p.plan.actions {
+        let has_reason = !matches!(
+            a,
+            Action::Conflict { .. } | Action::MkdirLocal { .. } | Action::MkdirRemote { .. }
+        );
+        assert_eq!(has_reason, a.why().is_some(), "{a:?}");
+    }
+}
+
+/// A folder deleted on one side stays on the other while something in it is edited or left out
+/// there, so the preview doesn't list it as deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_will_stay_is_not_listed_as_deleted() {
+    let folder_deleted = |p: &Preview| {
+        p.plan
+            .actions
+            .iter()
+            .any(|a| a.key() == "d" && matches!(a, Action::DeleteLocal { .. } | Action::DeleteRemote { .. }))
+    };
+    // Nothing keeps it: listed, both ways.
+    let (a, b) = in_step().await;
+    std::fs::remove_dir_all(b.root.join("d")).unwrap();
+    b.sync.scan().await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    assert!(folder_deleted(&p), "{:?}", p.plan.actions);
+    let (p, _, _) = b.sync.preview(&[&b.link_to(&a)]).await.unwrap();
+    assert!(folder_deleted(&p), "{:?}", p.plan.actions);
+
+    // Edited in it here.
+    a.write("d/y.tmp", b"edited on A");
+    a.sync.scan().await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    assert!(!folder_deleted(&p), "{:?}", p.plan.actions);
+    // And seen from the side that deleted it: the other one keeps it.
+    let (p, _, _) = b.sync.preview(&[&b.link_to(&a)]).await.unwrap();
+    assert!(!folder_deleted(&p), "{:?}", p.plan.actions);
+
+    // Left out by a rule here.
+    let (mut a, b) = in_step().await;
+    set_rules(&mut a, &["*.log"]);
+    a.write("d/kept.log", b"only here");
+    a.sync.scan().await.unwrap();
+    std::fs::remove_dir_all(b.root.join("d")).unwrap();
+    b.sync.scan().await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    assert!(!folder_deleted(&p), "{:?}", p.plan.actions);
+    assert!(
+        p.plan.actions.iter().any(|x| x.key() == "d/y.tmp"),
+        "the file in it still goes: {:?}",
+        p.plan.actions
+    );
+}
+
+/// A first scan reads every file: it counts them as it goes and stops when asked, recording
+/// nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_scan_counts_files_and_stops_when_cancelled() {
+    let a = Device::new(1);
+    for i in 0..20 {
+        a.write(&format!("f{i:02}.bin"), &noise(4096, i));
+    }
+    let cancel = Arc::new(CancelToken::default());
+    let (stop, counts) = (cancel.clone(), Arc::new(Mutex::new(Vec::new())));
+    let seen = counts.clone();
+    let watch = PreviewWatch::new(
+        "p",
+        cancel,
+        Some(Arc::new(move |p: &Progress| {
+            seen.lock().unwrap().push((p.phase, p.checked));
+            if p.checked >= 3 {
+                stop.cancel();
+            }
+        })),
+    );
+    let e = a.sync.scan_watched(&watch, ()).await.unwrap_err();
+    assert!(matches!(e, EngineError::Cancelled), "{e:?}");
+    assert_eq!(3, watch.progress().checked);
+    assert_eq!(Phase::ScanningLocal, watch.progress().phase);
+
+    let watch = PreviewWatch::new("p", Arc::new(CancelToken::default()), None);
+    let r = a.sync.scan_watched(&watch, ()).await.unwrap();
+    assert_eq!(20, r.hashed, "the stopped scan recorded nothing");
+    assert_eq!(20, watch.progress().checked);
+}
+
+/// Edited here after it was deleted there: it stays and is sent, and isn't called new.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_edited_here_and_deleted_there_is_not_called_new() {
+    let (a, b) = in_step().await;
+    std::fs::remove_file(b.root.join("x.tmp")).unwrap();
+    b.sync.scan().await.unwrap();
+    a.write("x.tmp", b"edited on A");
+    a.sync.scan().await.unwrap();
+    let (p, _, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    assert_eq!(vec![(PlanReason::ChangedHere, "x.tmp")], reasons(&p.plan.actions));
+}
+
+/// A caller that drops the preview does not free the pair while the files are still being read:
+/// what the scan was given to hold is kept until it ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_preview_scan_holds_the_pair_until_it_stops_reading() {
+    let a = Arc::new(Device::new(1));
+    a.write("f.bin", &noise(4096, 1));
+    let (reading, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let watch = PreviewWatch::new(
+        "p",
+        Arc::default(),
+        Some(Arc::new(move |p: &Progress| {
+            if p.checked == 1 {
+                reading.send(()).unwrap();
+                wait.lock().unwrap().recv().unwrap();
+            }
+        })),
+    );
+    let lock = Arc::new(());
+    let (d, held) = (a.clone(), lock.clone());
+    let scan = tokio::spawn(async move { d.sync.scan_watched(&watch, held).await });
+    started.recv().await.unwrap();
+    scan.abort();
+    assert!(scan.await.unwrap_err().is_cancelled());
+    assert_eq!(2, Arc::strong_count(&lock), "freed while still reading");
+    go_on.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while Arc::strong_count(&lock) > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("still held after the scan ended");
+}
+
+/// A replaced the folder with a file while a folder in it was deleted elsewhere. As the service does it,
+/// only a run with news makes the others run: the file has to reach them that way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_in_place_of_a_folder_reaches_every_device() {
+    let d = [Device::new(1), Device::new(2), Device::new(3)];
+    d[0].write("d/e/h/i.txt", b"one");
+    settle(&[&d[0], &d[1], &d[2]]).await;
+    std::fs::remove_dir_all(d[0].root.join("d")).unwrap();
+    d[0].write("d", b"a file now");
+    std::fs::remove_dir_all(d[2].root.join("d/e/h")).unwrap();
+    d[2].sync.scan().await.unwrap();
+    std::fs::remove_dir_all(d[1].root.join("d/e")).unwrap();
+    settle(&[&d[1], &d[2]]).await;
+    let mut due = std::collections::VecDeque::from([0]);
+    while let Some(i) = due.pop_front() {
+        let mut news = d[i].sync.scan().await.unwrap().changed > 0;
+        let others = [(i + 1) % 3, (i + 2) % 3];
+        for j in others {
+            let r = d[i].pull_from(&d[j]).await;
+            news |= r.taken + r.conflicts > 0 || (r.adopted > 0 && r.deferred == 0);
+        }
+        due.extend(others.into_iter().filter(|_| news));
+    }
+    for x in &d {
+        assert!(x.root.join("d").is_file());
+    }
+}
+
+/// A pull that made `d` again for an edited file was stopped, and another program has `d` open at the next
+/// scan. B deletes `d` too: it stays deleted.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_open_elsewhere_after_a_stop_stays_deleted() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("d/x.txt", b"one");
+    settle(&[&a, &b]).await;
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    b.write("d/x.txt", b"edited on B");
+    b.sync.scan().await.unwrap();
+    a.restart(Some(FaultPlan::stop_at(0)));
+    a.sync.scan().await.unwrap();
+    assert!(a.sync.pull(&a.link_to(&b)).await.is_err());
+    a.restart(None);
+    // Opened without sharing its deletion.
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .custom_flags(0x0200_0000)
+        .open(a.root.join("d"));
+    std::fs::remove_dir_all(b.root.join("d")).unwrap();
+    a.sync.scan().await.unwrap();
+    drop(open);
+    settle(&[&a, &b]).await;
+    assert_eq!(
+        (false, false),
+        (a.root.join("d").exists(), b.root.join("d").exists())
+    );
+}
+
+/// The same stop, then the person puts a file where the folder was. Linux and macOS answer "not a directory"
+/// for `d/x.txt` then, not "not found".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_where_the_folder_was_after_a_stop_does_not_end_every_scan() {
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("d/x.txt", b"one");
+    settle(&[&a, &b]).await;
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    b.write("d/x.txt", b"edited on B");
+    b.sync.scan().await.unwrap();
+    a.restart(Some(FaultPlan::stop_at(0)));
+    a.sync.scan().await.unwrap();
+    assert!(a.sync.pull(&a.link_to(&b)).await.is_err());
+    a.restart(None);
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    a.write("d", b"a file of mine");
+    a.sync.scan().await.unwrap();
+}
+
+/// Keeps other programs from reading `path` until the guard goes.
+struct Closed {
+    #[cfg(windows)]
+    _open: std::fs::File,
+    #[cfg(unix)]
+    path: std::path::PathBuf,
+}
+
+fn close_off(path: &std::path::Path) -> Closed {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut how = std::fs::OpenOptions::new();
+        // Shared with nobody; the flag lets a folder be opened too.
+        how.read(true).share_mode(0).custom_flags(0x0200_0000);
+        Closed {
+            _open: how.open(path).unwrap(),
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0)).unwrap();
+        Closed {
+            path: path.to_owned(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Closed {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// A file and a folder that can't be read now hold up nothing else, and nothing in them reads as
+/// deleted or changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_cant_be_read_holds_up_nothing_else() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("open.txt", b"one");
+    a.write("shut/in/x.txt", b"in there");
+    settle(&[&a, &b]).await;
+    a.write("open.txt", b"edited, and open in a program");
+    a.write("new.txt", b"new, and open in a program");
+    a.write("fine.txt", b"fine");
+    let closed = ["open.txt", "new.txt", "shut"].map(|p| close_off(&a.root.join(p)));
+    let r = a.sync.scan().await.unwrap();
+    assert_eq!(vec!["new.txt", "open.txt"], r.unread_files);
+    assert_eq!(vec!["shut"], r.unread_folders);
+    assert_eq!(2, r.unread_notes().len());
+    b.pull_from(&a).await;
+    assert_eq!(b"fine".to_vec(), b.files()["fine.txt"]);
+    assert_eq!(b"one".to_vec(), b.files()["open.txt"]);
+    assert_eq!(b"in there".to_vec(), b.files()["shut/in/x.txt"]);
+    drop(closed);
+    settle(&[&a, &b]).await;
+    assert_eq!(a.files(), b.files());
+    assert_eq!(4, b.files().len());
+}
+
+/// A name with a backslash in it is refused by every other device: it stays here, and the rest syncs.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_no_device_accepts_holds_up_nothing_else() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("fine.txt", b"fine");
+    a.write("a\\b.txt", b"odd");
+    a.write("c\\d/x.txt", b"in an odd folder");
+    let r = a.sync.scan().await.unwrap();
+    assert_eq!(
+        (vec!["a\\b.txt".to_owned()], 1),
+        (r.unread_files, r.unread_folders.len())
+    );
+    for _ in 0..2 {
+        assert_eq!(0, b.pull_from(&a).await.deferred);
+        assert_eq!(PullReport::default(), a.pull_from(&b).await);
+    }
+    assert_eq!(vec!["fine.txt"], b.files().into_keys().collect::<Vec<_>>());
+}
+
+/// The folder a stopped pull made stays open in a program: scans leave it out for a day, and then it
+/// counts like any other folder.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_stays_open_after_a_stop_is_given_up_after_a_day() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("d/e/x.txt", b"one");
+    settle(&[&a, &b]).await;
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    b.write("d/e/x.txt", b"edited on B");
+    b.sync.scan().await.unwrap();
+    a.restart(Some(FaultPlan::stop_at(0)));
+    a.sync.scan().await.unwrap();
+    assert!(a.sync.pull(&a.link_to(&b)).await.is_err());
+    a.restart(None);
+    let mut how = std::fs::OpenOptions::new();
+    how.read(true).share_mode(3).custom_flags(0x0200_0000);
+    let _open = how.open(a.root.join("d/e")).unwrap();
+    let minute = 60 * 1000;
+    for _ in 0..2 {
+        assert_eq!(0, a.sync.scan().await.unwrap().changed);
+        a.clock.0.fetch_add((12 * 60 - 1) * minute, Ordering::Relaxed);
+    }
+    assert_eq!(0, a.sync.scan().await.unwrap().changed);
+    a.clock.0.fetch_add(3 * minute, Ordering::Relaxed);
+    assert_eq!(2, a.sync.scan().await.unwrap().changed, "d and d/e");
+    assert_eq!(0, a.sync.scan().await.unwrap().changed);
+}
+
+/// A stopped pull left the empty folder `d`, and a program has it open. B makes `d` again and deletes it
+/// before A has the file in it: `d` stays deleted.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_noted_folder_made_and_deleted_again_elsewhere_stays_deleted() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("d/x.txt", b"one");
+    settle(&[&a, &b]).await;
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    b.write("d/x.txt", b"edited on B");
+    b.sync.scan().await.unwrap();
+    a.restart(Some(FaultPlan::stop_at(0)));
+    a.sync.scan().await.unwrap();
+    assert!(a.sync.pull(&a.link_to(&b)).await.is_err());
+    a.restart(None);
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .custom_flags(0x0200_0000)
+        .open(a.root.join("d"))
+        .unwrap();
+    std::fs::remove_dir_all(b.root.join("d")).unwrap();
+    settle(&[&a, &b]).await;
+    b.write("d/e/x.txt", b"made again");
+    b.sync.scan().await.unwrap();
+    // Gone before A asks for it, and before B's next scan.
+    std::fs::remove_dir_all(b.root.join("d")).unwrap();
+    a.pull_from(&b).await;
+    for _ in 0..3 {
+        b.pull_from(&a).await;
+        a.pull_from(&b).await;
+    }
+    assert!(!b.root.join("d").exists());
+    drop(open);
+    settle(&[&a, &b]).await;
+    assert_eq!(
+        (false, false),
+        (a.root.join("d").exists(), b.root.join("d").exists())
+    );
+}
+
+/// The same folder, and B keeps what it made: everything arrives while the program still has `d` open, and
+/// `d` is B's folder then, not one made here. Also when both had deleted `d` without knowing of each other.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_made_again_elsewhere_arrives_where_a_stopped_pull_left_an_empty_one() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for apart in [false, true] {
+        let (mut a, b) = (Device::new(1), Device::new(2));
+        a.write("d/x.txt", b"one");
+        settle(&[&a, &b]).await;
+        std::fs::remove_dir_all(a.root.join("d")).unwrap();
+        b.write("d/x.txt", b"edited on B");
+        b.sync.scan().await.unwrap();
+        a.restart(Some(FaultPlan::stop_at(0)));
+        a.sync.scan().await.unwrap();
+        assert!(a.sync.pull(&a.link_to(&b)).await.is_err());
+        a.restart(None);
+        let _open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .custom_flags(0x0200_0000)
+            .open(a.root.join("d"))
+            .unwrap();
+        std::fs::remove_dir_all(b.root.join("d")).unwrap();
+        b.sync.scan().await.unwrap();
+        if !apart {
+            settle(&[&a, &b]).await;
+        }
+        b.write("d/e/x.txt", b"made again");
+        b.sync.scan().await.unwrap();
+        assert_eq!(0, a.pull_from(&b).await.deferred, "apart: {apart}");
+        assert_eq!(b.files(), a.files());
+        assert_eq!(0, a.sync.scan().await.unwrap().changed, "apart: {apart}");
+        settle(&[&a, &b]).await;
+        assert_eq!(vec!["d/e/x.txt"], a.files().into_keys().collect::<Vec<_>>());
+    }
 }

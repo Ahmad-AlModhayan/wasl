@@ -1,7 +1,9 @@
 //! An in-memory Drive: real ids, versions, MD5s, a bin, duplicate names and failure injection, so
 //! whole runs can be tested without the network.
 
-use crate::remote::{ItemUpdate, Listing, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec};
+use crate::remote::{
+    ItemUpdate, Listing, Named, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec, Whereabouts,
+};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
@@ -10,6 +12,8 @@ use wasl_core::RemoteEntry;
 use wasl_drive::{DriveError, Result};
 
 pub const ROOT_ID: &str = "root";
+/// The top folder's own ID. As on Drive, an item is said to be in this one, not in the alias.
+const REAL_ROOT_ID: &str = "0AROOT";
 
 #[derive(Debug, Clone)]
 struct Node {
@@ -50,6 +54,8 @@ pub enum Op {
     Upload,
     CreateFolder,
     Trash,
+    /// [`Remote::whereabouts`].
+    Whereabouts,
 }
 
 #[derive(Default)]
@@ -527,6 +533,33 @@ impl Remote for MemoryRemote {
         }
     }
 
+    async fn real_id(&self, folder_id: &str) -> Result<String> {
+        Ok(if folder_id == ROOT_ID {
+            REAL_ROOT_ID
+        } else {
+            folder_id
+        }
+        .to_owned())
+    }
+
+    async fn whereabouts(&self, id: &str) -> Result<Whereabouts> {
+        self.enter(Op::Whereabouts, None)?;
+        let s = self.st();
+        let id = if id == REAL_ROOT_ID { ROOT_ID } else { id };
+        // As on Drive, what is in a folder in the bin is in the bin too.
+        let mut at = Some(id);
+        while let Some(i) = at {
+            match s.nodes.get(i) {
+                Some(n) if !n.trashed => at = n.parent.as_deref(),
+                _ => return Ok(Whereabouts::Gone),
+            }
+        }
+        let parent = s.nodes.get(id).and_then(|n| n.parent.clone());
+        Ok(Whereabouts::In(
+            parent.map(|p| if p == ROOT_ID { REAL_ROOT_ID.to_owned() } else { p }),
+        ))
+    }
+
     async fn upload_with_properties(
         &self,
         spec: UploadSpec<'_>,
@@ -573,6 +606,52 @@ impl Remote for MemoryRemote {
             n.properties.insert((*k).into(), (*v).into());
         }
         Ok(info(&id, n))
+    }
+
+    async fn folders_above(&self, id: &str) -> Result<Vec<String>> {
+        let s = self.st();
+        if !s.nodes.get(id).is_some_and(|n| n.is_dir && !n.trashed) {
+            return Err(DriveError::NotFound(id.into()));
+        }
+        let mut above = vec![id.to_owned()];
+        while let Some(parent) = above
+            .last()
+            .and_then(|id| s.nodes.get(id))
+            .and_then(|n| n.parent.clone())
+        {
+            above.push(parent);
+        }
+        Ok(above)
+    }
+
+    async fn named(&self, parent_id: &str, name: &str, _drive_id: Option<&str>) -> Result<Vec<Named>> {
+        let s = self.st();
+        Ok(s.nodes
+            .iter()
+            .filter(|(_, n)| n.parent.as_deref() == Some(parent_id) && n.name == name && !n.trashed)
+            .map(|(id, n)| Named {
+                info: info(id, n),
+                is_dir: n.is_dir,
+                // IDs count up.
+                created: id
+                    .trim_start_matches(|c: char| !c.is_ascii_digit())
+                    .parse()
+                    .unwrap_or(0),
+            })
+            .collect())
+    }
+
+    async fn take_in(&self, parent_id: &str, id: &str) -> Result<Option<RemoteInfo>> {
+        let s = self.st();
+        Ok(s.nodes
+            .get(id)
+            .filter(|n| !n.trashed && n.parent.as_deref() == Some(parent_id))
+            .map(|n| info(id, n)))
+    }
+
+    async fn is_empty_folder(&self, id: &str, _drive_id: Option<&str>) -> Result<bool> {
+        let s = self.st();
+        Ok(!s.nodes.values().any(|n| n.parent.as_deref() == Some(id)))
     }
 
     async fn create_folder(&self, parent_id: &str, name: &str) -> Result<RemoteInfo> {

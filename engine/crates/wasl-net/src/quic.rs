@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -63,6 +63,8 @@ const KEEP_ALIVE: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest wait for one answer; a full-size chunk over a slow link fits well within it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// A chunk can take far longer: the other device may hold what it sends to a speed limit.
+const CHUNK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// How long a closing endpoint keeps its port to say goodbye.
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 const CLOSE_VERSION: u32 = 1;
@@ -150,11 +152,31 @@ impl From<QuicError> for PeerError {
     }
 }
 
-/// Opens the UDP socket at `addr`.
+/// Every address of this device, IPv4 and IPv6, at `port`: where a device listens unless told
+/// otherwise. Without IPv6 on the system it is every IPv4 address.
+pub fn every_address(port: u16) -> SocketAddr {
+    // every address: what the apps listen on. Whoever calls this says why.
+    SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port)
+}
+
+/// `a`, with an IPv4 address in its own form: a socket for both kinds names it `::ffff:a.b.c.d`.
+fn plain(a: SocketAddr) -> SocketAddr {
+    match a {
+        // Keeps the scope, which a link-local address needs.
+        SocketAddr::V6(v6) if v6.ip().to_ipv4_mapped().is_none() => a,
+        _ => SocketAddr::new(a.ip().to_canonical(), a.port()),
+    }
+}
+
+fn in_use(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied)
+}
+
+/// Opens the UDP socket at `addr`. At [`every_address`] it takes IPv4 too.
 ///
-/// Windows opens a port on every address (`0.0.0.0`) also while another program holds it on one of
-/// them, and that program then gets all that is sent there. Other systems refuse. So on Windows the
-/// port is opened on each address first, and those are let go once the real socket is open.
+/// Windows opens a port on every address also while another program holds it on one of them, and
+/// that program then gets all that is sent there. Other systems refuse. So on Windows the port is
+/// opened on each address first, and those are let go once the real socket is open.
 /// (`SO_EXCLUSIVEADDRUSE` would do it in one step, but needs unsafe code here.)
 fn open_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     let _held = if cfg!(windows) && addr.ip().is_unspecified() && addr.port() != 0 {
@@ -162,28 +184,83 @@ fn open_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     } else {
         Vec::new()
     };
-    UdpSocket::bind(addr)
+    if addr.is_ipv4() {
+        return UdpSocket::bind(addr);
+    }
+    let both = open_both(addr);
+    if addr.ip().is_unspecified() {
+        // every address: only when the caller asked for it.
+        or_ipv4(both, SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), addr.port()))
+    } else {
+        both
+    }
 }
 
-/// The port of `every` opened on each address of this computer; an error if one is in use.
+/// A socket at the IPv6 address `addr`, whatever the system's default: for IPv4 as well at `[::]`
+/// or an IPv4 address in its IPv6 form. IPv4 never reaches any other one, and Windows refuses the
+/// IPv4 options QUIC then sets.
+fn open_both(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_only_v6(!addr.ip().is_unspecified() && addr.ip().to_canonical().is_ipv6())?;
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
+}
+
+/// `both`, or a socket at the IPv4 address `v4` on a system without IPv6. A port in use stays an
+/// error: the caller has its own way out of that.
+fn or_ipv4(both: std::io::Result<UdpSocket>, v4: SocketAddr) -> std::io::Result<UdpSocket> {
+    match both {
+        Err(e) if !in_use(&e) => UdpSocket::bind(v4),
+        other => other,
+    }
+}
+
+/// The port of `every` opened on each address of this computer that it covers; an error if one is
+/// in use.
 fn hold_each(every: SocketAddr) -> std::io::Result<Vec<UdpSocket>> {
-    let loopback: IpAddr = match every {
-        SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
-        SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
-    };
-    let mut ips = vec![loopback];
-    for i in if_addrs::get_if_addrs().unwrap_or_default() {
-        if i.ip().is_ipv4() == every.is_ipv4() && !ips.contains(&i.ip()) {
-            ips.push(i.ip());
+    let mine = if_addrs::get_if_addrs().unwrap_or_default();
+    hold(covered(
+        every,
+        mine.iter().map(|i| (i.ip(), i.index.unwrap_or(0))),
+    ))
+}
+
+/// What a socket at `every` covers on a computer with these addresses, each with the number of its
+/// interface.
+fn covered(every: SocketAddr, mine: impl Iterator<Item = (IpAddr, u32)>) -> Vec<SocketAddr> {
+    let at = |ip: IpAddr| SocketAddr::new(ip, every.port());
+    let mut each = vec![at(Ipv4Addr::LOCALHOST.into())];
+    if every.is_ipv6() {
+        each.push(at(Ipv6Addr::LOCALHOST.into()));
+    }
+    for (ip, index) in mine {
+        let a = match ip {
+            // A link-local address is one only together with its interface.
+            IpAddr::V6(ip) if ip.is_unicast_link_local() => {
+                SocketAddr::V6(SocketAddrV6::new(ip, every.port(), 0, index))
+            }
+            ip => at(ip),
+        };
+        if (a.is_ipv4() || every.is_ipv6()) && !each.contains(&a) {
+            each.push(a);
         }
     }
+    if every.is_ipv6() {
+        // `[::]` opens beside another program's `0.0.0.0`, which then gets all the IPv4, and none
+        // of the addresses above is refused for it.
+        // every address: held for a moment, and only when the caller asked for it.
+        each.push(at(Ipv4Addr::UNSPECIFIED.into()));
+    }
+    each
+}
+
+fn hold(each: Vec<SocketAddr>) -> std::io::Result<Vec<UdpSocket>> {
     let mut held = Vec::new();
-    for ip in ips {
-        match UdpSocket::bind(SocketAddr::new(ip, every.port())) {
+    for a in each {
+        match UdpSocket::bind(a) {
             Ok(s) => held.push(s),
-            Err(e) if matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) => {
-                return Err(e);
-            }
+            Err(e) if in_use(&e) => return Err(e),
             // An address that is gone or not ready: nothing can be sent there either.
             Err(_) => {}
         }
@@ -298,7 +375,10 @@ impl Endpoint {
             while let Some(incoming) = endpoint.accept().await {
                 // The socket lets in the addresses this device dials too; a connection from one of
                 // those is still refused.
-                if admit.as_ref().is_some_and(|a| !a(incoming.remote_address())) {
+                if admit
+                    .as_ref()
+                    .is_some_and(|a| !a(plain(incoming.remote_address())))
+                {
                     // No answer, not even a refusal.
                     incoming.ignore();
                     continue;
@@ -321,6 +401,17 @@ impl Endpoint {
         for (peer, conn) in self.accepted.open().values() {
             if !keep(peer) {
                 close_untrusted(conn);
+            }
+        }
+    }
+
+    /// Closes the connections devices have open to this one from an address `beyond` is true for.
+    pub fn close_accepted_from(&self, beyond: impl Fn(DeviceId, SocketAddr) -> bool) {
+        // Asked without the lock: it may take a while, and every new connection needs the lock.
+        let open: Vec<_> = self.accepted.open().values().cloned().collect();
+        for (peer, conn) in open {
+            if beyond(peer, plain(conn.remote_address())) {
+                conn.close(VarInt::from_u32(0), b"closing");
             }
         }
     }
@@ -351,6 +442,7 @@ impl Endpoint {
                 Arc::new(move |pk: &[u8; 32]| DeviceId::from_public_key(pk) == id && trust(pk)) as Trust
             }
         };
+        let addr = plain(addr);
         // Its answers are let in, wherever it is: the person here, or a pair on the internet, asked
         // for it.
         let dialing = self.socket.dialing(addr);
@@ -516,7 +608,7 @@ impl QuicLink {
 
     /// The peer's address.
     pub fn remote_addr(&self) -> SocketAddr {
-        self.conn.remote_address()
+        plain(self.conn.remote_address())
     }
 
     /// Closes the connection.
@@ -536,9 +628,13 @@ impl QuicLink {
     /// One request and its answer, bounded: a peer whose connection stays alive (keep-alives keep it
     /// from idling out) but that never answers must not hold a sync forever (perf audit 2026-10-29).
     async fn request(&self, req: &Request) -> PeerResult<Response> {
-        tokio::time::timeout(REQUEST_TIMEOUT, self.exchange(req))
+        let limit = match req {
+            Request::Chunk { .. } => CHUNK_TIMEOUT,
+            _ => REQUEST_TIMEOUT,
+        };
+        tokio::time::timeout(limit, self.exchange(req))
             .await
-            .map_err(|_| PeerError::Connection(format!("no answer in {} s", REQUEST_TIMEOUT.as_secs())))?
+            .map_err(|_| PeerError::Connection(format!("no answer in {} s", limit.as_secs())))?
     }
 
     async fn exchange(&self, req: &Request) -> PeerResult<Response> {
@@ -549,7 +645,15 @@ impl QuicLink {
             .map_err(|e| PeerError::Connection(e.to_string()))?;
         proto::write_frame(&mut send, &proto::encode(req)).await?;
         send.finish().map_err(|e| PeerError::Connection(e.to_string()))?;
-        let body = proto::read_frame(&mut recv, MAX_FRAME_BYTES).await?;
+        let body = match proto::read_frame(&mut recv, MAX_FRAME_BYTES).await {
+            // An answer cut on its way ([`PeerService::way_left`]) is refused like one not begun.
+            Err(proto::ProtoError::Io(_))
+                if recv.received_reset().await.ok().flatten() == Some(VarInt::from_u32(CLOSE_UNTRUSTED)) =>
+            {
+                return Err(PeerError::NotShared);
+            }
+            read => read?,
+        };
         match proto::decode_response(&body)? {
             Response::Error(e) => Err(e),
             resp => Ok(resp),
@@ -571,6 +675,7 @@ fn unexpected(resp: &Response) -> PeerError {
         Response::Name(_) => "Name",
         Response::Addresses(_) => "Addresses",
         Response::About(_) => "About",
+        Response::OtherWay(_) => "OtherWay",
         Response::Error(_) => "Error",
     };
     PeerError::Protocol(format!("unexpected {name} response"))
@@ -701,6 +806,13 @@ impl PeerLink for QuicLink {
             other => Err(unexpected(&other)),
         }
     }
+
+    async fn other_way(&self, pair: ShareId) -> PeerResult<bool> {
+        match self.request(&Request::OtherWay(pair)).await? {
+            Response::OtherWay(refused) => Ok(refused),
+            other => Err(unexpected(&other)),
+        }
+    }
 }
 
 /// The client side of the hello: says our versions, hears theirs, and settles on the highest
@@ -774,11 +886,13 @@ async fn serve_connection(
             return;
         }
     }
+    let mut asked = false;
     while let Ok((send, recv)) = conn.accept_bi().await {
         if !trust(&pk) {
             close_untrusted(&conn);
             return;
         }
+        asked = true;
         let level_cap = cap.load(Ordering::Relaxed);
         let squeeze = Squeeze {
             level_cap,
@@ -786,9 +900,12 @@ async fn serve_connection(
         };
         // Where the request comes from now (QUIC lets an address change mid-connection).
         let answering = service
-            .for_remote(conn.remote_address())
+            .for_remote(plain(conn.remote_address()))
             .unwrap_or_else(|| service.clone());
         tokio::spawn(serve_stream(peer, answering, send, recv, squeeze));
+    }
+    if asked {
+        service.disconnected(peer);
     }
 }
 
@@ -816,18 +933,59 @@ async fn serve_stream(
     let request = proto::read_frame(&mut recv, MAX_REQUEST_BYTES)
         .await
         .and_then(|body| proto::decode_request(&body));
+    let mut pair = None;
     let response = match request {
-        Ok(req) => answer(service.as_ref(), peer, req, &squeeze).await,
+        Ok(req) => {
+            pair = files_of(&req);
+            tokio::select! {
+                biased;
+                () = way_left(service.as_ref(), peer, pair) => Response::Error(PeerError::NotShared),
+                // The asker gave up, or is gone: a held answer (a speed limit) stops taking its turn.
+                _ = send.stopped() => return,
+                response = answer(service.as_ref(), peer, req, &squeeze) => response,
+            }
+        }
         Err(e) => {
             let _ = recv.stop(VarInt::from_u32(CLOSE_PROTOCOL));
             Response::Error(e.into())
         }
     };
-    if proto::write_frame(&mut send, &proto::encode(&response))
-        .await
-        .is_ok()
-    {
-        let _ = send.finish();
+    let refused = matches!(response, Response::Error(_));
+    let sent = async {
+        if proto::write_frame(&mut send, &proto::encode(&response))
+            .await
+            .is_ok()
+        {
+            let _ = send.finish();
+            // What was written may wait here for a slow network: it counts as sent once it is there.
+            let _ = send.stopped().await;
+        }
+    };
+    let cut = tokio::select! {
+        biased;
+        () = way_left(service.as_ref(), peer, pair.filter(|_| !refused)) => true,
+        () = sent => false,
+    };
+    if cut {
+        let _ = send.reset(VarInt::from_u32(CLOSE_UNTRUSTED));
+    }
+}
+
+/// The pair whose files, or what is known about them, `req` asks for.
+fn files_of(req: &Request) -> Option<ShareId> {
+    match req {
+        Request::ChangesSince { pair, .. }
+        | Request::ChunkList { pair, .. }
+        | Request::Chunk { pair, .. } => Some(*pair),
+        _ => None,
+    }
+}
+
+/// [`PeerService::way_left`] for an answer about `pair`; never ends for any other.
+async fn way_left(service: &dyn PeerService, peer: DeviceId, pair: Option<ShareId>) {
+    match pair {
+        Some(pair) => service.way_left(peer, pair).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -902,6 +1060,7 @@ async fn answer(service: &dyn PeerService, peer: DeviceId, req: Request, squeeze
             Ok(Response::Addresses(ours))
         }
         Request::About => Ok(Response::About(service.about(peer).await)),
+        Request::OtherWay(pair) => Ok(Response::OtherWay(service.other_way(peer, pair).await)),
     };
     let response = result.unwrap_or_else(Response::Error);
     match response.check() {
@@ -1150,6 +1309,43 @@ impl ClientCertVerifier for Verifier {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_system_without_ipv6_listens_on_ipv4() {
+        let v4: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let none = || Err(std::io::Error::from(ErrorKind::Unsupported));
+        assert!(or_ipv4(none(), v4).unwrap().local_addr().unwrap().is_ipv4());
+        // A port in use is not a missing IPv6: the caller takes another port then.
+        let taken = or_ipv4(Err(ErrorKind::AddrInUse.into()), v4);
+        assert_eq!(ErrorKind::AddrInUse, taken.unwrap_err().kind());
+    }
+
+    #[test]
+    fn the_port_check_covers_ipv4_and_ipv6() {
+        let mine: [IpAddr; 4] =
+            ["127.0.0.1", "192.168.1.5", "fe80::5", "2001:db8::5"].map(|a| a.parse().unwrap());
+        let of = |every: &str| {
+            let each = covered(every.parse().unwrap(), mine.into_iter().map(|ip| (ip, 7)));
+            each.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(["127.0.0.1:9", "192.168.1.5:9"], of("0.0.0.0:9")[..]);
+        let both = [
+            "127.0.0.1:9",
+            "[::1]:9",
+            "192.168.1.5:9",
+            "[fe80::5%7]:9",
+            "[2001:db8::5]:9",
+            "0.0.0.0:9",
+        ];
+        assert_eq!(both, of("[::]:9")[..]);
+        for own in ["127.0.0.1:0", "[::1]:0"] {
+            let other = UdpSocket::bind(own).unwrap();
+            let at = other.local_addr().unwrap();
+            assert!(hold(vec![at]).is_err(), "{own}");
+            drop(other);
+            assert_eq!(1, hold(vec![at]).unwrap().len());
+        }
+    }
+
     struct Echo;
 
     #[async_trait]
@@ -1320,6 +1516,7 @@ mod tests {
                         name: format!("{peer}"),
                         files: u64::from(i),
                         bytes: 7,
+                        with_drive: false,
                     })
                     .collect()
             }

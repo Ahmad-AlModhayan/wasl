@@ -259,11 +259,14 @@ async fn a_folder_is_offered_and_accepted_through_the_binding() {
         .unwrap()
         .id;
     std::fs::write(a.root.join("photo.jpg"), b"pixels").unwrap();
-    let share = a.devices.share_pair("p".into(), None).unwrap();
+    let with_b = || {
+        a.devices
+            .share_pair_with("p".into(), None, false, vec![b_id.clone()])
+            .unwrap()
+    };
+    let share = with_b();
     a.devices.sync_pair("p".into()).await.unwrap(); // indexes it
-    a.devices
-        .share_with("p".into(), false, vec![b_id.clone()])
-        .unwrap();
+    assert_eq!(share, with_b(), "shared already: it keeps its code");
     let sharing = a.devices.sharing("p".into()).unwrap().unwrap();
     assert_eq!((false, vec![b_id]), (sharing.all_devices, sharing.devices));
 
@@ -677,4 +680,40 @@ async fn a_device_needing_an_update_comes_back_typed_through_the_binding() {
         Err(ConnectError::Failed { .. })
     ));
     a.devices.shutdown();
+}
+
+#[allow(clippy::result_large_err)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_for_one_way_is_refused_with_words_when_that_way_is_not_there() {
+    let a = phone("Pixel").await;
+    let ask = |by: &str, lang| {
+        let (d, by) = (a.devices.clone(), by.to_owned());
+        std::thread::spawn(move || d.invite_by(by.into(), lang))
+            .join()
+            .unwrap()
+    };
+    let wasl_mobile::InviteError::Refused { words } = ask("my desk", wasl_proto::Lang::Ar).unwrap_err();
+    assert_eq!("pair.bad_address", words.key);
+    assert!(words.text.contains("ليس"), "{}", words.text);
+    let made = ask("127.0.0.1", wasl_proto::Lang::En).unwrap();
+    assert_eq!("127.0.0.1", made.find_by.as_str());
+    assert!(made.code.is_some());
+}
+
+/// Two calls at once on a folder that isn't shared yet: both return the code it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_calls_at_once_give_the_code_the_folder_has() {
+    let a = phone("Phone").await;
+    for _ in 0..50 {
+        let calls: Vec<_> = (0..2)
+            .map(|_| {
+                let d = a.devices.clone();
+                std::thread::spawn(move || d.share_pair_with("p".into(), None, false, vec![]).unwrap())
+            })
+            .collect();
+        let codes: Vec<String> = calls.into_iter().map(|c| c.join().unwrap()).collect();
+        let now = a.devices.share_pair("p".into(), None).unwrap();
+        assert_eq!(vec![now.clone(), now], codes);
+        a.devices.unshare_pair("p".into()).unwrap();
+    }
 }

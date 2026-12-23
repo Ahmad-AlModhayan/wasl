@@ -86,9 +86,9 @@ pub fn interval_minutes(pair: &Pair, global: Option<u32>) -> u32 {
 }
 
 /// A pair runs without being asked only once it is on, not paused, and its first plan was seen
-/// (a new pair is held for the preview).
+/// (a new pair is held for the preview; one whose Drive side alone waits syncs with devices).
 pub fn runs_on_its_own(pair: &Pair) -> bool {
-    pair.enabled && !pair.paused && !pair.status.hold_for_preview
+    pair.enabled && !pair.paused && (!pair.status.hold_for_preview || pair.status.drive_waits)
 }
 
 /// Whether a pair's scheduled run is due at `now_ms`.

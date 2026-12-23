@@ -124,7 +124,7 @@ impl Daemon {
         store.lock().set_log(log.clone());
         let mut failed = StartFailed(Some(log));
         let tokens = Arc::new(DesktopTokens::new(cfg.oauth, cfg.secrets.clone(), store.clone()));
-        let client = Arc::new(match cfg.drive_endpoints {
+        let client = match cfg.drive_endpoints {
             Some(endpoints) => DriveClient::with_http(
                 DriveClient::http_client_builder()
                     .build()
@@ -136,7 +136,12 @@ impl Daemon {
                 },
             ),
             None => DriveClient::new(tokens.clone()).map_err(|e| e.to_string())?,
-        });
+        };
+        let limits = {
+            let s = store.lock();
+            (s.upload_limiter(), s.download_limiter())
+        };
+        let client = Arc::new(client.with_limiters(limits.0, limits.1));
         let vaults = Arc::new(Vaults::new(
             store.clone(),
             cfg.vault_keys.clone(),
@@ -318,6 +323,9 @@ impl Daemon {
 
     /// Runs one pair across its route (`Pairs::run`) and tells the clients.
     pub async fn run(&self, pair_id: &str, trigger: Trigger) -> wasl_engine::RunOutcome {
+        if trigger == Trigger::Preview && self.pairs.start_waits(&self.engine, pair_id) {
+            self.emit(Event::Changed);
+        }
         let outcome = self
             .pairs
             .run(&self.engine, self.devices.as_deref(), pair_id, trigger)
@@ -367,7 +375,7 @@ impl Daemon {
             .pairs()?
             .into_iter()
             .filter(|p| p.vault_id.as_deref() == Some(vault_id))
-            .filter(|p| p.enabled && !p.paused && !p.status.hold_for_preview)
+            .filter(|p| p.enabled && !p.paused && !p.status.waits_for_preview())
             .map(|p| p.id)
             .collect();
         let (me, id) = (self.clone(), vault_id.to_owned());
@@ -454,6 +462,56 @@ impl Daemon {
                 "Device sync is off on this computer.",
             )
         })
+    }
+
+    /// The code to share the pair `id` as: `share` when given, else the one it has, else a new one.
+    /// Refused when it is no code or another pair here uses it. And the pair.
+    fn share_to_use(
+        s: &wasl_store::Store,
+        id: &str,
+        share: Option<String>,
+    ) -> Result<(wasl_net::ShareId, Pair), RemoteError> {
+        // Without a code, a pair already shared keeps its code: a new one would cut off
+        // the devices using it.
+        let existing = s.share_id(id).map_err(store_err)?;
+        let share = match (share, existing) {
+            (Some(code), _) => wasl_net::ShareId::from_hex(code.trim()).ok_or_else(|| {
+                RemoteError::refused(
+                    ErrorKind::Invalid,
+                    "refused.bad_share_code",
+                    Values::default(),
+                    format!("Not a share code: {code}"),
+                )
+            })?,
+            (None, Some(old)) => wasl_net::ShareId::from_hex(&old).ok_or_else(|| {
+                RemoteError::refused(
+                    ErrorKind::Invalid,
+                    "refused.share_code_damaged",
+                    Values::default(),
+                    "This pair's share code is damaged.",
+                )
+            })?,
+            (None, None) => wasl_net::ShareId::random(),
+        };
+        let pair = s.get_pair(id).map_err(store_err)?.ok_or_else(|| {
+            RemoteError::refused(
+                ErrorKind::NotFound,
+                "refused.no_pair",
+                Values::default(),
+                format!("No pair {id}"),
+            )
+        })?;
+        if let Some(other) = s.pair_for_share(&share.to_hex()).map_err(store_err)?
+            && other != id
+        {
+            return Err(RemoteError::refused(
+                ErrorKind::Invalid,
+                "refused.share_in_use",
+                Values::default(),
+                "Another pair on this computer already uses that share code.",
+            ));
+        }
+        Ok((share, pair))
     }
 
     fn devices_or_off(&self) -> Result<&Arc<Devices>, RemoteError> {
@@ -712,6 +770,50 @@ impl Daemon {
         Ok(out)
     }
 
+    /// The deepest folder of the path that exists, and the names below it that don't yet.
+    async fn walk_drive_path(
+        &self,
+        account: &str,
+        path: &str,
+    ) -> Result<(DriveFolder, Vec<String>), RemoteError> {
+        let trimmed = path.trim().trim_matches('/');
+        let rest = trimmed
+            .strip_prefix("My Drive")
+            .unwrap_or(trimmed)
+            .trim_matches('/');
+        let parts: Vec<&str> = rest.split('/').filter(|p: &&str| !p.is_empty()).collect();
+        let mut found = 0;
+        let mut current = DriveFolder {
+            id: wasl_drive::MY_DRIVE.into(),
+            name: "My Drive".into(),
+            drive_id: None,
+        };
+        for part in &parts {
+            let children = self.drive_folders(account, &current.id).await?;
+            let mut named = children.into_iter().filter(|f| f.name == *part);
+            let Some(mut child) = named.next() else {
+                break;
+            };
+            if named.next().is_some() {
+                // Of several with one name, the one made first, as in a sync
+                // (`wasl_engine::Named::made`): every device finds the same one.
+                let found = self.client.list_named(account, &current.id, part, None).await;
+                let found = found.map_err(drive_err)?;
+                let first = found.into_iter().filter(|f| f.is_folder());
+                if let Some(f) = first.min_by_key(|f| (f.created_ms(), f.id.clone())) {
+                    child = DriveFolder {
+                        id: f.id,
+                        name: f.name,
+                        drive_id: f.drive_id,
+                    };
+                }
+            }
+            current = child;
+            found += 1;
+        }
+        Ok((current, parts[found..].iter().map(|p| (*p).to_owned()).collect()))
+    }
+
     /// "My Drive/Photos/2026" (or "/Photos/2026") to the folder, made on the way when `create`.
     async fn resolve_drive_path(
         &self,
@@ -719,44 +821,25 @@ impl Daemon {
         path: &str,
         create: bool,
     ) -> Result<DriveFolder, RemoteError> {
-        let trimmed = path.trim().trim_matches('/');
-        let rest = trimmed
-            .strip_prefix("My Drive")
-            .unwrap_or(trimmed)
-            .trim_matches('/');
-        let mut current = DriveFolder {
-            id: "root".into(),
-            name: "My Drive".into(),
-            drive_id: None,
-        };
-        for part in rest.split('/').filter(|p| !p.is_empty()) {
-            let found = self
-                .drive_folders(account, &current.id)
-                .await?
-                .into_iter()
-                .find(|f| f.name == part);
-            current = match found {
-                Some(f) => f,
-                None if create => {
-                    let f = self
-                        .client
-                        .create_folder(account, &current.id, part)
-                        .await
-                        .map_err(drive_err)?;
-                    DriveFolder {
-                        id: f.id,
-                        name: f.name,
-                        drive_id: f.drive_id,
-                    }
-                }
-                None => {
-                    return Err(RemoteError::refused(
-                        ErrorKind::NotFound,
-                        "refused.no_drive_folder_named",
-                        Values::default().file(part).folder(&current.name),
-                        format!("There is no folder \"{part}\" in {} on Drive", current.name),
-                    ));
-                }
+        let (mut current, missing) = self.walk_drive_path(account, path).await?;
+        for part in missing {
+            if !create {
+                return Err(RemoteError::refused(
+                    ErrorKind::NotFound,
+                    "refused.no_drive_folder_named",
+                    Values::default().file(&part).folder(&current.name),
+                    format!("There is no folder \"{part}\" in {} on Drive", current.name),
+                ));
+            }
+            let f = self
+                .client
+                .create_folder(account, &current.id, &part)
+                .await
+                .map_err(drive_err)?;
+            current = DriveFolder {
+                id: f.id,
+                name: f.name,
+                drive_id: f.drive_id,
             };
         }
         Ok(current)
@@ -795,19 +878,91 @@ impl Daemon {
                     .update(e, patched(&pair, changes)?)
                     .await
                     .map_err(|err| pair_err(err, lang))?;
+                if let Some(d) = &self.devices {
+                    d.folder_saved();
+                }
                 self.emit(Event::Changed);
                 ok(())
             }
             Request::UpdatePair { pair, lang } => {
-                let _edit = self.editing(&pair.id).await;
+                let _edit = self.editing(pair.id()).await;
+                let stored = self.store.lock().get_pair(pair.id()).map_err(store_err)?;
+                let pair = pair.over(stored.as_ref());
                 // The same pair rules and the same save as the phone's (ADR-0001, wasl#12).
                 let lang = lang.unwrap_or(Lang::En);
                 self.pairs
                     .update(e, pair)
                     .await
                     .map_err(|err| pair_err(err, lang))?;
+                if let Some(d) = &self.devices {
+                    d.folder_saved();
+                }
                 self.emit(Event::Changed);
                 ok(())
+            }
+            Request::AddDrive {
+                id,
+                account,
+                folder_id,
+                drive_id,
+                remote_path,
+                create,
+                lang,
+            } => {
+                let lang = lang.unwrap_or(Lang::En);
+                let _edit = self.editing(&id).await;
+                let to = match folder_id.filter(|f| !f.trim().is_empty()) {
+                    Some(folder_id) => wasl_pairs::DriveSide {
+                        account_id: account,
+                        folder_id,
+                        drive_id,
+                        remote_path,
+                        vault_id: None,
+                    },
+                    None => {
+                        // Asked first, so a refusal leaves no new folder on Drive.
+                        let pair = self
+                            .pairs
+                            .can_add_drive(e, &id)
+                            .map_err(|err| pair_err(err, lang))?;
+                        let signed_in = |err: RemoteError| match err.kind {
+                            ErrorKind::Auth => {
+                                let pair = pair.name.clone();
+                                pair_err(wasl_pairs::Problem::DriveSignedOut { pair }.into(), lang)
+                            }
+                            _ => err,
+                        };
+                        let side = |found: DriveFolder| wasl_pairs::DriveSide {
+                            account_id: account.clone(),
+                            folder_id: found.id,
+                            drive_id: found.drive_id,
+                            remote_path: remote_path.clone(),
+                            vault_id: None,
+                        };
+                        let (there, missing) = self
+                            .walk_drive_path(&account, &remote_path)
+                            .await
+                            .map_err(signed_in)?;
+                        if create && !missing.is_empty() {
+                            self.pairs
+                                .can_add_drive_in(e, &id, &side(there))
+                                .await
+                                .map_err(|err| pair_err(err, lang))?;
+                        }
+                        let found = self
+                            .resolve_drive_path(&account, &remote_path, create)
+                            .await
+                            .map_err(signed_in)?;
+                        side(found)
+                    }
+                };
+                let pair = self
+                    .pairs
+                    .add_drive(e, &id, to)
+                    .await
+                    .map_err(|err| pair_err(err, lang))?;
+                self.emit(Event::Changed);
+                ok(pair)
             }
             Request::DeletePair { id, lang } => {
                 // Refused while an agent's changes on the pair wait (#134); a running sync is
@@ -854,6 +1009,11 @@ impl Daemon {
                     Some(lang) => preview.in_lang(lang),
                     None => preview,
                 })
+            }
+            Request::PreviewProgress { id } => ok(e.preview_progress(&id)),
+            Request::CancelPreview { id } => {
+                e.cancel_preview(&id);
+                ok(())
             }
             Request::Sync { id, trigger } => {
                 let outcome = self.run(&id, trigger).await;
@@ -1238,6 +1398,12 @@ impl Daemon {
                 create,
             } => ok(self.resolve_drive_path(&account, &path, create).await?),
             Request::Devices => ok(self.devices_info()),
+            Request::SpeedLimits => ok(self.store.lock().speed_limits()),
+            Request::SetSpeedLimits { limits } => {
+                self.store.lock().set_speed_limits(limits).map_err(store_err)?;
+                self.emit(Event::Changed);
+                ok(self.store.lock().speed_limits())
+            }
             Request::DeviceName => ok(self.device_name()?),
             Request::SetDeviceName { name } => ok(self.set_device_name(&name)?),
             Request::DevicePort { lang } => ok(self.devices_or_off()?.port(lang)),
@@ -1288,30 +1454,23 @@ impl Daemon {
                         )
                     })?
                     .collect();
-                let mut last = format!("Can't find {address}");
-                let mut needs_update = None;
-                let mut was_reset = None;
-                for a in addrs {
-                    match d.connect(a).await {
-                        Ok(id) => {
-                            self.emit(Event::Changed);
-                            return ok(id.to_string());
-                        }
-                        // The device is there but too old (or this one is): that says more than
-                        // a later address that simply wasn't reachable.
-                        Err(wasl_devices::ConnectError::NeedsUpdate(n)) => {
-                            last = n.words.text.clone();
-                            needs_update = Some(n);
-                        }
-                        Err(e) if needs_update.is_some() => drop(e),
-                        Err(wasl_devices::ConnectError::WasReset(r)) => {
-                            last = r.words.text.clone();
-                            was_reset = Some(r);
-                        }
-                        Err(e) if was_reset.is_none() => last = e.to_string(),
-                        Err(_) => {}
+                let (mut needs_update, mut was_reset) = (None, None);
+                let last = match d.connect_any(&addrs).await {
+                    Some(Ok(id)) => {
+                        self.emit(Event::Changed);
+                        return ok(id.to_string());
                     }
-                }
+                    Some(Err(e)) => {
+                        let said = e.to_string();
+                        match e {
+                            wasl_devices::ConnectError::NeedsUpdate(n) => needs_update = Some(n),
+                            wasl_devices::ConnectError::WasReset(r) => was_reset = Some(r),
+                            wasl_devices::ConnectError::Failed(_) => {}
+                        }
+                        said
+                    }
+                    None => format!("Can't find {address}"),
+                };
                 // Still a network failure to a client from before `needs_update` existed.
                 let mut err = RemoteError::refused(
                     ErrorKind::Network,
@@ -1332,47 +1491,10 @@ impl Daemon {
             Request::SharePair { id, share } => {
                 let _edit = self.editing(&id).await;
                 self.devices_or_off()?;
-                // Without a code, a pair already shared keeps its code: a new one would cut off
-                // the devices using it.
-                let existing = self.store.lock().share_id(&id).map_err(store_err)?;
-                let share = match (share, existing) {
-                    (Some(code), _) => wasl_net::ShareId::from_hex(code.trim()).ok_or_else(|| {
-                        RemoteError::refused(
-                            ErrorKind::Invalid,
-                            "refused.bad_share_code",
-                            Values::default(),
-                            format!("Not a share code: {code}"),
-                        )
-                    })?,
-                    (None, Some(old)) => wasl_net::ShareId::from_hex(&old).ok_or_else(|| {
-                        RemoteError::refused(
-                            ErrorKind::Invalid,
-                            "refused.share_code_damaged",
-                            Values::default(),
-                            "This pair's share code is damaged.",
-                        )
-                    })?,
-                    (None, None) => wasl_net::ShareId::random(),
-                };
+                // Chosen and saved under one lock: an offer accepted onto this folder at the same
+                // moment keeps its share.
                 let s = self.store.lock();
-                let pair = s.get_pair(&id).map_err(store_err)?.ok_or_else(|| {
-                    RemoteError::refused(
-                        ErrorKind::NotFound,
-                        "refused.no_pair",
-                        Values::default(),
-                        format!("No pair {id}"),
-                    )
-                })?;
-                if let Some(other) = s.pair_for_share(&share.to_hex()).map_err(store_err)?
-                    && other != id
-                {
-                    return Err(RemoteError::refused(
-                        ErrorKind::Invalid,
-                        "refused.share_in_use",
-                        Values::default(),
-                        "Another pair on this computer already uses that share code.",
-                    ));
-                }
+                let (share, pair) = Self::share_to_use(&s, &id, share)?;
                 s.set_share_id(&id, &share.to_hex()).map_err(store_err)?;
                 if pair.route == wasl_core::Route::Drive {
                     let route = if pair.drive_folder_id.is_some() {
@@ -1422,6 +1544,26 @@ impl Daemon {
                 self.emit(Event::Changed);
                 ok(())
             }
+            Request::SharePairWith {
+                id,
+                share,
+                all,
+                devices,
+            } => {
+                let _edit = self.editing(&id).await;
+                let d = self.devices_or_off()?;
+                let ids = devices
+                    .iter()
+                    .map(|s| device_id(s))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let given = share.is_some();
+                let (share, _) = Self::share_to_use(&self.store.lock(), &id, share)?;
+                let share = d
+                    .share_pair_with(&id, given.then_some(share), all, &ids)
+                    .map_err(refusal)?;
+                self.emit(Event::Changed);
+                ok(share.to_hex())
+            }
             Request::Offers => ok(self.devices.as_ref().map(|d| d.offers()).unwrap_or_default()),
             Request::DeclineOffer { share, from } => {
                 let d = self.devices_or_off()?;
@@ -1450,7 +1592,11 @@ impl Daemon {
                 self.emit(Event::Changed);
                 ok(())
             }
-            Request::InviteDevice => ok(self.pairing_or_off()?.invite().map_err(refusal)?),
+            Request::InviteDevice { find_by } => {
+                ok(self.pairing_or_off()?.invite_by(&find_by).map_err(|e| {
+                    RemoteError::refused(ErrorKind::Invalid, e.key, (*e.values).clone(), e.to_string())
+                })?)
+            }
             Request::JoinDevice { code, addresses } => {
                 self.pairing_or_off()?
                     .join_at(&code, &addresses)
@@ -1754,6 +1900,7 @@ pub fn engine_err(e: EngineError) -> RemoteError {
     };
     let message = e.to_string();
     match &e {
+        EngineError::Said { key, values } => RemoteError::refused(kind, key, (**values).clone(), message),
         EngineError::Other(m) | EngineError::Store(wasl_store::StoreError::Refused(m)) => {
             typed(kind, m, message)
         }

@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 
 use crate::limiter::BandwidthLimiter;
 use crate::models::{
-    About, ChangeList, DriveFile, DriveList, FILE_FIELDS, FOLDER_MIME, FileList, NewFileMetadata,
+    About, ChangeList, DriveFile, DriveList, FILE_FIELDS, FOLDER_MIME, FileList, MY_DRIVE, NewFileMetadata,
     PatchFileMetadata, PatchRevision, Revision, RevisionList, SharedDrive, StartPageToken,
 };
 use crate::{DriveError, Result};
@@ -60,7 +60,10 @@ pub struct DriveClientConfig {
     /// the sync's stall watchdog covers them). `None` disables it, which tests on paused tokio time
     /// need: a pending timer would be auto-advanced while they wait on real socket I/O.
     pub call_timeout: Option<Duration>,
-    pub limiter: BandwidthLimiter,
+    /// Holds what is sent to Drive.
+    pub upload_limiter: BandwidthLimiter,
+    /// Holds what is received from Drive.
+    pub download_limiter: BandwidthLimiter,
 }
 
 impl Default for DriveClientConfig {
@@ -68,7 +71,8 @@ impl Default for DriveClientConfig {
         DriveClientConfig {
             endpoints: DriveEndpoints::default(),
             call_timeout: Some(DriveClient::CALL_TIMEOUT),
-            limiter: BandwidthLimiter::global().clone(),
+            upload_limiter: BandwidthLimiter::new(),
+            download_limiter: BandwidthLimiter::new(),
         }
     }
 }
@@ -319,6 +323,13 @@ impl DriveClient {
         DriveClient { http, tokens, cfg }
     }
 
+    /// The same client holding its transfers to these limits.
+    pub fn with_limiters(mut self, upload: BandwidthLimiter, download: BandwidthLimiter) -> Self {
+        self.cfg.upload_limiter = upload;
+        self.cfg.download_limiter = download;
+        self
+    }
+
     pub fn config(&self) -> &DriveClientConfig {
         &self.cfg
     }
@@ -439,7 +450,7 @@ impl DriveClient {
 
     /// The id of the My Drive root.
     pub async fn root_id(&self, account: &str) -> Result<String> {
-        Ok(self.get_file(account, "root").await?.id)
+        Ok(self.get_file(account, MY_DRIVE).await?.id)
     }
 
     pub async fn get_file(&self, account: &str, file_id: &str) -> Result<DriveFile> {
@@ -456,8 +467,34 @@ impl DriveClient {
     }
 
     pub async fn list_page(&self, account: &str, page: &ListPage<'_>) -> Result<FileList> {
+        self.list_page_fields(account, page, FILE_FIELDS).await
+    }
+
+    /// The items called exactly `name` directly in `parent_id`, with when Drive made them.
+    pub async fn list_named(
+        &self,
+        account: &str,
+        parent_id: &str,
+        name: &str,
+        drive_id: Option<&str>,
+    ) -> Result<Vec<DriveFile>> {
+        let quoted = name.replace('\\', "\\\\").replace('\'', "\\'");
+        let q = format!("'{parent_id}' in parents and name = '{quoted}' and trashed = false");
+        let page = ListPage {
+            q: Some(&q),
+            drive_id,
+            ..ListPage::default()
+        };
+        let fields = format!("{FILE_FIELDS},createdTime");
+        let mut found = self.list_page_fields(account, &page, &fields).await?.files;
+        // Drive compares names without regard to case.
+        found.retain(|f| f.name == name);
+        Ok(found)
+    }
+
+    async fn list_page_fields(&self, account: &str, page: &ListPage<'_>, fields: &str) -> Result<FileList> {
         let page_size = page.page_size.to_string();
-        let fields = format!("nextPageToken,incompleteSearch,files({FILE_FIELDS})");
+        let fields = format!("nextPageToken,incompleteSearch,files({fields})");
         let shared = page.drive_id.is_some();
         self.get_json(
             account,

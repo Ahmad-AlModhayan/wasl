@@ -3,8 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 use wasl_proto::{
-    BinEntry, ConflictChoice, ConflictUndo, DeviceStatus, FolderStatus, Lang, OplogStatus, OverallState,
-    OverallStatus, Pair, Progress, RunOutcome, SignInCause, Trigger, VersionRef,
+    BinEntry, ConflictChoice, ConflictUndo, DeviceStatus, FindBy, FolderStatus, Lang, OplogStatus,
+    OverallState, OverallStatus, Pair, Progress, RunOutcome, SignInCause, Trigger, VersionRef,
 };
 pub use wasl_proto::{
     DeviceInfo, DeviceKind, DevicePort, DevicesInfo, LinkPath, OfferInfo, OfferStatus, PairSharing,
@@ -19,9 +19,12 @@ fn oplog_list_max() -> u32 {
     OPLOG_LIST_MAX
 }
 
-/// The newest protocol version this build speaks. Bumped when a message changes meaning; a client
-/// and a daemon talk at the highest version both support (see [`VersionRange`]).
-pub const PROTOCOL_VERSION: u32 = 1;
+/// The newest protocol version this build speaks. Bumped when a message changes meaning, or a
+/// request is added that a client must not send to an older daemon; a client and a daemon talk at
+/// the highest version both support (see [`VersionRange`]).
+///
+/// [`Request::since`] says which requests came with which version.
+pub const PROTOCOL_VERSION: u32 = 2;
 /// The oldest protocol version this build still speaks.
 pub const MIN_PROTOCOL_VERSION: u32 = 1;
 
@@ -64,6 +67,202 @@ impl VersionRange {
     }
 }
 
+/// A pair as a client saves it whole: on the wire the same object as [`Pair`]. An app from before
+/// `find_by` leaves that field out, and so says nothing about it. (Every other field is required, or
+/// has "as stored" as its empty value.)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WholePair {
+    pair: Pair,
+    knows_find_by: bool,
+}
+
+impl WholePair {
+    /// The pair to save over `stored`: what the client said nothing about is as stored.
+    pub fn over(self, stored: Option<&Pair>) -> Pair {
+        let mut pair = self.pair;
+        if let Some(stored) = stored.filter(|_| !self.knows_find_by) {
+            pair.find_by = stored.find_by.clone();
+        }
+        pair
+    }
+
+    pub fn id(&self) -> &str {
+        &self.pair.id
+    }
+}
+
+impl From<Pair> for WholePair {
+    fn from(pair: Pair) -> Self {
+        Self {
+            pair,
+            knows_find_by: true,
+        }
+    }
+}
+
+impl Serialize for WholePair {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.pair.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for WholePair {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let fields = serde_json::Value::deserialize(d)?;
+        let knows_find_by = fields.get("find_by").is_some();
+        let pair = serde_json::from_value(fields).map_err(serde::de::Error::custom)?;
+        Ok(Self { pair, knows_find_by })
+    }
+}
+
+/// The catalogue's entry for a daemon too old for what a client asks: the daemon answers a request it
+/// can't read with it, and the client reads it as [`crate::ClientError::NeedsUpdate`].
+pub(crate) const DAEMON_BEHIND: &str = "daemon.daemon_needs_update";
+
+/// Settings a daemon of protocol 1 stores and never reads.
+const SETTINGS_SINCE_2: [&str; 5] = [
+    "bin_retention_days",
+    "local_versions_kept",
+    "speed_limit_up",
+    "speed_limit_down",
+    "device_port",
+];
+
+impl Request {
+    /// The protocol version a daemon must speak to do what this request asks. A daemon of version 1
+    /// stops reading its connection at a request it can't read, and drops a field it doesn't know
+    /// without a word, so a client never sends it either ([`crate::ClientError::NeedsUpdate`]).
+    ///
+    /// Every request is named here on purpose: a new one doesn't compile without its version. A
+    /// field added to an old request counts when leaving it out would do something else than the
+    /// person asked for.
+    pub fn since(&self) -> u32 {
+        match self {
+            Request::PatchPair { .. }
+            | Request::AddDrive { .. }
+            | Request::PreviewProgress { .. }
+            | Request::CancelPreview { .. }
+            | Request::EmptyBinExpecting { .. }
+            | Request::SuggestedFolders
+            | Request::SyncthingFolder { .. }
+            | Request::SpeedLimits
+            | Request::SetSpeedLimits { .. }
+            | Request::DeviceName
+            | Request::SetDeviceName { .. }
+            | Request::DevicePort { .. }
+            | Request::SetDevicePort { .. }
+            | Request::LookForDevices
+            | Request::SharePairWith { .. }
+            | Request::Diagnostics => 2,
+            // Saved without them, the devices would meet another way than chosen, or files the rules
+            // leave out would sync.
+            Request::CreatePair { pair, .. } => pair_since(pair),
+            Request::UpdatePair { pair, .. } => pair_since(&pair.pair),
+            // The code would be opened to every way.
+            Request::InviteDevice { find_by } if !find_by.is_automatic() => 2,
+            Request::SetSetting { key, .. } if SETTINGS_SINCE_2.contains(&key.as_str()) => 2,
+            Request::Status { .. }
+            | Request::Pairs
+            | Request::Pair { .. }
+            | Request::DeletePair { .. }
+            | Request::SetPaused { .. }
+            | Request::Preview { .. }
+            | Request::Sync { .. }
+            | Request::SyncAll { .. }
+            | Request::Cancel { .. }
+            | Request::ApproveOnce { .. }
+            | Request::BlockedPlan { .. }
+            | Request::ClearBlockedPlan { .. }
+            | Request::Runs { .. }
+            | Request::RunEvents { .. }
+            | Request::RunItems { .. }
+            | Request::OpenConflicts { .. }
+            | Request::ConflictDetails { .. }
+            | Request::ResolveConflict { .. }
+            | Request::UndoConflict { .. }
+            | Request::DeletionReview { .. }
+            | Request::RestoreDeletions { .. }
+            | Request::FileVersions { .. }
+            | Request::RestoreVersion { .. }
+            | Request::BinEntries { .. }
+            | Request::RestoreBin { .. }
+            | Request::UndoBinRestore { .. }
+            | Request::DeleteBinForever { .. }
+            | Request::EmptyBin
+            | Request::IgnoreExplain { .. }
+            | Request::Accounts
+            | Request::AddAccount
+            | Request::RemoveAccount { .. }
+            | Request::DriveFolders { .. }
+            | Request::ResolveDrivePath { .. }
+            | Request::Devices
+            | Request::RemoveDevice { .. }
+            | Request::ConnectDevice { .. }
+            | Request::SharePair { .. }
+            | Request::ShareCode { .. }
+            | Request::UnsharePair { .. }
+            | Request::Sharing { .. }
+            | Request::ShareWith { .. }
+            | Request::Offers
+            | Request::DeclineOffer { .. }
+            | Request::AcceptOffer { .. }
+            | Request::KeepDevice { .. }
+            | Request::InviteDevice { .. }
+            | Request::JoinDevice { .. }
+            | Request::PairingStatus
+            | Request::ConfirmPairing { .. }
+            | Request::CancelPairing
+            | Request::Views
+            | Request::AddView { .. }
+            | Request::RemoveView { .. }
+            | Request::SetViewEnabled { .. }
+            | Request::SetViewCacheLimit { .. }
+            | Request::RefreshView { .. }
+            | Request::PinPath { .. }
+            | Request::UnpinPath { .. }
+            | Request::ProviderItem { .. }
+            | Request::ProviderList { .. }
+            | Request::ProviderChanges { .. }
+            | Request::ProviderFetch { .. }
+            | Request::Vaults
+            | Request::CreateVault { .. }
+            | Request::UnlockVaultFolder { .. }
+            | Request::UnlockVault { .. }
+            | Request::UpgradeVault { .. }
+            | Request::LockVault { .. }
+            | Request::AgentBegin { .. }
+            | Request::AgentSave { .. }
+            | Request::AgentEnd { .. }
+            | Request::AgentChangesets { .. }
+            | Request::AgentChangeset { .. }
+            | Request::AgentJournal { .. }
+            | Request::AgentDiff { .. }
+            | Request::AgentAccept { .. }
+            | Request::AgentRevert { .. }
+            | Request::AgentWatch { .. }
+            | Request::AgentUnwatch { .. }
+            | Request::AgentWatches
+            | Request::AgentWatchIgnores { .. }
+            | Request::OplogList { .. }
+            | Request::OplogShow { .. }
+            | Request::Setting { .. }
+            | Request::SetSetting { .. }
+            | Request::Subscribe { .. }
+            | Request::Shutdown => 1,
+        }
+    }
+}
+
+/// [`Request::since`] of saving this pair whole.
+fn pair_since(pair: &Pair) -> u32 {
+    let rules = pair.ordered_rules.as_ref().is_some_and(|r| !r.is_empty());
+    if rules || !pair.find_by.is_automatic() {
+        2
+    } else {
+        1
+    }
+}
+
 /// What a client asks. Results are typed per request (see `Client`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -87,9 +286,10 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lang: Option<Lang>,
     },
-    /// As [`Request::CreatePair`] for the `lang`.
+    /// As [`Request::CreatePair`] for the `lang`. A field the client leaves out because it doesn't
+    /// know it stays as stored ([`WholePair`]).
     UpdatePair {
-        pair: Pair,
+        pair: WholePair,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lang: Option<Lang>,
     },
@@ -100,6 +300,28 @@ pub enum Request {
     PatchPair {
         id: String,
         changes: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lang: Option<Lang>,
+    },
+    /// Adds Google Drive to a pair that syncs with devices only. Its share, devices, options and
+    /// what it knows of the other devices' files stay, and it goes on syncing with them; the Drive
+    /// side waits for the usual first preview (`drive_waits` and `hold_for_preview` in the pair's
+    /// status), started like a new pair's. The Drive folder is `folder_id` (with `drive_id` for one
+    /// in a shared drive), or, without it, the one at `remote_path`, made on the way with `create`
+    /// as [`Request::ResolveDrivePath`] does, once nothing about the pair itself is in the way.
+    /// Answers with the pair. A refusal changes nothing; the `lang` is as for
+    /// [`Request::CreatePair`].
+    AddDrive {
+        id: String,
+        account: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drive_id: Option<String>,
+        /// The folder's path on Drive, e.g. "My Drive/Photos".
+        remote_path: String,
+        #[serde(default)]
+        create: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lang: Option<Lang>,
     },
@@ -115,6 +337,15 @@ pub enum Request {
         reason: Option<String>,
     },
     Preview {
+        id: String,
+    },
+    /// The step of the pair's preview while it is made, and the files read so far: a [`Progress`],
+    /// or null when none is being made. It is not a run.
+    PreviewProgress {
+        id: String,
+    },
+    /// Stops the pair's preview; its [`Request::Preview`] then fails as cancelled.
+    CancelPreview {
         id: String,
     },
     Sync {
@@ -234,6 +465,13 @@ pub enum Request {
     },
     /// This computer as a device and the devices in its group.
     Devices,
+    /// The speed limits on sending and receiving ([`wasl_proto::engine::SpeedLimits`]).
+    SpeedLimits,
+    /// Sets both, for transfers already running too. Answers like [`Request::SpeedLimits`], with
+    /// what now holds.
+    SetSpeedLimits {
+        limits: wasl_proto::engine::SpeedLimits,
+    },
     /// The name this computer goes by ([`wasl_proto::devices::DeviceName`]), with device sync on
     /// or off.
     DeviceName,
@@ -291,6 +529,20 @@ pub enum Request {
         #[serde(default)]
         devices: Vec<String>,
     },
+    /// Shares a pair and says with whom, like `SharePair` and then `ShareWith` but in one step
+    /// (docs/INTRODUCTIONS.md §3.2): a device that isn't chosen never sees it, and the connected
+    /// devices are told at once. `share` is as for `SharePair`; without it a pair shared already
+    /// keeps its code and only its devices change. With `all` false and no `devices` it is shared,
+    /// with no device yet. Returns the share code.
+    SharePairWith {
+        id: String,
+        #[serde(default)]
+        share: Option<String>,
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        devices: Vec<String>,
+    },
     /// The folders the group's devices offer this computer ([`OfferInfo`], each sender apart).
     Offers,
     /// Hides `from`'s offer of `share` on this computer.
@@ -320,7 +572,12 @@ pub enum Request {
         id: String,
     },
     /// Opens a pairing code for a new device to join this computer's group.
-    InviteDevice,
+    InviteDevice {
+        /// How that device is to reach this one: `automatic` (also when absent, as an older app
+        /// asks), `home_network`, `tailscale` or a typed address.
+        #[serde(default, skip_serializing_if = "FindBy::is_automatic")]
+        find_by: FindBy,
+    },
     /// Joins the device whose code was scanned or pasted.
     JoinDevice {
         code: String,
@@ -1144,7 +1401,119 @@ pub enum Frame {
 #[cfg(test)]
 mod tests {
     use super::{DaemonStatus, ErrorKind, OPLOG_LIST_MAX, Overall, RemoteError, Request};
+    use std::collections::BTreeSet;
+    use wasl_proto::FindBy;
     use wasl_proto::OverallState;
+
+    /// Every request by the protocol version it came with. Version 1 is release 0.5.0's.
+    const BY_VERSION: [(u32, &str); 2] = [
+        (
+            1,
+            "status pairs pair create_pair update_pair delete_pair set_paused preview sync sync_all \
+         cancel approve_once blocked_plan clear_blocked_plan runs run_events run_items \
+         open_conflicts conflict_details resolve_conflict undo_conflict deletion_review \
+         restore_deletions file_versions restore_version bin_entries restore_bin undo_bin_restore \
+         delete_bin_forever empty_bin ignore_explain accounts add_account remove_account \
+         drive_folders resolve_drive_path devices remove_device connect_device share_pair \
+         share_code unshare_pair sharing share_with offers decline_offer accept_offer keep_device \
+         invite_device join_device pairing_status confirm_pairing cancel_pairing views add_view \
+         remove_view set_view_enabled set_view_cache_limit refresh_view pin_path unpin_path \
+         provider_item provider_list provider_changes provider_fetch vaults create_vault \
+         unlock_vault_folder unlock_vault upgrade_vault lock_vault agent_begin agent_save \
+         agent_end agent_changesets agent_changeset agent_journal agent_diff agent_accept \
+         agent_revert agent_watch agent_unwatch agent_watches agent_watch_ignores oplog_list \
+         oplog_show setting set_setting subscribe shutdown",
+        ),
+        (
+            2,
+            "patch_pair add_drive preview_progress cancel_preview empty_bin_expecting suggested_folders \
+         syncthing_folder speed_limits set_speed_limits device_name set_device_name device_port \
+         set_device_port look_for_devices share_pair_with diagnostics",
+        ),
+    ];
+
+    /// A new request belongs in the list above, under a version no release has had yet: once one is
+    /// out with the newest, raise [`super::PROTOCOL_VERSION`] first. The names come from serde itself.
+    #[test]
+    fn every_request_has_the_protocol_version_it_came_with() {
+        let known = serde_json::from_str::<Request>(r#"{"op":"-"}"#)
+            .unwrap_err()
+            .to_string();
+        let named: BTreeSet<&str> = known.split('`').skip(3).step_by(2).collect();
+        assert!(named.contains("status") && named.contains("shutdown"), "{known}");
+        let listed: BTreeSet<&str> = BY_VERSION.iter().flat_map(|(_, ops)| ops.split(' ')).collect();
+        assert_eq!(
+            listed, named,
+            "a request without its version, or one that is gone"
+        );
+        assert_eq!(super::PROTOCOL_VERSION, BY_VERSION.last().unwrap().0);
+        let first = BY_VERSION[0].1.split(' ').count();
+        assert_eq!(90, first, "version 1 is out: nothing can join it");
+
+        let made = |op: &str| {
+            let mut fields = serde_json::json!({
+                "id": "p", "changes": {}, "expected": 1, "folder": "f", "name": "n", "lang": "en",
+                "port": 1, "limits": {"up": 0, "down": 0}, "account": "a", "remote_path": "My Drive/F",
+            });
+            fields["op"] = op.into();
+            serde_json::from_value::<Request>(fields)
+        };
+        for op in BY_VERSION[1].1.split(' ') {
+            let request = made(op).unwrap_or_else(|e| panic!("give {op} its fields here: {e}"));
+            assert_eq!(2, request.since(), "{op}");
+        }
+        for op in BY_VERSION[0].1.split(' ') {
+            if let Ok(request) = made(op) {
+                assert_eq!(1, request.since(), "{op}");
+            }
+        }
+    }
+
+    /// What an older daemon would leave out without a word needs the newer one; the same request
+    /// without it doesn't.
+    #[test]
+    fn an_old_request_with_a_new_field_needs_the_newer_version() {
+        let plain = wasl_proto::Pair::new("p", "P", "/p");
+        let mut rules = plain.clone();
+        rules.ordered_rules = Some(vec!["*.tmp".into()]);
+        let mut cleared = plain.clone();
+        cleared.ordered_rules = Some(Vec::new());
+        let mut way = plain.clone();
+        way.find_by = FindBy::Tailscale;
+        for (want, pair) in [(1, plain), (1, cleared), (2, rules), (2, way)] {
+            let create = Request::CreatePair {
+                pair: pair.clone(),
+                lang: None,
+            };
+            let update = Request::UpdatePair {
+                pair: pair.into(),
+                lang: None,
+            };
+            assert_eq!((want, want), (create.since(), update.since()), "{create:?}");
+        }
+        let invite = |find_by| Request::InviteDevice { find_by }.since();
+        assert_eq!((1, 2), (invite(FindBy::Automatic), invite(FindBy::HomeNetwork)));
+        let set = |key: &str| {
+            let (key, value) = (key.into(), "1".into());
+            Request::SetSetting { key, value }.since()
+        };
+        assert_eq!((1, 2), (set("device_name"), set("bin_retention_days")));
+    }
+
+    #[test]
+    fn an_older_apps_request_for_a_code_still_asks_for_automatic() {
+        let old = r#"{"op":"invite_device"}"#;
+        let Request::InviteDevice { find_by } = serde_json::from_str(old).unwrap() else {
+            panic!("another request");
+        };
+        assert_eq!(FindBy::Automatic, find_by);
+        // And automatic is asked for as an older daemon reads it.
+        let sent = serde_json::to_string(&Request::InviteDevice { find_by }).unwrap();
+        assert_eq!(old, sent);
+        let find_by = FindBy::Tailscale;
+        let chosen = serde_json::to_value(Request::InviteDevice { find_by }).unwrap();
+        assert_eq!("tailscale", chosen["find_by"]);
+    }
 
     #[test]
     fn an_oplog_list_request_without_limit_gets_the_daemon_cap() {

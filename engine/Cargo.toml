@@ -38,6 +38,7 @@ tempfile = "3"
 serde = { version = "1", features = ["derive"] }
 unicode-normalization = "0.1"
 same-file = "1"
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 serde_json = "1"
 thiserror = "2"
 proptest = "1"
@@ -85,6 +86,8 @@ ciborium = "0.2"
 mdns-sd = { version = "0.21", default-features = false, features = ["async"] }
 # Interface addresses for the addresses a device publishes (already used by mdns-sd).
 if-addrs = "0.15"
+# A UDP socket for IPv6 and IPv4 at once, whatever the system does by default (already used by quinn).
+socket2 = "0.6"
 # Linux FUSE mount for files on demand (docs/ON_DEMAND.md §2.2), used only by wasl-vfs-fuse.
 # Default features off: fuser's pure-Rust mount (no libfuse headers to build; at run time the
 # `fusermount3` helper from the distribution's fuse3 package).

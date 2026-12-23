@@ -45,7 +45,7 @@
 //!   manifest's Drive id (as listed), [`FileRef::version`] its MD5 (`on_demand::view_tree`); a
 //!   read fetches and decrypts only the chunks covering the range.
 
-use crate::remote::{ItemUpdate, Listing, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec};
+use crate::remote::{ItemUpdate, Listing, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec, Whereabouts};
 use crate::vault_remote::{
     DIFFERENT_VAULT, DOCS_UNSUPPORTED, ManifestStatus, NEEDS_EMPTY_FOLDER, crypto_error, hex, io_error,
 };
@@ -1350,6 +1350,15 @@ impl Remote for VaultV2Remote {
             mtime: spec.mtime_ms,
             version: info.version,
         })
+    }
+
+    /// Items keep their Drive ids in a vault.
+    async fn real_id(&self, folder_id: &str) -> Result<String> {
+        self.inner.real_id(folder_id).await
+    }
+
+    async fn whereabouts(&self, id: &str) -> Result<Whereabouts> {
+        self.inner.whereabouts(id).await
     }
 
     async fn create_folder(&self, parent_id: &str, name: &str) -> Result<RemoteInfo> {

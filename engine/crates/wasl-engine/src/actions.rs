@@ -6,6 +6,7 @@ use crate::apply::{Apply, BIN_RETENTION_MS, local_versions_kept};
 use crate::engine::Engine;
 use crate::error::{EngineError, Result};
 use crate::executor::Executor;
+use crate::missing::Missing;
 use crate::support::{CancelToken, Tracker, new_id};
 use std::sync::{Arc, Mutex};
 use wasl_core::names::conflict_name;
@@ -20,6 +21,22 @@ pub use wasl_proto::engine::{
     ConflictChoice, ConflictDetails, ConflictSide, ConflictUndo, DeletionReview, FileVersions,
     PendingDeletion, RestoreFailure, RestoreResult, VersionEntry, VersionRef, VersionSource,
 };
+
+/// Puts a downloaded revision at `rel`, where nothing is. If something is there by now, that stays
+/// and the download goes.
+async fn put_revision(
+    fs: &Arc<dyn LocalFs>,
+    staging: std::path::PathBuf,
+    rel: String,
+    mtime: Option<i64>,
+) -> Result<()> {
+    let staged = staging.clone();
+    let done = blocking(fs, move |fs| fs.install_new(&staged, &rel, mtime)).await;
+    if done.is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+    done.map(|_| ())
+}
 
 async fn blocking<T: Send + 'static>(
     fs: &Arc<dyn LocalFs>,
@@ -112,6 +129,12 @@ impl Engine {
         .expecting(prepared.input.local.values());
         #[cfg(any(test, feature = "test-support"))]
         let apply = apply.with_fault(self.fault());
+        let missing = Missing::new(
+            &plan,
+            &prepared.input.baseline,
+            &prepared.input.remote,
+            prepared.listed,
+        );
         let exec = Arc::new(Executor {
             pair: pair.clone(),
             run_id: run_id.clone(),
@@ -122,6 +145,7 @@ impl Engine {
             hashes: prepared.hashes,
             apply,
             concurrency: self.config.concurrency,
+            first_beside_devices: false,
             device_name: self.config.device_name.clone(),
             clock: self.clock.clone(),
             tracker: Arc::new(Tracker::new(&pair.id, &run_id, None)),
@@ -131,6 +155,7 @@ impl Engine {
             fatal: Mutex::new(None),
             first_error: Mutex::new(None),
             incoming: Mutex::new(Default::default()),
+            missing,
         });
         exec.execute(&plan).await;
         let stats = exec.stats.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -548,6 +573,8 @@ impl Engine {
                     .ok_or_else(|| EngineError::NotFound("This file is not on Drive.".into()))?;
                 let r = rel.clone();
                 let staging = blocking(&fs, move |fs| fs.staging_path(&r)).await?;
+                // Never the rest of another revision: a download goes on where the file ends.
+                let _ = std::fs::remove_file(&staging);
                 self.env
                     .remote(&pair)?
                     .download_revision(&id, revision_id, &staging)
@@ -555,7 +582,7 @@ impl Engine {
                 self.bin_local_file(&pair, &fs, key, &rel, "RESTORED_VERSION")
                     .await?;
                 let r = rel.clone();
-                blocking(&fs, move |fs| fs.install(&staging, &r, None)).await?;
+                put_revision(&fs, staging, r, None).await?;
             }
             VersionRef::Local { bin_entry_id } => {
                 let b = self.store.lock().bin_entry(bin_entry_id)?.ok_or_else(|| {
@@ -609,12 +636,14 @@ impl Engine {
                     .ok_or_else(|| EngineError::NotFound("This file is not on Drive.".into()))?;
                 let c = copy.clone();
                 let staging = blocking(&fs, move |fs| fs.staging_path(&c)).await?;
+                // Never the rest of another revision: a download goes on where the file ends.
+                let _ = std::fs::remove_file(&staging);
                 self.env
                     .remote(&pair)?
                     .download_revision(&id, revision_id, &staging)
                     .await?;
                 let c = copy.clone();
-                blocking(&fs, move |fs| fs.install(&staging, &c, Some(at))).await?;
+                put_revision(&fs, staging, c, Some(at)).await?;
             }
             VersionRef::Local { bin_entry_id } => {
                 let b = self.store.lock().bin_entry(bin_entry_id)?.ok_or_else(|| {

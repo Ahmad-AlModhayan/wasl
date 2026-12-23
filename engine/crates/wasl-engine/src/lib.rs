@@ -9,6 +9,7 @@ uniffi::setup_scaffolding!();
 mod actions;
 mod agent;
 mod apply;
+mod beside_devices;
 mod devices;
 mod diagnostics;
 mod drive_remote;
@@ -19,6 +20,7 @@ mod executor;
 pub mod fault;
 mod journal;
 mod memory_remote;
+mod missing;
 mod on_demand;
 mod oplog;
 mod pair_lock;
@@ -47,9 +49,9 @@ pub use devices::{
 pub use drive_remote::DriveRemote;
 pub use engine::{
     ALREADY_RUNNING, Engine, EngineConfig, Environment, GOOGLE_ANY_SIZE, Guarded, HOLD_MESSAGE,
-    INTERNAL_SOURCE, IgnoreVerdict, Preview, RunOutcome, SIZE_LIMIT_LOCAL_ONLY, STALLED, STOPPED, Trigger,
-    excluded_by_pair_settings, export_beside_note, export_here_note, google_skipped_note, local_only_note,
-    same_title_note,
+    INTERNAL_SOURCE, IgnoreVerdict, Preview, PreviewGuard, PreviewWatch, RunOutcome, SIZE_LIMIT_LOCAL_ONLY,
+    STALLED, STOPPED, Trigger, excluded_by_pair_settings, export_beside_note, export_here_note,
+    google_skipped_note, local_only_note, same_title_note,
 };
 pub use error::{EngineError, FILE_GONE, NAME_REFUSED, Result};
 pub use journal::{JournalReport, MAX_CAPTURE, Version};
@@ -58,7 +60,9 @@ pub use on_demand::{DriveSource, RemoteSource, VaultV1Source, view_tree};
 pub use oplog::{OPLOG_FORMAT_VERSION, OplogEntry, OplogOpEntry, OplogPage, rfc3339};
 pub use pair_lock::{PairGuard, PairLocks};
 pub use plain_guard::PlainGuard;
-pub use remote::{ItemUpdate, Listing, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec};
+pub use remote::{
+    ItemUpdate, Listing, Named, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec, Whereabouts,
+};
 pub use support::{CancelToken, Clock, Phase, Progress, ProgressListener, SystemClock, stamp_utc};
 pub use syncthing::syncthing_folder;
 pub use undo::{

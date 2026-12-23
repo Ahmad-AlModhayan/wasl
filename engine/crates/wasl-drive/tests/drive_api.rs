@@ -199,6 +199,40 @@ async fn about_parses_user_and_quota() {
 // ================================================================ listing
 
 #[tokio::test(start_paused = true)]
+async fn list_named_asks_for_one_name_and_keeps_only_that_spelling() {
+    let t = env().await;
+    t.server.enqueue(json_response(&format!(
+        r#"{{"files":[{},{}]}}"#,
+        file_json(
+            "1",
+            "it's.txt",
+            "text/plain",
+            None,
+            r#","createdTime":"2026-01-02T03:04:05.000Z""#
+        ),
+        file_json("2", "IT'S.txt", "text/plain", None, "")
+    )));
+    let files = t
+        .api
+        .list_named(ACCOUNT, "parent1", "it's.txt", None)
+        .await
+        .unwrap();
+    assert_eq!(1, files.len(), "Drive ignores case in names: {files:?}");
+    assert_eq!(Some("2026-01-02T03:04:05.000Z"), files[0].created_time.as_deref());
+    let r = t.server.take().await;
+    assert_eq!(
+        Some(r"'parent1' in parents and name = 'it\'s.txt' and trashed = false".into()),
+        query(&r, "q")
+    );
+    assert_eq!(
+        Some(format!(
+            "nextPageToken,incompleteSearch,files({FILE_FIELDS},createdTime)"
+        )),
+        query(&r, "fields")
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn list_children_paginates_and_sends_query_parameters() {
     let t = env().await;
     t.server.enqueue(json_response(&format!(

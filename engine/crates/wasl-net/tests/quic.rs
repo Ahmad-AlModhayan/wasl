@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use wasl_chunk::{Chunk, ChunkList, Hash};
@@ -26,6 +28,21 @@ struct Fake {
     chunks: HashMap<Hash, Vec<u8>>,
     asked_by: Mutex<Vec<DeviceId>>,
     notified: Mutex<Vec<(DeviceId, ShareId, u64)>>,
+    /// Whether the pair's way was left ([`PeerService::way_left`]).
+    left: tokio::sync::watch::Sender<bool>,
+    /// Whether the request for [`HELD`] was dropped unanswered.
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// A chunk the fake never answers.
+const HELD: Hash = [0xee; 32];
+
+struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 fn version(n: u64) -> Version {
@@ -70,6 +87,8 @@ impl Fake {
             ]),
             asked_by: Mutex::new(Vec::new()),
             notified: Mutex::new(Vec::new()),
+            left: tokio::sync::watch::Sender::new(false),
+            dropped: Arc::default(),
         }
     }
 
@@ -108,6 +127,7 @@ impl PeerService for Fake {
             entries: page.iter().map(|(_, k, v)| (k.clone(), v.clone())).collect(),
             next_since: page.last().map_or(since, |(seq, ..)| *seq),
             more: after.len() > page.len(),
+            waits_for_preview: false,
         })
     }
 
@@ -127,7 +147,15 @@ impl PeerService for Fake {
 
     async fn chunk(&self, peer: DeviceId, pair: ShareId, hash: Hash) -> PeerResult<Vec<u8>> {
         self.check(peer, pair)?;
+        if hash == HELD {
+            let _held = SetOnDrop(self.dropped.clone());
+            std::future::pending::<()>().await;
+        }
         self.chunks.get(&hash).cloned().ok_or(PeerError::Gone)
+    }
+
+    async fn way_left(&self, _peer: DeviceId, _pair: ShareId) {
+        let _ = self.left.subscribe().wait_for(|left| *left).await;
     }
 
     async fn notify(&self, peer: DeviceId, pair: ShareId, seq: u64) {
@@ -274,6 +302,59 @@ async fn a_pair_that_is_not_shared_is_refused() {
     assert_eq!(link.chunk(PAIR, [0; 32]).await, Err(PeerError::NotShared));
 }
 
+/// An answer is on its way until the other device has it: one that was written, but waits for the
+/// network, is cut too.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_waits_for_the_network_is_cut_when_its_way_is_left() {
+    let (a, b) = (key(1), key(2));
+    let fake = Arc::new(Fake::new(&[b.id()]));
+    let srv = server(&a, trusting(&[&b]), fake.clone());
+    let to = srv.local_addr().unwrap();
+    // A network between them that can lose all the server says.
+    let front = tokio::net::UdpSocket::bind(loopback()).await.unwrap();
+    let back = tokio::net::UdpSocket::bind(loopback()).await.unwrap();
+    let addr = front.local_addr().unwrap();
+    let lost = Arc::new(AtomicBool::new(false));
+    let losing = lost.clone();
+    let network = tokio::spawn(async move {
+        let (mut there, mut here) = (vec![0; 65_536], vec![0; 65_536]);
+        let mut client = None;
+        loop {
+            tokio::select! {
+                Ok((n, from)) = front.recv_from(&mut there) => {
+                    client = Some(from);
+                    let _ = back.send_to(&there[..n], to).await;
+                }
+                Ok((n, _)) = back.recv_from(&mut here) => {
+                    if let Some(client) = client.filter(|_| !losing.load(Ordering::SeqCst)) {
+                        let _ = front.send_to(&here[..n], client).await;
+                    }
+                }
+            }
+        }
+    });
+    let client = Endpoint::bind(loopback(), &b, trusting(&[&a])).unwrap();
+    let link = client.connect(addr, Some(a.id())).await.unwrap();
+    let small = *blake3::hash(b"small").as_bytes();
+    assert_eq!(link.chunk(PAIR, small).await.unwrap(), b"small");
+
+    let asked = || fake.asked_by.lock().unwrap().len();
+    let before = asked();
+    lost.store(true, Ordering::SeqCst);
+    let chunk = tokio::spawn(async move { link.chunk(PAIR, small).await });
+    while asked() == before {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The answer is written by then: there is nothing to wait for but the network.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    fake.left.send_replace(true);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    lost.store(false, Ordering::SeqCst);
+    let got = tokio::time::timeout(Duration::from_secs(20), chunk).await;
+    assert_eq!(got.unwrap().unwrap(), Err(PeerError::NotShared));
+    network.abort();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_untrusted_client_cannot_connect() {
     let (a, b, stranger) = (key(1), key(2), key(9));
@@ -397,4 +478,27 @@ async fn a_port_held_on_one_address_is_in_use() {
         Err(wasl_net::QuicError::Bind(e)) => assert_eq!(std::io::ErrorKind::AddrInUse, e.kind()),
         other => panic!("opened: {other:?}"),
     }
+}
+
+/// A request held back (a speed limit) stops being answered once the asker gives it up, so it no
+/// longer takes its turn at the limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_request_the_asker_gave_up_is_dropped() {
+    let (a, b) = (key(1), key(2));
+    let fake = Arc::new(Fake::new(&[b.id()]));
+    let srv = server(&a, trusting(&[&b]), fake.clone());
+    let client = Endpoint::bind(loopback(), &b, trusting(&[&a])).unwrap();
+    let link = client
+        .connect(srv.local_addr().unwrap(), Some(a.id()))
+        .await
+        .unwrap();
+    let asked = tokio::time::timeout(std::time::Duration::from_millis(500), link.chunk(PAIR, HELD));
+    assert!(asked.await.is_err(), "held back");
+    for _ in 0..100 {
+        if fake.dropped.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the request is still being answered");
 }

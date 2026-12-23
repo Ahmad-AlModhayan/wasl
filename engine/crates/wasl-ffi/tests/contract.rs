@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 use wasl_core::conditions::{Conditions, DeviceState};
 use wasl_core::{RunStatus, SyncMode};
 use wasl_engine::Trigger;
-use wasl_mobile::{DeviceNameError, EngineInit, Platform, SafBridge, TokenSource, WaslEngine, WaslError};
+use wasl_mobile::{
+    DeviceNameError, EngineInit, Platform, PreviewError, SafBridge, TokenSource, WaslEngine, WaslError,
+};
 use wasl_proto::Lang;
 use wasl_store::{Pair, StorageMode};
 use wiremock::matchers::{method, path, query_param};
@@ -247,6 +249,11 @@ async fn the_binding_surface_runs_a_pair_end_to_end() {
         got.status.hold_for_preview,
         "the first run after the move is a preview"
     );
+    // The speed limits: what is set is what holds, and a very low one is raised.
+    let limits = wasl_proto::engine::SpeedLimits { up: 1, down: 500_000 };
+    let held = engine.set_speed_limits(limits).unwrap();
+    assert_eq!((131_072, 500_000), (held.up, held.down));
+    assert_eq!(held, engine.speed_limits());
     // This phone's own name, with device sync off.
     let named = engine.device_name().unwrap();
     assert_eq!(("Pixel", false), (named.name.as_str(), named.chosen));
@@ -317,6 +324,12 @@ async fn a_syncthing_folder_says_what_its_rules_become() {
     );
     let e = engine.preview("p".into()).await.unwrap_err();
     assert!(e.to_string().contains("Device sync is off"), "{e}");
+    let e = engine.preview_typed("p".into(), Lang::Ar).await.unwrap_err();
+    let PreviewError::Refused { words } = e else {
+        panic!("{e}");
+    };
+    assert_eq!("refused.devices_off", words.key);
+    assert!(words.text.contains("متوقفة"), "{}", words.text);
 
     std::fs::create_dir_all(dir.path().join("Plain")).unwrap();
     let plain = dir.path().join("Plain").to_str().unwrap().to_owned();
@@ -519,6 +532,43 @@ async fn the_typed_pair_methods_word_a_refusal_in_the_language_asked_for() {
         .delete_pair_typed("q".into(), wasl_proto::Lang::En)
         .unwrap();
     assert!(engine.pair("q".into()).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn drive_is_added_to_a_folder_that_syncs_with_devices_only() {
+    let server = mock_drive("x").await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = WaslEngine::new(
+        init(dir.path(), &server),
+        Arc::new(Tokens { asked: Mutex::new(0) }),
+        Arc::new(Device { saf: None }),
+        None,
+    )
+    .unwrap();
+    let root = dir.path().join("pair");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut p = pair(root.to_str().unwrap(), StorageMode::Files);
+    let drive = wasl_mobile::DriveSide {
+        account_id: p.account_id.take().unwrap(),
+        folder_id: p.drive_folder_id.take().unwrap(),
+        drive_id: None,
+        remote_path: "My Drive/Photos".into(),
+        vault_id: None,
+    };
+    p.route = wasl_core::Route::Devices;
+    engine.create_pair(p.clone()).unwrap();
+    engine.can_add_drive(p.id.clone(), wasl_proto::Lang::En).unwrap();
+    let added = engine
+        .add_drive(p.id.clone(), drive.clone(), wasl_proto::Lang::En)
+        .await
+        .unwrap();
+    assert_eq!(Some(drive.folder_id.clone()), added.drive_folder_id);
+    assert!(added.status.hold_for_preview);
+    let again = engine.add_drive(p.id, drive, wasl_proto::Lang::Ar).await;
+    let Err(wasl_mobile::PairRuleError::Refused { words }) = again else {
+        panic!("{again:?}");
+    };
+    assert_eq!("pair.has_drive", words.key);
 }
 
 #[tokio::test]

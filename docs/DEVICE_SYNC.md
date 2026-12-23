@@ -20,7 +20,12 @@ research only. Each section names the crate that implements it.
   Keychain, Secret Service). **Device ID** = first 16 bytes of BLAKE3(public key), written as
   base32 in groups (`WASL-ABCD-EFGH-…`). Short ID (version vectors) = its first 8 bytes as u64.
 - **Pairing** (FR-N2). The existing device shows a code: QR or 8 characters from a 32-symbol
-  alphabet without look-alikes. It encodes `(device ID, a 20-byte one-time secret, LAN addresses)`.
+  alphabet without look-alikes. It encodes `(device ID, a 20-byte one-time secret, addresses)`.
+  The person can choose how the other device is to reach this one (`InviteDevice.find_by`, `FindBy`): automatic
+  (the default: home addresses, then Tailscale's), home network, Tailscale, or a typed `ip:port`. The QR carries
+  the addresses that fit, at most 8, in the format earlier releases read; the 8 characters carry none and do not
+  change. A way that isn't there is refused before a code is made (`pair.tailscale_off`, `pair.not_at_home`,
+  `pair.no_network`, `pair.bad_address`, `pair.address_too_far`).
   The new device connects (LAN, or a rendezvous offer through Drive when both use the same Google
   account) and both run a PAKE-free proof:
   1. Each side sends its public key and a random nonce over a TLS connection whose certificate is
@@ -146,11 +151,58 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
   same hash are one move; on a peer, a move whose content hash is already present locally is
   applied as a local rename (no transfer). On Drive the file id is stable across renames, so a
   rename on Drive is recognised by id (this fixes M3's "download the new name, bin the old one").
+- **The version that wins is announced again.** A device whose version wins changes nothing, but
+  gives its entry a new `seq`, so the device whose version lost reads it once more. It may have read
+  past it while its own version still won, and then replaced or deleted that version.
+- **Folders.** An edit wins over a deletion, so an edited file brings the folders it is in back on
+  every device; the rest of the folder stays deleted. A deleted folder that still holds
+  something on one device stays, as a version made after the deletion, and is judged only when
+  nothing in it waits. That goes for items the rules leave out too: the folder comes back on the
+  others, empty. A file put where a folder has to stay is kept beside it as a conflict copy.
+- **A pull that is stopped.** Before a pull puts anything where something was deleted here, it notes
+  down what (a setting, `arriving:<pair>`), and drops the note once the index is saved. A scan that
+  finds the note records the files that had arrived as the versions they are, and removes the folders
+  made for what had not. Otherwise both would look new here, and undo a deletion made elsewhere since.
+  A folder like that which a program has open can't be removed yet. It stays noted (`unused:<pair>`),
+  and every scan leaves it out and tries again. It is given up, and counts like any other folder, once
+  something is in it, once a folder is there again for the other devices and no step for it waits here,
+  or after a day. When another device has that folder again, it arrives in the empty one's place.
+- **What a pull leaves.** A step that waits for something the same pull deals with later is tried once
+  more at its end. What is left then (a file open in a program, say) makes the folder run again by
+  itself after 15 seconds, then after twice as long each time while nothing arrives, six times at most.
+  After that its interval is left. Two spellings of one name don't count: a person has to rename one.
+- **What can't be read.** A file or folder that can't be read counts as it was at the last scan, and is
+  named in the run's report. The rest of the folder syncs.
+- **Limits.** A device on a release before this rule doesn't announce again, so with one in the
+  group two versions made at the same time can still stay different until one is edited. A deletion
+  of more items than one pull reads (200,000) can bring a deleted folder back, empty.
 - **Safety** stays where it is: guards (FR-S*) run on the plan, every overwrite and delete goes
   through the bin, mass-delete and first-merge holds apply.
 - The comparison is pure (no I/O) and property-tested: any interleaving of edits on 3 devices and
   Drive, delivered in any order, converges to one state; no change is lost except as a conflict
   copy; a delete is never undone by a stale peer.
+- **A file saved while a sync writes the same name** stays, and the step waits for the next run
+  (Drive downloads too). Where nothing was, the new file is put in place without replacing: the
+  disk refuses a name that is taken, in whatever spelling it takes for the same name. Where a file
+  was, Linux, Android and macOS let the two files change places, and what comes out is looked at:
+  if somebody saved it since, they change places again. What is recorded is the arriving file's own
+  size and time. A file that is to be deleted and was saved in the moment it went to the bin comes
+  back from there, and waits as well. A file read within two seconds of its own time is read once
+  more by the next scan, because a coarse clock can give a later save the same time.
+- **What is left of that gap** is the time between the last look at a place and the swap, well under
+  a millisecond on a disk in this computer:
+  - A program that puts a new file over the old one is not noticed on Windows, or on a disk where
+    two files can't change places (Android's shared storage, FAT, some network drives).
+  - One that writes into the old file is found after the swap there too, and its text put back, if
+    the bin could take a link to that file. It can't on Android's shared storage, on FAT, or when
+    the bin is on another disk. If another program holds the new file open by then, the text stays
+    in the bin.
+  - A new file is only looked for, not refused by the disk, on Android's shared storage, on some
+    network drives and on FAT disks in a Mac.
+  - Folders reached through Android's folder picker have the gap in all these cases, and a file
+    saved there in the moment it is deleted is in the bin. With "upload then delete" it is lost.
+  - If Wasl is stopped in the same moment, the file can be left in its folder under a name of digits
+    that ends in `.wasl-part`. No scan sees it there, and it goes when that folder is deleted.
 
 **Drive as a participant** (route `drive_and_devices`): each file Wasl uploads carries its vv in
 `appProperties["wasl.vv"]` (compact: per entry a varint short-ID index into the group's device
@@ -243,7 +295,8 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   ("Can't reach <device> from this network") and accepts a typed address (Tailscale/WireGuard IP, a
   self-hosted `AGPL-3.0-only` relay, or an optional Kahf Managed Relay / Blind-Cache endpoint).
 - Reach `lan` never contacts STUN, Drive rendezvous or any internet address (FR-N11).
-- **The port**: a device listens on UDP port 29275, or the one its person chose
+- **The port**: a device listens on UDP port 29275, for IPv4 and IPv6 (IPv4 alone on a system without
+  IPv6), or the one its person chose
   (`wasl device port`), so saved addresses and firewall rules outlive a restart. When another
   program holds that port, the device takes a free one until its next start and says so
   (`device.port_taken`).
@@ -265,8 +318,10 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   are ones let in before when they are due again. Saved addresses of members go first and do not count.
   A device whose address is not saved yet, such as one being paired over Tailscale, can be kept
   waiting by a flood of forged packets for as long as it lasts. An answer is asked for again after 2 seconds and
-  kept for 10 at most. One already open from outside ends within 30 seconds of silence; one this device made
-  itself stays until either end closes it, and carries no files of a home-only pair. Answers from a device
+  kept for 10 at most. Connections that are open already, made from either side, are closed within
+  five seconds when their other end is at a public address and no pair may use the internet any more, except to an
+  address the person here typed; such a link carries no files of a home-only pair. When a pair may use the internet
+  again, this device dials those that are not connected within five seconds; others dial it when their own wait is over. Answers from a device
   this one dials and from the STUN servers it asks are let in.
 - **Saved addresses** (`wasl-devices::addresses`): on every link, and every minute, each device sends
   the other its own home-network and Tailscale addresses with the port it really listens on, and
@@ -279,13 +334,45 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   kept about it. A device from before this answers the request with a protocol error and is found as before.
 - **When a device that is away is dialed** (`wasl-devices::rounds`): at start, then 1, 2, 5 and
   15 minutes after each round that reached nobody, and every 15 minutes from then on. The waits start again from one
-  minute when the device is heard from by any route. The waits start again with a round now when a person
-  presses Sync now or Connect, when an app says that it was opened (`LookForDevices`), and when this device's own
-  addresses change, which is noticed within a minute. On a metered network home addresses are left out, and without any network nothing is dialed.
-  A member that sends its addresses is dialed at once, at up to 4 of them and at most 4 times a minute (SECURITY.md S2-5).
+  minute when a link to the device is made or lost, when a connection the device made itself ends, when it sends something after two minutes of silence, and when it
+  sends new addresses. A device that goes on reaching this one while no dial reaches it, behind a firewall for example,
+  is dialed less and less like one that is away. The waits start again with a round now when a person
+  presses Sync now or Connect, when an app says that it was opened (`LookForDevices`), when this device's own
+  addresses change, which is noticed within a minute, and when its network becomes metered or stops being so. On a
+  metered network home addresses are left out: a home Wi-Fi marked as metered counts as mobile data, so only discovery
+  finds devices at home there; Tailscale addresses, and typed ones outside the home network, are still dialed. Without any network nothing is dialed. A member that is back, or that sends new addresses, is
+  dialed at once, at up to 4 of them and at most 4 times a minute (SECURITY.md S2-5).
 - **One connection to each device:** when a handshake shows that a device is connected already, the
   new connection is closed and the old one stays, since a transfer may be running on it. The old one gives way
   when it no longer answers (2 seconds), or when it goes beyond the home network and the new one does not.
+  A device linked only beyond the home network is therefore still dialed, by the same waits, at its home and Tailscale
+  addresses. The addresses of a typed name are dialed nearest first (home, Tailscale, public), 8 at most, and when a
+  public one answers first the nearer ones are still tried: a folder kept to the home network never uses such a link.
+- **How a folder's devices find each other** (`Pair.find_by`, the same four choices, saved with `PatchPair`). Automatic
+  is all of the above. With another choice the folder syncs only over a connection that is made that way: home
+  network, Tailscale, or the typed address (compared without its port, since a router may change it). It is kept on
+  each device for itself and holds on both ends: this device dials and pulls that way only, and answers a request
+  for the folder that came another way as if it were not shared. So when the two devices choose differently, nothing
+  moves in at least one direction: choose the same on both, except that a typed address is where the *other* device is.
+  Both then say so (`folder.asked_another_way` where the other device is refused, `folder.refused_way` where this one
+  is): a device that finds the folder missing from what a member shares asks whether that is only for the way it asked
+  (`Request::OtherWay`). A device on an earlier version doesn't know the question, and neither side says anything.
+  A change of the choice holds from the moment it is saved, also for files on their way: a run drops what it asked for
+  over a connection that no longer fits and starts another round over one that does (it waits 10 seconds for it), and
+  an answer still going out to a member that asked another way is cut. Neither counts as a mistake.
+  A save of the whole pair by an app that doesn't know `find_by` leaves it as stored.
+  An answer goes to the whole network a typed address is on, since a device may send from another of its addresses.
+  A folder is still offered to a new device over any connection it may use.
+  The choice only narrows. Members alone are answered, and a typed address on the internet needs reach
+  `lan_and_internet` (`pair.address_needs_internet` otherwise). A folder kept to the home network, Tailscale or an address there no longer
+  counts as using the internet. A typed address is an IP address, not a name; without a port it gets the usual one.
+  When the one connection to a device does not take a folder's way, a further one is made for such folders, with
+  waits of its own and after the automatic round (`Devices::redial`), and closed within a minute of no folder
+  asking for it. Those waits also start again when the device sends an address it left out the time before, as when
+  its Tailscale is back on. If the usual connection ends, the automatic round
+  runs at once, and only where it leads nowhere a further one takes its place. Membership news,
+  names and addresses keep going over the usual connection. A folder whose way leads to none of its devices says so in one sentence
+  (`FolderStatus.route_note`: `folder.none_at_home`, `folder.none_on_tailscale`, `folder.none_at_address`).
 - **What a device is**: each member tells the others whether it is a desktop, a laptop or a phone
   (`Request::About`), for the icon beside its name. A computer with a battery of its own is a laptop.
   The answer is kept, so it also shows while the device is away. A device on an earlier version
@@ -369,5 +456,17 @@ Syncthing's mark (`.stfolder`) or rules (`.stignore`), and what the rules become
 
 The first preview of a pair that syncs only with devices compares the folder with what each connected
 device reports: files with the same content count as unchanged whatever their times, and none is sent.
-A device whose own folder still waits for its preview reports nothing, so it is started there first.
+A device whose own folder still waits for its preview gives no file list, and says that it waits
+(`waits_for_preview` on the index page, left out otherwise; a device from before it says nothing). Its
+files are then not counted as to be sent: the preview says how many here aren't compared yet
+(`not_compared`, `wait.not_compared_yet`), and the folder can be started on either device first. Once
+it is started here, only the other one is left to start (`wait.start_on_that_device`).
 Names that differ only in case or accents are one name (ADR-0004): they are listed and held.
+A folder that will stay, because something in it is edited or left out, isn't listed as deleted.
+
+Its notes and reasons are catalogue entries, in English and Arabic. A `wait.*` key is something to
+wait for, a `refused.*` key stays until the person changes something; a preview with no device to
+compare with is refused with one of them, or with `folder.refused_way` when the other device shares
+the folder only another way. The preview is listed like a Drive one
+(`preview_progress`, `cancel_preview`): it counts the files it reads, and cancelling it stops the
+reading and records nothing.

@@ -43,6 +43,17 @@ pub struct RemoteInfo {
     pub version: Option<i64>,
 }
 
+/// Where an item is, asked by its id ([`Remote::whereabouts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Whereabouts {
+    /// This remote cannot tell.
+    Unknown,
+    /// In the bin, or no longer there for this account.
+    Gone,
+    /// There, in this folder. `None`: in no folder this account can see.
+    In(Option<String>),
+}
+
 /// One upload.
 pub struct UploadSpec<'a> {
     pub src: &'a Path,
@@ -66,6 +77,24 @@ pub struct Revision {
     pub keep_forever: bool,
     /// Who made it, when the remote knows (another person on a shared folder).
     pub modified_by: Option<String>,
+}
+
+/// An item found by its name in one folder ([`Remote::named`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    pub info: RemoteInfo,
+    pub is_dir: bool,
+    /// When the remote made it (ms).
+    pub created: i64,
+}
+
+impl Named {
+    /// Which of several items with one name in one folder counts: the one with the least of this,
+    /// made first (and of two made in one moment, by the ID). Every device picks the same one, and
+    /// one made later never takes its place.
+    pub fn made(&self) -> (i64, &str) {
+        (self.created, &self.info.id)
+    }
 }
 
 /// Bytes moved so far in one transfer.
@@ -128,6 +157,46 @@ pub trait Remote: Send + Sync {
     /// `NotFound`.
     async fn current(&self, _id: &str) -> Result<Option<RemoteInfo>> {
         Ok(None)
+    }
+
+    /// The folder `id` and the folders above it, nearest first, by their real IDs. A folder that
+    /// is gone or in the remote's bin, or an item that isn't a folder, fails with `NotFound`. The
+    /// default knows only the folder it was asked for.
+    async fn folders_above(&self, id: &str) -> Result<Vec<String>> {
+        Ok(vec![id.to_owned()])
+    }
+
+    /// The items called exactly `name` directly in `parent_id`, read past any listing cache. The
+    /// default, and a remote whose names can't be asked for (a vault), finds none.
+    async fn named(&self, _parent_id: &str, _name: &str, _drive_id: Option<&str>) -> Result<Vec<Named>> {
+        Ok(Vec::new())
+    }
+
+    /// The item as the remote has it now, read past any listing cache, and part of every listing
+    /// from here on, like one this device made: what [`Remote::named`] found can be recorded as
+    /// synced only then, or a listing that lags behind would read it as deleted. `None` when it is
+    /// gone, in the bin, or no longer in `parent_id`.
+    async fn take_in(&self, _parent_id: &str, _id: &str) -> Result<Option<RemoteInfo>> {
+        Ok(None)
+    }
+
+    /// Whether nothing is in the folder `id` now, not even in the bin: also asked of a folder that is
+    /// in the bin itself, about what was put in it meanwhile. The default can't tell, and says no.
+    async fn is_empty_folder(&self, _id: &str, _drive_id: Option<&str>) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// The folder's own ID, which is what [`Remote::whereabouts`] names it by: a folder saved by
+    /// Drive's alias for My Drive has another. A wrapper passes it on.
+    async fn real_id(&self, folder_id: &str) -> Result<String> {
+        Ok(folder_id.to_owned())
+    }
+
+    /// Where the item is now, read past any listing cache: a listing can leave out an item that is
+    /// there, so one that is missing from it is asked about before anything is deleted for it. For
+    /// files and folders. A gone item is an answer, not an error.
+    async fn whereabouts(&self, _id: &str) -> Result<Whereabouts> {
+        Ok(Whereabouts::Unknown)
     }
 
     async fn create_folder(&self, parent_id: &str, name: &str) -> Result<RemoteInfo>;

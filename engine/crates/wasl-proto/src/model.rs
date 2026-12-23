@@ -1,5 +1,7 @@
 //! Pure data the planner reads and produces.
 
+use std::net::{IpAddr, SocketAddr};
+
 use crate::plan_words::PlanReason;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -415,6 +417,12 @@ pub struct PlanSummary {
     /// Drive's bin). Not counted in `delete_*`, so the mass-delete guard does not stop them.
     #[serde(default)]
     pub moved_after_transfer: u32,
+    /// Files here not compared yet with a device that waits for its first preview of this folder:
+    /// they aren't counted as to be sent to it, and the ones the same on both are never copied
+    /// again. 0 when no device waits, and from an older daemon.
+    #[serde(default)]
+    #[cfg_attr(feature = "ffi", uniffi(default = 0))]
+    pub not_compared: u32,
 }
 
 impl PlanSummary {
@@ -489,6 +497,136 @@ impl Reach {
         match self {
             Reach::Lan => "lan",
             Reach::LanAndInternet => "lan_and_internet",
+        }
+    }
+}
+
+/// How devices find each other: for one folder, or for the device a pairing code is for. A choice
+/// of route only: who is answered, and whether the internet may be used, are decided elsewhere.
+///
+/// On the wire and in the database it is one text: `automatic`, `home_network`, `tailscale`, or
+/// the typed address itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum FindBy {
+    /// The home network first, then Tailscale, then typed addresses.
+    #[default]
+    Automatic,
+    HomeNetwork,
+    Tailscale,
+    /// At an address the person typed, as typed: `192.168.1.5:29275`, `[fd00::5]:29275`, or
+    /// without a port. Any text that is none of the other words lands here; one that can't be an
+    /// address is refused with words where it is saved ([`FindBy::socket_addr`]).
+    Address {
+        address: String,
+    },
+}
+
+impl FindBy {
+    pub fn as_str(&self) -> &str {
+        match self {
+            FindBy::Automatic => "automatic",
+            FindBy::HomeNetwork => "home_network",
+            FindBy::Tailscale => "tailscale",
+            FindBy::Address { address } => address,
+        }
+    }
+
+    pub fn is_automatic(&self) -> bool {
+        *self == FindBy::Automatic
+    }
+
+    /// The typed address, with `port` when none was typed. `None` for the other choices, and for
+    /// text no single device can be at: a name, the "any" address, a group's address, or one that
+    /// only means something together with a network adapter.
+    pub fn socket_addr(&self, port: u16) -> Option<SocketAddr> {
+        let FindBy::Address { address } = self else {
+            return None;
+        };
+        let text = address.trim();
+        let bare = text
+            .strip_prefix('[')
+            .and_then(|t| t.strip_suffix(']'))
+            .unwrap_or(text);
+        let addr = match text.parse::<SocketAddr>() {
+            Ok(a) => a,
+            Err(_) => SocketAddr::new(bare.parse::<IpAddr>().ok()?, port),
+        };
+        let ip = addr.ip().to_canonical();
+        let nobodys = match ip {
+            IpAddr::V4(v4) => v4.is_broadcast() || v4.is_link_local() || v4.octets()[0] == 0,
+            IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+        };
+        let usable = addr.port() != 0 && !ip.is_unspecified() && !ip.is_multicast() && !nobodys;
+        usable.then(|| SocketAddr::new(ip, addr.port()))
+    }
+}
+
+impl From<String> for FindBy {
+    fn from(s: String) -> Self {
+        match s.trim() {
+            "automatic" => FindBy::Automatic,
+            "home_network" => FindBy::HomeNetwork,
+            "tailscale" => FindBy::Tailscale,
+            typed => FindBy::Address {
+                address: typed.to_owned(),
+            },
+        }
+    }
+}
+
+impl From<FindBy> for String {
+    fn from(f: FindBy) -> String {
+        f.as_str().to_owned()
+    }
+}
+
+#[cfg(test)]
+mod find_by_tests {
+    use super::FindBy;
+
+    fn at(s: &str) -> Option<String> {
+        let typed = FindBy::Address { address: s.into() };
+        typed.socket_addr(29275).map(|a| a.to_string())
+    }
+
+    #[test]
+    fn a_choice_is_one_text_and_reads_back() {
+        for s in ["automatic", "home_network", "tailscale", "192.168.1.5:4242"] {
+            let f: FindBy = serde_json::from_value(serde_json::json!(s)).unwrap();
+            assert_eq!(serde_json::json!(s), serde_json::to_value(&f).unwrap());
+        }
+        assert!(FindBy::from("automatic".to_owned()).is_automatic());
+    }
+
+    #[test]
+    fn only_an_address_one_device_can_be_at_is_read() {
+        for (typed, read) in [
+            (" 192.168.1.5:4242 ", "192.168.1.5:4242"),
+            ("100.64.0.7", "100.64.0.7:29275"),
+            ("fd00::5", "[fd00::5]:29275"),
+            ("[fd00::5]", "[fd00::5]:29275"),
+            ("[fd00::5]:1234", "[fd00::5]:1234"),
+            ("[::ffff:192.168.1.5]:9", "192.168.1.5:9"),
+        ] {
+            assert_eq!(Some(read.to_owned()), at(typed), "{typed}");
+        }
+        for s in [
+            "",
+            "desk",
+            "desk:4242",
+            "192.168.1:4242",
+            "192.168.1.5:0",
+            "192.168.1.5:70000",
+            "0.0.0.0:4242",
+            "[::]:4242",
+            "255.255.255.255:4242",
+            "224.0.0.251:5353",
+            "[fe80::1]:4242",
+            "169.254.1.1:4242",
+        ] {
+            assert_eq!(None, at(s), "{s}");
         }
     }
 }

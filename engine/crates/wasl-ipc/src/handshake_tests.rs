@@ -38,10 +38,10 @@ fn ranges_meet_at_the_highest_common_version_or_say_who_is_behind() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_current_client_and_daemon_speak_version_one() {
+async fn a_current_client_and_daemon_speak_version_two() {
     let dir = tempfile::tempdir().unwrap();
     let paths = daemon(dir.path(), VersionRange::CURRENT);
-    assert_eq!(1, Client::connect(&paths).await.unwrap().protocol);
+    assert_eq!(2, Client::connect(&paths).await.unwrap().protocol);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -66,10 +66,108 @@ async fn a_client_that_needs_a_newer_version_is_told_the_daemon_is_behind() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_only_speaks_older_versions_is_told_it_is_behind() {
     let dir = tempfile::tempdir().unwrap();
-    let paths = daemon(dir.path(), r(2, 3));
+    let paths = daemon(dir.path(), r(3, 4));
     let err = Client::connect(&paths).await.err().unwrap();
     assert!(
         matches!(err, ClientError::NeedsUpdate { behind: Behind::This }),
+        "{err:?}"
+    );
+}
+
+/// A service from before these requests stops reading the connection at one it can't read. So they
+/// are never sent to it, and the connection stays usable.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_service_is_not_sent_the_requests_it_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = daemon(dir.path(), r(1, 1));
+    let c = Client::connect(&paths).await.unwrap();
+    let behind = |e: ClientError| {
+        assert!(
+            matches!(e, ClientError::NeedsUpdate { behind: Behind::Peer }),
+            "{e:?}"
+        )
+    };
+    behind(c.preview_progress("p").await.unwrap_err());
+    behind(c.cancel_preview("p").await.unwrap_err());
+    let added = c.add_drive(
+        "p",
+        "me@example.com",
+        "My Drive/Photos",
+        false,
+        wasl_proto::Lang::En,
+    );
+    behind(added.await.unwrap_err());
+    c.call::<()>(crate::Request::Preview { id: "p".into() })
+        .await
+        .unwrap();
+}
+
+/// A request this service doesn't know, or one with a value it doesn't know, comes from a newer
+/// app. It is answered with words, nothing of what it held is repeated, and the next is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_this_service_cannot_read_is_answered_and_the_next_one_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = daemon(dir.path(), VersionRange::CURRENT);
+    let token = Token::read(&paths.token()).unwrap();
+    let (mut reader, mut writer) = transport::split(transport::connect(&paths).await.unwrap());
+    let nonce = auth::nonce().unwrap();
+    let hello = json!({"hello": {"version": 1, "nonce": nonce}});
+    writer.write(&hello).await.unwrap();
+    let theirs: DaemonProof = reader.read().await.unwrap().unwrap();
+    let proof = token.proof(auth::CLIENT_ROLE, &theirs.nonce);
+    writer.write(&ClientProof { proof }).await.unwrap();
+    let _: Value = reader.read().await.unwrap().unwrap();
+
+    let unread = [
+        json!({"id": 7, "request": {"op": "from_a_newer_app", "secret": "hunter2"}}),
+        json!({"id": 7, "request": {"op": "sync", "id": "p", "trigger": "hunter2"}, "lang": "ar"}),
+        json!({"id": 7, "request": {"op": "pairs"}, "lang": "tlh"}),
+    ];
+    for frame in unread {
+        writer.write(&frame).await.unwrap();
+        let answer: Value = reader.read().await.unwrap().expect("an answer");
+        assert_eq!(Some(7), answer["id"].as_u64(), "{answer}");
+        assert_eq!("unsupported", answer["err"]["kind"], "{answer}");
+        let entry = &answer["err"]["entry"];
+        assert_eq!("daemon.daemon_needs_update", entry["key"], "{answer}");
+        let arabic = !entry["text"].as_str().unwrap().is_ascii();
+        assert_eq!(frame["lang"] == "ar", arabic, "{answer}");
+        assert!(!answer.to_string().contains("hunter2"), "{answer}");
+        writer
+            .write(&json!({"id": 8, "request": {"op": "pairs"}}))
+            .await
+            .unwrap();
+        let next: Value = reader.read().await.unwrap().expect("the next answer");
+        assert_eq!(json!({"id": 8, "ok": null}), next);
+    }
+}
+
+/// A service that says it can't read a request is one to update, like one that is never asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_that_cannot_read_a_request_is_behind() {
+    struct Behindhand;
+    #[async_trait::async_trait]
+    impl Handler for Behindhand {
+        async fn handle(&self, _: crate::Request) -> Result<Value, RemoteError> {
+            let key = "daemon.daemon_needs_update";
+            Err(RemoteError::refused(
+                crate::ErrorKind::Unsupported,
+                key,
+                Default::default(),
+                "",
+            ))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::at(dir.path());
+    tokio::spawn(
+        Server::bind(&paths, Arc::new(Behindhand), "test")
+            .unwrap()
+            .serve(),
+    );
+    let err = Client::connect(&paths).await.unwrap().pairs().await.unwrap_err();
+    assert!(
+        matches!(err, ClientError::NeedsUpdate { behind: Behind::Peer }),
         "{err:?}"
     );
 }

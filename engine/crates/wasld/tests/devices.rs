@@ -203,10 +203,10 @@ async fn a_pair_kept_to_the_lan_syncs_over_tailscale_while_its_adapter_is_up() {
 
 /// Whether `n` answers a QUIC packet of a version nobody speaks, as a scan for open ports sends.
 async fn answers_a_scan(n: &Node) -> bool {
-    let scan = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let to = n.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    let scan = tokio::net::UdpSocket::bind((to.ip(), 0)).await.unwrap();
     let mut packet = [0u8; 1200];
     packet[..7].copy_from_slice(&[0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8, 9]);
-    let to = n.daemon.devices.as_ref().unwrap().local_addr().unwrap();
     scan.send_to(&packet, to).await.unwrap();
     let mut answer = [0u8; 1500];
     let got = scan.recv_from(&mut answer);
@@ -221,6 +221,251 @@ fn set_reach(n: &Node, reach: wasl_core::Reach, paused: bool) {
     pair.reach = reach;
     pair.paused = paused;
     n.daemon.store.lock().update_pair(&pair).unwrap();
+}
+
+/// A device that listens on IPv6 and sees the others at `ip`.
+fn on_ipv6(name: &str, ip: &str, tailscale: bool) -> Node {
+    node_with(name, |c| {
+        c.nets = at(ip, tailscale);
+        c.listen = "[::1]:0".parse().unwrap();
+    })
+}
+
+/// A home router gives every device a public IPv6 address, so its port is reachable from outside
+/// where the router lets IPv6 through. The rule is the same as for IPv4.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_public_ipv6_address_is_answered_only_while_a_pair_uses_the_internet() {
+    use wasl_core::Reach;
+    let a = on_ipv6("Desktop", "2001:db8::9", false);
+    let b = on_ipv6("Phone", "fd12:3456::9", false);
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Phone", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    assert!(!answers_a_scan(&a).await, "home only: silent");
+    assert!(!dials(&b, &a).await, "home only: a member is not let in either");
+    assert!(
+        answers_a_scan(&b).await,
+        "a unique local address is the home network's"
+    );
+
+    set_reach(&a, Reach::LanAndInternet, false);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(answers_a_scan(&a).await);
+    assert!(dials(&b, &a).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ipv6_addresses_of_the_home_and_tailscale_networks_are_answered() {
+    let tailscale = "fd7a:115c:a1e0::9";
+    for (ip, up, expected) in [
+        ("fe80::9", false, true),
+        ("fd12:3456::9", false, true),
+        (tailscale, true, true),
+        (tailscale, false, false),
+        ("64:ff9b::a00:9", false, false),
+    ] {
+        let n = on_ipv6("Desktop", ip, up);
+        // An address in Tailscale's range is looked up at the first packet.
+        let answers = answers_a_scan(&n).await || answers_a_scan(&n).await;
+        assert_eq!(expected, answers, "{ip}, Tailscale up: {up}");
+    }
+}
+
+/// Two devices with only Tailscale's IPv6 between them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_crosses_tailscales_ipv6() {
+    let ip = "fd7a:115c:a1e0::9";
+    let (a, b) = (on_ipv6("Phone", ip, true), on_ipv6("Desktop", ip, true));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    assert!(dials(&a, &b).await && dials(&b, &a).await);
+    assert_eq!(Some(wasl_devices::LinkPath::Private), da.path_of(&db.id()));
+    std::fs::write(b.root.join("song.txt"), b"x").unwrap();
+    b.daemon.run("p", Trigger::Manual).await;
+    a.daemon.run("p", Trigger::Manual).await;
+    assert!(a.root.join("song.txt").exists());
+}
+
+/// An address that leads nowhere is silent, as a scan of it or a dial would find.
+fn silent() -> std::net::UdpSocket {
+    std::net::UdpSocket::bind("127.0.0.1:0").unwrap()
+}
+
+/// A name may stand for several addresses, and a code holds several, IPv6 ones among them that this
+/// device has no way to.
+#[tokio::test(flavor = "multi_thread")]
+async fn addresses_that_lead_nowhere_do_not_hold_up_a_connection_or_a_pairing() {
+    use wasl_devices::PairingStage;
+    let nowhere = [silent(), silent()];
+    let (a, b) = (node("Phone"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    let mut addrs: Vec<_> = nowhere.iter().map(|s| s.local_addr().unwrap()).collect();
+    addrs.push(db.local_addr().unwrap());
+
+    let shown = b.daemon.pairing.as_ref().unwrap().invite().unwrap();
+    let mut code = wasl_net::PairingCode::from_qr(shown.code.as_deref().unwrap()).unwrap();
+    code.addrs = addrs.clone();
+    let start = std::time::Instant::now();
+    let joining = a.daemon.pairing.as_ref().unwrap();
+    joining.join(&code.to_qr()).unwrap();
+    while joining.status().stage != PairingStage::Confirm {
+        assert!(start.elapsed() < Duration::from_secs(8), "{:?}", joining.status());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    let start = std::time::Instant::now();
+    assert_eq!(db.id(), da.connect_any(&addrs).await.unwrap().unwrap());
+    assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+    assert!(da.connect_any(&[]).await.is_none());
+
+    // The reason told is the last address's, also when it is the first to fail.
+    let stranger = node("Stranger");
+    let refuses = stranger.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    let alone = da.connect(refuses).await.unwrap_err();
+    let unusable = "[::1]:1".parse().unwrap();
+    let told = da.connect_any(&[unusable, refuses]).await.unwrap().unwrap_err();
+    assert_eq!(alone, told);
+    let told = da.connect_any(&[refuses, unusable]).await.unwrap().unwrap_err();
+    assert_eq!(da.connect(unusable).await.unwrap_err(), told);
+}
+
+/// What another device's public address is here, for [`two_ways`].
+#[cfg(not(target_os = "macos"))]
+const PUBLIC: &str = "127.0.0.2";
+
+/// A with a home-only folder, and B, whose folder uses the internet: A reaches B at home, and at
+/// the public address in front of `B`, which a name often gives first. B tells its home
+/// address or, like a release from before that, does not. In one group, not connected.
+#[cfg(not(target_os = "macos"))]
+fn two_ways(tells: bool) -> (Node, Node, std::net::SocketAddr) {
+    let a = node_with("Laptop", |c| {
+        c.nets =
+            at("192.168.1.2", false).with_one_as(PUBLIC.parse().unwrap(), "2001:db8::9".parse().unwrap());
+    });
+    let b = node_with("Desktop", |c| {
+        if tells {
+            c.nets = at("192.168.1.3", false);
+        }
+    });
+    set_reach(&b, wasl_core::Reach::LanAndInternet, false);
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    let front = std::net::UdpSocket::bind((PUBLIC, 0)).unwrap();
+    let (public, _) = passage_from(front, db.local_addr().unwrap());
+    (a, b, public)
+}
+
+/// The name of a computer at home often stands for its public IPv6 address first.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_leads_to_the_home_address_and_a_home_only_folder_syncs() {
+    let (a, b, public) = two_ways(true);
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    let name = [public, db.local_addr().unwrap()];
+    assert_eq!(db.id(), da.connect_any(&name).await.unwrap().unwrap());
+    assert_eq!(Some(wasl_devices::LinkPath::Lan), da.path_of(&db.id()));
+    std::fs::write(b.root.join("song.txt"), b"x").unwrap();
+    b.daemon.run("p", Trigger::Manual).await;
+    a.daemon.run("p", Trigger::Manual).await;
+    assert!(a.root.join("song.txt").exists());
+}
+
+/// Also when the name gives the public address alone: the device tells its home one.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_beyond_the_home_network_gives_way_to_one_at_home() {
+    let (a, b, public) = two_ways(true);
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    assert_eq!(db.id(), da.connect_any(&[public]).await.unwrap().unwrap());
+    eventually("linked at home", || {
+        da.path_of(&db.id()) == Some(wasl_devices::LinkPath::Lan)
+    })
+    .await;
+    std::fs::write(b.root.join("song.txt"), b"x").unwrap();
+    b.daemon.run("p", Trigger::Manual).await;
+    a.daemon.run("p", Trigger::Manual).await;
+    assert!(a.root.join("song.txt").exists());
+}
+
+/// A device from before addresses were told, whose home address answers later than its public one.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_home_address_of_a_name_still_takes_over() {
+    let (a, b, public) = two_ways(false);
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    let (home, to) = (silent(), db.local_addr().unwrap());
+    let name = [public, home.local_addr().unwrap()];
+    assert_eq!(db.id(), da.connect_any(&name).await.unwrap().unwrap());
+    assert_eq!(Some(wasl_devices::LinkPath::Direct), da.path_of(&db.id()));
+    // The home address answers only now, after the link is up: what was sent to it has waited.
+    // (Opened after a fixed time, a busy computer could get it answering first.)
+    passage_from(home, to);
+    eventually("linked at home", || {
+        da.path_of(&db.id()) == Some(wasl_devices::LinkPath::Lan)
+    })
+    .await;
+}
+
+/// Home addresses are dialed first, and what one of them said counts for more than what became of a
+/// public one.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_a_name_that_fails_everywhere_the_home_address_is_told() {
+    let public = "[::1]:1".parse().unwrap();
+    let a = node_with("Phone", |c| {
+        c.nets = at("192.168.1.2", false).with_one_as("::1".parse().unwrap(), "2001:db8::9".parse().unwrap());
+    });
+    let stranger = node("Stranger");
+    let refuses = stranger.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    let da = a.daemon.devices.clone().unwrap();
+    let alone = da.connect(refuses).await.unwrap_err();
+    for name in [[public, refuses], [refuses, public]] {
+        assert_eq!(alone, da.connect_any(&name).await.unwrap().unwrap_err());
+    }
+}
+
+/// Whoever answers for a name could give thousands of addresses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_is_dialed_at_eight_addresses_at_most() {
+    let (a, b) = (node("Phone"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    // Each refuses at once, so that all are dialed in little time.
+    let mut name = vec!["[::1]:1".parse().unwrap(); 8];
+    name.push(db.local_addr().unwrap());
+    assert!(
+        da.connect_any(&name).await.unwrap().is_err(),
+        "the ninth is left out"
+    );
+    assert_eq!(db.id(), da.connect_any(&name[1..]).await.unwrap().unwrap());
 }
 
 /// A sees B at a public address, B sees A at home; both in one group, not connected.
@@ -263,6 +508,116 @@ async fn an_address_outside_the_home_network_is_answered_only_while_a_pair_uses_
     set_reach(&a, Reach::Lan, false);
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert!(!answers_a_scan(&a).await, "silent again");
+}
+
+/// Two devices in one group that see each other at `ip`, not connected.
+fn both_at(ip: &str, tailscale: bool) -> (Node, Node) {
+    let node = |name| node_with(name, |c| c.nets = at(ip, tailscale));
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    (a, b)
+}
+
+/// Links `from` to `to` over `path`, with nothing typed.
+async fn link(from: &Node, to: &Node, path: wasl_devices::LinkPath) {
+    let (from, to) = (
+        from.daemon.devices.clone().unwrap(),
+        to.daemon.devices.clone().unwrap(),
+    );
+    let made = from.endpoint().connect(to.local_addr().unwrap(), Some(to.id()));
+    from.adopt_link(made.await.unwrap(), path).await;
+    assert_eq!(vec![to.id()], from.connected());
+}
+
+/// How long a device takes at most to notice that a pair's reach was changed.
+const NOTICED: Duration = Duration::from_secs(6);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_to_public_addresses_close_once_no_pair_uses_the_internet() {
+    use wasl_core::Reach;
+    use wasl_devices::LinkPath;
+    let (a, b) = both_at("203.0.113.9", false);
+    set_reach(&a, Reach::LanAndInternet, false);
+    set_reach(&b, Reach::LanAndInternet, false);
+    link(&a, &b, LinkPath::Punched).await;
+    link(&b, &a, LinkPath::Punched).await;
+    let connected = |n: &Node| !n.daemon.devices.as_ref().unwrap().connected().is_empty();
+
+    set_reach(&a, Reach::LanAndInternet, true);
+    tokio::time::sleep(NOTICED).await;
+    assert!(connected(&a) && connected(&b), "a paused pair is still served");
+
+    set_reach(&a, Reach::Lan, false);
+    eventually("the connection A made closes", || !connected(&a)).await;
+    eventually("the one B made closes", || !connected(&b)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_at_home_over_tailscale_and_to_a_typed_address_stay_open() {
+    use wasl_devices::LinkPath;
+    let home = both_at("192.168.1.3", false);
+    let tailscale = both_at("100.101.2.3", true);
+    let typed = both_at("203.0.113.9", false);
+    link(&home.0, &home.1, LinkPath::Lan).await;
+    link(&tailscale.0, &tailscale.1, LinkPath::Private).await;
+    set_reach(&typed.1, wasl_core::Reach::LanAndInternet, false);
+    assert!(dials(&typed.0, &typed.1).await);
+    tokio::time::sleep(NOTICED).await;
+    for (what, (a, b)) in [("home", &home), ("Tailscale", &tailscale), ("typed", &typed)] {
+        let id = b.daemon.devices.as_ref().unwrap().id();
+        assert_eq!(vec![id], a.daemon.devices.as_ref().unwrap().connected(), "{what}");
+    }
+}
+
+/// A device being added has no pair yet, and none that may use the internet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_added_at_a_typed_address_stays_connected() {
+    use wasl_ipc::PairingStage::{Confirm, Paired};
+    let far = |c: &mut DeviceConfig| c.nets = at("203.0.113.9", false);
+    let (a, b) = (node_with("Laptop", far), node_with("Desktop", far));
+    set_reach(&b, wasl_core::Reach::LanAndInternet, false);
+    let (pa, pb) = (
+        a.daemon.pairing.clone().unwrap(),
+        b.daemon.pairing.clone().unwrap(),
+    );
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    let code = pb.invite().unwrap().short_code.unwrap();
+    pa.join_at(&code, &[db.local_addr().unwrap().to_string()])
+        .unwrap();
+    until(&a, Confirm).await;
+    until(&b, Confirm).await;
+    pa.confirm(true).unwrap();
+    pb.confirm(true).unwrap();
+    until(&a, Paired).await;
+    tokio::time::sleep(NOTICED).await;
+    assert_eq!(vec![db.id()], da.connected());
+}
+
+/// While no pair may use the internet a typed public address is not dialed, and the waits grow.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_that_may_use_the_internet_again_reconnects_within_seconds() {
+    use wasl_core::Reach;
+    let (a, b) = both_at("203.0.113.9", false);
+    set_reach(&b, Reach::LanAndInternet, false);
+    assert!(dials(&a, &b).await);
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    db.endpoint().close_accepted(|_| false);
+    eventually("the link is gone", || da.connected().is_empty()).await;
+    tokio::time::sleep(NOTICED).await;
+    assert!(da.connected().is_empty());
+    set_reach(&a, Reach::LanAndInternet, false);
+    eventually("linked again", || da.connected() == [db.id()]).await;
 }
 
 /// The packet path must not wait for the store: whoever holds it may be waiting for the endpoint.
@@ -629,7 +984,15 @@ async fn a_device_found_again_during_a_transfer_does_not_cut_it() {
 /// Passes packets between whoever sends to it and `to`, until it is told to stop: then both ends
 /// hear nothing any more, as when a device loses its power or its network.
 fn passage(to: std::net::SocketAddr) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
-    let front = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+    passage_from(std::net::UdpSocket::bind("127.0.0.1:0").unwrap(), to)
+}
+
+/// [`passage`] with this front.
+fn passage_from(
+    front: std::net::UdpSocket,
+    to: std::net::SocketAddr,
+) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
+    let front = Arc::new(front);
     let back = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
     let addr = front.local_addr().unwrap();
     let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -852,6 +1215,34 @@ async fn a_stranger_at_a_tailscale_address_is_refused() {
     assert!(link.is_err(), "a stranger got a link");
 }
 
+/// A run that left something asks for the next one itself, and only until nothing is left.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_run_left_starts_the_next_run() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (a, b) = pair_up().await;
+    std::fs::write(a.root.join("f.txt"), b"one").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    b.daemon.run("p", Trigger::Manual).await;
+    std::fs::write(a.root.join("f.txt"), b"edited").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    // Open in a program on B that lets it be read, not replaced.
+    let mut how = std::fs::OpenOptions::new();
+    let open = how.read(true).share_mode(1).open(b.root.join("f.txt")).unwrap();
+    let mut asked = b.daemon.take_notifications().unwrap();
+    while asked.try_recv().is_ok() {}
+    b.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(b"one".to_vec(), std::fs::read(b.root.join("f.txt")).unwrap());
+    assert!(asked.try_recv().is_err(), "not at once: the file is still open");
+    drop(open);
+    let next = tokio::time::timeout(Duration::from_secs(30), asked.recv()).await;
+    assert_eq!(Some("p".to_owned()), next.expect("no run was asked for"));
+    b.daemon.run("p", Trigger::Instant).await;
+    assert_eq!(b"edited".to_vec(), std::fs::read(b.root.join("f.txt")).unwrap());
+    let more = tokio::time::timeout(Duration::from_secs(35), asked.recv()).await;
+    assert!(more.is_err(), "nothing is left, and a run was asked for");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn two_daemons_sync_a_pair_and_notify_each_other() {
     let (a, b) = pair_up().await;
@@ -1071,6 +1462,18 @@ async fn preview_of(n: &Node) -> Result<wasl_engine::Preview, wasl_ipc::RemoteEr
     Ok(serde_json::from_value(v).unwrap())
 }
 
+/// An empty folder that isn't waiting for a preview is counted as before: every file here is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_folder_that_is_not_waiting_is_still_sent_everything() {
+    let (a, _b) = pair_up().await;
+    put(&a, "one.txt", b"one", 1_600_000_000);
+    let preview = preview_of(&a).await.unwrap();
+    let s = &preview.plan.summary;
+    assert_eq!((1, 0), (s.uploads, s.not_compared), "{s:?}");
+    let keys: Vec<&str> = preview.note_words.iter().map(|w| w.key.as_str()).collect();
+    assert_eq!(vec!["wait.start_there_first"], keys);
+}
+
 /// A folder two devices kept in step with Syncthing: the first preview says it is already the same,
 /// and only the one file that differs is ever sent.
 #[tokio::test(flavor = "multi_thread")]
@@ -1137,19 +1540,42 @@ async fn a_folder_taken_over_from_syncthing_sends_only_what_differs() {
     }
     let (was_a, was_b) = (tree(&a.root), tree(&b.root));
 
-    // The other side still waits for its own preview: it reports nothing, and that is said.
-    let early = preview_of(&b).await.unwrap();
-    assert!(
-        early.notes.iter().any(|n| n.contains("start it there first")),
-        "{:?}",
-        early.notes
-    );
-    assert_eq!(0, early.plan.summary.unchanged);
+    // The other side still waits for its own preview: its list isn't given, so nothing is counted as
+    // to be sent to it, and how many files here aren't compared yet is said.
+    for n in [&a, &b] {
+        let early = preview_of(n).await.unwrap();
+        let s = &early.plan.summary;
+        assert_eq!((0, 0, 0), (s.uploads, s.downloads, s.unchanged), "{s:?}");
+        assert!(early.plan.actions.is_empty(), "{:?}", early.plan.actions);
+        assert!(s.not_compared > FILES as u32, "{s:?}");
+        assert_eq!(s.local_files, s.not_compared, "{s:?}");
+        let wait = match early.note_words.as_slice() {
+            [w] if w.key == "wait.not_compared_yet" => w,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(Some(u64::from(s.not_compared)), wait.values.count);
+        assert!(wait.text.contains("aren't copied again"), "{}", wait.text);
+        assert!(wait.text.contains("on either device"), "{}", wait.text);
+        assert_ne!(wait.text, wait.in_lang(Lang::Ar).text);
+        assert_eq!(early.plan.summary.warnings, vec![wait.text.clone()]);
+    }
 
     a.daemon.run("p", Trigger::Preview).await;
+    // This side is started by now, so only the other one is left to start.
+    let left = preview_of(&a).await.unwrap();
+    let keys: Vec<&str> = left.note_words.iter().map(|w| w.key.as_str()).collect();
+    assert_eq!(vec!["wait.start_on_that_device"], keys);
+    let wait = &left.note_words[0];
+    assert!(
+        wait.text.contains("Start the folder on Desktop."),
+        "{}",
+        wait.text
+    );
+    assert_ne!(wait.text, wait.in_lang(Lang::Ar).text);
     let p = preview_of(&b).await.unwrap();
     let s = &p.plan.summary;
     assert_eq!(FILES as u32, s.unchanged, "already the same: {s:?}");
+    assert_eq!(0, s.not_compared, "{s:?}");
     assert_eq!(
         (0, 0, 1, 0),
         (s.uploads, s.downloads, s.conflicts, s.delete_local),
@@ -1202,12 +1628,116 @@ async fn a_folder_taken_over_from_syncthing_sends_only_what_differs() {
     );
 }
 
-/// The preview of a pair that syncs only with devices says why there is nothing to compare with.
+/// The preview of a pair that syncs only with devices says why there is nothing to compare with,
+/// and by the entry's key whether that is something to wait for (`wait.`) or to change
+/// (`refused.`).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_devices_only_preview_names_why_it_cannot_compare() {
+    // Offered to no device: nothing to wait for.
     let a = node("Solo");
-    let e = preview_of(&a).await.unwrap_err();
-    assert_eq!(wasl_devices::NO_PEER, e.message);
+    refused_as(&a, "refused.no_device_for_folder", None).await;
+
+    // Its device is not connected.
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let db = b.daemon.devices.clone().unwrap();
+    a.daemon
+        .devices
+        .clone()
+        .unwrap()
+        .add_member(db.public_key(), &db.name(), 1)
+        .unwrap();
+    refused_as(&a, "wait.device_not_connected", Some("Desktop")).await;
+
+    // Connected, and it has not accepted the folder.
+    let (a, b) = pair_up().await;
+    b.daemon
+        .store
+        .lock()
+        .set_share_id("p", &ShareId([9; 16]).to_hex())
+        .unwrap();
+    refused_as(&a, "wait.folder_not_accepted", Some("Desktop")).await;
+}
+
+async fn refused_as(n: &Node, key: &str, device: Option<&str>) {
+    let e = preview_of(n).await.unwrap_err();
+    let entry = e.entry.unwrap_or_else(|| panic!("no entry for {}", e.message));
+    assert_eq!(key, entry.key, "{}", e.message);
+    assert_eq!(device, entry.values.device.as_deref(), "{}", e.message);
+    assert_eq!(e.message, entry.text);
+    assert_ne!(entry.text, entry.in_lang(Lang::Ar).text);
+}
+
+/// A preview that is waiting or reading is listed for its progress, and "cancel preview" ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_devices_only_preview_can_be_watched_and_stopped() {
+    let (a, _b) = pair_up().await;
+    // A run holds the folder: the preview waits for it.
+    let held = a.daemon.engine.pair_locks().try_acquire("p").unwrap();
+    let waiting = {
+        let d = a.daemon.clone();
+        tokio::spawn(async move { d.handle(wasl_ipc::Request::Preview { id: "p".into() }).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while a.daemon.engine.preview_progress("p").is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the preview is not listed");
+    a.daemon.engine.cancel_preview("p");
+    let e = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("cancel did not end the preview")
+        .unwrap()
+        .unwrap_err();
+    assert!(e.message.contains("cancelled"), "{}", e.message);
+    drop(held);
+    assert!(a.daemon.engine.preview_progress("p").is_none());
+    preview_of(&a).await.unwrap();
+}
+
+/// The service's requests report and stop the preview of a folder that syncs with devices only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_devices_only_preview_is_watched_and_stopped_by_request() {
+    use wasl_ipc::Request;
+    let (a, _b) = pair_up().await;
+    let progress = async || {
+        let v = a
+            .daemon
+            .handle(Request::PreviewProgress { id: "p".into() })
+            .await
+            .unwrap();
+        serde_json::from_value::<Option<wasl_proto::Progress>>(v).unwrap()
+    };
+    // A run holds the folder: the preview waits for it.
+    let held = a.daemon.engine.pair_locks().try_acquire("p").unwrap();
+    let waiting = {
+        let d = a.daemon.clone();
+        tokio::spawn(async move { d.handle(Request::Preview { id: "p".into() }).await })
+    };
+    let seen = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(seen) = progress().await {
+                break seen;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the preview is not reported");
+    assert_eq!("p", seen.pair_id);
+    a.daemon
+        .handle(Request::CancelPreview { id: "p".into() })
+        .await
+        .unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("cancel did not end the preview")
+        .unwrap()
+        .unwrap_err();
+    assert!(e.message.contains("cancelled"), "{}", e.message);
+    drop(held);
+    assert_eq!(None, progress().await);
 }
 
 /// The removed device's own connection, on which it asks nothing, ends with the removal: also while
@@ -2122,7 +2652,8 @@ async fn a_pair_shared_with_chosen_devices_is_served_only_to_them() {
         Some(PairSharing {
             share: SHARE.to_hex(),
             all_devices: false,
-            devices: vec![b_id.clone()]
+            devices: vec![b_id.clone()],
+            drive_kept_by: None,
         }),
         sharing
     );
@@ -2215,10 +2746,6 @@ async fn a_folder_is_offered_declined_withdrawn_and_accepted() {
         .await
         .unwrap();
     a.daemon.run("projects", Trigger::Manual).await; // indexes it
-    assert!(
-        offers(&b).await.is_empty(),
-        "shared with all devices: offered to nobody"
-    );
 
     // Offering it to B: B hears at once (A says its group changed) and sees name and counts.
     let share_with = |devices: Vec<String>| Request::ShareWith {
@@ -2350,6 +2877,244 @@ async fn a_folder_is_offered_declined_withdrawn_and_accepted() {
     a.daemon.handle(share_with(vec![])).await.unwrap();
     db.exchange_groups().await;
     assert_eq!(OfferStatus::Accepted, offers(&b).await[0].status);
+}
+
+/// A folder that also syncs with Drive, taken on a device with no Google account: it syncs with
+/// devices only there and says who keeps the Drive copy. The one offering it keeps Drive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_also_syncs_with_drive_is_taken_for_devices_only() {
+    use wasl_ipc::Request;
+    let (a, b) = two_at_home().await;
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    for (id, route) in [("Projects", Route::DriveAndDevices), ("Photos", Route::Devices)] {
+        let folder = a.root.parent().unwrap().join(id);
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut pair = Pair::new(id, id, folder.to_str().unwrap());
+        pair.route = route;
+        if route == Route::DriveAndDevices {
+            pair.account_id = Some("me@example.com".into());
+            pair.drive_folder_id = Some("folder".into());
+        }
+        a.daemon.store.lock().create_pair(&pair).unwrap();
+        let share = Request::SharePairWith {
+            id: id.into(),
+            share: None,
+            all: false,
+            devices: vec![db.id().to_string()],
+        };
+        a.daemon.handle(share).await.unwrap();
+    }
+    db.exchange_groups().await;
+    let got = offers_until(&b, "B sees both", |o| o.len() == 2).await;
+    let kept_by = |id: String| db.sharing(&id).unwrap().unwrap().drive_kept_by;
+    let mut taken = Vec::new();
+    for (name, with_drive) in [("Projects", true), ("Photos", false)] {
+        let offer = got.iter().find(|o| o.name == name).unwrap();
+        assert_eq!(with_drive, offer.with_drive, "{name}");
+        let here = b.root.parent().unwrap().join(name);
+        let accept = Request::AcceptOffer {
+            share: offer.share.clone(),
+            from: offer.from_device.clone(),
+            local_root: here.to_string_lossy().into_owned(),
+            name: None,
+            lang: None,
+        };
+        let made: Pair = serde_json::from_value(b.daemon.handle(accept).await.unwrap()).unwrap();
+        assert_eq!((Route::Devices, None), (made.route, made.account_id));
+        assert_eq!(with_drive.then(|| "Laptop".to_string()), kept_by(made.id.clone()));
+        taken.push(made.id);
+    }
+    // Nothing changed on A: it still syncs with Drive, and with B.
+    let there = a.daemon.store.lock().get_pair("Projects").unwrap().unwrap();
+    assert_eq!(Route::DriveAndDevices, there.route);
+    assert_eq!(vec![id(&b)], da.sharing("Projects").unwrap().unwrap().devices);
+    assert_eq!(None, da.sharing("Projects").unwrap().unwrap().drive_kept_by);
+
+    // A stops syncing it with Drive: B hears at the next exchange.
+    a.daemon
+        .store
+        .lock()
+        .set_pair_route("Projects", Route::Devices)
+        .unwrap();
+    db.exchange_groups().await;
+    assert_eq!(None, kept_by(taken[0].clone()));
+}
+
+/// `n` shares a folder `name` of its own, with one file, with all its devices.
+async fn share_with_all(n: &Node, name: &str) {
+    let folder = n.root.parent().unwrap().join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("plan.md"), b"twelve bytes").unwrap();
+    let mut pair = Pair::new(name, name, folder.to_str().unwrap());
+    pair.route = Route::Devices;
+    n.daemon.store.lock().create_pair(&pair).unwrap();
+    n.daemon
+        .handle(wasl_ipc::Request::SharePair {
+            id: name.into(),
+            share: None,
+        })
+        .await
+        .unwrap();
+}
+
+fn id(n: &Node) -> String {
+    n.daemon.devices.as_ref().unwrap().id().to_string()
+}
+
+/// Name, sender and state of every offer `n` holds.
+async fn offered(n: &Node) -> Vec<(String, String, wasl_ipc::OfferStatus)> {
+    let all = offers(n).await.into_iter();
+    all.map(|o| (o.name, o.from_name, o.status)).collect()
+}
+
+/// Each side of a pairing, the one that showed the code and the one that read it, offers the other
+/// its folders for all devices, at once and with no device named on them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_added_later_is_offered_the_folders_for_all_devices() {
+    use wasl_ipc::OfferStatus::New;
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    share_with_all(&a, "Projects").await;
+    share_with_all(&b, "Photos").await;
+    pair_with_code(&a, &b).await;
+    // A finds the device it added on the network, which is off in these tests.
+    let (da, db) = (
+        a.daemon.devices.as_ref().unwrap(),
+        b.daemon.devices.as_ref().unwrap(),
+    );
+    da.connect(db.local_addr().unwrap()).await.unwrap();
+    offers_until(&b, "B is offered A's folder", |o| !o.is_empty()).await;
+    offers_until(&a, "A is offered B's folder", |o| !o.is_empty()).await;
+    let row = |name: &str, from: &str| vec![(name.to_owned(), from.to_owned(), New)];
+    assert_eq!(row("Projects", "Laptop"), offered(&b).await);
+    assert_eq!(row("Photos", "Desktop"), offered(&a).await);
+}
+
+/// Three devices: A added B and C, so C is new on B. B offers it nothing until B's person keeps it,
+/// then the folders for all devices, once, and never one for chosen devices.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_another_one_added_is_offered_folders_once_it_is_kept() {
+    use wasl_ipc::{OfferStatus::*, Request};
+    let (a, b, c) = three_with_a_apart().await;
+    let (db, dc) = (
+        b.daemon.devices.clone().unwrap(),
+        c.daemon.devices.clone().unwrap(),
+    );
+    share_with_all(&b, "Everyone").await;
+    share_with_all(&b, "Chosen").await;
+    let scope = |pair: &str, all, devices| Request::ShareWith {
+        id: pair.into(),
+        all,
+        devices,
+    };
+    b.daemon
+        .handle(scope("Chosen", false, vec![id(&a)]))
+        .await
+        .unwrap();
+    dc.exchange_groups().await;
+    assert_eq!(0, offered(&c).await.len(), "not kept yet");
+
+    b.daemon.handle(Request::KeepDevice { id: id(&c) }).await.unwrap();
+    let got = offers_until(&c, "C is offered the folder", |o| !o.is_empty()).await;
+    let everyone = |state| vec![("Everyone".to_owned(), "Desktop".to_owned(), state)];
+    assert_eq!(everyone(New), offered(&c).await);
+
+    // Declined, it isn't asked again, also when an app names the device on the folder too.
+    let decline = Request::DeclineOffer {
+        share: got[0].share.clone(),
+        from: id(&b),
+    };
+    c.daemon.handle(decline).await.unwrap();
+    for named in [vec![id(&c)], vec![]] {
+        b.daemon.handle(scope("Everyone", true, named)).await.unwrap();
+        dc.exchange_groups().await;
+        assert_eq!(everyone(Declined), offered(&c).await);
+    }
+
+    // Removed: nothing from that moment.
+    db.remove_member(dc.id()).unwrap();
+    assert!(
+        b.daemon
+            .store
+            .lock()
+            .shares_offered_to(&id(&c))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A device another one added is new here. Pairing with it here too says it is ours: the words were
+/// checked on both.
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_with_a_new_device_keeps_it() {
+    let (_a, b, c) = three_with_a_apart().await;
+    share_with_all(&b, "Everyone").await;
+    pair_with_code(&b, &c).await;
+    assert!(devices_info(&b).await.devices.iter().all(|d| d.known));
+    offers_until(&c, "C is offered the folder", |o| !o.is_empty()).await;
+}
+
+/// Asked over the internet, a device leaves out the folders it keeps to the home network. That is
+/// no withdrawal: back home, a folder declined before is not asked about again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_folder_is_not_asked_about_again_after_a_trip() {
+    use wasl_ipc::{OfferStatus::*, Request};
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    share_with_all(&a, "Projects").await;
+    da.share_with("Projects", false, &[db.id()]).unwrap();
+    link(&b, &a, wasl_devices::LinkPath::Punched).await;
+    let got = offers_until(&b, "B sees the offer", |o| !o.is_empty()).await;
+    let decline = Request::DeclineOffer {
+        share: got[0].share.clone(),
+        from: id(&a),
+    };
+    b.daemon.handle(decline).await.unwrap();
+
+    // Left out of the answer for a while, as a folder kept to the home network is.
+    for enabled in [false, true] {
+        {
+            let s = a.daemon.store.lock();
+            let mut pair = s.get_pair("Projects").unwrap().unwrap();
+            pair.enabled = enabled;
+            s.update_pair(&pair).unwrap();
+        }
+        db.exchange_groups().await;
+        let states: Vec<_> = offers(&b).await.iter().map(|o| o.status).collect();
+        assert_eq!(vec![Declined], states, "offered: {enabled}");
+    }
+
+    // At home, a folder that is not offered any more was withdrawn.
+    db.connect(da.local_addr().unwrap()).await.unwrap();
+    da.share_with("Projects", false, &[]).unwrap();
+    db.exchange_groups().await;
+    offers_until(&b, "the offer is withdrawn", <[_]>::is_empty).await;
+}
+
+/// Two devices sync one folder for all devices. One removes it, and is not asked to take it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_removed_a_folder_for_all_devices_is_not_asked_to_take_it_back() {
+    let (_a, b) = pair_up().await;
+    let db = b.daemon.devices.clone().unwrap();
+    db.exchange_groups().await;
+    b.daemon
+        .handle(wasl_ipc::Request::DeletePair {
+            id: "p".into(),
+            lang: None,
+        })
+        .await
+        .unwrap();
+    db.exchange_groups().await;
+    let now = offers(&b).await;
+    assert_eq!(1, now.len(), "still there to accept: {now:?}");
+    assert_eq!(wasl_ipc::OfferStatus::Declined, now[0].status);
 }
 
 /// A offers B a folder of its own, "Projects" with one file: its share.
@@ -2922,6 +3687,7 @@ async fn removing_a_device_clears_every_row_kept_about_it() {
                 name: "Photos".into(),
                 files: 1,
                 bytes: 1,
+                with_drive: true,
             }],
             1,
         )
@@ -3385,4 +4151,601 @@ async fn a_computer_with_no_name_has_one_name_everywhere() {
     let named = n.daemon.handle(wasl_ipc::Request::DeviceName).await.unwrap();
     let devices = n.daemon.devices.as_ref().unwrap();
     assert_eq!(devices.name(), named["name"].as_str().unwrap());
+}
+
+/// Two of one person's devices, connected at home, with only the folder p, which
+/// both have.
+async fn two_at_home() -> (Node, Node) {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    db.connect(da.local_addr().unwrap()).await.unwrap();
+    (a, b)
+}
+
+/// The person at `n` says no to every offer that waits; how many there were.
+async fn decline_all(n: &Node) -> usize {
+    let waiting = offers(n).await.into_iter();
+    let waiting: Vec<_> = waiting
+        .filter(|o| o.status == wasl_ipc::OfferStatus::New)
+        .collect();
+    for o in &waiting {
+        let decline = wasl_ipc::Request::DeclineOffer {
+            share: o.share.clone(),
+            from: o.from_device.clone(),
+        };
+        n.daemon.handle(decline).await.unwrap();
+    }
+    waiting.len()
+}
+
+/// The folders `n` is asked about, by name.
+async fn asked(n: &Node) -> Vec<String> {
+    let all = offered(n).await.into_iter();
+    all.filter(|(_, _, s)| *s == wasl_ipc::OfferStatus::New)
+        .map(|(name, ..)| name)
+        .collect()
+}
+
+/// An answer holds 64 folders. One that drops out of a full answer was not withdrawn: back in it,
+/// a declined one is not asked about again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_folder_that_drops_out_of_a_full_answer_is_not_asked_about_again() {
+    let (a, b) = two_at_home().await;
+    let db = b.daemon.devices.clone().unwrap();
+    let share = |name: String| {
+        let folder = a.root.parent().unwrap().join(&name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut pair = Pair::new(&name, &name, folder.to_str().unwrap());
+        pair.route = Route::Devices;
+        let s = a.daemon.store.lock();
+        s.create_pair(&pair).unwrap();
+        s.set_share_id(&name, &wasl_net::ShareId::random().to_hex())
+            .unwrap();
+    };
+    for i in 0..70 {
+        share(format!("f{i:02}"));
+    }
+    db.exchange_groups().await;
+    assert_eq!(64, decline_all(&b).await);
+    // One that comes earlier pushes the last one out, then goes again.
+    share("a".into());
+    db.exchange_groups().await;
+    assert_eq!(vec!["a"], asked(&b).await);
+    a.daemon.store.lock().delete_pair("a").unwrap();
+    db.exchange_groups().await;
+    assert_eq!(Vec::<String>::new(), asked(&b).await);
+}
+
+/// A name with nothing to show is no withdrawal: the folder keeps the name and the answer it had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_folder_given_an_invisible_name_is_not_asked_about_again() {
+    let (a, b) = two_at_home().await;
+    let db = b.daemon.devices.clone().unwrap();
+    share_with_all(&a, "Projects").await;
+    db.exchange_groups().await;
+    assert_eq!(1, decline_all(&b).await);
+    for name in ["\u{202e}\u{200f}", "Projects"] {
+        {
+            let s = a.daemon.store.lock();
+            let mut pair = s.get_pair("Projects").unwrap().unwrap();
+            pair.name = name.into();
+            s.update_pair(&pair).unwrap();
+        }
+        db.exchange_groups().await;
+        let row = (
+            "Projects".into(),
+            "Laptop".into(),
+            wasl_ipc::OfferStatus::Declined,
+        );
+        assert_eq!(vec![row], offered(&b).await, "called {name:?}");
+    }
+}
+
+/// A join that can't be saved leaves what was noted about the other device as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_that_cannot_be_saved_leaves_the_other_device_not_known() {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    // A folder where the group is written first.
+    let group = [b.data.join("devices/group.json"), b.data.join("group.json")];
+    let group = group.iter().find(|p| p.exists()).unwrap();
+    std::fs::create_dir(group.with_extension("json.tmp")).unwrap();
+    let note = || b.daemon.store.lock().device_known(&id(&a)).unwrap();
+    for before in [None, Some(false)] {
+        if let Some(known) = before {
+            b.daemon.store.lock().set_device_known(&id(&a), known).unwrap();
+        }
+        assert!(db.join(&da.group_ops(), &da.public_key()).is_err());
+        assert_eq!(before, note());
+    }
+}
+
+/// Joining another group leaves the devices of the old one behind, and what was noted about them:
+/// a no said to one of them would otherwise hide a folder for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_of_the_group_left_for_another_are_forgotten() {
+    let (a, b, c) = (node("Laptop"), node("Desktop"), node("Phone"));
+    let [da, db, dc] = [&a, &b, &c].map(|n| n.daemon.devices.clone().unwrap());
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    let known = |n: &Node| b.daemon.store.lock().device_known(&id(n)).unwrap();
+    // The same group once more, from a member that hasn't heard of the device added here.
+    let d = node("Tablet");
+    let dd = d.daemon.devices.clone().unwrap();
+    db.add_member(dd.public_key(), "Tablet", 2).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    assert_eq!((Some(true), Some(true)), (known(&a), known(&d)));
+    // It stays known through a restart, before the group's news of it is back.
+    let again = restarted(&b, "Desktop", |_| {});
+    let kept = again.store.lock().device_known(&id(&d)).unwrap();
+    assert_eq!(Some(true), kept);
+
+    dc.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&dc.group_ops(), &dc.public_key()).unwrap();
+    assert_eq!((None, Some(true), Some(true)), (known(&a), known(&b), known(&c)));
+}
+
+/// Sets how the folder's devices find each other on `n`, as an app does.
+async fn find_by(n: &Node, by: &str) -> Result<(), String> {
+    save(n, serde_json::json!({ "find_by": by })).await
+}
+
+/// Saves these settings of the folder on `n` at once.
+async fn save(n: &Node, changes: serde_json::Value) -> Result<(), String> {
+    let patch = wasl_ipc::Request::PatchPair {
+        id: "p".into(),
+        changes,
+        lang: None,
+    };
+    let done = n.daemon.handle(patch).await;
+    done.map(|_| ()).map_err(|e| format!("{e:?}"))
+}
+
+/// What the folder on `n` says about its way, when it leads to no device.
+fn note(n: &Node) -> Option<String> {
+    let pair = n.daemon.store.lock().get_pair("p").unwrap().unwrap();
+    let facts = wasl_proto::Facts {
+        pair: &pair,
+        running: false,
+        open_conflicts: 0,
+        signed_out: false,
+        sign_in_cause: None,
+        blocker: None,
+        free_bytes: None,
+        skipped: None,
+        runs: &[],
+    };
+    let status = wasl_proto::folder_status(&facts, Lang::En, &mut |_| {});
+    let d = n.daemon.devices.as_ref().unwrap();
+    let status = d.with_peers(vec![status], Lang::En).remove(0);
+    assert_eq!(pair.find_by, status.find_by);
+    status.route_note.map(|n| n.key)
+}
+
+/// Puts `file` in `from`'s folder, runs both, and tells whether it reached `to`.
+async fn crosses(from: &Node, to: &Node, file: &str) -> bool {
+    std::fs::write(from.root.join(file), b"x").unwrap();
+    from.daemon.run("p", Trigger::Manual).await;
+    to.daemon.run("p", Trigger::Manual).await;
+    to.root.join(file).exists()
+}
+
+/// Whether B's file reaches A, and what A's folder then says about its way, when each sees the
+/// other at `ip` with Tailscale up, and the folder's devices find each other `on_a` and `on_b`.
+async fn comes(ip: &str, on_a: &str, on_b: &str) -> (bool, Option<String>) {
+    let a = node_with("Phone", |c| c.nets = at(ip, true));
+    let b = node_with("Desktop", |c| c.nets = at(ip, true));
+    find_by(&a, on_a).await.unwrap();
+    find_by(&b, on_b).await.unwrap();
+    meet(&a, &b).await;
+    (crosses(&b, &a, "song.txt").await, note(&a))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_syncs_only_the_way_it_asks_for_on_both_ends() {
+    let (home, tailscale) = ("192.168.1.9", "100.101.2.3");
+    for (ip, on_a, on_b, reaches, says) in [
+        (home, "home_network", "automatic", true, None),
+        (home, "automatic", "home_network", true, None),
+        (
+            home,
+            "tailscale",
+            "automatic",
+            false,
+            Some("folder.none_on_tailscale"),
+        ),
+        // The one that answers keeps to its choice too, and the one that asks says so.
+        (home, "automatic", "tailscale", false, Some("folder.refused_way")),
+        (tailscale, "tailscale", "tailscale", true, None),
+        (
+            tailscale,
+            "home_network",
+            "automatic",
+            false,
+            Some("folder.none_at_home"),
+        ),
+        (
+            tailscale,
+            "automatic",
+            "home_network",
+            false,
+            Some("folder.refused_way"),
+        ),
+    ] {
+        let (came, said) = comes(ip, on_a, on_b).await;
+        assert_eq!((reaches, says), (came, said.as_deref()), "{ip}: {on_a}, {on_b}");
+    }
+}
+
+/// Passes packets between whoever sends to the returned address and `to`, until dropped.
+#[cfg(not(target_os = "macos"))]
+struct Relay(std::net::SocketAddr, tokio::task::JoinHandle<()>);
+
+#[cfg(not(target_os = "macos"))]
+impl Relay {
+    async fn new(to: std::net::SocketAddr) -> Relay {
+        Relay::at("127.0.0.2", to).await
+    }
+
+    async fn at(ip: &str, to: std::net::SocketAddr) -> Relay {
+        let front = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
+        let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = front.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut out, mut home) = (vec![0; 65_536], vec![0; 65_536]);
+            let mut asker = None;
+            loop {
+                tokio::select! {
+                    Ok((n, from)) = front.recv_from(&mut out) => {
+                        asker = Some(from);
+                        let _ = back.send_to(&out[..n], to).await;
+                    }
+                    Ok((n, _)) = back.recv_from(&mut home) => {
+                        if let Some(asker) = asker {
+                            let _ = front.send_to(&home[..n], asker).await;
+                        }
+                    }
+                }
+            }
+        });
+        Relay(addr, task)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.1.abort();
+    }
+}
+
+// macOS has no loopback address but 127.0.0.1.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_typed_address_gets_a_connection_of_its_own_beside_the_usual_one() {
+    let (a, b) = pair_up().await;
+    let da = a.daemon.devices.clone().unwrap();
+    let db = b.daemon.devices.clone().unwrap();
+    find_by(&a, "127.0.0.3:9").await.unwrap();
+    assert_eq!(Some("folder.none_at_address"), note(&a).as_deref());
+    assert!(!crosses(&b, &a, "one.txt").await, "not over the usual connection");
+
+    // Dialed now, not at the next minute, while the usual connection stays.
+    let typed = Relay::new(db.local_addr().unwrap()).await;
+    find_by(&a, &typed.0.to_string()).await.unwrap();
+    eventually("a connection to the typed address", || note(&a).is_none()).await;
+    assert_eq!(Some(wasl_devices::LinkPath::Lan), da.path_of(&db.id()));
+    assert!(crosses(&b, &a, "two.txt").await);
+
+    // An address that can't be one is refused, and the folder keeps the one it had.
+    let refused = find_by(&a, "my desk").await.unwrap_err();
+    assert!(refused.contains("pair.bad_address"), "{refused}");
+    let kept = a.daemon.store.lock().get_pair("p").unwrap().unwrap().find_by;
+    assert_eq!(typed.0.to_string(), kept.as_str());
+
+    // A paused folder can still be synced by hand, so its connection stays.
+    a.daemon.store.lock().set_paused("p", true, None).unwrap();
+    da.look_for_devices();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(1, da.further_connections());
+    a.daemon.store.lock().set_paused("p", false, None).unwrap();
+
+    // Being asked for by a folder keeps nobody in: a removed device loses this connection too.
+    da.remove_member(db.id()).unwrap();
+    assert_eq!(0, da.further_connections());
+    assert!(!crosses(&b, &a, "three.txt").await);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folders_own_connection_takes_over_when_the_usual_one_ends() {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let da = a.daemon.devices.clone().unwrap();
+    let db = b.daemon.devices.clone().unwrap();
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    // Each connection goes through a relay of its own, so the usual one can be cut alone.
+    let to = db.local_addr().unwrap();
+    let usual = Relay::at("127.0.0.4", to).await;
+    let far = Relay::new(to).await;
+    da.connect(usual.0).await.unwrap();
+    find_by(&a, &far.0.to_string()).await.unwrap();
+    eventually("a connection to the typed address", || {
+        da.further_connections() == 1
+    })
+    .await;
+    drop(usual);
+    da.end_usual_connection(&db.id());
+    eventually("the other to take its place", || da.further_connections() == 0).await;
+    assert!(da.connected().contains(&db.id()), "still online");
+    assert!(crosses(&b, &a, "song.txt").await);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folders_own_connection_does_not_keep_the_usual_one_from_coming_back() {
+    let (a, b) = pair_up().await;
+    let da = a.daemon.devices.clone().unwrap();
+    let db = b.daemon.devices.clone().unwrap();
+    let far = Relay::new(db.local_addr().unwrap()).await;
+    find_by(&a, &far.0.to_string()).await.unwrap();
+    eventually("a connection to the typed address", || {
+        da.further_connections() == 1
+    })
+    .await;
+    da.end_usual_connection(&db.id());
+    eventually("the usual one to end", || !da.connected().contains(&db.id())).await;
+    eventually("the usual one to be back", || da.connected().contains(&db.id())).await;
+    assert_eq!(1, da.further_connections(), "beside the folder's own");
+}
+
+/// Two folders ask for one way, and only the one that is not paused may use the internet for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_folder_does_not_hold_up_another_with_the_same_way() {
+    let (a, b) = pair_up().await;
+    let da = a.daemon.devices.clone().unwrap();
+    let id = b.daemon.devices.as_ref().unwrap().id();
+    for (name, share, paused) in [("q", 7, true), ("r", 8, false)] {
+        let root = a.data.with_file_name(name);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut pair = Pair::new(name, name, root.to_str().unwrap());
+        pair.route = Route::Devices;
+        pair.reach = wasl_core::Reach::LanAndInternet;
+        pair.paused = paused;
+        pair.find_by = "203.0.113.5:4242".to_owned().into();
+        let s = a.daemon.store.lock();
+        s.create_pair(&pair).unwrap();
+        s.set_share_id(name, &ShareId([share; 16]).to_hex()).unwrap();
+    }
+    assert_eq!(vec![("203.0.113.5:4242".to_owned(), true)], da.ways_to(&id));
+}
+
+/// A folder is offered to the others whichever way its devices are to find each other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_with_a_chosen_way_is_still_offered() {
+    let (a, b) = pair_up().await;
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    db.share_with("p", false, &[da.id()]).unwrap();
+    find_by(&b, "tailscale").await.unwrap();
+    let addr = db.local_addr().unwrap();
+    let link = da.endpoint().connect(addr, Some(db.id())).await.unwrap();
+    use wasl_net::PeerLink as _;
+    assert!(
+        !link.shared().await.unwrap().contains(&SHARE),
+        "not served this way"
+    );
+    assert_eq!(1, link.offers().await.unwrap().len());
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_no_folder_asks_for_any_more_is_closed() {
+    let (a, b) = pair_up().await;
+    let da = a.daemon.devices.clone().unwrap();
+    let to = b.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    let typed = Relay::new(to).await;
+    find_by(&a, &typed.0.to_string()).await.unwrap();
+    eventually("a connection to the typed address", || {
+        da.further_connections() == 1
+    })
+    .await;
+    find_by(&a, "automatic").await.unwrap();
+    eventually("that connection to end", || da.further_connections() == 0).await;
+    assert!(crosses(&b, &a, "song.txt").await, "over the usual connection");
+}
+
+/// Asks `n` for a code that leads to it `by` one way. An error is the catalogue's key.
+async fn invited(n: &Node, by: &str) -> Result<wasl_ipc::PairingStatus, String> {
+    let ask = wasl_ipc::Request::InviteDevice {
+        find_by: by.to_owned().into(),
+    };
+    match n.daemon.handle(ask).await {
+        Ok(v) => Ok(serde_json::from_value(v).unwrap()),
+        Err(e) => Err(e.entry.unwrap().key),
+    }
+}
+
+fn code_addrs(s: &wasl_ipc::PairingStatus) -> Vec<std::net::SocketAddr> {
+    let code = wasl_net::PairingCode::from_qr(s.code.as_deref().unwrap()).unwrap();
+    code.addrs.clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_leads_to_this_device_the_way_that_was_chosen() {
+    use wasl_ipc::PairingStage::*;
+    let own = |n: &Node| n.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    let home = node("Laptop");
+    let pairing = home.daemon.pairing.clone().unwrap();
+    for (by, key) in [
+        ("tailscale", "pair.tailscale_off"),
+        ("100.64.0.7:4242", "pair.tailscale_off"),
+        ("my desk", "pair.bad_address"),
+        ("203.0.113.5:4242", "pair.address_too_far"),
+    ] {
+        assert_eq!(key, invited(&home, by).await.unwrap_err(), "{by}");
+        assert_eq!(Idle, pairing.status().stage, "no code was made");
+    }
+    // A typed address without a port gets this device's own.
+    for by in ["automatic", "home_network", "127.0.0.1"] {
+        let s = invited(&home, by).await.unwrap();
+        assert_eq!((vec![own(&home)], by), (code_addrs(&s), s.find_by.as_str()));
+        assert_eq!(9, s.short_code.unwrap().len(), "the letters stay as they are");
+        pairing.cancel();
+    }
+
+    // Over Tailscale, to the end.
+    let on = |c: &mut DeviceConfig| c.nets = at("100.101.2.3", true);
+    let (a, b) = (node_with("Laptop", on), node_with("Phone", on));
+    assert_eq!("pair.not_at_home", invited(&a, "home_network").await.unwrap_err());
+    let s = invited(&a, "tailscale").await.unwrap();
+    assert_eq!(vec![own(&a)], code_addrs(&s));
+    let (pa, pb) = (
+        a.daemon.pairing.clone().unwrap(),
+        b.daemon.pairing.clone().unwrap(),
+    );
+    pb.join(s.code.as_deref().unwrap()).unwrap();
+    assert_eq!(Confirm, until(&a, Confirm).await.stage);
+    assert_eq!(Confirm, until(&b, Confirm).await.stage);
+    pa.confirm(true).unwrap();
+    pb.confirm(true).unwrap();
+    assert_eq!(Paired, until(&a, Paired).await.stage);
+    assert_eq!(Paired, until(&b, Paired).await.stage);
+}
+
+// macOS has no loopback address but 127.0.0.1.
+#[cfg(not(target_os = "macos"))]
+#[path = "devices/ways.rs"]
+mod ways;
+
+/// Shared with one device in one call: the other one, which asks all the time, never hears of it,
+/// and the chosen one is told at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_shared_with_chosen_devices_in_one_call_is_seen_by_no_other() {
+    use wasl_ipc::{PairSharing, Request};
+    use wasl_net::PeerLink;
+    let (a, b) = two_at_home().await;
+    let c = node("Tablet");
+    let (da, dc) = (
+        a.daemon.devices.clone().unwrap(),
+        c.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(dc.public_key(), "Tablet", 2).unwrap();
+    dc.join(&da.group_ops(), &da.public_key()).unwrap();
+    // Each looks for the others by itself, which is off in these tests: A tells B over its own.
+    let to_b = b.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    da.connect(to_b).await.unwrap();
+    let ask = dc.endpoint().connect(da.local_addr().unwrap(), Some(da.id()));
+    let ask = ask.await.unwrap();
+    let asking = tokio::spawn(async move {
+        let mut seen = 0;
+        for _ in 0..200 {
+            let offered = ask.offers().await.unwrap().into_iter().map(|o| o.share);
+            let shared = ask.shared().await.unwrap();
+            // Every device of these tests has the folder p.
+            seen += offered.chain(shared).filter(|s| *s != SHARE).count();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        seen
+    });
+    let folder = a.root.parent().unwrap().join("Projects");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut pair = Pair::new("Projects", "Projects", folder.to_str().unwrap());
+    pair.route = Route::Devices;
+    a.daemon.store.lock().create_pair(&pair).unwrap();
+    let share_with = |id: &str, devices: Vec<String>| Request::SharePairWith {
+        id: id.into(),
+        share: None,
+        all: false,
+        devices,
+    };
+    // Refused: nothing is shared.
+    for devices in [vec![id(&a)], vec!["junk".into()]] {
+        assert!(a.daemon.handle(share_with("Projects", devices)).await.is_err());
+    }
+    assert!(a.daemon.handle(share_with("nope", vec![id(&b)])).await.is_err());
+    for code in ["junk".to_string(), SHARE.to_hex()] {
+        let with_code = Request::SharePairWith {
+            id: "Projects".into(),
+            share: Some(code),
+            all: true,
+            devices: vec![],
+        };
+        assert!(
+            a.daemon.handle(with_code).await.is_err(),
+            "no code, or another folder's"
+        );
+    }
+    assert_eq!(None, da.sharing("Projects").unwrap());
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let share = a.daemon.handle(share_with("Projects", vec![id(&b)])).await;
+    let share: String = serde_json::from_value(share.unwrap()).unwrap();
+    let got = offers_until(&b, "B is told at once", |o| !o.is_empty()).await;
+    assert_eq!(share, got[0].share);
+    let sharing = PairSharing {
+        share,
+        all_devices: false,
+        devices: vec![id(&b)],
+        drive_kept_by: None,
+    };
+    assert_eq!(Some(sharing), da.sharing("Projects").unwrap());
+    assert_eq!(0, asking.await.unwrap(), "C was never shown it");
+    // What `wasl pair share` asks for without devices: it leaves the choice as it is.
+    let plain = Request::SharePair {
+        id: "Projects".into(),
+        share: None,
+    };
+    a.daemon.handle(plain).await.unwrap();
+    let left = da.sharing("Projects").unwrap().unwrap();
+    assert_eq!((false, vec![id(&b)]), (left.all_devices, left.devices));
+
+    // With all devices, by a code of another device: told at once too, no device named.
+    let code = wasl_net::ShareId::random().to_hex();
+    let folder = a.root.parent().unwrap().join("Photos");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut pair = Pair::new("Photos", "Photos", folder.to_str().unwrap());
+    pair.route = Route::Devices;
+    a.daemon.store.lock().create_pair(&pair).unwrap();
+    let with_all = Request::SharePairWith {
+        id: "Photos".into(),
+        share: Some(code.clone()),
+        all: true,
+        devices: vec![],
+    };
+    a.daemon.handle(with_all).await.unwrap();
+    offers_until(&b, "B is told at once", |o| o.iter().any(|o| o.share == code)).await;
+}
+
+/// A join stopped between its two saves has noted the other device as known, and the group doesn't
+/// have it. When another device brings that one in later, it is new here until it is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_stopped_half_way_leaves_the_other_device_not_known() {
+    let (a, b, d) = (node("Laptop"), node("Desktop"), node("Phone"));
+    let devices = |n: &Node| n.daemon.devices.clone().unwrap();
+    b.daemon.store.lock().start_join(&id(&a)).unwrap();
+    assert_eq!(Some(true), b.daemon.store.lock().device_known(&id(&a)).unwrap());
+    let again = restarted(&b, "Desktop", |_| {});
+    assert_eq!(None, again.store.lock().device_known(&id(&a)).unwrap());
+    let db = again.devices.clone().unwrap();
+    db.add_member(devices(&d).public_key(), "Phone", 2).unwrap();
+    devices(&d).join(&db.group_ops(), &db.public_key()).unwrap();
+    devices(&d)
+        .add_member(devices(&a).public_key(), "Laptop", 3)
+        .unwrap();
+    db.receive_ops(&devices(&d).group_ops()).unwrap();
+    assert_eq!(Some(false), again.store.lock().device_known(&id(&a)).unwrap());
+    let own = db.id().to_string();
+    assert_eq!(Some(true), again.store.lock().device_known(&own).unwrap());
 }

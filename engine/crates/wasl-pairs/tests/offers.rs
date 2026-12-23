@@ -47,6 +47,16 @@ struct World {
     dir: tempfile::TempDir,
 }
 
+fn projects(with_drive: bool) -> NewOffer {
+    NewOffer {
+        share: SHARE.to_hex(),
+        name: "Projects".into(),
+        files: 1,
+        bytes: 12,
+        with_drive,
+    }
+}
+
 fn world() -> World {
     let dir = tempfile::tempdir().unwrap();
     let store = SharedStore::new(Store::open_in_memory().unwrap());
@@ -75,15 +85,9 @@ fn world() -> World {
     devices.set_pair_locks(engine.pair_locks());
     let key = DeviceKey::generate().unwrap();
     devices.add_member(key.public(), "Laptop", 1).unwrap();
-    let offer = NewOffer {
-        share: SHARE.to_hex(),
-        name: "Projects".into(),
-        files: 1,
-        bytes: 12,
-    };
     store
         .lock()
-        .put_received_offers(&key.id().to_string(), &[offer], 1)
+        .put_received_offers(&key.id().to_string(), &[projects(true)], 1)
         .unwrap();
     World {
         pairs: Pairs::new(store.clone(), Arc::new(Env(data))),
@@ -152,6 +156,59 @@ async fn a_new_folder_becomes_a_devices_pair_with_no_account() {
     assert_eq!(vec![made], w.saved(), "returned as recorded");
     assert!(std::path::Path::new(&root).is_dir(), "the folder is made");
     w.assert_narrow_and_held("p");
+}
+
+/// Taken with no Google account from a device that also syncs it with Drive: it syncs with devices
+/// only, and says who keeps the Drive copy, as long as that is so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_taken_for_devices_only_says_who_keeps_the_drive_copy() {
+    let w = world();
+    let kept_by = || w.devices.sharing("p").unwrap().unwrap().drive_kept_by;
+    let says = |with_drive: bool| {
+        w.store
+            .lock()
+            .put_received_offers(&w.laptop.to_string(), &[projects(with_drive)], 2)
+            .unwrap();
+    };
+    assert!(w.devices.offers()[0].with_drive, "said before it is accepted");
+    let made = w.accept(Pair::new("p", "", &w.path("here"))).await.unwrap();
+    assert_eq!(Route::Devices, made.route);
+    assert_eq!(Some("Laptop".into()), kept_by());
+
+    // The laptop stopped syncing it with Drive, or runs a version that doesn't say.
+    says(false);
+    assert_eq!(None, kept_by());
+    says(true);
+    assert_eq!(Some("Laptop".into()), kept_by());
+
+    // It syncs with Drive here too.
+    w.store
+        .lock()
+        .set_pair_route("p", Route::DriveAndDevices)
+        .unwrap();
+    assert_eq!(None, kept_by());
+    w.store.lock().set_pair_route("p", Route::Devices).unwrap();
+
+    // Not shared with the laptop any more: what changes here doesn't reach that copy.
+    w.devices.share_with("p", false, &[]).unwrap();
+    assert_eq!(None, kept_by());
+    w.devices.share_with("p", false, &[w.laptop]).unwrap();
+    assert_eq!(Some("Laptop".into()), kept_by());
+    w.devices.remove_member(w.laptop).unwrap();
+    assert_eq!(None, kept_by());
+}
+
+/// An offer the person didn't take says nothing about the folder here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_took_no_offer_names_no_device_for_the_drive_copy() {
+    let w = world();
+    w.save(&Pair::new("mine", "Work", &w.path("work")));
+    let mut s = w.store.lock();
+    s.set_pair_route("mine", Route::Devices).unwrap();
+    s.share_pair_with("mine", &SHARE.to_hex(), false, &[w.laptop.to_string()])
+        .unwrap();
+    drop(s);
+    assert_eq!(None, w.devices.sharing("mine").unwrap().unwrap().drive_kept_by);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -14,6 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use tokio::time::Instant;
+use wasl_core::FindBy;
 
 use crate::rendezvous::is_lan_ip;
 
@@ -76,6 +77,18 @@ fn system_route(ip: IpAddr) -> Option<IpAddr> {
     Some(socket.local_addr().ok()?.ip().to_canonical())
 }
 
+/// Whether `by` may lead beyond the home network and Tailscale. An address in Tailscale's range
+/// counts as Tailscale's whether or not it is on: it is never looked for on the internet.
+pub fn may_leave_home(by: &FindBy) -> bool {
+    match by {
+        FindBy::Automatic => true,
+        FindBy::HomeNetwork | FindBy::Tailscale => false,
+        FindBy::Address { .. } => by
+            .socket_addr(1)
+            .is_some_and(|a| !is_lan_ip(a.ip()) && !in_tailscale_range(a.ip())),
+    }
+}
+
 /// Whether `ip` is in one of the ranges Tailscale numbers devices from. True for carrier-grade
 /// NAT addresses too: only [`Nets::kind`] tells the two apart.
 pub fn in_tailscale_range(ip: IpAddr) -> bool {
@@ -117,6 +130,8 @@ pub struct Nets {
     route: Route,
     /// Tests only: loopback addresses count as this one.
     loopback_as: Option<IpAddr>,
+    /// The same for one address each.
+    one_as: Vec<(IpAddr, IpAddr)>,
     seen: Arc<Mutex<Option<Seen>>>,
     known: Arc<Mutex<Known>>,
     /// There is something to look up in `known`.
@@ -230,6 +245,7 @@ impl Nets {
             interfaces,
             route,
             loopback_as: None,
+            one_as: Vec::new(),
             seen: Arc::default(),
             known: Arc::default(),
             work: Arc::default(),
@@ -244,8 +260,18 @@ impl Nets {
         self
     }
 
+    /// The same for the address `one` alone, so that a test can reach one device in two ways.
+    #[doc(hidden)]
+    pub fn with_one_as(mut self, one: IpAddr, ip: IpAddr) -> Self {
+        self.one_as.push((one, ip));
+        self
+    }
+
     /// `ip` in its plain form, and in a test what the loopback interface plays.
     fn seen_as(&self, ip: IpAddr) -> IpAddr {
+        if let Some((_, other)) = self.one_as.iter().find(|(one, _)| *one == ip.to_canonical()) {
+            return *other;
+        }
         match (ip.to_canonical(), self.loopback_as) {
             (ip, Some(other)) if ip.is_loopback() => other,
             (ip, _) => ip,
@@ -376,6 +402,34 @@ impl Nets {
         }
     }
 
+    /// Whether a connection to or from `ip` is made the way `by` asks for. Automatic is any way;
+    /// whether the internet may be used at all is asked separately. A typed address is compared
+    /// without its port: a device behind a router may send from another one.
+    pub fn takes(&self, by: &FindBy, ip: IpAddr) -> bool {
+        match by {
+            FindBy::Automatic => true,
+            FindBy::HomeNetwork => self.kind(ip) == NetKind::Home,
+            FindBy::Tailscale => self.kind(ip) == NetKind::Private,
+            FindBy::Address { .. } => by
+                .socket_addr(1)
+                .is_some_and(|a| self.seen_as(a.ip()) == self.seen_as(ip)),
+        }
+    }
+
+    /// Whether a request from `ip` came the way `by` asks for. As [`Nets::takes`], except that a
+    /// typed address stands for the network it is on: a device with several addresses there (IPv6,
+    /// or cable beside Wi-Fi) may send from another one than it is dialed at.
+    pub fn answers(&self, by: &FindBy, ip: IpAddr) -> bool {
+        match by.socket_addr(1) {
+            Some(typed) => {
+                let kind = self.kind(typed.ip());
+                // An address in Tailscale's range while it is off here is nowhere, not the internet.
+                kind == self.kind(ip) && (kind != NetKind::Public || may_leave_home(by))
+            }
+            None => self.takes(by, ip),
+        }
+    }
+
     /// Whether `ip` is on this device's Tailscale network.
     pub fn is_private_net(&self, ip: IpAddr) -> bool {
         self.kind(ip) == NetKind::Private
@@ -415,12 +469,14 @@ impl Nets {
         };
         let mut private = tailscale_addrs(&all);
         private.retain(usable);
+        private.sort_by_key(IpAddr::is_ipv6);
         private.truncate(max);
         let mut out: Vec<IpAddr> = Vec::new();
         // An address nobody has (RFC 5737), so its route is the default one. Nothing is sent.
         let main = (self.route)(Ipv4Addr::new(192, 0, 2, 1).into());
         let mut home: Vec<&Interface> = all.iter().filter(|i| i.up && !in_tailscale_range(i.ip)).collect();
-        home.sort_by_key(|i| Some(i.ip) != main);
+        // IPv4 before IPv6: one interface may hold many IPv6 addresses, and every device has IPv4.
+        home.sort_by_key(|i| (Some(i.ip) != main, i.ip.is_ipv6()));
         for i in home {
             if out.len() + private.len() < max && usable(&i.ip) && !out.contains(&i.ip) {
                 out.push(i.ip);
@@ -548,6 +604,22 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_address_is_answered_on_the_network_it_is_on() {
+        let on = nets(vec![iface("tailscale0", "100.64.0.1", true)]);
+        let off = nets(vec![iface("tailscale0", "100.64.0.1", false)]);
+        let ask = |n: &Nets, typed: &str, from: &str| {
+            n.answers(&FindBy::from(typed.to_owned()), from.parse().unwrap())
+        };
+        assert!(ask(&on, "192.168.1.5", "192.168.1.6"));
+        assert!(!ask(&on, "192.168.1.5", "100.64.0.9"));
+        assert!(!ask(&on, "192.168.1.5", "203.0.113.5"));
+        assert!(ask(&on, "100.64.0.7", "100.64.0.9"));
+        assert!(ask(&on, "203.0.113.5", "203.0.113.9"));
+        assert!(!ask(&off, "100.64.0.7", "203.0.113.5"));
+        assert!(!ask(&off, "100.64.0.7", "100.64.0.7"));
+    }
+
+    #[test]
     fn a_devices_own_addresses_are_home_then_tailscale() {
         let n = nets(vec![
             iface("Tailscale", "100.101.2.3", true),
@@ -577,6 +649,18 @@ mod tests {
         ];
         assert_eq!(both.to_vec(), own("[::]:4000", 8));
         assert_eq!(vec![both[0], both[2], both[3]], own("[::]:4000", 3));
+        // IPv4 before IPv6, whatever the order the system lists them in.
+        let n = nets(vec![
+            iface("Wi-Fi", "fd00::4", true),
+            iface("Wi-Fi", "fd00::5", true),
+            iface("Ethernet", "192.168.1.4", true),
+            iface("Wi-Fi", "10.0.0.4", true),
+        ]);
+        let two = n.own_addrs("[::]:4000".parse().unwrap(), 2);
+        assert_eq!(
+            vec!["10.0.0.4:4000", "192.168.1.4:4000"],
+            two.iter().map(ToString::to_string).collect::<Vec<_>>()
+        );
         // The one the system goes out through is kept before others.
         let n = nets(vec![
             iface("vEthernet", "172.17.0.1", true),

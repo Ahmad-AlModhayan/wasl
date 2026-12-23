@@ -13,7 +13,7 @@ mod saf;
 mod status;
 mod vaults;
 
-pub use devices::{ConnectError, DeviceEvents, DeviceKeyStore, DevicesInit, WaslDevices};
+pub use devices::{ConnectError, DeviceEvents, DeviceKeyStore, DevicesInit, InviteError, WaslDevices};
 pub use on_demand::{
     CacheUsage, DEFAULT_CACHE_LIMIT, OnDemandFile, OnDemandOrigin, OnDemandReader, OnDemandRemotes,
     VaultItem, VaultLocks,
@@ -38,6 +38,7 @@ use wasl_engine::{
 };
 use wasl_fs::{LocalFs, StdFs};
 use wasl_proto::devices::{DeviceName, typed_name};
+use wasl_proto::engine::SpeedLimits;
 use wasl_proto::syncthing::SyncthingFolder;
 use wasl_store::{
     BinEntry, BinSide, ConflictRecord, NewBinEntry, Pair, PairEvent, PairTotals, RunEvent, RunRecord,
@@ -91,6 +92,23 @@ impl From<WaslError> for DeviceNameError {
             detail: e.to_string(),
         }
     }
+}
+
+/// Why [`WaslEngine::preview_typed`] gave no preview.
+// A uniffi error enum can't box a record, and the refusal is returned once per tap.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum PreviewError {
+    /// The catalogue's entry in the language asked for. A `wait.*` key is something to wait for
+    /// (look again later); a `refused.*` key stays until the person changes something.
+    #[error("{}", words.text)]
+    Refused { words: wasl_proto::Rendered },
+    /// [`WaslEngine::cancel_preview`] stopped it.
+    #[error("cancelled")]
+    Cancelled,
+    /// Anything else, in English.
+    #[error("{detail}")]
+    Failed { detail: String },
 }
 
 /// Why [`WaslEngine::create_pair_typed`], [`WaslEngine::update_pair_typed`] or
@@ -451,7 +469,7 @@ impl WaslEngine {
             base: init.drive_base_url.clone().unwrap_or(defaults.base),
             upload: init.drive_upload_url.clone().unwrap_or(defaults.upload),
         };
-        let client = Arc::new(if init.drive_base_url.is_some() {
+        let client = if init.drive_base_url.is_some() {
             DriveClient::with_http(
                 DriveClient::http_client_builder().build().map_err(other)?,
                 Arc::new(TokenBridge(tokens)),
@@ -462,7 +480,12 @@ impl WaslEngine {
             )
         } else {
             DriveClient::new(Arc::new(TokenBridge(tokens))).map_err(other)?
-        });
+        };
+        let limits = {
+            let s = store.lock();
+            (s.upload_limiter(), s.download_limiter())
+        };
+        let client = Arc::new(client.with_limiters(limits.0, limits.1));
         let cache = Arc::new(DriveNodeCache::new(client.clone(), Arc::new(store.clone())));
         let env = Arc::new(Env {
             store: store.clone(),
@@ -709,7 +732,7 @@ impl WaslEngine {
         let saved = right_away(self.pairs.update(&self.engine, pair))?
             .map(|_| ())
             .map_err(pair_err);
-        self.touched();
+        self.folder_saved();
         saved
     }
 
@@ -730,7 +753,7 @@ impl WaslEngine {
             .map_err(failed)?
             .map(|_| ())
             .map_err(|e| pair_rule_err(e, lang));
-        self.touched();
+        self.folder_saved();
         saved
     }
 
@@ -802,6 +825,56 @@ impl WaslEngine {
         Ok(preview?)
     }
 
+    /// Adds Google Drive to a pair that syncs with devices only: `drive` names the account and a
+    /// folder on its Drive that exists (one the app has just made, for a new one). The pair's share,
+    /// devices, options and what it knows of the other devices' files stay, and it goes on syncing
+    /// with them; the Drive side waits for the usual first preview ([`PairStatus::drive_waits`]),
+    /// which `run_pair` with [`Trigger::Preview`] starts. Returns the pair as saved. A refusal
+    /// changes nothing and is worded as in [`WaslEngine::create_pair_typed`].
+    // A uniffi error enum can't box a record, and the refusal is returned once per tap.
+    #[allow(clippy::result_large_err)]
+    pub async fn add_drive(
+        &self,
+        id: String,
+        drive: DriveSide,
+        lang: wasl_proto::Lang,
+    ) -> Result<Pair, PairRuleError> {
+        let added = self
+            .pairs
+            .add_drive(&self.engine, &id, drive.into())
+            .await
+            .map_err(|e| pair_rule_err(e, lang));
+        self.touched();
+        added
+    }
+
+    /// Whether Drive can be added to the pair now, whatever folder is chosen: asked before making a
+    /// new Drive folder for it, so a refusal leaves none behind.
+    #[allow(clippy::result_large_err)]
+    pub fn can_add_drive(&self, id: String, lang: wasl_proto::Lang) -> Result<(), PairRuleError> {
+        self.pairs
+            .can_add_drive(&self.engine, &id)
+            .map(|_| ())
+            .map_err(|e| pair_rule_err(e, lang))
+    }
+
+    /// [`WaslEngine::preview`] in `lang`, saying why there is no preview as a catalogue entry.
+    #[allow(clippy::result_large_err)]
+    pub async fn preview_typed(&self, id: String, lang: wasl_proto::Lang) -> Result<Preview, PreviewError> {
+        let devices = self.devices();
+        let preview = self.pairs.preview(&self.engine, devices.as_deref(), &id).await;
+        self.touched();
+        preview.map(|p| p.in_lang(lang)).map_err(|e| match e {
+            EngineError::Said { key, values } => PreviewError::Refused {
+                words: wasl_proto::words::render(key, &values, lang, None, &[], &mut |_| {}),
+            },
+            EngineError::Cancelled => PreviewError::Cancelled,
+            e => PreviewError::Failed {
+                detail: e.to_string(),
+            },
+        })
+    }
+
     /// Live progress of a pair's preview: its step and the files checked so far. Not a run, so
     /// it never appears in [`ProgressSink`].
     pub fn preview_progress(&self, id: String) -> Option<Progress> {
@@ -824,6 +897,9 @@ impl WaslEngine {
     /// as one result. Replaces `sync`, then `WaslDevices::sync_pair`, then merging the two.
     pub async fn run_pair(&self, id: String, trigger: Trigger) -> PairRun {
         let devices = self.devices();
+        if trigger == Trigger::Preview && self.pairs.start_waits(&self.engine, &id) {
+            self.touched();
+        }
         let run = self
             .pairs
             .run(&self.engine, devices.as_deref(), &id, trigger)
@@ -1159,6 +1235,19 @@ impl WaslEngine {
         Ok(self.engine.store().lock().set_setting(&key, &value)?)
     }
 
+    /// The speed limits, in bytes a second; 0 for none.
+    pub fn speed_limits(&self) -> SpeedLimits {
+        self.engine.store().lock().speed_limits()
+    }
+
+    /// Sets both, for transfers already running too, and answers what now holds: a limit below the
+    /// lowest there is is raised to it.
+    pub fn set_speed_limits(&self, limits: SpeedLimits) -> Result<SpeedLimits, WaslError> {
+        let store = self.engine.store().lock();
+        store.set_speed_limits(limits)?;
+        Ok(store.speed_limits())
+    }
+
     // ---------------------------------------------------------------- this phone's name
 
     /// The name this phone goes by, with device sync on or off.
@@ -1245,6 +1334,31 @@ struct PhonePairs {
 impl wasl_pairs::PairsEnv for PhonePairs {
     fn own_dirs(&self) -> Vec<PathBuf> {
         self.own.clone()
+    }
+}
+
+/// The Drive side to give a pair ([`WaslEngine::add_drive`]).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DriveSide {
+    pub account_id: String,
+    pub folder_id: String,
+    /// The shared drive the folder is in, if any.
+    pub drive_id: Option<String>,
+    /// The folder's path on Drive, e.g. `My Drive/Photos`.
+    pub remote_path: String,
+    /// The vault the folder is, when it is one, as in a new pair.
+    pub vault_id: Option<String>,
+}
+
+impl From<DriveSide> for wasl_pairs::DriveSide {
+    fn from(d: DriveSide) -> Self {
+        wasl_pairs::DriveSide {
+            account_id: d.account_id,
+            folder_id: d.folder_id,
+            drive_id: d.drive_id,
+            remote_path: d.remote_path,
+            vault_id: d.vault_id,
+        }
     }
 }
 

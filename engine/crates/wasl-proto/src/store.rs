@@ -1,7 +1,7 @@
 //! Persistence DTOs shared across the store, daemon IPC, FFI, and CLI.
 
 use crate::conditions::Conditions;
-use crate::model::{ConflictPolicy, DocsFormat, Reach, Route, SyncMode};
+use crate::model::{ConflictPolicy, DocsFormat, FindBy, Reach, Route, SyncMode};
 use crate::oplog::rules::OplogStatus;
 use crate::run::{ErrorKind, RunStatus};
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,31 @@ pub struct PairStatus {
     pub approve_once: bool,
     /// A new or re-pointed pair waits for "Start sync" on the preview.
     pub hold_for_preview: bool,
+    /// Only the Drive side waits for that preview: Drive was added to a folder that already synced
+    /// with devices, and it goes on syncing with them. Read together with `hold_for_preview`
+    /// ([`PairStatus::only_drive_waits`], [`PairStatus::waits_for_preview`]). Off from a build that
+    /// doesn't know it, which holds the whole folder.
+    #[serde(default)]
+    #[cfg_attr(feature = "ffi", uniffi(default = false))]
+    pub drive_waits: bool,
+}
+
+impl PairStatus {
+    /// The devices side goes on while the Drive side waits for its first preview.
+    pub fn only_drive_waits(&self) -> bool {
+        self.hold_for_preview && self.drive_waits && !self.approve_once
+    }
+
+    /// The person started the Drive side from its first preview, and it hasn't come to it yet: it
+    /// takes its turn after the devices.
+    pub fn drive_start_waits(&self) -> bool {
+        self.hold_for_preview && self.drive_waits && self.approve_once
+    }
+
+    /// Nothing of the folder moves until the person has seen the first preview and started it.
+    pub fn waits_for_preview(&self) -> bool {
+        self.hold_for_preview && !self.drive_waits && !self.approve_once
+    }
 }
 
 /// A folder pair. Fields mirror 1.1.4's `FolderPairEntity` plus the Wasl 2 route and reach.
@@ -60,6 +85,9 @@ pub struct Pair {
     pub drive_id: Option<String>,
     pub route: Route,
     pub reach: Reach,
+    /// How the devices that share the folder find each other. Absent from an older app: automatic.
+    #[serde(default)]
+    pub find_by: FindBy,
     pub method: SyncMode,
     pub conflict_policy: ConflictPolicy,
     pub enabled: bool,
@@ -110,6 +138,7 @@ impl Pair {
             drive_id: None,
             route: Route::Drive,
             reach: Reach::Lan,
+            find_by: FindBy::Automatic,
             method: SyncMode::TwoWay,
             conflict_policy: ConflictPolicy::KeepBoth,
             enabled: true,

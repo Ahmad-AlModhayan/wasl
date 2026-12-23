@@ -7,8 +7,8 @@ use wasl_core::RunStatus;
 use wasl_core::conditions::Conditions;
 use wasl_drive::DriveEndpoints;
 use wasl_engine::Trigger;
-use wasl_ipc::{Client, ErrorKind, Event, Overall, Paths};
-use wasl_proto::{FolderState, FolderStatus, Lang, OverallState, WaitReason};
+use wasl_ipc::{Client, ClientError, ErrorKind, Event, Overall, Paths};
+use wasl_proto::{FolderState, FolderStatus, Lang, OverallState, Phase, WaitReason};
 use wasl_store::{ChangesetExt, Pair, StorageMode};
 use wasld::daemon::DaemonConfig;
 use wasld::oauth::OAuthConfig;
@@ -1578,6 +1578,59 @@ fn keys(s: &FolderStatus) -> Vec<&str> {
     s.needs_you.iter().map(|r| r.key.as_str()).collect()
 }
 
+/// A slow preview with Drive can be watched and stopped by the same client that asked for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_preview_can_be_watched_and_stopped() {
+    let g = google().await;
+    let d = start(&g, true).await;
+    let c = Arc::new(Client::connect(&d.paths).await.unwrap());
+    let mut p = pair(&d.root);
+    p.status.hold_for_preview = true;
+    c.create_pair(p).await.unwrap();
+    // The account's first read is behind it; from here Drive takes long to answer what changed,
+    // until this guard is dropped.
+    c.preview("p1").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let slow = Mock::given(method("GET"))
+        .and(path("/drive/v3/changes"))
+        .respond_with(
+            json(r#"{"newStartPageToken":"7","changes":[]}"#.into()).set_delay(Duration::from_secs(20)),
+        )
+        .with_priority(1)
+        .mount_as_scoped(&g.server)
+        .await;
+    assert_eq!(None, c.preview_progress("p1").await.unwrap());
+
+    let preview = tokio::spawn({
+        let c = c.clone();
+        async move { c.preview("p1").await }
+    });
+    let seen = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match c.preview_progress("p1").await.unwrap() {
+                Some(seen) if seen.phase == Phase::ListingRemote => break seen,
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .expect("the preview is not reported");
+    assert_eq!("p1", seen.pair_id);
+
+    c.cancel_preview("p1").await.unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(10), preview)
+        .await
+        .expect("cancel did not end the preview")
+        .unwrap()
+        .unwrap_err();
+    assert!(e.to_string().contains("cancelled"), "{e}");
+    assert_eq!(None, c.preview_progress("p1").await.unwrap());
+    // With no preview being made, there is nothing to stop.
+    c.cancel_preview("p1").await.unwrap();
+    drop(slow);
+    c.preview("p1").await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folder_waiting_for_its_first_preview_needs_you() {
     let g = google().await;
@@ -2379,6 +2432,16 @@ async fn pausing_a_pair_does_not_wait_for_another_pairs_edit() {
         })
         .mount(&g.server)
         .await;
+    // The second pair's Drive folder: a folder of its own, which Drive answers for however far
+    // the first read of the account has got. (`B` is a file, and passed only once it was read.)
+    Mock::given(method("GET"))
+        .and(path("/drive/v3/files/OTHERDIR"))
+        .respond_with(json(
+            r#"{"id":"OTHERDIR","name":"Other","mimeType":"application/vnd.google-apps.folder","parents":["ROOT"]}"#
+                .into(),
+        ))
+        .mount(&g.server)
+        .await;
     let d = start(&g, true).await;
     let second = d.root.with_file_name("Second");
     std::fs::create_dir_all(&second).unwrap();
@@ -2386,7 +2449,7 @@ async fn pausing_a_pair_does_not_wait_for_another_pairs_edit() {
     c.create_pair(pair(&d.root)).await.unwrap();
     let mut other = pair(&second);
     other.id = "p2".into();
-    other.drive_folder_id = Some("B".into());
+    other.drive_folder_id = Some("OTHERDIR".into());
     c.create_pair(other).await.unwrap();
 
     let mover = Client::connect(&d.paths).await.unwrap();
@@ -2574,4 +2637,75 @@ async fn a_folder_that_comes_back_gets_a_run_at_once_also_on_an_interval() {
         .unwrap();
     assert_eq!(2, c.runs(Some("p1"), 9).await.unwrap().len());
     c.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drive_is_added_to_a_folder_that_syncs_with_devices() {
+    let g = google().await;
+    let d = start(&g, true).await;
+    let c = Client::connect(&d.paths).await.unwrap();
+    let mut p = pair(&d.root);
+    (p.route, p.account_id, p.drive_folder_id) = (wasl_core::Route::Devices, None, None);
+    c.create_pair(p).await.unwrap();
+    let key = |e: ClientError| match e {
+        ClientError::Remote(r) => {
+            let entry = r.pair_rule.or(r.entry);
+            entry.unwrap_or_else(|| panic!("{} has no words", r.message)).key
+        }
+        other => panic!("{other}"),
+    };
+
+    let gone = c
+        .add_drive("p1", "nobody@example.com", "My Drive/Sync", false, Lang::Ar)
+        .await;
+    assert_eq!("pair.drive_signed_out", key(gone.unwrap_err()));
+    let missing = c.add_drive("p1", ME, "My Drive/Nowhere", false, Lang::En).await;
+    assert_eq!("refused.no_drive_folder_named", key(missing.unwrap_err()));
+
+    let added = c
+        .add_drive("p1", ME, "My Drive/Sync", false, Lang::En)
+        .await
+        .unwrap();
+    assert_eq!(Some("A"), added.drive_folder_id.as_deref());
+    assert!(added.status.hold_for_preview);
+    assert!(g.uploads.lock().unwrap().is_empty(), "nothing before the preview");
+    let twice = c.add_drive("p1", ME, "My Drive/Sync", false, Lang::En).await;
+    assert_eq!("pair.has_drive", key(twice.unwrap_err()));
+
+    std::fs::write(d.root.join("mine.txt"), "mine").unwrap();
+    let plan = c.preview("p1").await.unwrap().plan.summary;
+    assert_eq!((1, 1), (plan.uploads, plan.downloads));
+    let run = c.sync("p1", Trigger::Preview).await.unwrap();
+    assert_eq!(RunStatus::Success, run.status, "{:?}", run.message);
+    assert!(d.root.join("remote.txt").exists());
+    assert_eq!(vec!["mine.txt"], *g.uploads.lock().unwrap());
+    c.shutdown().await.unwrap();
+}
+
+/// The speed limit holds an upload to Drive too, and the daemon answers while it waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_speed_limit_holds_an_upload_to_drive() {
+    let g = google().await;
+    let d = start(&g, true).await;
+    // 1.5 MiB at 256 KiB/s is about 6 seconds.
+    std::fs::write(d.root.join("big.txt"), "a".repeat(3 << 19)).unwrap();
+    let c = Client::connect(&d.paths).await.unwrap();
+    c.set_setting("speed_limit_up", "262144").await.unwrap();
+    assert_eq!(262_144, c.speed_limits().await.unwrap().up);
+    c.create_pair(pair(&d.root)).await.unwrap();
+    let other = Client::connect(&d.paths).await.unwrap();
+    let started = std::time::Instant::now();
+    let run = tokio::spawn(async move { c.sync("p1", Trigger::Preview).await });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let asked = std::time::Instant::now();
+    other.status().await.unwrap();
+    assert!(asked.elapsed() < Duration::from_secs(2), "{:?}", asked.elapsed());
+    assert_eq!(RunStatus::Success, run.await.unwrap().unwrap().status);
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(4), "uploaded after {took:?}");
+    // The typed call: a very low limit is raised, and 0 is none.
+    let mut limits = wasl_proto::engine::SpeedLimits { up: 1, down: 0 };
+    assert_eq!(131_072, other.set_speed_limits(limits).await.unwrap().up);
+    limits.up = 0;
+    assert_eq!(limits, other.set_speed_limits(limits).await.unwrap());
 }

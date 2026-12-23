@@ -31,6 +31,7 @@ fn names_every_address(code: &str, before: &str) -> bool {
         || named("::new(0, 0, 0, 0)")
         || named("Lan::new()")
         || named("::listing(")
+        || (named("every_address(") && !named("fn "))
         || named("ServiceDaemon::new()")
         || (named("bind_responder(") && !named("fn "))
         || named("discover::probe(")
@@ -124,6 +125,7 @@ fn a_new_listener_beyond_loopback_is_caught() {
         "cfg.discover = true;",
         "let lan = Lan::new().unwrap();",
         "let lan = Lan::listing(lister).unwrap();",
+        "let s = Endpoint::bind(every_address(0));",
         "open(DeviceConfig::default())",
         "let c = DeviceConfig {\n    discover: false,\n    ..DeviceConfig::default()\n};",
         "let c = DeviceConfig {\n    listen,\n    ..DeviceConfig::default()\n};",

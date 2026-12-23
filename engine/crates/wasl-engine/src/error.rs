@@ -40,8 +40,25 @@ pub enum EngineError {
     PairSyncing { pair: String },
     #[error("cancelled")]
     Cancelled,
+    /// A refusal the catalogue words. A `wait.*` key is something to wait for, a `refused.*` key
+    /// stays until the person changes something.
+    #[error("{}", wasl_proto::words::english(key, values))]
+    Said {
+        key: &'static str,
+        values: Box<wasl_proto::words::Values>,
+    },
     #[error("{0}")]
     Other(String),
+}
+
+impl EngineError {
+    /// A refusal worded by the catalogue entry `key`.
+    pub fn said(key: &'static str, values: wasl_proto::words::Values) -> EngineError {
+        EngineError::Said {
+            key,
+            values: Box::new(values),
+        }
+    }
 }
 
 pub type Result<T, E = EngineError> = std::result::Result<T, E>;
@@ -106,9 +123,10 @@ impl EngineError {
             EngineError::NotFound(_) => ErrorKind::NotFound,
             EngineError::Integrity(_) => ErrorKind::Integrity,
             EngineError::Locked(_) => ErrorKind::Locked,
-            EngineError::Cancelled | EngineError::PairSyncing { .. } | EngineError::Other(_) => {
-                ErrorKind::Other
-            }
+            EngineError::Cancelled
+            | EngineError::PairSyncing { .. }
+            | EngineError::Said { .. }
+            | EngineError::Other(_) => ErrorKind::Other,
         }
     }
 

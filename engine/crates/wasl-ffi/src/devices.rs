@@ -41,6 +41,16 @@ pub enum ConnectError {
     Failed { detail: String },
 }
 
+/// Why [`WaslDevices::invite_by`] made no code.
+// A uniffi error enum can't box a record, and the refusal is returned once per tap.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum InviteError {
+    /// The catalogue's entry (`pair.*`), in the language asked for.
+    #[error("{}", words.text)]
+    Refused { words: wasl_proto::Rendered },
+}
+
 /// Where the phone keeps its device key's 32-byte seed: wrapped by an Android Keystore key, so it
 /// never leaves the device in the clear.
 #[uniffi::export(with_foreign)]
@@ -95,7 +105,7 @@ pub struct DevicesInit {
     /// The UDP port to listen on. 0: the usual one (`WaslDevices.port`), or with `bind_address` a
     /// free one. A port saved with `WaslDevices.set_port` goes first.
     pub port: u16,
-    /// The address to listen on; `None` is every interface (tests use 127.0.0.1).
+    /// The address to listen on; `None` is every interface, IPv4 and IPv6 (tests use 127.0.0.1).
     pub bind_address: Option<String>,
     /// Announce and look for devices on the LAN (needs a multicast lock held by the app).
     pub discover: bool,
@@ -132,11 +142,8 @@ impl WaslDevices {
         let cfg = DeviceConfig {
             listen: match &init.bind_address {
                 Some(ip) => SocketAddr::new(ip.parse().map_err(other)?, init.port),
-                None => SocketAddr::from((
-                    // every address: the app's default. Tests set `bind_address`.
-                    [0, 0, 0, 0],
-                    if init.port == 0 { DEFAULT_PORT } else { init.port },
-                )),
+                // every address: the app's default. Tests set `bind_address`.
+                None => wasl_net::every_address(if init.port == 0 { DEFAULT_PORT } else { init.port }),
             },
             discover: init.discover,
             nets: wasl_net::Nets::system(),
@@ -247,7 +254,23 @@ impl WaslDevices {
     /// Opens a pairing code (shown as a QR) for a new device.
     pub fn invite(&self) -> Result<PairingStatus, WaslError> {
         let _rt = self.rt.enter();
-        self.pairing.invite().map_err(other)
+        self.pairing.invite().map_err(|e| other(e.to_string()))
+    }
+
+    /// [`WaslDevices::invite`] with a code that leads to this phone one chosen way. A way that
+    /// isn't there now (Tailscale is off, the address can't be one) is refused with the
+    /// catalogue's words in `lang`, before a code is made.
+    // A uniffi error enum can't box a record, and the refusal is returned once per tap.
+    #[allow(clippy::result_large_err)]
+    pub fn invite_by(
+        &self,
+        find_by: wasl_core::FindBy,
+        lang: wasl_proto::Lang,
+    ) -> Result<PairingStatus, InviteError> {
+        let _rt = self.rt.enter();
+        self.pairing
+            .invite_by(&find_by)
+            .map_err(|e| InviteError::Refused { words: e.words(lang) })
     }
 
     /// Joins the device whose code was scanned, or whose 8 characters were typed (any case, dash
@@ -313,14 +336,12 @@ impl WaslDevices {
             .await
             .map_err(other)?
             .collect();
-        let mut last = format!("Can't find {address}");
-        for a in addrs {
-            match self.devices.connect(a).await {
-                Ok(id) => return Ok(id.to_string()),
-                Err(e) => last = e.to_string(),
-            }
-        }
-        Err(WaslError::Network { detail: last })
+        let detail = match self.devices.connect_any(&addrs).await {
+            Some(Ok(id)) => return Ok(id.to_string()),
+            Some(Err(e)) => e.to_string(),
+            None => format!("Can't find {address}"),
+        };
+        Err(WaslError::Network { detail })
     }
 
     /// [`WaslDevices::connect`] with its reasons typed: a device that can't be connected because
@@ -342,28 +363,21 @@ impl WaslDevices {
                 detail: e.to_string(),
             })?
             .collect();
-        let mut last = format!("Can't find {address}");
-        let mut needs_update = None;
-        let mut was_reset = None;
-        for a in addrs {
-            match self.devices.connect(a).await {
-                Ok(id) => return Ok(id.to_string()),
-                // A device that is there but too old says more than a later address that wasn't
-                // reachable.
-                Err(wasl_devices::ConnectError::NeedsUpdate(n)) => needs_update = Some(n),
-                Err(wasl_devices::ConnectError::WasReset(r)) => was_reset = Some(r),
-                Err(e) => last = e.to_string(),
-            }
-        }
-        Err(match (needs_update, was_reset) {
-            (Some(n), _) => ConnectError::NeedsUpdate {
+        match self.devices.connect_any(&addrs).await {
+            Some(Ok(id)) => Ok(id.to_string()),
+            Some(Err(wasl_devices::ConnectError::NeedsUpdate(n))) => Err(ConnectError::NeedsUpdate {
                 update: n.in_lang(lang),
-            },
-            (None, Some(r)) => ConnectError::WasReset {
+            }),
+            Some(Err(wasl_devices::ConnectError::WasReset(r))) => Err(ConnectError::WasReset {
                 reset: r.in_lang(lang),
-            },
-            (None, None) => ConnectError::Failed { detail: last },
-        })
+            }),
+            Some(Err(e)) => Err(ConnectError::Failed {
+                detail: e.to_string(),
+            }),
+            None => Err(ConnectError::Failed {
+                detail: format!("Can't find {address}"),
+            }),
+        }
     }
 
     /// Shares a pair with the group under a new code, or under `code` from another device;
@@ -372,22 +386,7 @@ impl WaslDevices {
         let _rt = self.rt.enter();
         let store = self.engine.engine.store().clone();
         let s = store.lock();
-        let pair = s.get_pair(&pair_id)?.ok_or_else(|| WaslError::NotFound {
-            detail: format!("No pair {pair_id}"),
-        })?;
-        let existing = s.share_id(&pair_id)?;
-        let share = match (code, existing) {
-            (Some(c), _) => wasl_net::ShareId::from_hex(c.trim()).ok_or_else(|| other("Not a share code"))?,
-            (None, Some(old)) => {
-                wasl_net::ShareId::from_hex(&old).ok_or_else(|| other("This pair's share code is damaged"))?
-            }
-            (None, None) => wasl_net::ShareId::random(),
-        };
-        if let Some(other_pair) = s.pair_for_share(&share.to_hex())?
-            && other_pair != pair_id
-        {
-            return Err(other("Another pair on this phone already uses that share code."));
-        }
+        let (share, pair) = share_to_use(&s, &pair_id, code)?;
         s.set_share_id(&pair_id, &share.to_hex())?;
         if pair.route == wasl_core::Route::Drive {
             let route = if pair.drive_folder_id.is_some() {
@@ -450,6 +449,32 @@ impl WaslDevices {
         self.devices
             .share_with(&pair_id, all_devices, &ids)
             .map_err(other)
+    }
+
+    /// Shares a pair and says with whom, like `share_pair` and then `share_with` but in one step:
+    /// a device that isn't chosen never sees it, and the connected devices are told at once.
+    /// `code` is as for `share_pair`; without it a pair shared already keeps its code and only its
+    /// devices change. With `all_devices` false and no
+    /// `devices` it is shared, with no device yet. Returns the code.
+    pub fn share_pair_with(
+        &self,
+        pair_id: String,
+        code: Option<String>,
+        all_devices: bool,
+        devices: Vec<String>,
+    ) -> Result<String, WaslError> {
+        let _rt = self.rt.enter();
+        let ids = devices
+            .iter()
+            .map(|d| wasl_net::DeviceId::parse(d).map_err(other))
+            .collect::<Result<Vec<_>, _>>()?;
+        let given = code.is_some();
+        let (share, _) = share_to_use(&self.engine.engine.store().lock(), &pair_id, code)?;
+        let share = self
+            .devices
+            .share_pair_with(&pair_id, given.then_some(share), all_devices, &ids)
+            .map_err(other)?;
+        Ok(share.to_hex())
     }
 
     /// The folders the group's devices offer this phone (§3.3), each sender apart.
@@ -550,4 +575,30 @@ fn offer_ids(share: &str, from: &str) -> Result<(wasl_net::ShareId, wasl_net::De
         wasl_net::ShareId::from_hex(share.trim()).ok_or_else(|| other("Not a share code"))?,
         wasl_net::DeviceId::parse(from).map_err(other)?,
     ))
+}
+
+/// The code to share a pair as: `code` when given, else the one it has, else a new one. Refused when
+/// it is no code or another pair here uses it. And the pair.
+fn share_to_use(
+    s: &wasl_store::Store,
+    pair_id: &str,
+    code: Option<String>,
+) -> Result<(wasl_net::ShareId, wasl_store::Pair), WaslError> {
+    let pair = s.get_pair(pair_id)?.ok_or_else(|| WaslError::NotFound {
+        detail: format!("No pair {pair_id}"),
+    })?;
+    let existing = s.share_id(pair_id)?;
+    let share = match (code, existing) {
+        (Some(c), _) => wasl_net::ShareId::from_hex(c.trim()).ok_or_else(|| other("Not a share code"))?,
+        (None, Some(old)) => {
+            wasl_net::ShareId::from_hex(&old).ok_or_else(|| other("This pair's share code is damaged"))?
+        }
+        (None, None) => wasl_net::ShareId::random(),
+    };
+    if let Some(other_pair) = s.pair_for_share(&share.to_hex())?
+        && other_pair != pair_id
+    {
+        return Err(other("Another pair on this phone already uses that share code."));
+    }
+    Ok((share, pair))
 }

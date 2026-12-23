@@ -31,7 +31,7 @@ const EXIT_CODES: &str = "Exit codes:
 #[command(
     name = "wasl",
     version,
-    about = "Wasl: sync folders on this computer with Google Drive",
+    about = "Wasl: sync folders between your devices and with Google Drive",
     long_about = None,
     after_help = EXIT_CODES,
 )]
@@ -100,7 +100,8 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// What needs you: conflicts, failed or stopped pairs, accounts to sign in again.
+    /// What needs you: conflicts, failed or stopped pairs, accounts to sign in again, new devices to
+    /// keep.
     Problems {
         #[arg(long)]
         json: bool,
@@ -157,14 +158,25 @@ pub enum PairCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Pairs a folder on this computer with a Drive folder.
+    /// Adds a folder to sync: with a Drive folder, with your other devices, or both.
+    ///
+    /// Example: wasl pair add ~/Notes --all-devices
     Add {
         /// The folder on this computer.
         local_folder: String,
         /// The Drive folder, e.g. "My Drive/Photos" (a path without "My Drive/" is taken under it).
-        drive_path: String,
-        /// The Google account (email). Needed only when more than one is signed in.
+        /// Leave it out to sync with your devices only, with --with or --all-devices; no account
+        /// is needed then.
+        #[arg(required_unless_present_any = ["with", "all_devices"])]
+        drive_path: Option<String>,
+        /// A device to share the folder with and offer it to (ID or name); repeat for more.
+        #[arg(long = "with", value_name = "DEVICE", conflicts_with = "all_devices")]
+        with: Vec<String>,
+        /// Share with all your devices, now and later, and offer it to them.
         #[arg(long)]
+        all_devices: bool,
+        /// The Google account (email). Needed only when more than one is signed in.
+        #[arg(long, requires = "drive_path")]
         account: Option<String>,
         /// The pair's name. Defaults to the folder's name.
         #[arg(long)]
@@ -173,7 +185,7 @@ pub enum PairCmd {
         #[arg(long, value_enum, default_value_t = Method::TwoWay)]
         method: Method,
         /// Create the Drive folder when it does not exist yet.
-        #[arg(long)]
+        #[arg(long, requires = "drive_path")]
         create_drive_folder: bool,
         /// Leave out what the folder's .gitignore files leave out of git.
         #[arg(long)]
@@ -185,6 +197,21 @@ pub enum PairCmd {
         /// Sync hidden files and folders too (names starting with a dot, such as .github).
         #[arg(long)]
         hidden: bool,
+    },
+    /// Also syncs a folder with Google Drive, when it syncs with your devices only. Your devices go
+    /// on syncing; the Drive side waits until you start it from its preview.
+    ///
+    /// Example: wasl pair add-drive Notes "My Drive/Notes" --create-drive-folder
+    AddDrive {
+        pair: String,
+        /// The Drive folder, e.g. "My Drive/Photos" (a path without "My Drive/" is taken under it).
+        drive_path: String,
+        /// The Google account (email). Needed only when more than one is signed in.
+        #[arg(long)]
+        account: Option<String>,
+        /// Create the Drive folder when it does not exist yet.
+        #[arg(long)]
+        create_drive_folder: bool,
     },
     /// Removes a folder pair. Files on both sides are not touched.
     Remove {
@@ -239,7 +266,7 @@ pub enum OplogCmd {
         #[arg(long)]
         pair: Option<String>,
         /// How many to show, the newest (at most 1000).
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
         limit: u32,
         /// The read format of ADR-0002, with a version field.
         #[arg(long)]
@@ -433,7 +460,7 @@ pub enum DeviceCmd {
         #[arg(long)]
         from: Option<String>,
     },
-    /// Keeps a device another of your devices added: it gets the folders shared with all your
+    /// Keeps a device another of your devices added: it is offered the folders shared with all your
     /// devices here.
     Keep {
         /// The device ID (WASL-…) or name.

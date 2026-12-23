@@ -374,7 +374,7 @@ fn a_touch_without_a_content_change_is_not_a_new_version() {
     };
     idx.apply_scan(&[s(5)], 0);
     let vv = idx.get("t.txt").unwrap().vv.clone();
-    let ch = idx.apply_scan(&[s(9)], 0);
+    let ch = idx.apply_scan(&[s(9)], 60_000);
     assert!(ch.changed.is_empty());
     assert_eq!(vv, idx.get("t.txt").unwrap().vv);
     assert_eq!(
@@ -530,6 +530,29 @@ fn two_conflicts_lost_by_one_device_get_two_copy_names() {
     assert_ne!(one, two);
 }
 
+/// An earlier release could record a file saved during its scan with the old size and the new
+/// content. The others refuse that version, so it is read and made again, once.
+#[test]
+fn a_version_recorded_with_a_wrong_size_is_made_again() {
+    let seen = |size| Scanned {
+        key: "x.txt".into(),
+        is_dir: false,
+        size,
+        mtime: 100,
+        hash: Some("ab".repeat(32)),
+    };
+    let mut index = Index::new(1);
+    index.apply_scan(&[seen(5)], 60_000);
+    // That release's next scan: same content, so only what the disk shows was updated.
+    let entry = index.entries.get_mut("x.txt").unwrap();
+    entry.local_size = 13;
+    assert!(index.needs_hash("x.txt", 13, 100));
+    assert_eq!(vec!["x.txt"], index.apply_scan(&[seen(13)], 61_000).changed);
+    assert_eq!(13, index.get("x.txt").unwrap().size);
+    assert!(!index.needs_hash("x.txt", 13, 100));
+    assert!(index.apply_scan(&[seen(13)], 3000).changed.is_empty());
+}
+
 #[test]
 fn a_file_no_rule_leaves_out_any_more_goes_on_from_what_was_seen_before_the_rule() {
     use wasl_core::vv::Causality::{Concurrent, Dominates};
@@ -554,4 +577,26 @@ fn a_file_no_rule_leaves_out_any_more_goes_on_from_what_was_seen_before_the_rule
         (Dominates, Concurrent),
         (gone.vv.compare(&before), gone.vv.compare(&deleted_there))
     );
+}
+
+/// A file read within two seconds of its own time can be saved again with the same size and time (a
+/// memory card counts in steps of two seconds), so it is read once more.
+#[test]
+fn a_file_read_right_after_it_was_saved_is_read_once_more() {
+    let seen = |mtime| Scanned {
+        key: "x.txt".into(),
+        is_dir: false,
+        size: 5,
+        mtime,
+        hash: Some("ab".repeat(32)),
+    };
+    let mut index = Index::new(1);
+    index.apply_scan(&[seen(100_000)], 101_000);
+    assert!(index.needs_hash("x.txt", 5, 100_000));
+    let again = index.apply_scan(&[seen(100_000)], 102_000);
+    assert!(again.changed.is_empty(), "the same content is no new version");
+    assert!(!index.needs_hash("x.txt", 5, 100_000), "old enough by now");
+    // A wrong date years ahead must not mean reading the file at every scan.
+    index.apply_scan(&[seen(4_000_000_000_000)], 103_000);
+    assert!(!index.needs_hash("x.txt", 5, 4_000_000_000_000));
 }

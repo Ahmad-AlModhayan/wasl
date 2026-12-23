@@ -24,6 +24,26 @@ const INDEX_START: &str = "device_index_start";
 /// Indexes of earlier releases count from 0 and stay far below this; newer ones start above it.
 pub const OLD_INDEX_LIMIT: u64 = 1 << 40;
 
+/// Added to the local time of an entry that is to be read again. No file has such a time, so an
+/// earlier release that reads the row finds the file changed and reads it, which is right too.
+const READ_AGAIN: i64 = 1 << 60;
+
+fn stored_time(mtime: i64, read_again: bool) -> i64 {
+    if read_again {
+        mtime.saturating_add(READ_AGAIN)
+    } else {
+        mtime
+    }
+}
+
+fn local_time(stored: i64) -> (i64, bool) {
+    if stored > READ_AGAIN / 2 {
+        (stored - READ_AGAIN, true)
+    } else {
+        (stored, false)
+    }
+}
+
 impl Store {
     /// The share ID of a pair, if it is shared with devices.
     pub fn share_id(&self, pair_id: &str) -> Result<Option<String>> {
@@ -47,13 +67,18 @@ impl Store {
     }
 
     /// Stops sharing a pair with devices; its device index stays (sharing again resumes it). Its
-    /// device list goes with the share: sharing again starts from "all my devices".
+    /// device list goes with the share: sharing again starts from "all my devices". Other devices'
+    /// offers of the same folder count as declined.
     pub fn remove_share_id(&self, pair_id: &str) -> Result<()> {
+        if let Some(share) = self.share_id(pair_id)? {
+            self.decline_offers_of(&share)?;
+        }
         self.conn
             .execute("DELETE FROM pair_shares WHERE pair_id = ?1", [pair_id])?;
         self.conn
             .execute("DELETE FROM pair_share_devices WHERE pair_id = ?1", [pair_id])?;
-        Ok(())
+        // Without devices beside it, a Drive side that waits is the whole folder waiting.
+        crate::pairs::forget_drive_marks(&self.conn, pair_id)
     }
 
     /// The pair shared under `share_id`.
@@ -110,13 +135,15 @@ impl Store {
                 vv,
                 author: r.get::<_, i64>(7)? as u64,
             };
+            let (local_mtime, read_again) = local_time(r.get(10)?);
             entries.insert(
                 key,
                 IndexEntry {
                     version,
                     seq: to_u64(r.get(8)?),
                     local_size: to_u64(r.get(9)?),
-                    local_mtime: r.get(10)?,
+                    local_mtime,
+                    read_again,
                 },
             );
         }
@@ -203,6 +230,15 @@ impl Store {
             "INSERT INTO peer_progress (pair_id, peer, since) VALUES (?1, ?2, ?3)
              ON CONFLICT (pair_id, peer) DO UPDATE SET since = excluded.since",
             params![pair_id, peer, to_i64(since)],
+        )?;
+        Ok(())
+    }
+
+    /// Forgets how far `peer`'s index of the pair was read: it is read from its start again.
+    pub fn forget_progress_of(&self, pair_id: &str, peer: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM peer_progress WHERE pair_id = ?1 AND peer = ?2",
+            params![pair_id, peer],
         )?;
         Ok(())
     }
@@ -379,7 +415,7 @@ fn write_index(
                 v.author as i64,
                 to_i64(e.seq),
                 to_i64(e.local_size),
-                e.local_mtime,
+                stored_time(e.local_mtime, e.read_again),
             ])?;
         }
         let mut del = tx.prepare_cached("DELETE FROM device_index WHERE pair_id = ?1 AND key = ?2")?;
