@@ -1165,6 +1165,7 @@ impl<'a> Ctx<'a> {
             .map(|b| guards::held(b, delete_local_files, delete_remote_files));
         let summary = PlanSummary {
             held,
+            not_compared: 0,
             uploads: n.uploads,
             upload_bytes: n.upload_bytes,
             downloads: n.downloads,

@@ -2696,10 +2696,10 @@ async fn status_and_account_list_json_match_when_empty() {
 async fn a_daemon_that_needs_a_newer_wasl_says_so_and_exits_with_the_general_code() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Arc::new(Fake::default());
-    // A daemon from a later release: it speaks only versions 2 and 3.
+    // A daemon from a later release: it speaks only versions 3 and 4.
     let server = Server::bind(&Paths::at(dir.path()), fake, "test")
         .unwrap()
-        .with_protocol_range(wasl_ipc::VersionRange { min: 2, max: 3 });
+        .with_protocol_range(wasl_ipc::VersionRange { min: 3, max: 4 });
     tokio::spawn(server.serve());
     let r = wasl(dir.path(), "en", &["status"]).await;
     assert_eq!(1, r.code, "{}", r.stderr);

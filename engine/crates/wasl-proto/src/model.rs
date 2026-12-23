@@ -417,6 +417,12 @@ pub struct PlanSummary {
     /// Drive's bin). Not counted in `delete_*`, so the mass-delete guard does not stop them.
     #[serde(default)]
     pub moved_after_transfer: u32,
+    /// Files here not compared yet with a device that waits for its first preview of this folder:
+    /// they aren't counted as to be sent to it, and the ones the same on both are never copied
+    /// again. 0 when no device waits, and from an older daemon.
+    #[serde(default)]
+    #[cfg_attr(feature = "ffi", uniffi(default = 0))]
+    pub not_compared: u32,
 }
 
 impl PlanSummary {

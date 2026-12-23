@@ -10,7 +10,7 @@
 //! going through the bin, and a local file that changed since the last scan is left alone until
 //! the next scan has recorded it. [`DeviceService`] answers peers from the same store.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
@@ -68,6 +68,35 @@ pub struct ScanReport {
     pub hashed: usize,
     /// Entries of the folder the ignore rules left out ([`wasl_store::RunStats::ignored`]).
     pub ignored: u32,
+    /// Files that couldn't be read, or whose name the other devices refuse. They count as they were.
+    pub unread_files: Vec<String>,
+    /// Folders that couldn't be read. What is in them counts as it was.
+    pub unread_folders: Vec<String>,
+}
+
+impl ScanReport {
+    /// What a person is told about the files and folders this scan couldn't read.
+    pub fn unread_notes(&self) -> Vec<Note> {
+        let some = |names: &[String]| names.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        let mut notes = Vec::new();
+        if !self.unread_folders.is_empty() {
+            let text = format!(
+                "Couldn't read {} folder(s) on this device, so what is in there wasn't synced this time: {}",
+                self.unread_folders.len(),
+                some(&self.unread_folders)
+            );
+            notes.push(Note::about("note.folders_unreadable", &self.unread_folders, text));
+        }
+        if !self.unread_files.is_empty() {
+            let text = format!(
+                "Couldn't read {} file(s) on this device this time; they stay as they are until the next sync: {}",
+                self.unread_files.len(),
+                some(&self.unread_files)
+            );
+            notes.push(Note::about("note.files_unreadable", &self.unread_files, text));
+        }
+        notes
+    }
 }
 
 /// What a pull did.
@@ -79,10 +108,15 @@ pub struct PullReport {
     pub deleted: usize,
     /// Versions that already matched (only their history was merged).
     pub adopted: usize,
+    /// Of those, the ones whose version did not change and is only announced again. A pull that leaves
+    /// something for later reads the same again, and announces them again too.
+    pub said_again: usize,
     /// Conflicts resolved here (the losing content kept as a copy or binned).
     pub conflicts: usize,
     /// Changes left for later: the local file changed since the last scan, or a step failed.
     pub deferred: usize,
+    /// Of those, the ones that wait for a person to rename one of [`PullReport::clashes`].
+    pub held: usize,
     /// The peer had more changes than one pull collects ([`MAX_PULL_ENTRIES`]); the next pull
     /// continues from where this one stopped.
     pub truncated: bool,
@@ -293,7 +327,7 @@ impl DeviceSync {
         );
         let mut index = self.load_index()?;
         // First, so what a stopped pull brought isn't taken for something made here.
-        let arrived = self.finish_stopped_pull(&mut index).await?;
+        let (arrived, unused) = self.finish_stopped_pull(&mut index, now).await?;
         let (pair, device) = (self.pair.clone(), self.me);
         let builder = crate::engine::rules_builder(&self.pair);
         // A name this disk maps (`a:b` on Windows) is found on disk under its local name and goes
@@ -324,15 +358,11 @@ impl DeviceSync {
                 return Err(EngineError::Cancelled);
             }
             let scan = scan?;
-            if !scan.unreadable.is_empty() {
-                // A folder that could not be read would look deleted: record nothing this time.
-                return Err(EngineError::Io(format!(
-                    "couldn't read {} folder(s); the scan was not recorded",
-                    scan.unreadable.len()
-                )));
-            }
+            // One that is gone by now is no trouble: the next scan says so.
+            let there = |rel: &String| !matches!(fs.stat(rel), Ok(None));
             let mut report = ScanReport {
                 ignored: scan.ignored,
+                unread_folders: scan.unreadable.iter().filter(|rel| there(rel)).cloned().collect(),
                 ..ScanReport::default()
             };
             let rules_now = rules_mark(&pair, &scan.rule_files);
@@ -357,6 +387,16 @@ impl DeviceSync {
                 })
             };
             let mut held_seen: Vec<Scanned> = held.iter().filter_map(|rel| as_indexed(rel)).collect();
+            // What is in a folder that couldn't be read would look deleted: it stays as it was.
+            for dir in &scan.unreadable {
+                let under = format!("{}/", key_of(dir));
+                let inside = index.entries.range(under.clone()..);
+                held_seen.extend(
+                    inside
+                        .take_while(|(k, _)| k.starts_with(&under))
+                        .filter_map(|(k, _)| as_indexed(k)),
+                );
+            }
             // Files cut before the medium tier (one chunk up to 16 MiB) are cut again once, so an
             // edit to them costs a small chunk from then on. Their content is the same, so this
             // makes no new version.
@@ -371,6 +411,18 @@ impl DeviceSync {
                     continue;
                 }
                 let key = key_of(&e.rel);
+                if e.is_dir && unused.contains(&key) {
+                    continue; // Made by a stopped pull, not here.
+                }
+                // The others would refuse everything because of such a name.
+                if !may_be_sent(&key) {
+                    match e.is_dir {
+                        true if report.unread_folders.contains(&e.rel) => {}
+                        true => report.unread_folders.push(e.rel),
+                        false => report.unread_files.push(e.rel),
+                    }
+                    continue;
+                }
                 let stale_cut = recut && !e.is_dir && medium.contains(&e.size);
                 // The size of what was read, not of what was listed: the file may have been saved in
                 // between, and the others refuse a version whose size isn't its content's.
@@ -378,13 +430,25 @@ impl DeviceSync {
                     (None, e.size)
                 } else {
                     let params = ChunkParams::for_size(e.size);
-                    let file = fs.open_read(&e.rel)?;
-                    let list = wasl_chunk::chunk_reader(Stoppable(file, stop.as_deref()), &params);
+                    let list = fs
+                        .open_read(&e.rel)
+                        .and_then(|file| wasl_chunk::chunk_reader(Stoppable(file, stop.as_deref()), &params));
                     // A big file takes long to read: the stop ends it between two reads.
                     if stopped() {
                         return Err(EngineError::Cancelled);
                     }
-                    let list = list?;
+                    let list = match list {
+                        Ok(list) => list,
+                        // One file in the way must not hold up the others: it counts as it was, or not
+                        // at all when it is gone by now.
+                        Err(_) => {
+                            if there(&e.rel) {
+                                held_seen.extend(as_indexed(&key));
+                                report.unread_files.push(e.rel);
+                            }
+                            continue;
+                        }
+                    };
                     remember_chunks(&store, &pair_id, &key, &list)?;
                     report.hashed += 1;
                     touched.push(key.clone());
@@ -483,9 +547,10 @@ impl DeviceSync {
                 let read_again = back || before.is_some_and(|b| b != rules_now);
                 let note = (rules_key.as_str(), rules_now.as_str());
                 s.save_scan(&pair_id, &index, &touched, &pruned, note, read_again)?;
+                save_unused(&s, &pair_id, &unused, now)?;
                 s.remove_setting(&arriving_key(&pair_id))?;
             }
-            if recut {
+            if recut && report.unread_files.is_empty() {
                 store.lock().set_setting(&tier_key, CHUNK_TIER)?;
             }
             Ok::<_, EngineError>((report, scan_rules))
@@ -498,11 +563,25 @@ impl DeviceSync {
 
     /// Tidies up after a stopped pull (see [`DeviceSync::pull`]): a file that had arrived is recorded
     /// as the version it is, and a folder made for what had not goes again. Without that both would
-    /// look new here, and undo a deletion made elsewhere since. The keys recorded.
-    async fn finish_stopped_pull(&self, index: &mut Index) -> Result<Vec<String>> {
-        let Some(note) = self.store.lock().setting(&arriving_key(&self.pair.id))? else {
-            return Ok(Vec::new());
+    /// look new here, and undo a deletion made elsewhere since. An entry that can't be looked at
+    /// counts as not there. Returns the keys recorded, and the folders that couldn't be removed yet
+    /// ([`unused_key`]).
+    async fn finish_stopped_pull(
+        &self,
+        index: &mut Index,
+        now: i64,
+    ) -> Result<(Vec<String>, BTreeSet<String>)> {
+        let (note, unused) = {
+            let s = self.store.lock();
+            (
+                s.setting(&arriving_key(&self.pair.id))?,
+                load_unused(&s, &self.pair.id, now)?,
+            )
         };
+        if note.is_none() && unused.is_empty() {
+            return Ok((Vec::new(), unused));
+        }
+        let note = note.unwrap_or_default();
         // One that can't be read is as good as none, and must not end every scan.
         let mut arriving: Vec<(String, Version)> = serde_json::from_str(&note).unwrap_or_default();
         // Recorded already, and maybe changed since: the stop came after the pull was saved.
@@ -514,7 +593,7 @@ impl DeviceSync {
         let since = SystemClock.now_ms();
         for (key, v) in arriving.iter().filter(|(_, v)| !v.is_dir) {
             let rel = self.lp(key);
-            let found = self.fs.stat(&rel)?;
+            let found = self.fs.stat(&rel).ok().flatten();
             let Some(found) = found.filter(|d| !d.is_dir && d.size == v.size) else {
                 if let Ok(staged) = self.fs.staging_path(&rel) {
                     let _ = std::fs::remove_file(staged);
@@ -526,7 +605,8 @@ impl DeviceSync {
                 wasl_chunk::chunk_reader(fs.open_read(&rel)?, &ChunkParams::for_size(found.size))
             })
             .await
-            .map_err(|e| EngineError::Other(e.to_string()))??;
+            .map_err(|e| EngineError::Other(e.to_string()))?;
+            let Ok(list) = list else { continue };
             if v.hash.as_deref().and_then(parse_hash) == Some(list.blake3) {
                 remember_chunks(&self.store, &self.pair.id, key, &list)?;
                 files.push((key, v, found));
@@ -549,14 +629,23 @@ impl DeviceSync {
             bring_back_folders(index, key);
             record_file(index, key, v.clone(), &found, since);
         }
-        // Deepest folder first. One that holds something stays, and the scan counts it.
-        for (key, v) in arriving.iter().rev() {
-            if v.is_dir && index.get(key).is_none_or(|l| l.deleted || !l.is_dir) {
-                let _ = self.fs.remove_dir_if_empty(&self.lp(key));
-            }
-            self.remove_unused_folders(index, key);
-        }
-        Ok(index.changes_since(read_at).into_iter().map(|(k, _)| k).collect())
+        // One that holds something stays, and the scan counts it.
+        let mut made: BTreeSet<String> = arriving
+            .iter()
+            .filter(|(key, v)| v.is_dir && index.get(key).is_none_or(|l| l.deleted || !l.is_dir))
+            .map(|(key, _)| key.clone())
+            .collect();
+        made.extend(arriving.iter().flat_map(|(key, _)| deleted_above(index, key)));
+        made.extend(
+            unused
+                .into_iter()
+                .filter(|k| index.get(k).is_none_or(|l| l.deleted)),
+        );
+        let unused = self.remove_unused_folders(made);
+        Ok((
+            index.changes_since(read_at).into_iter().map(|(k, _)| k).collect(),
+            unused,
+        ))
     }
 
     /// What `link` reports past `since`: the entries, the sequence they reach, and whether it has
@@ -565,10 +654,11 @@ impl DeviceSync {
         &self,
         link: &dyn PeerLink,
         mut since: u64,
-    ) -> Result<(BTreeMap<String, Version>, u64, bool)> {
+    ) -> Result<(BTreeMap<String, Version>, u64, bool, bool)> {
         let mut remote: BTreeMap<String, Version> = BTreeMap::new();
         let (max_entries, max_bytes) = self.pull_limit;
         let (mut collected, mut bytes, mut truncated) = (0usize, 0usize, false);
+        let mut waits = false;
         loop {
             let page: IndexPage = link
                 .changes_since(self.share, since, PAGE)
@@ -578,11 +668,7 @@ impl DeviceSync {
                 // A key that could leave the folder (absolute, `..`, backslash, NUL) is the peer's
                 // bug and stops the pull. A drive-like prefix (`a:b.txt`) is a fine name on
                 // some disks: whether this one takes it is judged per item below.
-                if k.is_empty()
-                    || wasl_fs::check_rel_on(&k, false)
-                        .err()
-                        .is_some_and(|e| wasl_fs::unsafe_path_why(&e) != Some("drive prefix"))
-                {
+                if !may_be_sent(&k) {
                     return Err(EngineError::Integrity(format!("peer sent a bad name: {k:?}")));
                 }
                 collected += 1;
@@ -593,6 +679,7 @@ impl DeviceSync {
                 return Err(EngineError::Integrity("peer's index pages do not advance".into()));
             }
             since = page.next_since;
+            waits |= page.waits_for_preview;
             if !page.more {
                 break;
             }
@@ -602,7 +689,7 @@ impl DeviceSync {
                 break;
             }
         }
-        Ok((remote, since, truncated))
+        Ok((remote, since, truncated, waits))
     }
 
     /// Of what a peer sent, the entries this device acts on; the rest are counted in `report`.
@@ -678,17 +765,22 @@ impl DeviceSync {
     /// Each device is compared with this one, not with the others: one name spelled in two ways on
     /// two of them shows when it is pulled. A file only renamed to another spelling there shows as
     /// a download and a deletion; the pull renames it in place.
-    pub async fn preview(&self, links: &[&dyn PeerLink]) -> Result<(Preview, Vec<DeviceId>)> {
+    pub async fn preview(&self, links: &[&dyn PeerLink]) -> Result<(Preview, Vec<DeviceId>, Vec<DeviceId>)> {
         let index = self.load_index()?;
         let mine = |k: &str| index.entries.get(k).filter(|e| !e.version.deleted);
         let file = |v: &Version| !v.deleted && !v.is_dir;
         let mut out: BTreeMap<String, Action> = BTreeMap::new();
         let mut same: BTreeSet<String> = BTreeSet::new();
         let mut theirs: BTreeSet<String> = BTreeSet::new();
-        let (mut clashes, mut silent) = (BTreeSet::new(), Vec::new());
+        let (mut clashes, mut silent, mut waiting) = (BTreeSet::new(), Vec::new(), Vec::new());
         let mut notes: Vec<Note> = Vec::new();
         for link in links {
-            let (remote, _, truncated) = self.collect(*link, 0).await?;
+            let (remote, _, truncated, waits) = self.collect(*link, 0).await?;
+            // It gives no list to compare with, which is not the same as holding nothing.
+            if waits {
+                waiting.push(link.peer());
+                continue;
+            }
             let mut report = PullReport::default();
             // Deleted here after the last change there: its next pull deletes it too, also when a rule
             // leaves it out here by now.
@@ -893,6 +985,9 @@ impl DeviceSync {
             warning_words: notes.iter().map(|n| n.words.clone()).collect(),
             ..PlanSummary::default()
         };
+        if !waiting.is_empty() {
+            s.not_compared = s.local_files;
+        }
         let mut sizes = HashMap::new();
         for a in out.values() {
             match a {
@@ -943,7 +1038,7 @@ impl DeviceSync {
             infos: Vec::new(),
             sizes,
         };
-        Ok((preview, silent))
+        Ok((preview, silent, waiting))
     }
 
     /// Takes out of a preview the folders that would be deleted here and will stay: a folder is
@@ -991,7 +1086,7 @@ impl DeviceSync {
             self.scan().await?; // An earlier pull was stopped: its note is dealt with first.
         }
         let start = self.read_so_far(link).await?;
-        let (remote, since, truncated) = self.collect(link, start).await?;
+        let (remote, since, truncated, _) = self.collect(link, start).await?;
         let mut report = PullReport {
             truncated,
             ..PullReport::default()
@@ -1040,8 +1135,13 @@ impl DeviceSync {
             let note = serde_json::to_string(&arriving).map_err(|e| EngineError::Other(e.to_string()))?;
             self.store.lock().set_setting(&arriving_key, &note)?;
         }
-        for step in ordered {
+        let mut unused: BTreeSet<String> = BTreeSet::new();
+        // A step that waits for something later in this same pull comes up once more at the end.
+        let mut todo: VecDeque<(Step, bool)> = ordered.into_iter().map(|s| (s, false)).collect();
+        let mut waited: Vec<Step> = Vec::new();
+        while let Some((step, last_try)) = todo.pop_front() {
             let key = step_key(&step).to_owned();
+            let again = (!last_try).then(|| step.clone());
             let outcome = match step {
                 Step::Adopt {
                     key,
@@ -1051,6 +1151,7 @@ impl DeviceSync {
                 } => {
                     if let Some(e) = index.entries.get(&key).cloned() {
                         let mut v = e.version.clone();
+                        report.said_again += usize::from(v.vv == vv);
                         v.vv = vv;
                         v.mtime = mtime;
                         v.author = author;
@@ -1087,22 +1188,28 @@ impl DeviceSync {
             if self.killed() {
                 return Err(EngineError::Other("fault plan: the pull was stopped".into()));
             }
-            if !matches!(outcome, Err(Deferred::Later)) {
+            if !matches!(outcome, Err(Deferred::Later | Deferred::Waits)) {
                 waiting.remove(&key, &self.name(&key));
             }
             if outcome.is_err() && made_again.contains(&key) {
-                self.remove_unused_folders(&index, &key);
+                unused.extend(self.remove_unused_folders(deleted_above(&index, &key).collect()));
             }
-            match outcome {
-                Ok(()) => changed.push(key),
-                Err(Deferred::Later) => report.deferred += 1,
+            match (outcome, again) {
+                (Err(Deferred::Waits), Some(step)) => waited.push(step),
+                (Ok(()), _) => changed.push(key),
+                (Err(Deferred::Later | Deferred::Waits), _) => report.deferred += 1,
                 // Something the peer got wrong: skipped for good, it does not hold back the rest.
-                Err(Deferred::Never) => report.rejected += 1,
+                (Err(Deferred::Never), _) => report.rejected += 1,
                 // A name this disk refuses: skipped and named, and not read again.
-                Err(Deferred::Refused) => {
+                (Err(Deferred::Refused), _) => {
                     report.rejected += 1;
                     report.refused.push(key);
                 }
+            }
+            if todo.is_empty() {
+                // The deepest first: what waits, waits for what is inside it.
+                waited.sort_by_key(|s| std::cmp::Reverse(step_key(s).matches('/').count()));
+                todo.extend(waited.drain(..).map(|s| (s, true)));
             }
         }
         report.refused.sort();
@@ -1119,6 +1226,10 @@ impl DeviceSync {
                 s.set_peer_since(&self.pair.id, &peer, since)?;
             }
             if !made_again.is_empty() {
+                let now = self.clock.now_ms();
+                unused.extend(load_unused(&s, &self.pair.id, now)?);
+                unused.retain(|k| index.get(k).is_none_or(|l| l.deleted));
+                save_unused(&s, &self.pair.id, &unused, now)?;
                 s.remove_setting(&arriving_key)?;
             }
         }
@@ -1212,6 +1323,7 @@ impl DeviceSync {
             }
             if self.held(&clashing, key) {
                 report.deferred += 1;
+                report.held += 1;
                 continue;
             }
             kept.push(s);
@@ -1415,7 +1527,7 @@ impl DeviceSync {
             return Ok(());
         }
         if exists.as_ref().is_some_and(|d| d.is_dir) && waiting.inside(key) {
-            return Err(Deferred::Later);
+            return Err(Deferred::Waits);
         }
         let list = self.chunk_list(link, key, blake3).await.ok_or(Deferred::Later)?;
         if list.size != v.size {
@@ -1458,16 +1570,26 @@ impl DeviceSync {
         wasl_core::identity::name_key(&self.lp(key))
     }
 
-    /// Folders made for `key` that the index says are deleted go again: what they were for did not
-    /// arrive, and an empty folder would look new to the next scan.
-    fn remove_unused_folders(&self, index: &Index, key: &str) {
-        for (i, _) in key.rmatch_indices('/') {
-            if index.get(&key[..i]).is_none_or(|v| !v.deleted)
-                || !self.fs.remove_dir_if_empty(&self.lp(&key[..i])).unwrap_or(false)
+    /// The `folders` a pull made go again: what they were for did not arrive, and an empty folder
+    /// would look new to the next scan. Returns those that hold nothing and can't be removed now (a
+    /// program has one open).
+    fn remove_unused_folders(&self, folders: BTreeSet<String>) -> BTreeSet<String> {
+        let (mut left, mut left_rels) = (BTreeSet::new(), HashSet::new());
+        // Backwards, so what is in a folder comes before the folder.
+        for key in folders.into_iter().rev() {
+            let rel = self.lp(&key);
+            if self.fs.remove_dir_if_empty(&rel).unwrap_or(false)
+                || !self.fs.stat(&rel).is_ok_and(|d| d.is_some_and(|d| d.is_dir))
             {
-                return;
+                continue;
+            }
+            let ours = |c: &wasl_fs::FsEntry| left_rels.contains(&format!("{rel}/{}", c.name));
+            if self.fs.list(&rel).map_or(true, |inside| inside.iter().all(ours)) {
+                left_rels.insert(rel);
+                left.insert(key);
             }
         }
+        left
     }
 
     /// The peer deleted the folder `key` (`v`), or put a file in its place, and it still holds
@@ -1484,7 +1606,7 @@ impl DeviceSync {
     ) -> Result<(), Deferred> {
         // The same folder under another spelling waits too: it was renamed, not deleted.
         if waiting.inside(key) || waiting.other_spelling(key, &self.name(key)) {
-            return Err(Deferred::Later);
+            return Err(Deferred::Waits);
         }
         // The folder was changed since the scan: the next one says what it is now.
         let stat = self.fs.stat(&self.lp(key)).map_err(later)?;
@@ -1747,10 +1869,12 @@ impl DeviceSync {
 }
 
 /// A step not applied: `Later` is read again at the next pull (a local file changed since the
-/// scan, the peer was unreachable); `Never` was the peer's mistake and is skipped.
+/// scan, the peer was unreachable); `Waits` too, unless what it waits for is dealt with later in the
+/// same pull; `Never` was the peer's mistake and is skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Deferred {
     Later,
+    Waits,
     Never,
     /// The disk refuses the item's name even after mapping: skipped and reported, not retried.
     Refused,
@@ -1997,6 +2121,54 @@ fn made_again(index: &Index, key: &str, is_dir: bool) -> bool {
 /// saved: `[[key, version], ...]`, folders first.
 fn arriving_key(pair_id: &str) -> String {
     format!("arriving:{pair_id}")
+}
+
+/// The setting that holds the empty folders a pull made for something that never arrived and that
+/// can't be removed yet: `[since, [key, ...]]`. Scans leave them out and try to remove them again. One
+/// is given up, and then counts like any other folder, once it holds something, once the index has a
+/// folder there again, or [`UNUSED_FOR_MS`] after it was first noted.
+fn unused_key(pair_id: &str) -> String {
+    format!("unused:{pair_id}")
+}
+
+const UNUSED_FOR_MS: i64 = 24 * 60 * 60 * 1000;
+
+fn unused_note(s: &Store, pair_id: &str, now: i64) -> Result<Option<(i64, BTreeSet<String>)>> {
+    let note = s.setting(&unused_key(pair_id))?;
+    let note: Option<(i64, BTreeSet<String>)> = note.and_then(|n| serde_json::from_str(&n).ok());
+    Ok(note.filter(|(since, _)| (0..UNUSED_FOR_MS).contains(&(now - since))))
+}
+
+fn load_unused(s: &Store, pair_id: &str, now: i64) -> Result<BTreeSet<String>> {
+    Ok(unused_note(s, pair_id, now)?.map_or_else(BTreeSet::new, |(_, folders)| folders))
+}
+
+fn save_unused(s: &Store, pair_id: &str, folders: &BTreeSet<String>, now: i64) -> Result<()> {
+    if folders.is_empty() {
+        s.remove_setting(&unused_key(pair_id))?;
+        return Ok(());
+    }
+    let since = unused_note(s, pair_id, now)?.map_or(now, |(since, _)| since);
+    let note = serde_json::to_string(&(since, folders)).map_err(|e| EngineError::Other(e.to_string()))?;
+    s.set_setting(&unused_key(pair_id), &note)?;
+    Ok(())
+}
+
+/// The folders above `key` that were deleted here, up to the first that was not.
+fn deleted_above<'a>(index: &'a Index, key: &'a str) -> impl Iterator<Item = String> + 'a {
+    key.rmatch_indices('/')
+        .map(|(i, _)| &key[..i])
+        .take_while(|dir| index.get(dir).is_some_and(|v| v.deleted))
+        .map(str::to_owned)
+}
+
+/// Whether the other devices accept `key` as a name. A drive-like prefix (`a:b.txt`) is fine on some
+/// disks: each device judges that for itself.
+fn may_be_sent(key: &str) -> bool {
+    !key.is_empty()
+        && wasl_fs::check_rel_on(key, false)
+            .err()
+            .is_none_or(|e| wasl_fs::unsafe_path_why(&e) == Some("drive prefix"))
 }
 
 /// The keys a pull has not dealt with yet, and how many of them share each folded name.
@@ -2459,6 +2631,7 @@ impl PeerService for DeviceService {
                 entries: Vec::new(),
                 next_since: since,
                 more: false,
+                waits_for_preview: true,
             });
         };
         let (rows, more) = self
@@ -2471,6 +2644,7 @@ impl PeerService for DeviceService {
             entries: rows.into_iter().map(|(k, v, _)| (k, v)).collect(),
             next_since,
             more,
+            waits_for_preview: false,
         })
     }
 

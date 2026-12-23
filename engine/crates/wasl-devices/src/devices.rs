@@ -368,6 +368,28 @@ fn chosen_port(store: &SharedStore) -> Option<u16> {
     saved.parse().ok().filter(|p| *p >= MIN_PORT)
 }
 
+/// How long a folder waits before it runs again for what a run left, in seconds.
+const RETRY_PAUSES: [u64; 6] = [15, 30, 60, 120, 240, 480];
+
+struct Retry {
+    /// Runs in a row that left something and brought nothing.
+    tries: usize,
+    at: tokio::time::Instant,
+}
+
+/// What a run still has to do when a round of it ends.
+#[derive(Default)]
+struct Rest {
+    /// Something changed here that not every device could be told.
+    untold: bool,
+    /// Something was brought here, in any round.
+    moved: bool,
+    /// The last round left something that a later run may take, or read.
+    waits: bool,
+    /// A device has more than its last pull read.
+    more: bool,
+}
+
 /// This device in its group.
 pub struct Devices {
     /// This value, for the tasks that watch links (they must not keep the devices alive).
@@ -404,6 +426,10 @@ pub struct Devices {
     pair_locks: Mutex<wasl_engine::PairLocks>,
     running: Mutex<HashSet<String>>,
     again: Mutex<HashSet<String>>,
+    /// Folders whose last run left something, and when they run again for it.
+    retries: Arc<Mutex<HashMap<String, Retry>>>,
+    /// Says that a pair is to run, as another device's news does.
+    run_pair: mpsc::UnboundedSender<String>,
     token: Token,
     lan: Mutex<Option<Lan>>,
     /// Background work (group exchange, discovery), stopped by [`Devices::close`].
@@ -515,6 +541,7 @@ impl Devices {
             taken,
         };
         let (tx, rx) = mpsc::unbounded_channel();
+        let run_pair = tx.clone();
         let (group_tx, group_rx) = mpsc::unbounded_channel();
         let on_change: Arc<Mutex<Option<OnChange>>> = Arc::new(Mutex::new(None));
         let folders = open_folder.clone();
@@ -567,6 +594,8 @@ impl Devices {
             pair_locks: Mutex::new(wasl_engine::PairLocks::default()),
             running: Mutex::new(HashSet::new()),
             again: Mutex::new(HashSet::new()),
+            retries: Arc::default(),
+            run_pair,
             token: Token::random(),
             lan: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
@@ -2178,10 +2207,10 @@ impl Devices {
         let started = std::time::Instant::now();
         self.note("devices.start", &pair.id, &[]);
         let (mut result, mut ignored, mut left);
-        let mut untold = false;
+        let mut rest = Rest::default();
         let mut now = self.as_saved(pair);
         loop {
-            (result, ignored, left) = self.sync_once(&now, &mut untold).await;
+            (result, ignored, left) = self.sync_once(&now, &mut rest).await;
             let more = self
                 .again
                 .lock()
@@ -2199,6 +2228,7 @@ impl Devices {
                 break;
             }
         }
+        self.run_again_for(&pair.id, &rest);
         // Also when no device answered: the scan alone may have changed what the folder holds.
         let _ = self.store.lock().store_folder_bytes(&pair.id);
         let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -2214,6 +2244,45 @@ impl Devices {
             self.record(pair, &result, ignored, trigger);
         }
         result
+    }
+
+    /// What a run left goes on by itself: at once when a device had more than one pull reads, else
+    /// after a pause that doubles for as long as nothing arrives. After [`RETRY_PAUSES`] only the
+    /// folder's interval is left, so something that can't go on doesn't keep the device busy.
+    fn run_again_for(&self, pair_id: &str, rest: &Rest) {
+        let at = {
+            let mut retries = self.retries.lock().unwrap_or_else(|p| p.into_inner());
+            if !rest.waits && !rest.more {
+                retries.remove(pair_id);
+                return;
+            }
+            let tries = retries
+                .get(pair_id)
+                .filter(|_| !rest.moved)
+                .map_or(0, |r| r.tries);
+            let pause = match (rest.more, RETRY_PAUSES.get(tries)) {
+                (true, _) => Duration::ZERO,
+                (false, Some(s)) => Duration::from_secs(*s),
+                (false, None) => return,
+            };
+            let at = tokio::time::Instant::now() + pause;
+            retries.insert(pair_id.to_owned(), Retry { tries: tries + 1, at });
+            at
+        };
+        let (retries, run_pair, id) = (self.retries.clone(), self.run_pair.clone(), pair_id.to_owned());
+        tokio::spawn(async move {
+            tokio::time::sleep_until(at).await;
+            // A run since then has its own say.
+            let still = |r: &Retry| r.at == at;
+            if retries
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&id)
+                .is_some_and(still)
+            {
+                let _ = run_pair.send(id);
+            }
+        });
     }
 
     /// `pair` as it is saved now: each round of a run starts from that.
@@ -2414,7 +2483,8 @@ impl Devices {
         // its files are still being read.
         let pair_lock = Arc::new(pair_lock);
         let mut scanned = false;
-        let (mut preview, silent) = loop {
+        let mut unread = Vec::new();
+        let (mut preview, silent, waiting) = loop {
             // As in a run: the way chosen by now, and the devices that share the pair for it.
             let (now, left) = (self.as_saved(pair), AtomicBool::new(false));
             let links = tokio::select! {
@@ -2422,7 +2492,7 @@ impl Devices {
                 () = stop.cancelled() => return Err(EngineError::Cancelled),
             };
             if !scanned {
-                sync.scan_watched(watch, pair_lock.clone()).await?;
+                unread = sync.scan_watched(watch, pair_lock.clone()).await?.unread_notes();
                 watch.enter(Phase::ListingRemote);
                 scanned = true;
             }
@@ -2453,16 +2523,47 @@ impl Devices {
                 break done;
             }
         };
-        if preview.plan.summary.local_files > 0 {
-            for m in self.members().iter().filter(|m| silent.contains(&m.id)) {
-                let note = Note::new(
-                    "wait.start_there_first",
-                    Values::default().device(&m.name),
-                    format!(
-                        "{} reports no files in this folder yet. If the folder waits for its preview there, start it there first, then look here again.",
-                        m.name
-                    ),
-                );
+        for note in unread {
+            preview.plan.summary.warn(note.clone());
+            preview.notes.push(note.text);
+            preview.note_words.push(note.words);
+        }
+        let files = preview.plan.summary.local_files;
+        // Read now: this folder may have been started while it was compared.
+        let status = self.store.lock().get_pair(&pair.id)?.map(|p| p.status);
+        let held_here = status.is_some_and(|s| s.hold_for_preview && !s.approve_once);
+        if files > 0 {
+            for m in self.members().iter() {
+                let note = if waiting.contains(&m.id) {
+                    let here = match files {
+                        1 => "the one file here isn't compared with it".to_owned(),
+                        n => format!("the {n} files here aren't compared with it"),
+                    };
+                    let (key, start) = if held_here {
+                        ("wait.not_compared_yet", "either device first".to_owned())
+                    } else {
+                        ("wait.start_on_that_device", m.name.clone())
+                    };
+                    Note::new(
+                        key,
+                        Values::default().device(&m.name).count(files.into()),
+                        format!(
+                            "{} still waits for its preview of this folder, so {here} yet. Files that are the same on both aren't copied again. Start the folder on {start}.",
+                            m.name
+                        ),
+                    )
+                } else if silent.contains(&m.id) {
+                    Note::new(
+                        "wait.start_there_first",
+                        Values::default().device(&m.name),
+                        format!(
+                            "{} reports no files in this folder yet. If the folder waits for its preview there, start it there first, then look here again.",
+                            m.name
+                        ),
+                    )
+                } else {
+                    continue;
+                };
                 preview.plan.summary.warnings.push(note.text.clone());
                 preview.plan.summary.warning_words.push(note.words.clone());
                 preview.notes.push(note.text);
@@ -2525,14 +2626,14 @@ impl Devices {
     }
 
     /// Also returns whether a connection was left because the person chose another way meanwhile.
-    /// `untold`: something changed here that the round before couldn't tell every device.
-    async fn sync_once(&self, pair: &Pair, untold: &mut bool) -> (RunOutcome, u32, bool) {
+    async fn sync_once(&self, pair: &Pair, rest: &mut Rest) -> (RunOutcome, u32, bool) {
         let left = AtomicBool::new(false);
-        let (outcome, ignored) = self.sync_over_links(pair, &left, untold).await;
+        (rest.waits, rest.more) = (false, false);
+        let (outcome, ignored) = self.sync_over_links(pair, &left, rest).await;
         (outcome, ignored, left.into_inner())
     }
 
-    async fn sync_over_links(&self, pair: &Pair, left: &AtomicBool, untold: &mut bool) -> (RunOutcome, u32) {
+    async fn sync_over_links(&self, pair: &Pair, left: &AtomicBool, rest: &mut Rest) -> (RunOutcome, u32) {
         let stored = self.store.lock().share_id(&pair.id);
         let share = match stored {
             Ok(Some(s)) => match ShareId::from_hex(&s) {
@@ -2568,7 +2669,9 @@ impl Devices {
             Ok(s) => s,
             Err(e) => return (failed(e), 0),
         };
-        *untold |= scan.changed > 0;
+        rest.untold |= scan.changed > 0;
+        let unread = scan.unread_notes();
+        rest.waits |= !unread.is_empty();
         let links = self.links_for(pair);
         let links: Vec<RunLink<'_>> = links
             .into_iter()
@@ -2618,12 +2721,18 @@ impl Devices {
             match pulled {
                 Err(_) if cut => synced_with -= 1,
                 Ok(mut r) => {
-                    // Also what only this device's index says anew, for the others to read again. Not
-                    // while something waits: that pull reads the same again, and says the same.
-                    *untold |= r.taken + r.conflicts > 0 || (r.adopted > 0 && r.deferred == 0);
+                    // Also what only this device's index says anew. What is just announced again, for
+                    // the others to read once more, waits while something else does: the next pull
+                    // reads the same again, and says the same, so two devices could go on for ever.
+                    let moved = r.taken + r.conflicts > 0;
+                    let anew = r.adopted > r.said_again || (r.said_again > 0 && r.deferred == 0);
+                    rest.untold |= moved || anew;
                     if cut {
-                        r.deferred = 0;
+                        (r.deferred, r.held) = (0, 0);
                     }
+                    rest.moved |= moved;
+                    rest.waits |= r.deferred > r.held;
+                    rest.more |= r.truncated && r.deferred == 0;
                     taken += r.taken + r.conflicts;
                     deferred += r.deferred + usize::from(r.truncated);
                     summary.downloads += r.received as u32;
@@ -2636,7 +2745,7 @@ impl Devices {
                 Err(e) => failures.push(format!("{}: {e}", link.peer())),
             }
         }
-        if *untold {
+        if rest.untold {
             // Tell the others to pull; a pull here is enough to learn our new sequence.
             let seq = self
                 .store
@@ -2651,7 +2760,7 @@ impl Devices {
                 }
             }
             // One left on the way here is told in the next round.
-            *untold = left.load(Ordering::Relaxed);
+            rest.untold = left.load(Ordering::Relaxed);
         }
         if synced_with == 0 && failures.is_empty() {
             // Nothing was synced: no device that has this folder is connected (#148).
@@ -2684,6 +2793,10 @@ impl Devices {
                 ),
             ));
         }
+        for note in &unread {
+            message = format!("{message}. {}", note.text);
+            summary.warn(note.clone());
+        }
         clashes.sort();
         clashes.dedup();
         if !clashes.is_empty() {
@@ -2692,7 +2805,7 @@ impl Devices {
             message = format!("{message}. {note}");
             summary.warn(Note::about("note.names_read_the_same", &clashes, note));
         }
-        let mut done = if failures.is_empty() && clashes.is_empty() {
+        let mut done = if failures.is_empty() && clashes.is_empty() && unread.is_empty() {
             outcome(RunStatus::Success, Some(message))
         } else if failures.is_empty() {
             outcome(RunStatus::Partial, Some(message))

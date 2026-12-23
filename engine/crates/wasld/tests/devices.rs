@@ -1215,6 +1215,34 @@ async fn a_stranger_at_a_tailscale_address_is_refused() {
     assert!(link.is_err(), "a stranger got a link");
 }
 
+/// A run that left something asks for the next one itself, and only until nothing is left.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_run_left_starts_the_next_run() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (a, b) = pair_up().await;
+    std::fs::write(a.root.join("f.txt"), b"one").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    b.daemon.run("p", Trigger::Manual).await;
+    std::fs::write(a.root.join("f.txt"), b"edited").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    // Open in a program on B that lets it be read, not replaced.
+    let mut how = std::fs::OpenOptions::new();
+    let open = how.read(true).share_mode(1).open(b.root.join("f.txt")).unwrap();
+    let mut asked = b.daemon.take_notifications().unwrap();
+    while asked.try_recv().is_ok() {}
+    b.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(b"one".to_vec(), std::fs::read(b.root.join("f.txt")).unwrap());
+    assert!(asked.try_recv().is_err(), "not at once: the file is still open");
+    drop(open);
+    let next = tokio::time::timeout(Duration::from_secs(30), asked.recv()).await;
+    assert_eq!(Some("p".to_owned()), next.expect("no run was asked for"));
+    b.daemon.run("p", Trigger::Instant).await;
+    assert_eq!(b"edited".to_vec(), std::fs::read(b.root.join("f.txt")).unwrap());
+    let more = tokio::time::timeout(Duration::from_secs(35), asked.recv()).await;
+    assert!(more.is_err(), "nothing is left, and a run was asked for");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn two_daemons_sync_a_pair_and_notify_each_other() {
     let (a, b) = pair_up().await;
@@ -1434,6 +1462,18 @@ async fn preview_of(n: &Node) -> Result<wasl_engine::Preview, wasl_ipc::RemoteEr
     Ok(serde_json::from_value(v).unwrap())
 }
 
+/// An empty folder that isn't waiting for a preview is counted as before: every file here is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_folder_that_is_not_waiting_is_still_sent_everything() {
+    let (a, _b) = pair_up().await;
+    put(&a, "one.txt", b"one", 1_600_000_000);
+    let preview = preview_of(&a).await.unwrap();
+    let s = &preview.plan.summary;
+    assert_eq!((1, 0), (s.uploads, s.not_compared), "{s:?}");
+    let keys: Vec<&str> = preview.note_words.iter().map(|w| w.key.as_str()).collect();
+    assert_eq!(vec!["wait.start_there_first"], keys);
+}
+
 /// A folder two devices kept in step with Syncthing: the first preview says it is already the same,
 /// and only the one file that differs is ever sent.
 #[tokio::test(flavor = "multi_thread")]
@@ -1500,26 +1540,42 @@ async fn a_folder_taken_over_from_syncthing_sends_only_what_differs() {
     }
     let (was_a, was_b) = (tree(&a.root), tree(&b.root));
 
-    // The other side still waits for its own preview: it reports nothing, and that is said.
-    let early = preview_of(&b).await.unwrap();
-    assert!(
-        early.notes.iter().any(|n| n.contains("start it there first")),
-        "{:?}",
-        early.notes
-    );
-    let wait = early
-        .note_words
-        .iter()
-        .find(|w| w.key == "wait.start_there_first")
-        .unwrap_or_else(|| panic!("{:?}", early.note_words));
-    assert_eq!(Some("Laptop"), wait.values.device.as_deref());
-    assert_ne!(wait.text, wait.in_lang(Lang::Ar).text);
-    assert_eq!(0, early.plan.summary.unchanged);
+    // The other side still waits for its own preview: its list isn't given, so nothing is counted as
+    // to be sent to it, and how many files here aren't compared yet is said.
+    for n in [&a, &b] {
+        let early = preview_of(n).await.unwrap();
+        let s = &early.plan.summary;
+        assert_eq!((0, 0, 0), (s.uploads, s.downloads, s.unchanged), "{s:?}");
+        assert!(early.plan.actions.is_empty(), "{:?}", early.plan.actions);
+        assert!(s.not_compared > FILES as u32, "{s:?}");
+        assert_eq!(s.local_files, s.not_compared, "{s:?}");
+        let wait = match early.note_words.as_slice() {
+            [w] if w.key == "wait.not_compared_yet" => w,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(Some(u64::from(s.not_compared)), wait.values.count);
+        assert!(wait.text.contains("aren't copied again"), "{}", wait.text);
+        assert!(wait.text.contains("on either device"), "{}", wait.text);
+        assert_ne!(wait.text, wait.in_lang(Lang::Ar).text);
+        assert_eq!(early.plan.summary.warnings, vec![wait.text.clone()]);
+    }
 
     a.daemon.run("p", Trigger::Preview).await;
+    // This side is started by now, so only the other one is left to start.
+    let left = preview_of(&a).await.unwrap();
+    let keys: Vec<&str> = left.note_words.iter().map(|w| w.key.as_str()).collect();
+    assert_eq!(vec!["wait.start_on_that_device"], keys);
+    let wait = &left.note_words[0];
+    assert!(
+        wait.text.contains("Start the folder on Desktop."),
+        "{}",
+        wait.text
+    );
+    assert_ne!(wait.text, wait.in_lang(Lang::Ar).text);
     let p = preview_of(&b).await.unwrap();
     let s = &p.plan.summary;
     assert_eq!(FILES as u32, s.unchanged, "already the same: {s:?}");
+    assert_eq!(0, s.not_compared, "{s:?}");
     assert_eq!(
         (0, 0, 1, 0),
         (s.uploads, s.downloads, s.conflicts, s.delete_local),
@@ -1638,6 +1694,50 @@ async fn a_devices_only_preview_can_be_watched_and_stopped() {
     drop(held);
     assert!(a.daemon.engine.preview_progress("p").is_none());
     preview_of(&a).await.unwrap();
+}
+
+/// The service's requests report and stop the preview of a folder that syncs with devices only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_devices_only_preview_is_watched_and_stopped_by_request() {
+    use wasl_ipc::Request;
+    let (a, _b) = pair_up().await;
+    let progress = async || {
+        let v = a
+            .daemon
+            .handle(Request::PreviewProgress { id: "p".into() })
+            .await
+            .unwrap();
+        serde_json::from_value::<Option<wasl_proto::Progress>>(v).unwrap()
+    };
+    // A run holds the folder: the preview waits for it.
+    let held = a.daemon.engine.pair_locks().try_acquire("p").unwrap();
+    let waiting = {
+        let d = a.daemon.clone();
+        tokio::spawn(async move { d.handle(Request::Preview { id: "p".into() }).await })
+    };
+    let seen = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(seen) = progress().await {
+                break seen;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the preview is not reported");
+    assert_eq!("p", seen.pair_id);
+    a.daemon
+        .handle(Request::CancelPreview { id: "p".into() })
+        .await
+        .unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("cancel did not end the preview")
+        .unwrap()
+        .unwrap_err();
+    assert!(e.message.contains("cancelled"), "{}", e.message);
+    drop(held);
+    assert_eq!(None, progress().await);
 }
 
 /// The removed device's own connection, on which it asks nothing, ends with the removal: also while

@@ -72,6 +72,7 @@ Full component map and module boundaries: [`docs/ARCHITECTURE.md`](docs/ARCHITEC
 - **Identical edits adopt silently:** if both sides modified a file to the exact same content (size + MD5), Wasl records the baseline without creating a conflict copy.
 - **Divergent edits:** default policy `KeepBoth` renames the local version to `name (conflicted copy from <device>, YYYY-MM-DD HH-MM).ext` (numbered on collision) and downloads Drive's copy—both versions survive. Also supports `LocalWins`, `RemoteWins`, `NewerWins`, and `Skip`.
 - **Edit vs. delete:** an edit always beats a delete (a file modified on Drive after local deletion is restored rather than lost; a folder deleted on Drive while new files exist locally is recreated on Drive).
+- **Missing from Drive's listing:** Drive can list a file late, so before a file or folder here goes to the bin because it isn't listed, Wasl asks Drive for it by its ID. If it is still in the synced folder, or Drive can't be asked, nothing is deleted and the next sync looks again.
 
 ### 2. Peer-to-peer pairs (N-way version vectors, `wasl-core::nway`)
 - **Causal ordering:** each key carries a `VersionVector` (`ShortId → counter`). If one vector dominates, the newer version replaces the older one (edit, move, or 90-day tombstone delete).

@@ -43,6 +43,17 @@ pub struct RemoteInfo {
     pub version: Option<i64>,
 }
 
+/// Where an item is, asked by its id ([`Remote::whereabouts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Whereabouts {
+    /// This remote cannot tell.
+    Unknown,
+    /// In the bin, or no longer there for this account.
+    Gone,
+    /// There, in this folder. `None`: in no folder this account can see.
+    In(Option<String>),
+}
+
 /// One upload.
 pub struct UploadSpec<'a> {
     pub src: &'a Path,
@@ -128,6 +139,13 @@ pub trait Remote: Send + Sync {
     /// `NotFound`.
     async fn current(&self, _id: &str) -> Result<Option<RemoteInfo>> {
         Ok(None)
+    }
+
+    /// Where the item is now, read past any listing cache: a listing can leave out an item that is
+    /// there, so one that is missing from it is asked about before anything is deleted for it. For
+    /// files and folders. A gone item is an answer, not an error.
+    async fn whereabouts(&self, _id: &str) -> Result<Whereabouts> {
+        Ok(Whereabouts::Unknown)
     }
 
     async fn create_folder(&self, parent_id: &str, name: &str) -> Result<RemoteInfo>;
