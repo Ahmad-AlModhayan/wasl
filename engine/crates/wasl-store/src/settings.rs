@@ -1,7 +1,15 @@
 //! Engine-wide settings as text key/value pairs.
 
 use crate::{Result, Store};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
+
+pub(crate) fn put(c: &Connection, key: &str, value: &str) -> Result<()> {
+    c.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+        params![key, value],
+    )?;
+    Ok(())
+}
 
 impl Store {
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
@@ -12,11 +20,7 @@ impl Store {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-            params![key, value],
-        )?;
-        Ok(())
+        put(&self.conn, key, value)
     }
 
     pub fn remove_setting(&self, key: &str) -> Result<()> {

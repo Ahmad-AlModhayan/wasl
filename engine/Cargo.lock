@@ -4123,6 +4123,7 @@ dependencies = [
  "filetime",
  "futures-util",
  "proptest",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",
@@ -4193,6 +4194,7 @@ dependencies = [
  "ignore",
  "regex",
  "tempfile",
+ "unicode-normalization",
  "wasl-core",
  "wasl-proto",
 ]
@@ -4259,6 +4261,7 @@ dependencies = [
  "wasl-devices",
  "wasl-engine",
  "wasl-fs",
+ "wasl-ignore",
  "wasl-net",
  "wasl-proto",
  "wasl-store",

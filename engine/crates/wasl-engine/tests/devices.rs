@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -32,6 +32,8 @@ enum Disk {
     Plain,
     Windows,
     Refusing,
+    /// Any name, and the store is a file another connection can open.
+    Stored,
 }
 
 struct Device {
@@ -77,7 +79,10 @@ impl Device {
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
-        let store = SharedStore::new(Store::open_in_memory().unwrap());
+        let store = SharedStore::new(match disk {
+            Disk::Stored => Store::open(dir.path().join("wasl.db")).unwrap(),
+            _ => Store::open_in_memory().unwrap(),
+        });
         let mut pair = Pair::new("p", "Shared", root.to_str().unwrap());
         pair.route = Route::Devices;
         store.lock().create_pair(&pair).unwrap();
@@ -92,7 +97,7 @@ impl Device {
             None => match disk {
                 Disk::Windows => common::windows_names_fs(Arc::new(StdFs::new(&root, &bin))),
                 Disk::Refusing => common::refusing_windows_names_fs(Arc::new(StdFs::new(&root, &bin))),
-                Disk::Plain => Arc::new(StdFs::new(&root, &bin)),
+                Disk::Plain | Disk::Stored => Arc::new(StdFs::new(&root, &bin)),
             },
         };
         let key = DeviceKey::from_seed(&[n; 32]);
@@ -1965,4 +1970,655 @@ async fn a_name_the_disk_refuses_is_skipped_and_named_and_not_tried_again() {
     assert_eq!(vec!["fine.txt".to_owned()], names_of(&b));
     let again = pull_tampered(&b, &a, "REPORT_1.DOC", "REPORT~1.DOC").await;
     assert_eq!((0, 0), (again.deferred, again.received), "{again:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_added_later_deletes_nothing_on_the_other_device() {
+    // SRS FR-G5: what the new rule covers stays where it is on every device.
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("Songs/a.flac", b"a");
+    a.write("Podcasts/news.mp3", b"news");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    a.pull_from(&b).await;
+
+    a.pair.ordered_rules = Some(vec!["/Podcasts".into()]);
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    let r = b.pull_from(&a).await;
+    assert_eq!((0, 0), (r.deleted, b.bin_count()), "{r:?}");
+    assert_eq!(a.files(), b.files());
+
+    // A device that joins now is not told of it.
+    let c = Device::new(3);
+    c.pull_from(&a).await;
+    assert_eq!(vec!["Songs/a.flac"], c.files().into_keys().collect::<Vec<_>>());
+
+    // Changed while left out: nothing travels. Once the rule goes, the newer content wins, everyone
+    // has it, and the text it replaces is kept.
+    a.write("Podcasts/news.mp3", b"newer");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    assert_eq!(b"news".to_vec(), b.files()["Podcasts/news.mp3"]);
+    a.pair.ordered_rules = None;
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    for (d, conflicts) in [(&b, 1), (&c, 0)] {
+        let r = d.pull_from(&a).await;
+        assert_eq!((conflicts, 0), (r.conflicts, r.deleted), "{r:?}");
+        assert_eq!(b"newer".to_vec(), d.files()["Podcasts/news.mp3"]);
+    }
+    settle(&[&a, &b, &c]).await;
+    assert_eq!(3, a.files().len());
+    assert!(texts(&a).contains("news"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unchanged_file_is_reported_again_once_its_rule_goes() {
+    let mut a = Device::new(1);
+    a.write("x.txt", b"x");
+    a.sync.scan().await.unwrap();
+    for rules in [Some(vec!["x.txt".to_owned()]), None] {
+        a.pair.ordered_rules = rules;
+        a.restart(None);
+        a.sync.scan().await.unwrap();
+    }
+    let c = Device::new(3);
+    c.pull_from(&a).await;
+    assert_eq!(a.files(), c.files());
+}
+
+/// The entry another device had read up to is left out by a rule now: that device reads the folder
+/// from the start once, loses nothing, and goes on from there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_over_the_last_entry_read_costs_the_others_one_reading() {
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("a.txt", b"a");
+    a.sync.scan().await.unwrap();
+    a.write("z.txt", b"z");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    let peer = b.link_to(&a).peer().to_string();
+    let read = || b.store.lock().peer_since("p", &peer).unwrap();
+    let before = read();
+
+    a.pair.ordered_rules = Some(vec!["z.txt".into()]);
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    let r = b.pull_from(&a).await;
+    assert_eq!((0, 0, 0), (r.deleted, r.conflicts, b.bin_count()), "{r:?}");
+    assert_eq!(2, b.files().len());
+    let after = read();
+    assert!(0 < after && after < before, "{after} of {before}");
+    b.pull_from(&a).await;
+    assert_eq!(after, read(), "settled");
+
+    a.write("a.txt", b"edited");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    assert_eq!(a.files()["a.txt"], b.files()["a.txt"]);
+    assert_eq!(2, b.files().len());
+}
+
+/// Links in the folder aren't followed, and rules behind one are named, not lost.
+#[cfg(unix)]
+#[test]
+fn rules_behind_a_link_are_named_as_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Music");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(dir.path().join("rules"), "*.tmp").unwrap();
+    std::os::unix::fs::symlink("../rules", root.join(".stignore")).unwrap();
+    let fs = StdFs::new(&root, dir.path().join("bin"));
+    let got = wasl_engine::syncthing_folder(&fs, wasl_proto::Lang::En).unwrap();
+    assert!(got.is_syncthing && got.rules.is_empty());
+    assert_eq!("syncthing.unreadable", got.problems[0].words.key);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_that_goes_brings_back_what_the_other_device_has() {
+    // While a rule leaves a folder out here, it is deleted here and changed there. Neither is the
+    // other's business until the rule goes, and then nothing is deleted there.
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    for rel in ["Podcasts/one.mp3", "Podcasts/two.mp3"] {
+        a.write(rel, rel.as_bytes());
+    }
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    a.pair.ordered_rules = Some(vec!["/Podcasts".into()]);
+    a.restart(None);
+    std::fs::remove_dir_all(a.root.join("Podcasts")).unwrap();
+    b.write("Podcasts/two.mp3", b"edited there");
+    b.write("Podcasts/three.mp3", b"new there");
+    b.sync.scan().await.unwrap();
+    a.pull_from(&b).await;
+    b.pull_from(&a).await;
+    assert!(a.files().is_empty() && b.files().len() == 3);
+
+    a.pair.ordered_rules = None;
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    let r = b.pull_from(&a).await;
+    assert_eq!((0, 0), (r.deleted, b.bin_count()), "{r:?}");
+    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let s = p.plan.summary;
+    assert_eq!((3, 0, 0), (s.downloads, s.conflicts, s.delete_local), "{s:?}");
+    a.pull_from(&b).await;
+    assert_eq!(3, a.files().len());
+    assert_eq!(b.files(), a.files());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_file_where_a_rule_was_is_never_replaced_by_an_old_one() {
+    // `x.txt` was changed there, and deleted here under a rule. The rule goes while the other
+    // device is away, and a new `x.txt` is made here: both contents are kept.
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("x.txt", b"first");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    a.pair.ordered_rules = Some(vec!["x.txt".into()]);
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    std::fs::remove_file(a.root.join("x.txt")).unwrap();
+    a.pair.ordered_rules = None;
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    b.write("x.txt", b"edited there");
+    b.sync.scan().await.unwrap();
+    a.write("x.txt", b"new here");
+    a.pull_from(&b).await;
+    b.pull_from(&a).await;
+    a.pull_from(&b).await;
+    assert_eq!(a.files(), b.files());
+    let kept: Vec<Vec<u8>> = a.files().into_values().collect();
+    assert!(
+        kept.contains(&b"new here".to_vec()) && kept.contains(&b"edited there".to_vec()),
+        "{kept:?}"
+    );
+}
+
+fn set_rules(d: &mut Device, rules: &[&str]) {
+    d.pair.ordered_rules = Some(rules.iter().map(|r| (*r).to_owned()).collect());
+    d.pair.sync_hidden = true;
+    d.restart(None);
+}
+
+fn write_at(d: &Device, rel: &str, text: &str, secs: u64) {
+    d.write(rel, text.as_bytes());
+    let f = std::fs::File::options().write(true).open(d.root.join(rel));
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+    f.unwrap().set_modified(at).unwrap();
+}
+
+fn texts(d: &Device) -> BTreeSet<String> {
+    let text = |b| String::from_utf8(b).unwrap();
+    d.files().into_values().map(text).collect()
+}
+
+/// Every device pulls from every other until nothing moves; they must end the same.
+async fn settle(all: &[&Device]) {
+    for _ in 0..6 {
+        for d in all {
+            d.sync.scan().await.unwrap();
+        }
+        let mut moved = 0;
+        for x in all {
+            for y in all.iter().filter(|y| y.root != x.root) {
+                let r = x.pull_from(y).await;
+                moved += r.taken + r.conflicts + r.deferred + r.adopted;
+            }
+        }
+        if moved == 0 {
+            for d in all {
+                assert_eq!(all[0].files(), d.files());
+            }
+            return;
+        }
+    }
+    panic!("the devices never settle");
+}
+
+/// A file deleted here under a rule was no deletion for anyone, and what this device takes instead
+/// replaces nothing that another device has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_taken_where_a_rule_was_never_replaces_another_devices_text() {
+    for edit_after in [false, true] {
+        let (mut a, b, c) = (Device::new(1), Device::new(2), Device::new(3));
+        write_at(&a, "notes.tmp", "the newer text", 1_700_000_900);
+        a.sync.scan().await.unwrap();
+        c.pull_from(&a).await;
+        set_rules(&mut a, &["*.tmp"]);
+        a.sync.scan().await.unwrap();
+        std::fs::remove_file(a.root.join("notes.tmp")).unwrap();
+        a.sync.scan().await.unwrap();
+        // B never had the file.
+        write_at(&b, "notes.tmp", "an older, other text", 1_700_000_100);
+        b.sync.scan().await.unwrap();
+        set_rules(&mut a, &[]);
+        a.pull_from(&b).await;
+        if edit_after {
+            // An edit of B's text isn't an edit of the text A once had.
+            write_at(&a, "notes.tmp", "B's text, edited on A", 1_700_002_000);
+            a.sync.scan().await.unwrap();
+        }
+        let r = c.pull_from(&a).await;
+        assert_eq!(0, c.bin_count(), "{r:?}");
+        assert!(texts(&c).contains("the newer text"), "{r:?}");
+        settle(&[&a, &b, &c]).await;
+        assert!(texts(&a).contains("the newer text"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_a_rule_kept_here_come_back_to_the_others_once_it_goes() {
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    for i in 0..20 {
+        a.write(&format!("Podcasts/{i}.mp3"), format!("episode {i}").as_bytes());
+    }
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    a.pull_from(&b).await;
+    set_rules(&mut a, &["/Podcasts"]);
+    a.pull_from(&b).await;
+    std::fs::remove_dir_all(b.root.join("Podcasts")).unwrap();
+    b.sync.scan().await.unwrap();
+    assert_eq!(0, a.pull_from(&b).await.deleted);
+    set_rules(&mut a, &[]);
+    a.sync.scan().await.unwrap();
+    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let s = &p.plan.summary;
+    assert_eq!((20, 0, 0), (s.uploads, s.delete_local, s.delete_remote), "{s:?}");
+    assert_eq!(0, a.pull_from(&b).await.deleted);
+    settle(&[&a, &b]).await;
+    assert_eq!((20, 0), (b.files().len(), a.bin_count()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_deleted_here_under_a_rule_comes_back_even_if_only_an_older_one_is_left() {
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("song.tmp", b"first");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    // B is away. A edits the file, then leaves it out and deletes it, then drops the rule.
+    a.write("song.tmp", b"edited on A");
+    a.sync.scan().await.unwrap();
+    set_rules(&mut a, &["*.tmp"]);
+    a.sync.scan().await.unwrap();
+    std::fs::remove_file(a.root.join("song.tmp")).unwrap();
+    set_rules(&mut a, &[]);
+    a.sync.scan().await.unwrap();
+    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    assert_eq!(1, p.plan.summary.downloads, "{:?}", p.plan.actions);
+    settle(&[&a, &b]).await;
+    assert_eq!(b"first".to_vec(), a.files()["song.tmp"]);
+}
+
+/// Edited on both devices while a rule left the file out on one: both texts are kept, whoever made
+/// the file and whichever is newer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_differs_when_its_rule_goes_is_a_conflict_and_both_are_kept() {
+    for (here, there) in [
+        (Some(2_000), Some(3_000)),
+        (Some(3_000), Some(2_000)),
+        (None, Some(3_000)),
+        (Some(3_000), None),
+    ] {
+        for made_here in [true, false] {
+            let (mut a, b) = (Device::new(1), Device::new(2));
+            write_at(if made_here { &a } else { &b }, "x.txt", "first", 1_700_000_000);
+            settle(&[&a, &b]).await;
+            set_rules(&mut a, &["x.txt"]);
+            a.sync.scan().await.unwrap();
+            for (d, at, text) in [(&a, here, "edited here"), (&b, there, "edited there")] {
+                if let Some(at) = at {
+                    write_at(d, "x.txt", text, 1_700_000_000 + at);
+                }
+            }
+            set_rules(&mut a, &[]);
+            let mut before = texts(&a);
+            before.extend(texts(&b));
+            settle(&[&a, &b]).await;
+            assert_eq!((2, before), (a.files().len(), texts(&a)), "{here:?} {there:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_preview_shows_what_will_be_deleted_on_the_other_device() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    for i in 0..5 {
+        a.write(&format!("{i}.txt"), format!("{i}").as_bytes());
+    }
+    a.write("gone there too.txt", b"x");
+    settle(&[&a, &b]).await;
+    for i in 0..5 {
+        std::fs::remove_file(a.root.join(format!("{i}.txt"))).unwrap();
+    }
+    for d in [&a, &b] {
+        std::fs::remove_file(d.root.join("gone there too.txt")).unwrap();
+        d.sync.scan().await.unwrap();
+    }
+    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let s = &p.plan.summary;
+    assert_eq!((5, 0, 5), (s.delete_remote, s.delete_local, p.plan.actions.len()));
+    assert_eq!(5, b.pull_from(&a).await.deleted);
+    // Changed there meanwhile: it comes back instead.
+    b.write("0.txt", b"made again");
+    b.sync.scan().await.unwrap();
+    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let s = &p.plan.summary;
+    assert_eq!((0, 1), (s.delete_remote, s.downloads), "{:?}", p.plan.actions);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_preview_counts_files_that_are_the_same_as_unchanged_whoever_synced_first() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    for i in 0..30 {
+        for d in [&a, &b] {
+            d.write(&format!("Music/{i}.flac"), format!("song {i}").as_bytes());
+        }
+    }
+    a.sync.scan().await.unwrap();
+    b.sync.scan().await.unwrap();
+    b.pull_from(&a).await; // B took the folder over: nothing is copied.
+    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let s = &p.plan.summary;
+    assert_eq!((0, 0, 30), (s.downloads, s.download_bytes, s.unchanged), "{s:?}");
+    assert!(p.plan.actions.is_empty(), "{:?}", p.plan.actions);
+    assert_eq!(0, a.pull_from(&b).await.received);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_that_reads_only_part_says_nothing_about_the_rest() {
+    // Whole pages of 1,024 are read, until the limit is reached.
+    let (a, b) = (Device::new(1), Device::new(2));
+    for i in 0..1100 {
+        for d in [&a, &b] {
+            d.write(&format!("f{i}.txt"), format!("{i}").as_bytes());
+        }
+    }
+    b.sync.scan().await.unwrap();
+    let new = DeviceSync::new(
+        a.store.clone(),
+        a.fs.clone(),
+        a.pair.clone(),
+        SHARE,
+        a.key.id(),
+        a.clock.clone(),
+    );
+    let sync = new.with_pull_limit(20, usize::MAX);
+    sync.scan().await.unwrap();
+    let (p, _) = sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    let s = &p.plan.summary;
+    assert_eq!((0, 0), (s.uploads, p.plan.actions.len()), "{s:?}");
+    assert_eq!((1024, 1100), (s.unchanged, s.local_files), "{s:?}");
+    assert_eq!(
+        vec![
+            "Only the first 1024 items on the other device were compared. 76 more items here aren't counted."
+        ],
+        p.notes
+    );
+}
+
+/// Both have `x.tmp`, `d/y.tmp` and `z.txt`, and each has read the other.
+async fn in_step() -> (Device, Device) {
+    in_step_on(Disk::Plain).await
+}
+
+async fn in_step_on(disk: Disk) -> (Device, Device) {
+    let (mut a, b) = (Device::build(1, None, disk), Device::new(2));
+    set_rules(&mut a, &[]);
+    for name in ["x.tmp", "d/y.tmp", "z.txt"] {
+        a.write(name, b"text");
+    }
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    a.pull_from(&b).await;
+    (a, b)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_deleted_after_its_rule_went_stays_deleted() {
+    // B is away the whole time. A file made again with the same text is still that file.
+    for made_again in [false, true] {
+        let (mut a, b) = in_step().await;
+        set_rules(&mut a, &["*.tmp", "/d"]);
+        a.sync.scan().await.unwrap();
+        if made_again {
+            std::fs::remove_file(a.root.join("x.tmp")).unwrap();
+            a.sync.scan().await.unwrap();
+            write_at(&a, "x.tmp", "text", 1_700_000_100);
+            a.sync.scan().await.unwrap();
+        }
+        set_rules(&mut a, &[]);
+        a.sync.scan().await.unwrap();
+        std::fs::remove_file(a.root.join("x.tmp")).unwrap();
+        std::fs::remove_dir_all(a.root.join("d")).unwrap();
+        a.sync.scan().await.unwrap();
+        let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+        let s = &p.plan.summary;
+        assert_eq!((3, 0), (s.delete_remote, s.downloads), "{:?}", p.plan.actions);
+        settle(&[&a, &b]).await;
+        assert_eq!(vec!["z.txt"], a.files().into_keys().collect::<Vec<_>>());
+        assert_eq!(2, b.bin_count());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_deleted_after_its_rule_went_comes_back_only_as_a_text_this_device_never_had() {
+    // The text differs from the one this device had when the rule came: changed there, or changed
+    // here so that the two were a conflict. Deleting one text says nothing about the other.
+    for changed_there in [true, false] {
+        let (mut a, b) = in_step().await;
+        set_rules(&mut a, &["*.tmp"]);
+        a.sync.scan().await.unwrap();
+        let (at, left) = if changed_there {
+            (&b, "edited")
+        } else {
+            (&a, "text")
+        };
+        write_at(at, "x.tmp", "edited", 1_700_000_100);
+        at.sync.scan().await.unwrap();
+        set_rules(&mut a, &[]);
+        a.sync.scan().await.unwrap();
+        std::fs::remove_file(a.root.join("x.tmp")).unwrap();
+        a.sync.scan().await.unwrap();
+        let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+        assert!(
+            matches!(&p.plan.actions[..], [wasl_core::Action::Download { key, reason, .. }]
+                if key == "x.tmp" && reason == "deleted here, still on the other device"),
+            "{:?}",
+            p.plan.actions
+        );
+        settle(&[&a, &b]).await;
+        assert_eq!(left.as_bytes(), &a.files()["x.tmp"][..]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_a_rule_kept_here_can_still_be_deleted_everywhere_once_it_is_back() {
+    // C is away with the file as it was. B deleted it while the rule kept it here.
+    let (mut a, b) = in_step().await;
+    let c = Device::new(3);
+    c.pull_from(&a).await;
+    set_rules(&mut a, &["*.tmp"]);
+    a.sync.scan().await.unwrap();
+    std::fs::remove_file(b.root.join("x.tmp")).unwrap();
+    b.sync.scan().await.unwrap();
+    set_rules(&mut a, &[]);
+    settle(&[&a, &b]).await;
+    assert!(b.files().contains_key("x.tmp"));
+    std::fs::remove_file(a.root.join("x.tmp")).unwrap();
+    settle(&[&a, &b, &c]).await;
+    assert!(!c.files().contains_key("x.tmp"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_preview_shows_a_deletion_there_of_what_a_rule_leaves_out_by_now() {
+    let (mut a, b) = in_step().await;
+    std::fs::remove_file(a.root.join("x.tmp")).unwrap();
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    a.sync.scan().await.unwrap(); // The others are told.
+    set_rules(&mut a, &["*.tmp", "/d"]);
+    a.sync.scan().await.unwrap();
+    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    assert_eq!(3, p.plan.actions.len(), "{:?}", p.plan.actions);
+    assert_eq!(3, p.plan.summary.delete_remote);
+    assert_eq!(3, b.pull_from(&a).await.deleted);
+    // Made again there: the rule leaves it out here, and nothing is deleted.
+    b.write("x.tmp", b"new");
+    b.sync.scan().await.unwrap();
+    let (p, _) = a.sync.preview(&[&a.link_to(&b)]).await.unwrap();
+    assert!(p.plan.actions.is_empty(), "{:?}", p.plan.actions);
+}
+
+/// The service stops at each of the writes a scan makes when the rules changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_while_a_rule_comes_or_goes_leaves_no_two_devices_different() {
+    let writes = [
+        "INSERT ON device_index_meta",
+        "UPDATE ON device_index",
+        "DELETE ON peer_progress",
+        "INSERT ON settings WHEN NEW.key = 'rules:p'",
+    ];
+    for write in writes {
+        for goes in [false, true] {
+            for edited in [false, true] {
+                let (mut a, b) = in_step_on(Disk::Stored).await;
+                let change = |a: &Device| match edited {
+                    true => a.write("x.tmp", b"edited"),
+                    false => std::fs::remove_file(a.root.join("x.tmp")).unwrap(),
+                };
+                if goes {
+                    set_rules(&mut a, &["*.tmp"]);
+                    a.pull_from(&b).await;
+                    change(&a);
+                }
+                let db = rusqlite::Connection::open(a.root.parent().unwrap().join("wasl.db")).unwrap();
+                db.execute_batch(&format!(
+                    "CREATE TRIGGER stop BEFORE {write} BEGIN SELECT RAISE(ABORT, 'stopped'); END"
+                ))
+                .unwrap();
+                let rules: &[&str] = if goes { &[] } else { &["*.tmp"] };
+                set_rules(&mut a, rules);
+                // A rule that goes over a file that is gone has no entry left to update.
+                let stopped = a.sync.scan().await.is_err();
+                assert!(
+                    stopped || (goes && write.contains("ON device_index")),
+                    "{write} {goes}"
+                );
+                db.execute_batch("DROP TRIGGER stop").unwrap();
+                if !goes {
+                    change(&a); // Under the rule, which goes before the next scan.
+                    set_rules(&mut a, &[]);
+                }
+                settle(&[&a, &b]).await;
+                // A rule that no scan recorded was never there, and a deletion is one then.
+                let there = a.files().contains_key("x.tmp");
+                assert!(there || !(goes || edited), "{write} {goes} {edited}");
+            }
+        }
+    }
+}
+
+/// Every mix of what happened to one file here and there while a rule left it out here, who synced
+/// first once the rule went, and what the person did here then. C has been away since before it all.
+#[tokio::test(flavor = "multi_thread")]
+async fn whatever_happened_under_a_rule_no_text_is_lost_and_a_later_deletion_stays_one() {
+    const T0: u64 = 1_700_000_000;
+    let mut cases = Vec::new();
+    for here in ["", "made again", "edited", "deleted"] {
+        for there in ["", "edited later", "edited earlier", "deleted"] {
+            for first in ["", "a from b", "b from a", "a from c", "a from b, stopped"] {
+                for then in ["", "deleted", "edited"] {
+                    cases.push((here, there, first, then));
+                }
+            }
+        }
+    }
+    let run = |(here, there, first, then): (&'static str, &'static str, &'static str, &'static str)| async move {
+        let case = format!("here {here:?}, there {there:?}, first {first:?}, then {then:?}");
+        let (mut a, b, c) = (Device::new(1), Device::new(2), Device::new(3));
+        let now = |d: &Device| std::fs::read_to_string(d.root.join("x.tmp")).ok();
+        let delete = |d: &Device| std::fs::remove_file(d.root.join("x.tmp")).unwrap();
+        write_at(&a, "x.tmp", "text", T0);
+        a.sync.scan().await.unwrap();
+        b.pull_from(&a).await;
+        c.pull_from(&a).await;
+        a.pull_from(&b).await;
+        set_rules(&mut a, &["*.tmp"]);
+        a.sync.scan().await.unwrap();
+        match here {
+            "edited" => write_at(&a, "x.tmp", "from A", T0 + 5),
+            "made again" | "deleted" => delete(&a),
+            _ => {}
+        }
+        a.sync.scan().await.unwrap();
+        if here == "made again" {
+            write_at(&a, "x.tmp", "text", T0 + 5);
+        }
+        match there {
+            "edited later" => write_at(&b, "x.tmp", "from B", T0 + 9),
+            "edited earlier" => write_at(&b, "x.tmp", "from B", T0 - 9),
+            "deleted" => delete(&b),
+            _ => {}
+        }
+        b.sync.scan().await.unwrap();
+        set_rules(&mut a, &[]);
+        a.sync.scan().await.unwrap();
+        match first {
+            "a from b" => drop(a.pull_from(&b).await),
+            "b from a" => drop(b.pull_from(&a).await),
+            "a from c" => drop(a.pull_from(&c).await),
+            "a from b, stopped" => {
+                a.restart(Some(FaultPlan::stop_at(2)));
+                a.sync.scan().await.unwrap();
+                let _ = a.sync.pull(&a.link_to(&b)).await;
+                a.restart(None);
+            }
+            _ => {}
+        }
+        let (mine, theirs) = (now(&a), texts(&b));
+        match then {
+            "deleted" if mine.is_some() => delete(&a),
+            "edited" if mine.is_some() => write_at(&a, "x.tmp", "again", T0 + 20),
+            _ => {}
+        }
+        let mut kept = texts(&a);
+        if here == "deleted" && first == "a from c" {
+            kept.remove("text"); // C's old copy: what B did with it since then holds.
+        }
+        settle(&[&a, &b, &c]).await;
+        let end = texts(&a);
+        assert!(kept.is_subset(&end), "{case}: A had {kept:?}, left {end:?}");
+        // B's text may go only when the person had it here and deleted or replaced it, and the text
+        // of before the rule only when a later one took its place.
+        for t in theirs
+            .iter()
+            .filter(|t| *t != "text" && mine.as_ref() != Some(*t))
+        {
+            assert!(end.contains(t), "{case}: {t:?} of B is lost, left {end:?}");
+        }
+        // wasl#126, which needs no rule: B took its deletion back and A doesn't know yet.
+        let known = there == "deleted" && first == "b from a";
+        let same_here = matches!(here, "" | "made again");
+        if then == "deleted" && same_here && !there.starts_with("edited") && !known {
+            assert!(end.is_empty(), "{case}: came back as {end:?}");
+        }
+    };
+    let mut cases = cases.into_iter();
+    let (mut running, mut wrong) = (tokio::task::JoinSet::new(), Vec::new());
+    loop {
+        while running.len() < 8
+            && let Some(case) = cases.next()
+        {
+            running.spawn(run(case));
+        }
+        match running.join_next().await {
+            Some(Ok(())) => {}
+            Some(Err(e)) => wrong.push(e.to_string()),
+            None => break,
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

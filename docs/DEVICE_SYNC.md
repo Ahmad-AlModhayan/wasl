@@ -332,3 +332,46 @@ device. A folder that also syncs through Drive stays up to date and lists the de
    Linux network namespaces in CI. (`wasl-net`)
 6. **Clients**: `wasl device add|list|remove`, pairing screens in the tray app and on Android
    (QR), device reachability in Diagnostics (FR-B7), Android participation rules (FR-N12).
+
+## Taking over a folder from Syncthing
+
+`syncthing_folder` (the daemon's `SyncthingFolder`, the phone's binding) says whether a folder has
+Syncthing's mark (`.stfolder`) or rules (`.stignore`), and what the rules become. It only reads.
+
+- The rules become the pair's `ordered_rules`: the first that matches decides, and `!` keeps a path.
+  `#include`, `#escape=`, comments, `(?i)` and Windows's separator are resolved while reading. A line
+  that isn't carried over, or not wholly, is named with a typed reason and its words (`syncthing.*`).
+- A folder a rule leaves out is kept, empty, when an earlier `!` rule could keep something in it:
+  dropping it once it holds nothing would read as a deletion.
+- `(?d)` lets Syncthing delete an ignored file that is in the way of deleting its folder. Wasl never
+  deletes ignored files, so the rule is carried over without it and the folder stays.
+- Syncthing syncs hidden files; a pair that takes its folder over sets `sync_hidden`.
+- `.stfolder`, `.stversions` and `.stignore` in the folder's root, and unfinished downloads
+  (`.syncthing.*`, `~syncthing~*`) anywhere, never sync, in any pair. Below the root the first three
+  sync like any other file, as in Syncthing.
+- Files named `*.sync-conflict-*`, which Syncthing makes when both sides changed a file, go on syncing
+  like any other file, as they do there.
+- Adding, changing or removing a rule never deletes a file on any device, and never replaces one
+  without a conflict copy.
+  - What a rule covers stays in the index at sequence 0, which no device is told of.
+  - A file that stops being left out and still has the content it had keeps its history, and gets one
+    more version of this device. So it comes back to a device that deleted it meanwhile, and a text
+    changed meanwhile elsewhere is a conflict. Deleting it here from then on deletes it on the others
+    too, also on one that was away the whole time. (Known limit, with or without rules: one that
+    had deleted it itself and just took it back can return it, wasl#126.)
+  - With another content this device starts over with it: a first version, with no history, under a
+    participant id this device didn't use before. The same content everywhere merges without a copy.
+    A file that differs is a conflict, and both texts are kept, also when only one side changed it.
+    Deleting it here before the two have met leaves the other text, which then comes back. The
+    preview says "deleted here, still on the other device".
+  - What was deleted here while the rule was there, or before the first scan without it, comes back
+    from the others. What was deleted before the rule came is still deleted there, and the preview
+    shows it.
+  - The index, the note of the rules and the order to read the others from the start again (whenever
+    the rules change) are saved together, so a stop in between leaves nothing half done.
+- The rules belong to the pair on this device, as `.stignore` does: they aren't sent to the others.
+
+The first preview of a pair that syncs only with devices compares the folder with what each connected
+device reports: files with the same content count as unchanged whatever their times, and none is sent.
+A device whose own folder still waits for its preview reports nothing, so it is started there first.
+Names that differ only in case or accents are one name (ADR-0004): they are listed and held.

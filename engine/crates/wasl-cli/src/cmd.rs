@@ -22,6 +22,8 @@ pub const USAGE: u8 = 2;
 pub const NOT_RUNNING: u8 = 3;
 pub const NOT_FOUND: u8 = 4;
 pub const AUTH: u8 = 5;
+/// `wasl problems` found something for the person to do.
+pub const NEEDS_YOU: u8 = 6;
 
 #[derive(Debug)]
 pub struct Fail {
@@ -204,7 +206,7 @@ pub async fn run(cmd: Cmd) -> R<u8> {
             None => history(pair, limit, json).await,
         },
         Cmd::Problems { json } => problems(json).await,
-        Cmd::Bin(BinCmd::List { pair, json }) => bin_list(pair, json).await,
+        Cmd::Bin(BinCmd::List { pair, limit, json }) => bin_list(pair, limit, json).await,
         Cmd::Bin(BinCmd::Restore { ids }) => bin_restore(ids).await,
         Cmd::Bin(BinCmd::Empty { yes }) => bin_empty(yes).await,
         Cmd::Daemon(DaemonCmd::Start) => daemon_start().await,
@@ -941,12 +943,20 @@ pub(crate) fn confirm(question: &str) -> R<bool> {
     if !std::io::stdin().is_terminal() {
         return Err(Fail::new(USAGE, t!(NeedsYes)));
     }
-    print!("{question} {} ", t!(YesNo));
-    let _ = std::io::stdout().flush();
+    asked(std::io::stdout(), std::io::stdin().lock(), question)
+}
+
+/// The question, written to `to`, and whether what `from` answers is a yes. A question that could
+/// not be shown is not answered: whatever is typed was not typed to it.
+fn asked(mut to: impl Write, mut from: impl BufRead, question: &str) -> R<bool> {
+    if write!(to, "{question} {} ", t!(YesNo))
+        .and_then(|()| to.flush())
+        .is_err()
+    {
+        return Ok(false);
+    }
     let mut answer = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut answer)
+    from.read_line(&mut answer)
         .map_err(|e| Fail::new(GENERAL, e.to_string()))?;
     let a = answer.trim().to_lowercase();
     Ok(matches!(a.as_str(), "y" | "yes" | "ن" | "نعم"))
@@ -2444,16 +2454,22 @@ async fn problems(json: bool) -> R<u8> {
         conflicts,
         agent_changes,
     };
-    if json {
-        return print_json_safe(&found);
-    }
-    if found.accounts.is_empty()
+    let code = if found.accounts.is_empty()
         && found.pairs.is_empty()
         && found.conflicts.is_empty()
         && found.agent_changes.is_empty()
     {
+        OK
+    } else {
+        NEEDS_YOU
+    };
+    if json {
+        print_json_safe(&found)?;
+        return Ok(code);
+    }
+    if code == OK {
         println!("{}", paint(&t!(NoProblems), Tone::Good));
-        return Ok(OK);
+        return Ok(code);
     }
     for (email, w) in &account_words {
         println!("{}", t!(AccountNeedsSignIn, email));
@@ -2503,19 +2519,22 @@ async fn problems(json: bool) -> R<u8> {
         }
         print!("{}", out::table(&rows));
     }
-    Ok(OK)
+    Ok(code)
 }
 
 // ------------------------------------------------------------------- bin
 
-async fn bin_list(pair: Option<String>, json: bool) -> R<u8> {
+async fn bin_list(pair: Option<String>, limit: Option<u32>, json: bool) -> R<u8> {
     let c = connect().await?;
     let pairs = c.pairs().await?;
     let only = match &pair {
         Some(r) => Some(find_pair(&pairs, r)?.id.clone()),
         None => None,
     };
-    let entries = c.bin_entries(only.as_deref()).await?;
+    let mut entries = c.bin_entries(only.as_deref()).await?;
+    // Newest first, as the daemon sends them.
+    let all = entries.len();
+    entries.truncate(limit.map_or(all, |n| n as usize));
     if json {
         return print_json(&entries);
     }
@@ -2550,6 +2569,9 @@ async fn bin_list(pair: Option<String>, json: bool) -> R<u8> {
         ]);
     }
     print!("{}", out::table(&rows));
+    if entries.len() < all {
+        eprintln!("{}", t!(BinMore, entries.len(), all));
+    }
     Ok(OK)
 }
 
@@ -2669,6 +2691,23 @@ fn service_status() -> R<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_question_nobody_can_see_is_answered_no() {
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        assert!(!super::asked(Closed, &b"y\n"[..], "Remove it?").unwrap());
+        let mut seen = Vec::new();
+        assert!(super::asked(&mut seen, &b"y\n"[..], "Remove it?").unwrap());
+        assert!(String::from_utf8(seen).unwrap().starts_with("Remove it? "));
+    }
+
     use super::*;
 
     fn pair(id: &str, name: &str) -> Pair {
