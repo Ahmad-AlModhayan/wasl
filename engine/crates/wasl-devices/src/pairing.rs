@@ -19,13 +19,14 @@ use std::time::Duration;
 
 use crate::status::{PairingStage, PairingStatus};
 use async_trait::async_trait;
+use futures_util::StreamExt as _;
 use wasl_net::pairing::{Invitation, JoinCode, PairingCode, Session, ShortCode, State};
 use wasl_net::{
     DeviceId, Endpoint, IndexPage, PairReply, PairRound, PeerError, PeerLink, PeerResult, PeerService,
     ShareId, Trust,
 };
 
-use crate::devices::{Devices, clean_name};
+use crate::devices::{Devices, clean_name, one_after_another};
 use wasl_proto::UpdateSide;
 
 /// How often the joiner asks the inviter for news.
@@ -121,7 +122,7 @@ impl Pairing {
         let bound = self.devices.local_addr().map_err(|e| e.to_string())?;
         // Listening everywhere: every LAN address; listening on one address: that one.
         let addrs = if bound.ip().is_unspecified() {
-            wasl_net::holepunch::local_addrs(bound.port(), wasl_core::Reach::Lan).lan
+            wasl_net::holepunch::local_addrs(bound, wasl_core::Reach::Lan).lan
         } else {
             vec![bound]
         };
@@ -281,7 +282,7 @@ impl Pairing {
                 let trust: Trust = Arc::new(move |pk| DeviceId::from_public_key(pk) == inviter);
                 let endpoint = self.dialing_endpoint(trust)?;
                 let result = self
-                    .try_inviter(&endpoint, &code.addrs, Some(inviter), epoch, None)
+                    .try_inviter(&endpoint, &code.addrs, Some(inviter), epoch, None, false)
                     .await;
                 endpoint.close();
                 result.map_err(|e| e.unwrap_or(Stop::Failed("pair.not_found")))
@@ -298,7 +299,9 @@ impl Pairing {
         let endpoint = self.dialing_endpoint(Arc::new(|_| true))?;
         let mut browser = self.devices.browse_pairing();
         let mut end = tokio::time::Instant::now() + FIND_WAIT;
-        let mut queue: VecDeque<Vec<SocketAddr>> = hints.into_iter().map(|h| vec![h]).collect();
+        // With each, whether the person here typed it.
+        let mut queue: VecDeque<(Vec<SocketAddr>, bool)> =
+            hints.into_iter().map(|h| (vec![h], true)).collect();
         let mut seen: HashSet<SocketAddr> = HashSet::new();
         let mut answered: Option<&'static str> = None;
         // A device too old for this one (or the other way round): said if nothing else answers.
@@ -307,7 +310,7 @@ impl Pairing {
             if !self.busy() || !self.current(epoch) {
                 break Err(Stop::Cancelled);
             }
-            let Some(addrs) = queue.pop_front() else {
+            let Some((addrs, typed)) = queue.pop_front() else {
                 let Some(b) = browser.as_mut() else {
                     break Err(none_fit(answered, outdated));
                 };
@@ -315,7 +318,7 @@ impl Pairing {
                     Ok(Some(found)) if found.token != self.devices.token() => {
                         let fresh: Vec<_> = found.addrs.into_iter().filter(|a| seen.insert(*a)).collect();
                         if !fresh.is_empty() {
-                            queue.push_back(fresh);
+                            queue.push_back((fresh, false));
                         }
                         continue;
                     }
@@ -327,7 +330,7 @@ impl Pairing {
                 break Err(stop);
             }
             match self
-                .try_inviter(&endpoint, &addrs, None, epoch, Some(CANDIDATE_WAIT))
+                .try_inviter(&endpoint, &addrs, None, epoch, Some(CANDIDATE_WAIT), typed)
                 .await
             {
                 Ok(()) => break Ok(()),
@@ -354,7 +357,8 @@ impl Pairing {
         result
     }
 
-    /// Reaches the inviter at the first of `addrs` that answers and runs the rounds to the end.
+    /// Reaches the inviter at whichever of `addrs` answers first and runs the rounds to the end.
+    /// `typed`: the person here typed them, so the one that answers is kept.
     /// `Err(None)`: no address answered at all, so nothing was used up anywhere.
     async fn try_inviter(
         &self,
@@ -363,11 +367,13 @@ impl Pairing {
         pinned: Option<DeviceId>,
         epoch: u64,
         budget: Option<Duration>,
+        typed: bool,
     ) -> Result<(), Option<Stop>> {
         let mut link = None;
         let mut update = None;
-        for addr in addrs {
-            match endpoint.connect(*addr, pinned).await {
+        let mut dials = one_after_another(addrs, |addr| endpoint.connect(addr, pinned));
+        while let Some(dialed) = dials.next().await {
+            match dialed {
                 Ok(l) => {
                     link = Some(l);
                     break;
@@ -382,10 +388,11 @@ impl Pairing {
                 Err(_) => {}
             }
         }
+        drop(dials);
         let Some(link) = link else {
             return Err(update.map(Stop::Update));
         };
-        let result = self.rounds(&link, epoch, budget).await;
+        let result = self.rounds(&link, epoch, budget, typed).await;
         link.close();
         result.map_err(Some)
     }
@@ -397,6 +404,7 @@ impl Pairing {
         link: &wasl_net::QuicLink,
         epoch: u64,
         budget: Option<Duration>,
+        typed: bool,
     ) -> Result<(), Stop> {
         let inviter = link.peer();
         let deadline = now() + wasl_net::pairing::CODE_TTL_SECS;
@@ -464,7 +472,7 @@ impl Pairing {
                     self.devices
                         .join(&reply.ops, &inviter_pk)
                         .map_err(|_| Stop::Failed("pair.other"))?;
-                    let _ = self.devices.dial(link.remote_addr()).await;
+                    let _ = self.devices.dial(link.remote_addr(), typed).await;
                     let name = self
                         .devices
                         .members()

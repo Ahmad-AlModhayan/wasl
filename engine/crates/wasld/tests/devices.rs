@@ -203,10 +203,10 @@ async fn a_pair_kept_to_the_lan_syncs_over_tailscale_while_its_adapter_is_up() {
 
 /// Whether `n` answers a QUIC packet of a version nobody speaks, as a scan for open ports sends.
 async fn answers_a_scan(n: &Node) -> bool {
-    let scan = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let to = n.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    let scan = tokio::net::UdpSocket::bind((to.ip(), 0)).await.unwrap();
     let mut packet = [0u8; 1200];
     packet[..7].copy_from_slice(&[0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8, 9]);
-    let to = n.daemon.devices.as_ref().unwrap().local_addr().unwrap();
     scan.send_to(&packet, to).await.unwrap();
     let mut answer = [0u8; 1500];
     let got = scan.recv_from(&mut answer);
@@ -221,6 +221,252 @@ fn set_reach(n: &Node, reach: wasl_core::Reach, paused: bool) {
     pair.reach = reach;
     pair.paused = paused;
     n.daemon.store.lock().update_pair(&pair).unwrap();
+}
+
+/// A device that listens on IPv6 and sees the others at `ip`.
+fn on_ipv6(name: &str, ip: &str, tailscale: bool) -> Node {
+    node_with(name, |c| {
+        c.nets = at(ip, tailscale);
+        c.listen = "[::1]:0".parse().unwrap();
+    })
+}
+
+/// A home router gives every device a public IPv6 address, so its port is reachable from outside
+/// where the router lets IPv6 through. The rule is the same as for IPv4.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_public_ipv6_address_is_answered_only_while_a_pair_uses_the_internet() {
+    use wasl_core::Reach;
+    let a = on_ipv6("Desktop", "2001:db8::9", false);
+    let b = on_ipv6("Phone", "fd12:3456::9", false);
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Phone", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    assert!(!answers_a_scan(&a).await, "home only: silent");
+    assert!(!dials(&b, &a).await, "home only: a member is not let in either");
+    assert!(
+        answers_a_scan(&b).await,
+        "a unique local address is the home network's"
+    );
+
+    set_reach(&a, Reach::LanAndInternet, false);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(answers_a_scan(&a).await);
+    assert!(dials(&b, &a).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ipv6_addresses_of_the_home_and_tailscale_networks_are_answered() {
+    let tailscale = "fd7a:115c:a1e0::9";
+    for (ip, up, expected) in [
+        ("fe80::9", false, true),
+        ("fd12:3456::9", false, true),
+        (tailscale, true, true),
+        (tailscale, false, false),
+        ("64:ff9b::a00:9", false, false),
+    ] {
+        let n = on_ipv6("Desktop", ip, up);
+        // An address in Tailscale's range is looked up at the first packet.
+        let answers = answers_a_scan(&n).await || answers_a_scan(&n).await;
+        assert_eq!(expected, answers, "{ip}, Tailscale up: {up}");
+    }
+}
+
+/// Two devices with only Tailscale's IPv6 between them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_crosses_tailscales_ipv6() {
+    let ip = "fd7a:115c:a1e0::9";
+    let (a, b) = (on_ipv6("Phone", ip, true), on_ipv6("Desktop", ip, true));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    assert!(dials(&a, &b).await && dials(&b, &a).await);
+    assert_eq!(Some(wasl_devices::LinkPath::Private), da.path_of(&db.id()));
+    std::fs::write(b.root.join("song.txt"), b"x").unwrap();
+    b.daemon.run("p", Trigger::Manual).await;
+    a.daemon.run("p", Trigger::Manual).await;
+    assert!(a.root.join("song.txt").exists());
+}
+
+/// An address that leads nowhere is silent, as a scan of it or a dial would find.
+fn silent() -> std::net::UdpSocket {
+    std::net::UdpSocket::bind("127.0.0.1:0").unwrap()
+}
+
+/// A name may stand for several addresses, and a code holds several, IPv6 ones among them that this
+/// device has no way to.
+#[tokio::test(flavor = "multi_thread")]
+async fn addresses_that_lead_nowhere_do_not_hold_up_a_connection_or_a_pairing() {
+    use wasl_devices::PairingStage;
+    let nowhere = [silent(), silent()];
+    let (a, b) = (node("Phone"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    let mut addrs: Vec<_> = nowhere.iter().map(|s| s.local_addr().unwrap()).collect();
+    addrs.push(db.local_addr().unwrap());
+
+    let shown = b.daemon.pairing.as_ref().unwrap().invite().unwrap();
+    let mut code = wasl_net::PairingCode::from_qr(shown.code.as_deref().unwrap()).unwrap();
+    code.addrs = addrs.clone();
+    let start = std::time::Instant::now();
+    let joining = a.daemon.pairing.as_ref().unwrap();
+    joining.join(&code.to_qr()).unwrap();
+    while joining.status().stage != PairingStage::Confirm {
+        assert!(start.elapsed() < Duration::from_secs(8), "{:?}", joining.status());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    let start = std::time::Instant::now();
+    assert_eq!(db.id(), da.connect_any(&addrs).await.unwrap().unwrap());
+    assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+    assert!(da.connect_any(&[]).await.is_none());
+
+    // The reason told is the last address's, also when it is the first to fail.
+    let stranger = node("Stranger");
+    let refuses = stranger.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    let alone = da.connect(refuses).await.unwrap_err();
+    let unusable = "[::1]:1".parse().unwrap();
+    let told = da.connect_any(&[unusable, refuses]).await.unwrap().unwrap_err();
+    assert_eq!(alone, told);
+    let told = da.connect_any(&[refuses, unusable]).await.unwrap().unwrap_err();
+    assert_eq!(da.connect(unusable).await.unwrap_err(), told);
+}
+
+/// What another device's public address is here, for [`two_ways`].
+#[cfg(not(target_os = "macos"))]
+const PUBLIC: &str = "127.0.0.2";
+
+/// A with a home-only folder, and B, whose folder uses the internet: A reaches B at home, and at
+/// the public address in front of `B`, which a name often gives first. B tells its home
+/// address or, like a release from before that, does not. In one group, not connected.
+#[cfg(not(target_os = "macos"))]
+fn two_ways(tells: bool) -> (Node, Node, std::net::SocketAddr) {
+    let a = node_with("Laptop", |c| {
+        c.nets =
+            at("192.168.1.2", false).with_one_as(PUBLIC.parse().unwrap(), "2001:db8::9".parse().unwrap());
+    });
+    let b = node_with("Desktop", |c| {
+        if tells {
+            c.nets = at("192.168.1.3", false);
+        }
+    });
+    set_reach(&b, wasl_core::Reach::LanAndInternet, false);
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    let front = std::net::UdpSocket::bind((PUBLIC, 0)).unwrap();
+    let (public, _) = passage_from(front, db.local_addr().unwrap());
+    (a, b, public)
+}
+
+/// The name of a computer at home often stands for its public IPv6 address first.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_leads_to_the_home_address_and_a_home_only_folder_syncs() {
+    let (a, b, public) = two_ways(true);
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    let name = [public, db.local_addr().unwrap()];
+    assert_eq!(db.id(), da.connect_any(&name).await.unwrap().unwrap());
+    assert_eq!(Some(wasl_devices::LinkPath::Lan), da.path_of(&db.id()));
+    std::fs::write(b.root.join("song.txt"), b"x").unwrap();
+    b.daemon.run("p", Trigger::Manual).await;
+    a.daemon.run("p", Trigger::Manual).await;
+    assert!(a.root.join("song.txt").exists());
+}
+
+/// Also when the name gives the public address alone: the device tells its home one.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_beyond_the_home_network_gives_way_to_one_at_home() {
+    let (a, b, public) = two_ways(true);
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    assert_eq!(db.id(), da.connect_any(&[public]).await.unwrap().unwrap());
+    eventually("linked at home", || {
+        da.path_of(&db.id()) == Some(wasl_devices::LinkPath::Lan)
+    })
+    .await;
+    std::fs::write(b.root.join("song.txt"), b"x").unwrap();
+    b.daemon.run("p", Trigger::Manual).await;
+    a.daemon.run("p", Trigger::Manual).await;
+    assert!(a.root.join("song.txt").exists());
+}
+
+/// A device from before addresses were told, whose home address answers later than its public one.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_home_address_of_a_name_still_takes_over() {
+    let (a, b, public) = two_ways(false);
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    let (home, to) = (silent(), db.local_addr().unwrap());
+    let name = [public, home.local_addr().unwrap()];
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        passage_from(home, to);
+    });
+    assert_eq!(db.id(), da.connect_any(&name).await.unwrap().unwrap());
+    assert_eq!(Some(wasl_devices::LinkPath::Direct), da.path_of(&db.id()));
+    eventually("linked at home", || {
+        da.path_of(&db.id()) == Some(wasl_devices::LinkPath::Lan)
+    })
+    .await;
+}
+
+/// Home addresses are dialed first, and what one of them said counts for more than what became of a
+/// public one.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_a_name_that_fails_everywhere_the_home_address_is_told() {
+    let public = "[::1]:1".parse().unwrap();
+    let a = node_with("Phone", |c| {
+        c.nets = at("192.168.1.2", false).with_one_as("::1".parse().unwrap(), "2001:db8::9".parse().unwrap());
+    });
+    let stranger = node("Stranger");
+    let refuses = stranger.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    let da = a.daemon.devices.clone().unwrap();
+    let alone = da.connect(refuses).await.unwrap_err();
+    for name in [[public, refuses], [refuses, public]] {
+        assert_eq!(alone, da.connect_any(&name).await.unwrap().unwrap_err());
+    }
+}
+
+/// Whoever answers for a name could give thousands of addresses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_is_dialed_at_eight_addresses_at_most() {
+    let (a, b) = (node("Phone"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    // Each refuses at once, so that all are dialed in little time.
+    let mut name = vec!["[::1]:1".parse().unwrap(); 8];
+    name.push(db.local_addr().unwrap());
+    assert!(
+        da.connect_any(&name).await.unwrap().is_err(),
+        "the ninth is left out"
+    );
+    assert_eq!(db.id(), da.connect_any(&name[1..]).await.unwrap().unwrap());
 }
 
 /// A sees B at a public address, B sees A at home; both in one group, not connected.
@@ -263,6 +509,116 @@ async fn an_address_outside_the_home_network_is_answered_only_while_a_pair_uses_
     set_reach(&a, Reach::Lan, false);
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert!(!answers_a_scan(&a).await, "silent again");
+}
+
+/// Two devices in one group that see each other at `ip`, not connected.
+fn both_at(ip: &str, tailscale: bool) -> (Node, Node) {
+    let node = |name| node_with(name, |c| c.nets = at(ip, tailscale));
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    (a, b)
+}
+
+/// Links `from` to `to` over `path`, with nothing typed.
+async fn link(from: &Node, to: &Node, path: wasl_devices::LinkPath) {
+    let (from, to) = (
+        from.daemon.devices.clone().unwrap(),
+        to.daemon.devices.clone().unwrap(),
+    );
+    let made = from.endpoint().connect(to.local_addr().unwrap(), Some(to.id()));
+    from.adopt_link(made.await.unwrap(), path).await;
+    assert_eq!(vec![to.id()], from.connected());
+}
+
+/// How long a device takes at most to notice that a pair's reach was changed.
+const NOTICED: Duration = Duration::from_secs(6);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_to_public_addresses_close_once_no_pair_uses_the_internet() {
+    use wasl_core::Reach;
+    use wasl_devices::LinkPath;
+    let (a, b) = both_at("203.0.113.9", false);
+    set_reach(&a, Reach::LanAndInternet, false);
+    set_reach(&b, Reach::LanAndInternet, false);
+    link(&a, &b, LinkPath::Punched).await;
+    link(&b, &a, LinkPath::Punched).await;
+    let connected = |n: &Node| !n.daemon.devices.as_ref().unwrap().connected().is_empty();
+
+    set_reach(&a, Reach::LanAndInternet, true);
+    tokio::time::sleep(NOTICED).await;
+    assert!(connected(&a) && connected(&b), "a paused pair is still served");
+
+    set_reach(&a, Reach::Lan, false);
+    eventually("the connection A made closes", || !connected(&a)).await;
+    eventually("the one B made closes", || !connected(&b)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_at_home_over_tailscale_and_to_a_typed_address_stay_open() {
+    use wasl_devices::LinkPath;
+    let home = both_at("192.168.1.3", false);
+    let tailscale = both_at("100.101.2.3", true);
+    let typed = both_at("203.0.113.9", false);
+    link(&home.0, &home.1, LinkPath::Lan).await;
+    link(&tailscale.0, &tailscale.1, LinkPath::Private).await;
+    set_reach(&typed.1, wasl_core::Reach::LanAndInternet, false);
+    assert!(dials(&typed.0, &typed.1).await);
+    tokio::time::sleep(NOTICED).await;
+    for (what, (a, b)) in [("home", &home), ("Tailscale", &tailscale), ("typed", &typed)] {
+        let id = b.daemon.devices.as_ref().unwrap().id();
+        assert_eq!(vec![id], a.daemon.devices.as_ref().unwrap().connected(), "{what}");
+    }
+}
+
+/// A device being added has no pair yet, and none that may use the internet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_added_at_a_typed_address_stays_connected() {
+    use wasl_ipc::PairingStage::{Confirm, Paired};
+    let far = |c: &mut DeviceConfig| c.nets = at("203.0.113.9", false);
+    let (a, b) = (node_with("Laptop", far), node_with("Desktop", far));
+    set_reach(&b, wasl_core::Reach::LanAndInternet, false);
+    let (pa, pb) = (
+        a.daemon.pairing.clone().unwrap(),
+        b.daemon.pairing.clone().unwrap(),
+    );
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    let code = pb.invite().unwrap().short_code.unwrap();
+    pa.join_at(&code, &[db.local_addr().unwrap().to_string()])
+        .unwrap();
+    until(&a, Confirm).await;
+    until(&b, Confirm).await;
+    pa.confirm(true).unwrap();
+    pb.confirm(true).unwrap();
+    until(&a, Paired).await;
+    tokio::time::sleep(NOTICED).await;
+    assert_eq!(vec![db.id()], da.connected());
+}
+
+/// While no pair may use the internet a typed public address is not dialed, and the waits grow.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_that_may_use_the_internet_again_reconnects_within_seconds() {
+    use wasl_core::Reach;
+    let (a, b) = both_at("203.0.113.9", false);
+    set_reach(&b, Reach::LanAndInternet, false);
+    assert!(dials(&a, &b).await);
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    db.endpoint().close_accepted(|_| false);
+    eventually("the link is gone", || da.connected().is_empty()).await;
+    tokio::time::sleep(NOTICED).await;
+    assert!(da.connected().is_empty());
+    set_reach(&a, Reach::LanAndInternet, false);
+    eventually("linked again", || da.connected() == [db.id()]).await;
 }
 
 /// The packet path must not wait for the store: whoever holds it may be waiting for the endpoint.
@@ -629,7 +985,15 @@ async fn a_device_found_again_during_a_transfer_does_not_cut_it() {
 /// Passes packets between whoever sends to it and `to`, until it is told to stop: then both ends
 /// hear nothing any more, as when a device loses its power or its network.
 fn passage(to: std::net::SocketAddr) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
-    let front = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+    passage_from(std::net::UdpSocket::bind("127.0.0.1:0").unwrap(), to)
+}
+
+/// [`passage`] with this front.
+fn passage_from(
+    front: std::net::UdpSocket,
+    to: std::net::SocketAddr,
+) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
+    let front = Arc::new(front);
     let back = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
     let addr = front.local_addr().unwrap();
     let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -95,7 +95,7 @@ pub struct DevicesInit {
     /// The UDP port to listen on. 0: the usual one (`WaslDevices.port`), or with `bind_address` a
     /// free one. A port saved with `WaslDevices.set_port` goes first.
     pub port: u16,
-    /// The address to listen on; `None` is every interface (tests use 127.0.0.1).
+    /// The address to listen on; `None` is every interface, IPv4 and IPv6 (tests use 127.0.0.1).
     pub bind_address: Option<String>,
     /// Announce and look for devices on the LAN (needs a multicast lock held by the app).
     pub discover: bool,
@@ -132,11 +132,8 @@ impl WaslDevices {
         let cfg = DeviceConfig {
             listen: match &init.bind_address {
                 Some(ip) => SocketAddr::new(ip.parse().map_err(other)?, init.port),
-                None => SocketAddr::from((
-                    // every address: the app's default. Tests set `bind_address`.
-                    [0, 0, 0, 0],
-                    if init.port == 0 { DEFAULT_PORT } else { init.port },
-                )),
+                // every address: the app's default. Tests set `bind_address`.
+                None => wasl_net::every_address(if init.port == 0 { DEFAULT_PORT } else { init.port }),
             },
             discover: init.discover,
             nets: wasl_net::Nets::system(),
@@ -313,14 +310,12 @@ impl WaslDevices {
             .await
             .map_err(other)?
             .collect();
-        let mut last = format!("Can't find {address}");
-        for a in addrs {
-            match self.devices.connect(a).await {
-                Ok(id) => return Ok(id.to_string()),
-                Err(e) => last = e.to_string(),
-            }
-        }
-        Err(WaslError::Network { detail: last })
+        let detail = match self.devices.connect_any(&addrs).await {
+            Some(Ok(id)) => return Ok(id.to_string()),
+            Some(Err(e)) => e.to_string(),
+            None => format!("Can't find {address}"),
+        };
+        Err(WaslError::Network { detail })
     }
 
     /// [`WaslDevices::connect`] with its reasons typed: a device that can't be connected because
@@ -342,28 +337,21 @@ impl WaslDevices {
                 detail: e.to_string(),
             })?
             .collect();
-        let mut last = format!("Can't find {address}");
-        let mut needs_update = None;
-        let mut was_reset = None;
-        for a in addrs {
-            match self.devices.connect(a).await {
-                Ok(id) => return Ok(id.to_string()),
-                // A device that is there but too old says more than a later address that wasn't
-                // reachable.
-                Err(wasl_devices::ConnectError::NeedsUpdate(n)) => needs_update = Some(n),
-                Err(wasl_devices::ConnectError::WasReset(r)) => was_reset = Some(r),
-                Err(e) => last = e.to_string(),
-            }
-        }
-        Err(match (needs_update, was_reset) {
-            (Some(n), _) => ConnectError::NeedsUpdate {
+        match self.devices.connect_any(&addrs).await {
+            Some(Ok(id)) => Ok(id.to_string()),
+            Some(Err(wasl_devices::ConnectError::NeedsUpdate(n))) => Err(ConnectError::NeedsUpdate {
                 update: n.in_lang(lang),
-            },
-            (None, Some(r)) => ConnectError::WasReset {
+            }),
+            Some(Err(wasl_devices::ConnectError::WasReset(r))) => Err(ConnectError::WasReset {
                 reset: r.in_lang(lang),
-            },
-            (None, None) => ConnectError::Failed { detail: last },
-        })
+            }),
+            Some(Err(e)) => Err(ConnectError::Failed {
+                detail: e.to_string(),
+            }),
+            None => Err(ConnectError::Failed {
+                detail: format!("Can't find {address}"),
+            }),
+        }
     }
 
     /// Shares a pair with the group under a new code, or under `code` from another device;

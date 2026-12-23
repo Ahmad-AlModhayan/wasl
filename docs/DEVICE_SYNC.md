@@ -254,7 +254,8 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   ("Can't reach <device> from this network") and accepts a typed address (Tailscale/WireGuard IP, a
   self-hosted `AGPL-3.0-only` relay, or an optional Kahf Managed Relay / Blind-Cache endpoint).
 - Reach `lan` never contacts STUN, Drive rendezvous or any internet address (FR-N11).
-- **The port**: a device listens on UDP port 29275, or the one its person chose
+- **The port**: a device listens on UDP port 29275, for IPv4 and IPv6 (IPv4 alone on a system without
+  IPv6), or the one its person chose
   (`wasl device port`), so saved addresses and firewall rules outlive a restart. When another
   program holds that port, the device takes a free one until its next start and says so
   (`device.port_taken`).
@@ -276,8 +277,10 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   are ones let in before when they are due again. Saved addresses of members go first and do not count.
   A device whose address is not saved yet, such as one being paired over Tailscale, can be kept
   waiting by a flood of forged packets for as long as it lasts. An answer is asked for again after 2 seconds and
-  kept for 10 at most. One already open from outside ends within 30 seconds of silence; one this device made
-  itself stays until either end closes it, and carries no files of a home-only pair. Answers from a device
+  kept for 10 at most. Connections that are open already, made from either side, are closed within
+  five seconds when their other end is at a public address and no pair may use the internet any more, except to an
+  address the person here typed; such a link carries no files of a home-only pair. When a pair may use the internet
+  again, this device dials those that are not connected within five seconds; others dial it when their own wait is over. Answers from a device
   this one dials and from the STUN servers it asks are let in.
 - **Saved addresses** (`wasl-devices::addresses`): on every link, and every minute, each device sends
   the other its own home-network and Tailscale addresses with the port it really listens on, and
@@ -290,13 +293,20 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   kept about it. A device from before this answers the request with a protocol error and is found as before.
 - **When a device that is away is dialed** (`wasl-devices::rounds`): at start, then 1, 2, 5 and
   15 minutes after each round that reached nobody, and every 15 minutes from then on. The waits start again from one
-  minute when the device is heard from by any route. The waits start again with a round now when a person
-  presses Sync now or Connect, when an app says that it was opened (`LookForDevices`), and when this device's own
-  addresses change, which is noticed within a minute. On a metered network home addresses are left out, and without any network nothing is dialed.
-  A member that sends its addresses is dialed at once, at up to 4 of them and at most 4 times a minute (SECURITY.md S2-5).
+  minute when a link to the device is made or lost, when a connection the device made itself ends, when it sends something after two minutes of silence, and when it
+  sends new addresses. A device that goes on reaching this one while no dial reaches it, behind a firewall for example,
+  is dialed less and less like one that is away. The waits start again with a round now when a person
+  presses Sync now or Connect, when an app says that it was opened (`LookForDevices`), when this device's own
+  addresses change, which is noticed within a minute, and when its network becomes metered or stops being so. On a
+  metered network home addresses are left out: a home Wi-Fi marked as metered counts as mobile data, so only discovery
+  finds devices at home there; Tailscale addresses, and typed ones outside the home network, are still dialed. Without any network nothing is dialed. A member that is back, or that sends new addresses, is
+  dialed at once, at up to 4 of them and at most 4 times a minute (SECURITY.md S2-5).
 - **One connection to each device:** when a handshake shows that a device is connected already, the
   new connection is closed and the old one stays, since a transfer may be running on it. The old one gives way
   when it no longer answers (2 seconds), or when it goes beyond the home network and the new one does not.
+  A device linked only beyond the home network is therefore still dialed, by the same waits, at its home and Tailscale
+  addresses. The addresses of a typed name are dialed nearest first (home, Tailscale, public), 8 at most, and when a
+  public one answers first the nearer ones are still tried: a folder kept to the home network never uses such a link.
 - **What a device is**: each member tells the others whether it is a desktop, a laptop or a phone
   (`Request::About`), for the icon beside its name. A computer with a battery of its own is a laptop.
   The answer is kept, so it also shows while the device is away. A device on an earlier version

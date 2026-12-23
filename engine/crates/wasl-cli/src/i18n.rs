@@ -268,6 +268,13 @@ messages! {
     ChooseAccount => "More than one account is signed in; choose one with --account:\n{0}",
         "أكثر من حساب مسجّل؛ اختر واحدًا بالخيار --account:\n{0}";
     PairAdded => "Added {0}: {1} ({2}).", "أُضيف الربط {0}: {1} ({2}).";
+    YourDevices => "your devices", "أجهزتك";
+    PairForAll => "{0} is shared with all your devices and offered to: {1}. They accept it there (wasl device offers).",
+        "يُزامَن {0} مع كل أجهزتك ويُعرض على: {1}. يُقبل هناك (wasl device offers).";
+    PairStays => "{0} was added, but sharing it did not finish. Remove it with: wasl pair remove \"{0}\"",
+        "أُضيف {0} لكن مشاركته لم تكتمل. أزِله بالأمر: wasl pair remove \"{0}\"";
+    PickOtherDevice => "A folder is always on this computer: name another device.",
+        "المجلد موجود على هذا الحاسوب أصلًا: سمِّ جهازًا آخر.";
     PairAddedNext => "It waits for you: see what the first sync will do, then start it: wasl pair preview \"{0}\" --start",
         "ينتظرك: اطّلع على ما ستفعله المزامنة الأولى ثم ابدأها: wasl pair preview \"{0}\" --start";
     StartWithPreview => "A new pair starts after its preview: wasl pair preview \"{0}\" --start",
