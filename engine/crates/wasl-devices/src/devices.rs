@@ -228,6 +228,7 @@ pub struct DeviceConfig {
 impl Default for DeviceConfig {
     fn default() -> Self {
         Self {
+            // every address: the apps' default. Tests set `listen`.
             listen: SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)),
             discover: true,
             nets: Nets::system(),
@@ -1659,6 +1660,7 @@ impl Devices {
         let Ok(port) = self.endpoint.local_addr().map(|a| a.port()) else {
             return;
         };
+        // every address: mDNS is multicast. Tests set `discover: false`.
         let Ok(lan) = Lan::new() else { return };
         if lan.announce(self.token, port).is_err() {
             return;

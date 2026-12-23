@@ -391,6 +391,7 @@ async fn a_closed_endpoint_gives_its_port_back() {
 async fn a_port_held_on_one_address_is_in_use() {
     let key = DeviceKey::generate().unwrap();
     let held = std::net::UdpSocket::bind(loopback()).unwrap();
+    // every address: refused before it opens, since the loopback port is held.
     let every = SocketAddr::from(([0, 0, 0, 0], held.local_addr().unwrap().port()));
     match Endpoint::bind(every, &key, trusting(&[])) {
         Err(wasl_net::QuicError::Bind(e)) => assert_eq!(std::io::ErrorKind::AddrInUse, e.kind()),
