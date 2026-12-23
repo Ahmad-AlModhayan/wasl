@@ -333,21 +333,6 @@ impl Store {
         Ok((out, more))
     }
 
-    /// The sequence number of the item at `key`, if it is there with the content `hash` (nothing
-    /// for a folder) and other devices are told of it.
-    pub fn live_index_seq(&self, pair_id: &str, key: &str, hash: &str) -> Result<Option<u64>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT seq FROM device_index
-                 WHERE pair_id = ?1 AND key = ?2 AND deleted = 0 AND seq > 0
-                   AND COALESCE(hash, '') = ?3",
-                [pair_id, key, hash],
-                |r| r.get(0).map(to_u64),
-            )
-            .optional()?)
-    }
-
     /// A local file of the pair whose content is `blake3`, and its chunk list (wire form).
     pub fn chunk_list_by_content(
         &self,
@@ -415,6 +400,20 @@ fn write_index(
         let mut del = tx.prepare_cached("DELETE FROM device_index WHERE pair_id = ?1 AND key = ?2")?;
         for key in removed {
             del.execute(params![pair_id, key])?;
+        }
+        // The chunk list of a file goes with the entry that said it was here, never before it: with
+        // the old entry back after a stop, the file would be offered and could not be sent.
+        let mut lists = tx.prepare_cached("DELETE FROM chunk_lists WHERE pair_id = ?1 AND key = ?2")?;
+        let mut chunks = tx.prepare_cached("DELETE FROM chunks WHERE pair_id = ?1 AND key = ?2")?;
+        let is_file = |k: &String| index.get(k).is_some_and(|v| !v.deleted && !v.is_dir);
+        for key in only
+            .unwrap_or_default()
+            .iter()
+            .chain(removed)
+            .filter(|k| !is_file(k))
+        {
+            lists.execute(params![pair_id, key])?;
+            chunks.execute(params![pair_id, key])?;
         }
     }
     Ok(())

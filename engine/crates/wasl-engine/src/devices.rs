@@ -248,8 +248,7 @@ impl DeviceSync {
             .changes_since(self.share, since - 1, 1)
             .await
             .map_err(peer_error)?;
-        // An entry kept back (its deletion waits there) isn't in the page, but the page reaches it.
-        if !last.entries.is_empty() || last.next_since >= since {
+        if !last.entries.is_empty() {
             return Ok(since);
         }
         // Saved now, not when the pull ends: one that leaves something for later keeps the mark it
@@ -393,9 +392,6 @@ impl DeviceSync {
                     .map(|(k, _)| k.clone())
                     .collect()
             };
-            for k in &forgotten {
-                store.lock().forget_chunks(&pair_id, k)?;
-            }
             fresh.extend(forgotten.iter().cloned());
             let back = !(same.is_empty() && fresh.is_empty());
             if !fresh.is_empty() {
@@ -414,11 +410,6 @@ impl DeviceSync {
             let changes = index.apply_scan(&scanned, now);
             report.changed = changes.changed.len() + same.len();
             report.moves = changes.moves.len();
-            for k in &changes.changed {
-                if index.get(k).is_some_and(|v| v.deleted) {
-                    store.lock().forget_chunks(&pair_id, k)?;
-                }
-            }
             let before = now - TOMBSTONE_RETENTION_MS;
             let mut pruned: Vec<String> = index
                 .entries
@@ -803,7 +794,7 @@ impl DeviceSync {
         let remote = self.allowed(remote, &mut report)?;
         let mut index = self.load_index()?;
         let mut changed: Vec<String> = Vec::new();
-        let steps = self
+        let (steps, leaving) = self
             .same_names(link, &mut index, &remote, &mut changed, &mut report)
             .await;
         // A rename in place that was stopped is the end of the run, not a step that failed: the
@@ -815,17 +806,17 @@ impl DeviceSync {
         // Merged histories first, then folders (parents first), files, and deletions (children
         // first), so a file's folder exists and a folder is empty when it goes.
         let mut ordered: Vec<Step> = steps;
-        ordered.sort_by_key(step_order);
-        let theirs: HashMap<&str, &Version> = remote.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        let wanted: HashSet<&str> = remote
-            .iter()
-            .filter(|(_, v)| !v.deleted)
-            .filter_map(|(_, v)| v.hash.as_deref())
-            .collect();
-        let put_off = self.put_off(&index, &theirs, &peer);
-        // How many files here hold each content a put-off deletion takes away: counted once, when
-        // the first deletion comes, after every file step.
-        let mut copies: Option<HashMap<String, usize>> = None;
+        // What only moved with a renamed folder goes as soon as its new copy is made: a long download
+        // that is cut off then leaves nothing half done.
+        let texts: HashSet<&str> = leaving.values().filter_map(|h| h.as_deref()).collect();
+        let soon = |s: &Step| match s {
+            Step::Take { key, version } if version.deleted => leaving.contains_key(key),
+            Step::Take { version, .. } => version.hash.as_deref().is_some_and(|h| texts.contains(h)),
+            _ => false,
+        };
+        ordered.sort_by_key(|s| step_order(s, soon(s)));
+        // How many files here hold each text that is leaving a name: counted when the first one goes.
+        let mut copies: Option<HashMap<&str, usize>> = None;
         for step in ordered {
             let key = step_key(&step).to_owned();
             let outcome = match step {
@@ -846,27 +837,27 @@ impl DeviceSync {
                     Ok(())
                 }
                 Step::Take { key, version } => {
-                    let hash = put_off
+                    let text = leaving
                         .get(&key)
-                        .filter(|h| index.get(&key).is_some_and(|v| still_put_off(v, h)))
-                        .filter(|h| version.deleted && !h.is_empty());
-                    let mut others = hash.map(|h| {
+                        .filter(|_| version.deleted)
+                        .and_then(|h| h.as_deref());
+                    let others = text.map(|h| {
                         copies
-                            .get_or_insert_with(|| live_copies(&index, &put_off))
-                            .entry(h.clone())
+                            .get_or_insert_with(|| live_copies(&index, &texts))
+                            .entry(h)
                             .or_default()
                     });
-                    // Its new copy could not be made yet: the only one here stays until it is.
-                    if others.as_ref().is_some_and(|n| **n < 2)
-                        && hash.is_some_and(|h| wanted.contains(h.as_str()))
-                    {
-                        Err(Deferred::Later)
-                    } else {
-                        let done = self.take(link, &mut index, &key, &version, &mut report).await;
-                        if let (Ok(()), Some(n)) = (&done, others.as_mut()) {
-                            **n -= 1;
+                    match others {
+                        // Its new copy isn't here: nobody deleted the text, so this one stays, a file
+                        // like any other from now on.
+                        Some(n) if *n < 2 => Ok(()),
+                        others => {
+                            let done = self.take(link, &mut index, &key, &version, &mut report).await;
+                            if let (Ok(()), Some(n)) = (&done, others) {
+                                *n -= 1;
+                            }
+                            done
                         }
-                        done
                     }
                 }
                 Step::Conflict {
@@ -903,15 +894,6 @@ impl DeviceSync {
         }
         report.refused.sort();
         report.refused.dedup();
-        // A file that could not be deleted yet (it is open) is tried again, with its folder.
-        let mut left = self.put_off(&index, &theirs, &peer);
-        let files: Vec<String> = left
-            .iter()
-            .filter(|(_, hash)| !hash.is_empty())
-            .map(|(k, _)| k.clone())
-            .collect();
-        left.retain(|k, hash| !hash.is_empty() || files.iter().any(|f| above(f).any(|dir| dir == k)));
-        self.save_put_off(&left, &peer)?;
         let dropped: Vec<String> = changed
             .iter()
             .filter(|k| !index.entries.contains_key(*k))
@@ -947,7 +929,7 @@ impl DeviceSync {
         remote: &[(String, Version)],
         changed: &mut Vec<String>,
         report: &mut PullReport,
-    ) -> Vec<Step> {
+    ) -> (Vec<Step>, Leaving) {
         use wasl_core::identity::name_key;
         let mut steps = plan_with(index, remote, self.mode);
         let peer = PeerPage::new(remote, report.truncated, |k| name_key(&self.lp(k)));
@@ -978,6 +960,7 @@ impl DeviceSync {
             above(key).find(|dir| left.contains(*dir))
         }
         let mut renamed: HashMap<String, String> = HashMap::new(); // old key to new key
+        let mut leaving = Leaving::new();
         let mut clashing: HashSet<String> = HashSet::new(); // name keys
         let mut waiting: HashSet<String> = HashSet::new(); // name keys
         for (nk, spellings) in &names {
@@ -1028,8 +1011,9 @@ impl DeviceSync {
                         .follow_rename(link, index, (old, new), &peer, changed, report)
                         .await
                     {
-                        Follow::Done(moved) => {
+                        Follow::Done(moved, left) => {
                             renamed.extend(moved);
+                            leaving.extend(left);
                             continue;
                         }
                         // Something in it changed since the scan, or is open: the steps would
@@ -1058,22 +1042,21 @@ impl DeviceSync {
         if !changed.is_empty() {
             steps = plan_with(index, remote, self.mode);
         }
-        // Moved along to be deleted now that the file steps can copy them, in this pull or in one
-        // that was stopped. Where the peer has news of its own under the name, that decides.
-        let put_off = self.put_off(index, theirs, &link.peer().to_string());
-        let planned: HashSet<String> = steps
-            .iter()
-            .map(|s| step_key(s).to_owned())
-            .filter(|k| put_off.contains_key(k))
-            .collect();
-        for key in put_off.into_keys().filter(|k| !planned.contains(k)) {
-            if let Some(mine) = index.get(&key) {
+        // Moved along, to go once the file steps have copied them. Where the peer has an item of its own
+        // under the name, that decides.
+        leaving.retain(|k, _| theirs.get(k.as_str()).is_none_or(|t| t.deleted));
+        steps.retain(|s| !leaving.contains_key(step_key(s)));
+        for key in leaving.keys() {
+            if let Some(mine) = index.get(key) {
                 let mut vv = mine.vv.clone();
                 if let Some(t) = theirs.get(key.as_str()) {
                     vv.merge(&t.vv);
                 }
                 let version = self.tombstone(index, mine, vv.ticked(index.me));
-                steps.push(Step::Take { key, version });
+                steps.push(Step::Take {
+                    key: key.clone(),
+                    version,
+                });
             }
         }
         // A key is held when its name, or a folder above it, clashes or waits.
@@ -1086,71 +1069,7 @@ impl DeviceSync {
                 !out
             });
         }
-        steps
-    }
-
-    /// The deletions put off by a rename followed from `peer` that still stand: the item is here
-    /// with the content it had, and the peer has nothing of its own under its name. They wait for
-    /// that peer: only its page says where the content went.
-    fn put_off(
-        &self,
-        index: &Index,
-        theirs: &HashMap<&str, &Version>,
-        peer: &str,
-    ) -> BTreeMap<String, String> {
-        let mut all = load_put_off(&self.store, &self.pair.id)
-            .remove(peer)
-            .unwrap_or_default();
-        let elsewhere: HashSet<&str> = theirs
-            .iter()
-            .filter(|(k, t)| !t.deleted && !all.contains_key(**k))
-            .filter_map(|(_, t)| t.hash.as_deref())
-            .collect();
-        all.retain(|k, hash| match index.entries.get(k) {
-            Some(e) if !e.version.deleted => {
-                // Another device passed this very version on to the peer: no news of its own, as
-                // long as it has the content under another name too.
-                let passed_on = |t: &Version| {
-                    (hash.is_empty() || elsewhere.contains(hash.as_str()))
-                        && matches!(
-                            t.vv.compare(&e.version.vv),
-                            Causality::DominatedBy | Causality::Equal
-                        )
-                };
-                // One a rule leaves out by now is not touched.
-                e.seq > 0
-                    && still_put_off(&e.version, hash)
-                    && theirs.get(k.as_str()).is_none_or(|t| t.deleted || passed_on(t))
-            }
-            // The peer's folder is not followed here yet: the item is under the old spelling of it.
-            _ => {
-                let live = |v: Option<&Version>| v.is_some_and(|v| !v.deleted);
-                let name = self.local_key(k);
-                above(k).any(|dir| live(theirs.get(dir).copied()) && !live(index.get(dir)))
-                    && index.entries.iter().any(|(old, e)| {
-                        still_put_off(&e.version, hash)
-                            && name_of(old) == name_of(k)
-                            && self.local_key(old) == name
-                    })
-            }
-        });
-        all
-    }
-
-    fn save_put_off(&self, mine: &BTreeMap<String, String>, peer: &str) -> Result<()> {
-        let mut all = load_put_off(&self.store, &self.pair.id);
-        let before = all.remove(peer).unwrap_or_default();
-        if before == *mine {
-            return Ok(());
-        }
-        if !mine.is_empty() {
-            all.insert(peer.to_owned(), mine.clone());
-        }
-        let json = serde_json::to_string(&all).map_err(|e| EngineError::Other(e.to_string()))?;
-        Ok(self
-            .store
-            .lock()
-            .set_setting(&put_off_key(&self.pair.id), &json)?)
+        (steps, leaving)
     }
 
     /// The deletion of `v`, made now by this device.
@@ -1172,8 +1091,10 @@ impl DeviceSync {
     /// - An item the peer also renamed that way takes the peer's spelling with it.
     /// - An item the peer deleted, unchanged here, is deleted first, so it does not come back. If
     ///   the peer still has its content under another name (it was moved, not deleted), it moves
-    ///   along and is deleted after the file steps, which can then copy it instead of fetching it.
-    ///   That is written down before the rename, so a stop does not turn it into a new file.
+    ///   along as a new file, and this same pull deletes it once that other copy is here. Nothing is
+    ///   written down for later: a pull that is cut off, or cannot delete it, leaves a file like any
+    ///   other, so the text is under both names until a person deletes one. Nobody deleted it, and
+    ///   what a later pull finds elsewhere cannot say that anybody did.
     /// - An item changed here, or one the peer never saw, moves along with its content. It is a
     ///   new version under the new name, as if this device had made the rename. It does not
     ///   descend from what the peer has there: the peer may have changed the file as well as
@@ -1318,16 +1239,6 @@ impl DeviceSync {
             dropped.remove(k);
             holds.extend(parent_of(k));
         }
-        if !later.is_empty() {
-            let from = link.peer().to_string();
-            let mut all = self.put_off(index, theirs, &from);
-            for (k, e) in moving.iter().filter(|(k, _)| later.contains(k.as_str())) {
-                all.insert(to[k.as_str()].clone(), e.version.hash.clone().unwrap_or_default());
-            }
-            if self.save_put_off(&all, &from).is_err() {
-                return Follow::Later;
-            }
-        }
         let gone_already = |k: &str| dropped.contains(k) && !later.contains(k);
         let mut last = None;
         for (k, _) in moving.iter().rev() {
@@ -1362,8 +1273,8 @@ impl DeviceSync {
                     vv: base,
                     ..e.version.clone()
                 },
-                // Its deletion follows, or the peer's version may be in a page not read yet.
-                _ if same && (later.contains(from.as_str()) || peer.truncated) => Version {
+                // The peer's version may be in a page not read yet.
+                _ if same && peer.truncated => Version {
                     vv: base,
                     ..e.version.clone()
                 },
@@ -1390,18 +1301,25 @@ impl DeviceSync {
             } else {
                 record(index, from, tomb, 0, 0);
             }
-            self.move_chunks(from, dest);
+            self.copy_chunks(from, dest);
             changed.extend([from.clone(), dest.clone()]);
         }
+        let left = moving
+            .iter()
+            .filter(|(k, _)| later.contains(k.as_str()))
+            .map(|(k, e)| (to[k.as_str()].clone(), e.version.hash.clone()))
+            .collect();
         let moved = moving
             .iter()
             .map(|(k, _)| (k.clone(), to[k.as_str()].clone()))
             .collect();
-        Follow::Done(moved)
+        Follow::Done(moved, left)
     }
 
-    /// The chunk list of the file at `from` now belongs to `to`.
-    fn move_chunks(&self, from: &str, to: &str) {
+    /// The chunk list of the file at `from` is the one of `to` too. The one of `from` goes when the
+    /// index that says the file left is saved: a pull cut off before that leaves the old index, and a
+    /// file that gets its old name back must still have its list.
+    fn copy_chunks(&self, from: &str, to: &str) {
         let list = {
             let s = self.store.lock();
             s.chunked_blake3(&self.pair.id, from)
@@ -1412,7 +1330,6 @@ impl DeviceSync {
         if let Some(list) = list.and_then(|bytes| ChunkList::from_bytes(&bytes).ok()) {
             let _ = remember_chunks(&self.store, &self.pair.id, to, &list);
         }
-        let _ = self.store.lock().forget_chunks(&self.pair.id, from);
     }
 
     /// Whether the local item at `key` is as the index last recorded it (or absent where the
@@ -1477,7 +1394,6 @@ impl DeviceSync {
                 None => {}
             }
             apply.before_record().map_err(later)?;
-            let _ = self.store.lock().forget_chunks(&self.pair.id, key);
             record(index, key, v.clone(), 0, 0);
             report.taken += 1;
             report.deleted += usize::from(was_here);
@@ -1578,6 +1494,8 @@ impl DeviceSync {
         let source = StoreChunks {
             store: self.store.clone(),
             pair_id: self.pair.id.clone(),
+            fs: self.fs.clone(),
+            there: Mutex::default(),
         };
         let plan = plan_fetch(list, &source);
         let staged = self.fs.staging_path(&self.lp(key)).ok()?;
@@ -1697,17 +1615,7 @@ impl DeviceSync {
                     .ticked(index.me);
                 v.author = index.me;
                 record(index, copy, v, local.local_size, local.local_mtime);
-                let old_list = {
-                    let s = self.store.lock();
-                    s.chunked_blake3(&self.pair.id, key)
-                        .ok()
-                        .flatten()
-                        .and_then(|b| s.chunk_list(&self.pair.id, key, &b).ok().flatten())
-                };
-                if let Some(list) = old_list.and_then(|bytes| ChunkList::from_bytes(&bytes).ok()) {
-                    let _ = remember_chunks(&self.store, &self.pair.id, copy, &list);
-                }
-                let _ = self.store.lock().forget_chunks(&self.pair.id, key);
+                self.copy_chunks(key, copy);
                 // The key is empty now; the index must say so before the winner is taken.
                 let mut gone = local.version;
                 gone.deleted = true;
@@ -1784,8 +1692,8 @@ impl<'a> PeerPage<'a> {
 
 /// How following a peer's rename by case or accents ended ([`DeviceSync::follow_rename`]).
 enum Follow {
-    /// Renamed: each old key with its new one.
-    Done(Vec<(String, String)>),
+    /// Renamed: each old key with its new one, and what is to go from its new one.
+    Done(Vec<(String, String)>, Leaving),
     /// Not now: nothing under the name may be touched in this pull.
     Later,
     /// This folder cannot rename the item in place.
@@ -1959,50 +1867,35 @@ fn step_key(s: &Step) -> &str {
     }
 }
 
-/// Adopt, then folders by depth, files, deletions deepest first.
-fn step_order(s: &Step) -> (u8, i64, String) {
+/// Adopt, then folders by depth, files, deletions deepest first. `soon`: a file or a deletion that
+/// goes before the other files.
+fn step_order(s: &Step, soon: bool) -> (u8, i64, String) {
     let depth = step_key(s).matches('/').count() as i64;
     let key = step_key(s).to_owned();
     match s {
         Step::Adopt { .. } => (0, 0, key),
         Step::Take { version, .. } | Step::Conflict { winner: version, .. } => {
             if version.deleted {
-                (3, -depth, key)
+                (if soon { 3 } else { 5 }, -depth, key)
             } else if version.is_dir {
                 (1, depth, key)
             } else {
-                (2, 0, key)
+                (if soon { 2 } else { 4 }, 0, key)
             }
         }
     }
 }
 
-/// The deletions a followed rename put off, by the device that made the rename, then by key: the
-/// hash of the file, or nothing for a folder.
-type PutOff = BTreeMap<String, BTreeMap<String, String>>;
+/// What moved along with a folder renamed on the peer, though the peer has it elsewhere: the key, and
+/// the hash of a file or nothing for a folder. It goes in the same pull, or it stays for good.
+type Leaving = BTreeMap<String, Option<String>>;
 
-fn put_off_key(pair_id: &str) -> String {
-    format!("put_off_deletions:{pair_id}")
-}
-
-fn load_put_off(store: &SharedStore, pair_id: &str) -> PutOff {
-    let saved = store.lock().setting(&put_off_key(pair_id)).ok().flatten();
-    saved
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default()
-}
-
-/// Whether `v` is still the item whose deletion was put off, with the content `hash`.
-fn still_put_off(v: &Version, hash: &str) -> bool {
-    !v.deleted && v.hash.as_deref().unwrap_or("") == hash
-}
-
-/// How many live files hold each content in `put_off`.
-fn live_copies(index: &Index, put_off: &BTreeMap<String, String>) -> HashMap<String, usize> {
-    let mut copies: HashMap<String, usize> = put_off.values().map(|h| (h.clone(), 0)).collect();
-    for e in index.entries.values().filter(|e| !e.version.deleted) {
-        if let Some(n) = e.version.hash.as_ref().and_then(|h| copies.get_mut(h)) {
-            *n += 1;
+/// How many live files that other devices are told of hold each of `texts`.
+fn live_copies<'a>(index: &Index, texts: &HashSet<&'a str>) -> HashMap<&'a str, usize> {
+    let mut copies = HashMap::new();
+    for e in index.entries.values().filter(|e| !e.version.deleted && e.seq > 0) {
+        if let Some(h) = e.version.hash.as_deref().and_then(|h| texts.get(h)) {
+            *copies.entry(*h).or_default() += 1;
         }
     }
     copies
@@ -2086,12 +1979,26 @@ fn read_at(fs: &dyn LocalFs, at: &ChunkLocation) -> io::Result<Vec<u8>> {
 struct StoreChunks {
     store: SharedStore,
     pair_id: String,
+    fs: Arc<dyn LocalFs>,
+    /// The files looked for so far, and whether they are there.
+    there: Mutex<HashMap<String, bool>>,
 }
 
 impl ChunkSource for StoreChunks {
     fn locate(&self, hash: &Hash) -> Option<ChunkLocation> {
         let rows = self.store.lock().locate_chunks(&self.pair_id, hash).ok()?;
-        rows.into_iter().next().map(|r| ChunkLocation {
+        // A file that was renamed or deleted in this pull keeps its list until the index is saved.
+        let mut there = self.there.lock().unwrap_or_else(|p| p.into_inner());
+        let mut is_there = |key: &str| {
+            *there
+                .entry(key.to_owned())
+                .or_insert_with(|| matches!(self.fs.stat(&local_path(self.fs.as_ref(), key)), Ok(Some(_))))
+        };
+        let row = match rows.len() {
+            0 | 1 => rows.into_iter().next(),
+            _ => rows.into_iter().find(|r| is_there(&r.key)),
+        };
+        row.map(|r| ChunkLocation {
             file: r.key,
             offset: r.offset,
             len: u32::try_from(r.len).unwrap_or(u32::MAX),
@@ -2351,29 +2258,9 @@ impl PeerService for DeviceService {
             .lock()
             .index_changes_since(&pair.id, since, limit)
             .map_err(|e| PeerError::Remote(e.to_string()))?;
-        let mut next_since = rows.last().map_or(since, |(_, _, seq)| *seq);
-        // A deletion that waits for this peer is not offered to it: it would take the file back.
-        // The others hear of the file, or they would take it for deleted.
-        let put_off = load_put_off(&self.store, &pair.id)
-            .remove(&peer.to_string())
-            .unwrap_or_default();
-        if !more {
-            // Read on from before the first one kept back, so it is heard of if it stays after all.
-            for (k, hash) in &put_off {
-                let seq = self
-                    .store
-                    .lock()
-                    .live_index_seq(&pair.id, k, hash)
-                    .map_err(|e| PeerError::Remote(e.to_string()))?;
-                next_since = seq.map_or(next_since, |seq| next_since.min(seq.saturating_sub(1)));
-            }
-        }
+        let next_since = rows.last().map_or(since, |(_, _, seq)| *seq);
         Ok(IndexPage {
-            entries: rows
-                .into_iter()
-                .filter(|(k, v, _)| !put_off.get(k).is_some_and(|hash| still_put_off(v, hash)))
-                .map(|(k, v, _)| (k, v))
-                .collect(),
+            entries: rows.into_iter().map(|(k, v, _)| (k, v)).collect(),
             next_since,
             more,
         })

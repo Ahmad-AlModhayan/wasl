@@ -217,11 +217,6 @@ impl Store {
             "DELETE FROM upload_sessions WHERE substr(session_key, 1, length(?1) + 1) = ?1 || '|'",
             [&p.id],
         )?;
-        // Deletions that waited in the old folder (wasl-engine's devices) are not for the new one.
-        tx.execute(
-            "DELETE FROM settings WHERE key = 'put_off_deletions:' || ?1",
-            [&p.id],
-        )?;
         tx.execute(
             "UPDATE pairs SET hold_for_preview = 1, pending_approval = 0, approve_once = 0 WHERE id = ?1",
             [&p.id],
@@ -343,7 +338,6 @@ impl Store {
             return Err(StoreError::AgentChangesPending);
         }
         self.remove_setting(&folder_bytes_key(pair_id))?;
-        self.remove_setting(&format!("put_off_deletions:{pair_id}"))?;
         Ok(())
     }
 

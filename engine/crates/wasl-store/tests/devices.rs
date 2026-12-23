@@ -118,9 +118,7 @@ fn deleting_a_pair_clears_its_device_state() {
     s.set_peer_since("p", "WASL-X", 3).unwrap();
     s.put_chunk_list("p", "a.txt", &[1; 32], b"l", &[([1; 32], 0, 3)])
         .unwrap();
-    s.set_setting("put_off_deletions:p", "{}").unwrap();
     s.delete_pair("p").unwrap();
-    assert_eq!(None, s.setting("put_off_deletions:p").unwrap());
     for table in [
         "pair_shares",
         "device_index",
