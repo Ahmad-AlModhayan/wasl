@@ -47,6 +47,8 @@ struct Fake {
     all_kept: std::sync::atomic::AtomicBool,
     /// No other device is kept here yet (`WASL-BBBB` waits too).
     none_kept: std::sync::atomic::AtomicBool,
+    /// The device waiting started the group, so no device added it.
+    waiting_started_the_group: std::sync::atomic::AtomicBool,
     /// When set, both Status and Accounts report no signed-in accounts.
     accounts_empty: std::sync::atomic::AtomicBool,
     /// When set, Photos' last run ended like this (status, kind, message): `wasl status` shows it and
@@ -474,7 +476,10 @@ impl Handler for Fake {
                         connected: false,
                         path: None,
                         added_at: 3,
-                        added_by: Some("WASL-BBBB".into()),
+                        added_by: (!self
+                            .waiting_started_the_group
+                            .load(std::sync::atomic::Ordering::SeqCst))
+                        .then(|| "WASL-BBBB".into()),
                         known: self.all_kept.load(std::sync::atomic::Ordering::SeqCst),
                         kind: None,
                     },
@@ -3256,6 +3261,19 @@ async fn problems_lists_a_new_device_waiting_to_be_kept() {
     let found: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
     assert_eq!(1, found["new_devices"].as_array().unwrap().len(), "{found}");
     assert_eq!("WASL-CCCC", found["new_devices"][0]["id"]);
+
+    // The device that started the group was added by none: nobody is said to have added it.
+    d.fake
+        .waiting_started_the_group
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for args in [&["problems"][..], &["device", "list"]] {
+        let r = wasl(d.dir.path(), "en", args).await;
+        assert!(
+            r.stdout.contains("Work laptop is one of your devices") && !r.stdout.contains("? added"),
+            "{args:?}: {}",
+            r.stdout
+        );
+    }
 
     d.fake.all_kept.store(true, std::sync::atomic::Ordering::SeqCst);
     let r = wasl(d.dir.path(), "en", &["problems", "--json"]).await;

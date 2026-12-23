@@ -1402,16 +1402,17 @@ fn not_kept(info: &wasl_ipc::DevicesInfo) -> impl Iterator<Item = &wasl_ipc::Dev
 
 /// Who added `d`, and what to do about it.
 fn arrival(info: &wasl_ipc::DevicesInfo, d: &wasl_ipc::DeviceInfo) -> String {
-    let by = d.added_by.as_deref().map_or_else(
-        || "?".into(),
-        |id| {
-            info.devices
-                .iter()
-                .find(|by| by.id == id)
-                .map_or_else(|| id.to_string(), |by| i18n::clean(&by.name))
-        },
-    );
-    t!(DeviceArrived, by, i18n::clean(&d.name))
+    let name = i18n::clean(&d.name);
+    // The device that started the group was added by none.
+    let Some(id) = d.added_by.as_deref() else {
+        return t!(DeviceWaiting, name);
+    };
+    let by = info
+        .devices
+        .iter()
+        .find(|by| by.id == id)
+        .map_or_else(|| id.to_string(), |by| i18n::clean(&by.name));
+    t!(DeviceArrived, by, name)
 }
 
 async fn device_name(typed: Option<&str>, json: bool) -> R<u8> {

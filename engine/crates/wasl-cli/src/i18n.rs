@@ -496,6 +496,8 @@ messages! {
         "يُزامَن {0} مع المجلد نفسه على أجهزتك الأخرى.";
     PairUnshared => "{0} no longer syncs with your devices.", "لم يعد {0} يُزامَن مع أجهزتك.";
     DeviceNew => "New: not kept here yet", "جديد: لم يُعتمد هنا بعد";
+    DeviceWaiting => "{0} is one of your devices, and this computer hasn't kept it yet. Until you keep it, it gets no folder from this computer. Keep it: wasl device keep <device>. If it isn't yours, remove it: wasl device remove <device>",
+        "{0} من أجهزتك ولم يعتمده هذا الحاسوب بعد. لن يصله أي مجلد من هذا الحاسوب حتى تعتمده. اعتمده: wasl device keep <الجهاز>. وإن لم يكن لك فأزله: wasl device remove <الجهاز>";
     DeviceArrived => "{0} added {1} to your devices. Until you keep it, it gets no folder from this computer. Keep it: wasl device keep <device>. If it isn't yours, remove it: wasl device remove <device>",
         "أضاف {0} الجهاز {1} إلى أجهزتك. لن يصله أي مجلد من هذا الحاسوب حتى تعتمده. اعتمده: wasl device keep <الجهاز>. وإن لم يكن لك فأزله: wasl device remove <الجهاز>";
     DeviceKept => "{0} now gets the folders you share with all your devices.",
