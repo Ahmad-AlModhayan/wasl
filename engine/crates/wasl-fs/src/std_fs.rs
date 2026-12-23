@@ -186,7 +186,14 @@ fn move_file(from: &Path, to: &Path, seen: Option<&FsEntry>) -> io::Result<Moved
     {
         return Ok(Moved::Saved);
     }
-    fs::copy(from, to)?;
+    // On disk before the original goes, and nothing half copied stays.
+    if let Err(e) = fs::copy(from, to).and_then(|_| flush_file(to)) {
+        let _ = fs::remove_file(to);
+        return Err(e);
+    }
+    if let Some(dir) = to.parent() {
+        flush_dir(dir);
+    }
     moment!("after the copy to the bin");
     match remove_if(from, |p| Ok(stamp(p)? == before)) {
         Ok(true) => Ok(Moved::Copied),
@@ -318,7 +325,7 @@ fn held_name(target: &Path) -> PathBuf {
 /// be seen, or stays where it is.
 fn keep_beside(held: &Path, target: &Path, e: io::Error) -> io::Error {
     let to = beside(target);
-    let at = match move_new(held, &to) {
+    let at = match move_own(held, &to) {
         Ok(()) => to,
         Err(_) => held.to_owned(),
     };

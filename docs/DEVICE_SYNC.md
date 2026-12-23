@@ -190,7 +190,7 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
   - A new file is only looked for, not refused by the disk, on Android's shared storage, on some
     network drives and on FAT disks in a Mac.
   - Folders reached through Android's folder picker have the gap in all these cases, and a file
-    saved there in the moment it is deleted is in the bin.
+    saved there in the moment it is deleted is in the bin. With "upload then delete" it is lost.
   - If Wasl is stopped in the same moment, the file can be left in its folder under a name of digits
     that ends in `.wasl-part`.
 
