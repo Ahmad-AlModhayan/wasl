@@ -210,22 +210,42 @@ fn or_ipv4(both: std::io::Result<UdpSocket>, v4: SocketAddr) -> std::io::Result<
 /// The port of `every` opened on each address of this computer that it covers; an error if one is
 /// in use.
 fn hold_each(every: SocketAddr) -> std::io::Result<Vec<UdpSocket>> {
-    let mut each: Vec<SocketAddr> = vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(), every.port())];
+    let mine = if_addrs::get_if_addrs().unwrap_or_default();
+    hold(covered(
+        every,
+        mine.iter().map(|i| (i.ip(), i.index.unwrap_or(0))),
+    ))
+}
+
+/// What a socket at `every` covers on a computer with these addresses, each with the number of its
+/// interface.
+fn covered(every: SocketAddr, mine: impl Iterator<Item = (IpAddr, u32)>) -> Vec<SocketAddr> {
+    let at = |ip: IpAddr| SocketAddr::new(ip, every.port());
+    let mut each = vec![at(Ipv4Addr::LOCALHOST.into())];
     if every.is_ipv6() {
-        each.push(SocketAddr::new(Ipv6Addr::LOCALHOST.into(), every.port()));
+        each.push(at(Ipv6Addr::LOCALHOST.into()));
     }
-    for i in if_addrs::get_if_addrs().unwrap_or_default() {
-        let a = match i.ip() {
+    for (ip, index) in mine {
+        let a = match ip {
             // A link-local address is one only together with its interface.
             IpAddr::V6(ip) if ip.is_unicast_link_local() => {
-                SocketAddr::V6(SocketAddrV6::new(ip, every.port(), 0, i.index.unwrap_or(0)))
+                SocketAddr::V6(SocketAddrV6::new(ip, every.port(), 0, index))
             }
-            ip => SocketAddr::new(ip, every.port()),
+            ip => at(ip),
         };
         if (a.is_ipv4() || every.is_ipv6()) && !each.contains(&a) {
             each.push(a);
         }
     }
+    if every.is_ipv6() {
+        // `[::]` opens beside another program's `0.0.0.0`, which then gets all the IPv4, and none
+        // of the addresses above is refused for it.
+        each.push(at(Ipv4Addr::UNSPECIFIED.into()));
+    }
+    each
+}
+
+fn hold(each: Vec<SocketAddr>) -> std::io::Result<Vec<UdpSocket>> {
     let mut held = Vec::new();
     for a in each {
         match UdpSocket::bind(a) {
@@ -345,7 +365,10 @@ impl Endpoint {
             while let Some(incoming) = endpoint.accept().await {
                 // The socket lets in the addresses this device dials too; a connection from one of
                 // those is still refused.
-                if admit.as_ref().is_some_and(|a| !a(incoming.remote_address())) {
+                if admit
+                    .as_ref()
+                    .is_some_and(|a| !a(plain(incoming.remote_address())))
+                {
                     // No answer, not even a refusal.
                     incoming.ignore();
                     continue;
@@ -1189,10 +1212,28 @@ mod tests {
 
     #[test]
     fn the_port_check_covers_ipv4_and_ipv6() {
+        let mine: [IpAddr; 4] =
+            ["127.0.0.1", "192.168.1.5", "fe80::5", "2001:db8::5"].map(|a| a.parse().unwrap());
+        let of = |every: &str| {
+            let each = covered(every.parse().unwrap(), mine.into_iter().map(|ip| (ip, 7)));
+            each.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(["127.0.0.1:9", "192.168.1.5:9"], of("0.0.0.0:9")[..]);
+        let both = [
+            "127.0.0.1:9",
+            "[::1]:9",
+            "192.168.1.5:9",
+            "[fe80::5%7]:9",
+            "[2001:db8::5]:9",
+            "0.0.0.0:9",
+        ];
+        assert_eq!(both, of("[::]:9")[..]);
         for own in ["127.0.0.1:0", "[::1]:0"] {
             let other = UdpSocket::bind(own).unwrap();
-            let port = other.local_addr().unwrap().port();
-            assert!(hold_each(every_address(port)).is_err(), "{own}");
+            let at = other.local_addr().unwrap();
+            assert!(hold(vec![at]).is_err(), "{own}");
+            drop(other);
+            assert_eq!(1, hold(vec![at]).unwrap().len());
         }
     }
 

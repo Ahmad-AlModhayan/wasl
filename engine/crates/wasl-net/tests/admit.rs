@@ -268,8 +268,8 @@ async fn the_rule_holds_for_ipv4_on_a_socket_for_both() {
 }
 
 /// The real thing. Windows has no socket for both kinds on the loopback interface alone, and this
-/// one can make its firewall ask, so it runs only when asked for: `-- --ignored`.
-#[ignore = "listens on every address"]
+/// one can make its firewall ask, so there it runs only when asked for: `-- --ignored`.
+#[cfg_attr(windows, ignore = "listens on every address")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_rule_holds_for_both_kinds_on_every_address() {
     keeps_the_rule("[::]:0", "127.0.0.1:0").await;

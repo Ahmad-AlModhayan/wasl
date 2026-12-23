@@ -406,6 +406,7 @@ impl Nets {
         };
         let mut private = tailscale_addrs(&all);
         private.retain(usable);
+        private.sort_by_key(IpAddr::is_ipv6);
         private.truncate(max);
         let mut out: Vec<IpAddr> = Vec::new();
         // An address nobody has (RFC 5737), so its route is the default one. Nothing is sent.

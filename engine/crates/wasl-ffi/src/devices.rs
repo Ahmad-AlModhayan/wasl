@@ -303,14 +303,12 @@ impl WaslDevices {
             .await
             .map_err(other)?
             .collect();
-        let mut last = format!("Can't find {address}");
-        for a in addrs {
-            match self.devices.connect(a).await {
-                Ok(id) => return Ok(id.to_string()),
-                Err(e) => last = e.to_string(),
-            }
-        }
-        Err(WaslError::Network { detail: last })
+        let detail = match self.devices.connect_any(&addrs).await {
+            Some(Ok(id)) => return Ok(id.to_string()),
+            Some(Err(e)) => e.to_string(),
+            None => format!("Can't find {address}"),
+        };
+        Err(WaslError::Network { detail })
     }
 
     /// [`WaslDevices::connect`] with its reasons typed: a device that can't be connected because
@@ -331,24 +329,18 @@ impl WaslDevices {
                 detail: e.to_string(),
             })?
             .collect();
-        let mut last = format!("Can't find {address}");
-        let mut needs_update = None;
-        for a in addrs {
-            match self.devices.connect(a).await {
-                Ok(id) => return Ok(id.to_string()),
-                // A device that is there but too old says more than a later address that wasn't
-                // reachable.
-                Err(wasl_devices::ConnectError::NeedsUpdate(n)) => needs_update = Some(n),
-                Err(e) if needs_update.is_none() => last = e.to_string(),
-                Err(_) => {}
-            }
-        }
-        Err(match needs_update {
-            Some(n) => ConnectError::NeedsUpdate {
+        match self.devices.connect_any(&addrs).await {
+            Some(Ok(id)) => Ok(id.to_string()),
+            Some(Err(wasl_devices::ConnectError::NeedsUpdate(n))) => Err(ConnectError::NeedsUpdate {
                 update: n.in_lang(lang),
-            },
-            None => ConnectError::Failed { detail: last },
-        })
+            }),
+            Some(Err(e)) => Err(ConnectError::Failed {
+                detail: e.to_string(),
+            }),
+            None => Err(ConnectError::Failed {
+                detail: format!("Can't find {address}"),
+            }),
+        }
     }
 
     /// Shares a pair with the group under a new code, or under `code` from another device;

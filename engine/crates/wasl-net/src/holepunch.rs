@@ -318,17 +318,17 @@ pub async fn race<D: Dial>(
 
 /// This device's interface addresses with the QUIC `port`: private IPv4 and unique-local IPv6 as
 /// `lan`, and (reach `lan_and_internet` only) public IPv6 as `ipv6`. Loopback and link-local are
-/// left out.
-pub fn local_addrs(port: u16, reach: Reach) -> Addrs {
+/// left out, and so is IPv6 while the endpoint listens (`bound`) on IPv4 alone. IPv4 comes first:
+/// every device has it, also one from before Wasl used IPv6.
+pub fn local_addrs(bound: SocketAddr, reach: Reach) -> Addrs {
     let mut addrs = Addrs::default();
     let Ok(ifaces) = if_addrs::get_if_addrs() else {
         return addrs;
     };
-    for iface in ifaces {
-        if iface.is_loopback() {
-            continue;
-        }
-        let ip = iface.ip();
+    let mut ips: Vec<IpAddr> = ifaces.iter().map(|i| i.ip()).collect();
+    ips.retain(|ip| ip.is_ipv4() || bound.is_ipv6());
+    ips.sort_by_key(IpAddr::is_ipv6);
+    for ip in ips {
         let link_local = match ip {
             IpAddr::V4(v4) => v4.is_link_local(),
             IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
@@ -336,7 +336,7 @@ pub fn local_addrs(port: u16, reach: Reach) -> Addrs {
         if link_local || ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
             continue;
         }
-        let addr = SocketAddr::new(ip, port);
+        let addr = SocketAddr::new(ip, bound.port());
         if is_lan_ip(ip) {
             if addrs.lan.len() < MAX_LAN && !addrs.lan.contains(&addr) {
                 addrs.lan.push(addr);
@@ -362,21 +362,16 @@ pub async fn gather(
     mapping: Option<&Mapping>,
     cfg: &StunConfig,
 ) -> Addrs {
-    let local = endpoint.local_addr().ok();
-    let port = local.map(|a| a.port()).unwrap_or(0);
-    let mut addrs = local_addrs(port, reach);
-    let v4_only = local.is_some_and(|a| a.is_ipv4());
-    if v4_only {
-        // Nobody listens at the others.
-        addrs.lan.retain(SocketAddr::is_ipv4);
-        addrs.ipv6.clear();
-    }
+    let Ok(local) = endpoint.local_addr() else {
+        return Addrs::default();
+    };
+    let mut addrs = local_addrs(local, reach);
     if reach == Reach::Lan {
         return addrs;
     }
     // Listening on every address, only the public IPv4 address is left to ask for: the public IPv6
     // ones are on the interfaces themselves.
-    let ask_v4 = local.is_some_and(|a| a.is_ipv4() || a.ip().is_unspecified());
+    let ask_v4 = local.is_ipv4() || local.ip().is_unspecified();
     for server in stun_servers.iter().take(MAX_CANDIDATES) {
         if ask_v4 && server.is_ipv6() {
             continue;

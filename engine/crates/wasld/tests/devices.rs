@@ -293,6 +293,44 @@ async fn a_file_crosses_tailscales_ipv6() {
     assert!(a.root.join("song.txt").exists());
 }
 
+/// An address that leads nowhere is silent, as a scan of it or a dial would find.
+fn silent() -> std::net::UdpSocket {
+    std::net::UdpSocket::bind("127.0.0.1:0").unwrap()
+}
+
+/// A name may stand for several addresses, and a code holds several, IPv6 ones among them that this
+/// device has no way to.
+#[tokio::test(flavor = "multi_thread")]
+async fn addresses_that_lead_nowhere_do_not_hold_up_a_connection_or_a_pairing() {
+    use wasl_devices::PairingStage;
+    let nowhere = [silent(), silent()];
+    let (a, b) = (node("Phone"), node("Desktop"));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    let mut addrs: Vec<_> = nowhere.iter().map(|s| s.local_addr().unwrap()).collect();
+    addrs.push(db.local_addr().unwrap());
+
+    let shown = b.daemon.pairing.as_ref().unwrap().invite().unwrap();
+    let mut code = wasl_net::PairingCode::from_qr(shown.code.as_deref().unwrap()).unwrap();
+    code.addrs = addrs.clone();
+    let start = std::time::Instant::now();
+    let joining = a.daemon.pairing.as_ref().unwrap();
+    joining.join(&code.to_qr()).unwrap();
+    while joining.status().stage != PairingStage::Confirm {
+        assert!(start.elapsed() < Duration::from_secs(8), "{:?}", joining.status());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    let start = std::time::Instant::now();
+    assert_eq!(db.id(), da.connect_any(&addrs).await.unwrap().unwrap());
+    assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+    assert!(da.connect_any(&[]).await.is_none());
+}
+
 /// A sees B at a public address, B sees A at home; both in one group, not connected.
 fn a_with_b_outside() -> (Node, Node) {
     let a = node_with("Desktop", |c| c.nets = at("203.0.113.9", false));

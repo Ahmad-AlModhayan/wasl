@@ -1210,24 +1210,15 @@ impl Daemon {
                         )
                     })?
                     .collect();
-                let mut last = format!("Can't find {address}");
-                let mut needs_update = None;
-                for a in addrs {
-                    match d.connect(a).await {
-                        Ok(id) => {
-                            self.emit(Event::Changed);
-                            return ok(id.to_string());
-                        }
-                        // The device is there but too old (or this one is): that says more than
-                        // a later address that simply wasn't reachable.
-                        Err(wasl_devices::ConnectError::NeedsUpdate(n)) => {
-                            last = n.words.text.clone();
-                            needs_update = Some(n);
-                        }
-                        Err(e) if needs_update.is_none() => last = e.to_string(),
-                        Err(_) => {}
+                let (last, needs_update) = match d.connect_any(&addrs).await {
+                    Some(Ok(id)) => {
+                        self.emit(Event::Changed);
+                        return ok(id.to_string());
                     }
-                }
+                    Some(Err(wasl_devices::ConnectError::NeedsUpdate(n))) => (n.words.text.clone(), Some(n)),
+                    Some(Err(e)) => (e.to_string(), None),
+                    None => (format!("Can't find {address}"), None),
+                };
                 // Still a network failure to a client from before `needs_update` existed.
                 let mut err = RemoteError::refused(
                     ErrorKind::Network,

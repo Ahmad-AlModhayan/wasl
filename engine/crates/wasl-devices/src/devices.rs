@@ -60,6 +60,23 @@ pub const NO_LONGER_OFFERED: &str =
 /// A device this device's group no longer has (removed elsewhere, or never added).
 pub const NOT_IN_GROUP: &str =
     "That device isn't one of your devices any more. Add it again under Devices to sync with it.";
+
+/// `dial` for each of `addrs`, each begun a moment after the one before without waiting for it: an
+/// address that leads nowhere stays silent for half a minute.
+pub(crate) fn one_after_another<T, F: Future<Output = T>>(
+    addrs: &[SocketAddr],
+    dial: impl Fn(SocketAddr) -> F,
+) -> FuturesUnordered<impl Future<Output = T>> {
+    let dial = |(addr, i): (&SocketAddr, u32)| {
+        let begun = dial(*addr);
+        async move {
+            tokio::time::sleep(REDIAL_STAGGER * i).await;
+            begun.await
+        }
+    };
+    addrs.iter().zip(0u32..).map(dial).collect()
+}
+
 /// Why [`Devices::connect`] didn't connect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectError {
@@ -1207,23 +1224,18 @@ impl Devices {
     /// made. True once the device is connected. Only `id` is accepted, and only as a member:
     /// whoever else has the address now never sees this device's certificate.
     async fn dial_first(&self, id: DeviceId, addrs: &[SocketAddr], internet: bool) -> bool {
-        let mut dials: FuturesUnordered<_> = addrs
-            .iter()
-            .zip(0u32..)
-            .map(|(addr, i)| async move {
-                tokio::time::sleep(REDIAL_STAGGER * i).await;
-                // Asked again now: Tailscale may have gone down since the list was made.
-                if !internet && self.nets.kind(addr.ip()) == NetKind::Public {
-                    return None;
-                }
-                let member = self.members_only();
-                let only: Trust =
-                    Arc::new(move |pk: &[u8; 32]| DeviceId::from_public_key(pk) == id && member(pk));
-                let dial = self.endpoint.connect_trusting(*addr, only);
-                let link = tokio::time::timeout(DISCOVERY_DIAL_TIMEOUT, dial).await;
-                Some((*addr, link.ok()?.ok()?))
-            })
-            .collect();
+        let mut dials = one_after_another(addrs, |addr| async move {
+            // Asked again now: Tailscale may have gone down since the list was made.
+            if !internet && self.nets.kind(addr.ip()) == NetKind::Public {
+                return None;
+            }
+            let member = self.members_only();
+            let only: Trust =
+                Arc::new(move |pk: &[u8; 32]| DeviceId::from_public_key(pk) == id && member(pk));
+            let dial = self.endpoint.connect_trusting(addr, only);
+            let link = tokio::time::timeout(DISCOVERY_DIAL_TIMEOUT, dial).await;
+            Some((addr, link.ok()?.ok()?))
+        });
         while let Some(dialed) = dials.next().await {
             let Some((addr, link)) = dialed else { continue };
             let Some(link) = self.keep_link(&link, self.path_to(addr)).await else {
@@ -1409,6 +1421,37 @@ impl Devices {
             self.addresses.note_typed(id, addr);
         }
         Ok(id)
+    }
+
+    /// [`Devices::connect`] at whichever of `addrs`, the addresses of one name, answers first: a
+    /// name may stand for addresses that lead nowhere from here. `None` without any address.
+    pub async fn connect_any(&self, addrs: &[SocketAddr]) -> Option<Result<DeviceId, ConnectError>> {
+        self.look_for_devices();
+        let mut dials = one_after_another(addrs, |addr| async move {
+            let dial = self.endpoint.connect_trusting(addr, self.members_only());
+            (addr, dial.await)
+        });
+        let mut failed: Option<ConnectError> = None;
+        while let Some((addr, dialed)) = dials.next().await {
+            let e = match dialed {
+                Ok(link) => match self.settle(link, addr).await {
+                    Some(id) => {
+                        if self.group().state().device(&id).is_some() {
+                            self.addresses.note_typed(id, addr);
+                        }
+                        return Some(Ok(id));
+                    }
+                    None => NOT_IN_GROUP.to_owned().into(),
+                },
+                Err(e) => self.connect_error(e),
+            };
+            // A device that is there but too old, or this one is, says more than an address that
+            // was not reachable.
+            if !matches!(failed, Some(ConnectError::NeedsUpdate(_))) {
+                failed = Some(e);
+            }
+        }
+        failed.map(Err)
     }
 
     /// Connects to the device at `addr` (it must be in the group), then compares groups with it.
