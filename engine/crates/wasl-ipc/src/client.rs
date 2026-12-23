@@ -19,8 +19,8 @@ use wasl_proto::devices::DeviceName;
 use wasl_proto::syncthing::SyncthingFolder;
 use wasl_proto::{
     BinEntry, Changeset, ChangesetDetails, ConflictChoice, ConflictDetails, ConflictRecord, ConflictUndo,
-    DeletionReview, FileVersions, JournalReport, Lang, OplogFilter, OplogPage, Pair, Preview, RestoreResult,
-    RevertReport, RunEvent, RunItem, RunOutcome, RunRecord, Trigger, VersionRef, Watch,
+    DeletionReview, FileVersions, FindBy, JournalReport, Lang, OplogFilter, OplogPage, Pair, Preview,
+    RestoreResult, RevertReport, RunEvent, RunItem, RunOutcome, RunRecord, Trigger, VersionRef, Watch,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -226,7 +226,11 @@ impl Client {
         .await
     }
     pub async fn update_pair(&self, pair: Pair) -> Result<(), ClientError> {
-        self.call(Request::UpdatePair { pair, lang: None }).await
+        self.call(Request::UpdatePair {
+            pair: pair.into(),
+            lang: None,
+        })
+        .await
     }
     /// Saves only the fields of the pair that `changes` names ([`Request::PatchPair`]).
     pub async fn patch_pair(&self, id: &str, changes: serde_json::Value) -> Result<(), ClientError> {
@@ -254,7 +258,7 @@ impl Client {
     /// [`Client::update_pair`] with a refusal by a pair rule worded in `lang`.
     pub async fn update_pair_in(&self, pair: Pair, lang: Lang) -> Result<(), ClientError> {
         self.call(Request::UpdatePair {
-            pair,
+            pair: pair.into(),
             lang: Some(lang),
         })
         .await
@@ -644,7 +648,11 @@ impl Client {
         self.call(Request::KeepDevice { id: id.into() }).await
     }
     pub async fn invite_device(&self) -> Result<PairingStatus, ClientError> {
-        self.call(Request::InviteDevice).await
+        self.invite_device_by(FindBy::Automatic).await
+    }
+    /// [`Client::invite_device`] with a code that leads to this computer one chosen way.
+    pub async fn invite_device_by(&self, find_by: FindBy) -> Result<PairingStatus, ClientError> {
+        self.call(Request::InviteDevice { find_by }).await
     }
     pub async fn join_device(&self, code: &str) -> Result<(), ClientError> {
         self.join_device_at(code, &[]).await

@@ -14,6 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use tokio::time::Instant;
+use wasl_core::FindBy;
 
 use crate::rendezvous::is_lan_ip;
 
@@ -74,6 +75,18 @@ fn system_route(ip: IpAddr) -> Option<IpAddr> {
     let socket = UdpSocket::bind(from_any_port(ip)).ok()?;
     socket.connect(SocketAddr::new(ip, 9)).ok()?;
     Some(socket.local_addr().ok()?.ip().to_canonical())
+}
+
+/// Whether `by` may lead beyond the home network and Tailscale. An address in Tailscale's range
+/// counts as Tailscale's whether or not it is on: it is never looked for on the internet.
+pub fn may_leave_home(by: &FindBy) -> bool {
+    match by {
+        FindBy::Automatic => true,
+        FindBy::HomeNetwork | FindBy::Tailscale => false,
+        FindBy::Address { .. } => by
+            .socket_addr(1)
+            .is_some_and(|a| !is_lan_ip(a.ip()) && !in_tailscale_range(a.ip())),
+    }
 }
 
 /// Whether `ip` is in one of the ranges Tailscale numbers devices from. True for carrier-grade
@@ -389,6 +402,34 @@ impl Nets {
         }
     }
 
+    /// Whether a connection to or from `ip` is made the way `by` asks for. Automatic is any way;
+    /// whether the internet may be used at all is asked separately. A typed address is compared
+    /// without its port: a device behind a router may send from another one.
+    pub fn takes(&self, by: &FindBy, ip: IpAddr) -> bool {
+        match by {
+            FindBy::Automatic => true,
+            FindBy::HomeNetwork => self.kind(ip) == NetKind::Home,
+            FindBy::Tailscale => self.kind(ip) == NetKind::Private,
+            FindBy::Address { .. } => by
+                .socket_addr(1)
+                .is_some_and(|a| self.seen_as(a.ip()) == self.seen_as(ip)),
+        }
+    }
+
+    /// Whether a request from `ip` came the way `by` asks for. As [`Nets::takes`], except that a
+    /// typed address stands for the network it is on: a device with several addresses there (IPv6,
+    /// or cable beside Wi-Fi) may send from another one than it is dialed at.
+    pub fn answers(&self, by: &FindBy, ip: IpAddr) -> bool {
+        match by.socket_addr(1) {
+            Some(typed) => {
+                let kind = self.kind(typed.ip());
+                // An address in Tailscale's range while it is off here is nowhere, not the internet.
+                kind == self.kind(ip) && (kind != NetKind::Public || may_leave_home(by))
+            }
+            None => self.takes(by, ip),
+        }
+    }
+
     /// Whether `ip` is on this device's Tailscale network.
     pub fn is_private_net(&self, ip: IpAddr) -> bool {
         self.kind(ip) == NetKind::Private
@@ -560,6 +601,22 @@ mod tests {
             assert_eq!(NetKind::Home, kind(&with, ip), "{ip}");
         }
         assert!(with.is_private_net("100.64.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_typed_address_is_answered_on_the_network_it_is_on() {
+        let on = nets(vec![iface("tailscale0", "100.64.0.1", true)]);
+        let off = nets(vec![iface("tailscale0", "100.64.0.1", false)]);
+        let ask = |n: &Nets, typed: &str, from: &str| {
+            n.answers(&FindBy::from(typed.to_owned()), from.parse().unwrap())
+        };
+        assert!(ask(&on, "192.168.1.5", "192.168.1.6"));
+        assert!(!ask(&on, "192.168.1.5", "100.64.0.9"));
+        assert!(!ask(&on, "192.168.1.5", "203.0.113.5"));
+        assert!(ask(&on, "100.64.0.7", "100.64.0.9"));
+        assert!(ask(&on, "203.0.113.5", "203.0.113.9"));
+        assert!(!ask(&off, "100.64.0.7", "203.0.113.5"));
+        assert!(!ask(&off, "100.64.0.7", "100.64.0.7"));
     }
 
     #[test]

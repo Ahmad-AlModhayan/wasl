@@ -20,7 +20,12 @@ research only. Each section names the crate that implements it.
   Keychain, Secret Service). **Device ID** = first 16 bytes of BLAKE3(public key), written as
   base32 in groups (`WASL-ABCD-EFGH-…`). Short ID (version vectors) = its first 8 bytes as u64.
 - **Pairing** (FR-N2). The existing device shows a code: QR or 8 characters from a 32-symbol
-  alphabet without look-alikes. It encodes `(device ID, a 20-byte one-time secret, LAN addresses)`.
+  alphabet without look-alikes. It encodes `(device ID, a 20-byte one-time secret, addresses)`.
+  The person can choose how the other device is to reach this one (`InviteDevice.find_by`, `FindBy`): automatic
+  (the default: home addresses, then Tailscale's), home network, Tailscale, or a typed `ip:port`. The QR carries
+  the addresses that fit, at most 8, in the format earlier releases read; the 8 characters carry none and do not
+  change. A way that isn't there is refused before a code is made (`pair.tailscale_off`, `pair.not_at_home`,
+  `pair.no_network`, `pair.bad_address`, `pair.address_too_far`).
   The new device connects (LAN, or a rendezvous offer through Drive when both use the same Google
   account) and both run a PAKE-free proof:
   1. Each side sends its public key and a random nonce over a TLS connection whose certificate is
@@ -311,6 +316,31 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   A device linked only beyond the home network is therefore still dialed, by the same waits, at its home and Tailscale
   addresses. The addresses of a typed name are dialed nearest first (home, Tailscale, public), 8 at most, and when a
   public one answers first the nearer ones are still tried: a folder kept to the home network never uses such a link.
+- **How a folder's devices find each other** (`Pair.find_by`, the same four choices, saved with `PatchPair`). Automatic
+  is all of the above. With another choice the folder syncs only over a connection that is made that way: home
+  network, Tailscale, or the typed address (compared without its port, since a router may change it). It is kept on
+  each device for itself and holds on both ends: this device dials and pulls that way only, and answers a request
+  for the folder that came another way as if it were not shared. So when the two devices choose differently, nothing
+  moves in at least one direction: choose the same on both, except that a typed address is where the *other* device is.
+  Both then say so (`folder.asked_another_way` where the other device is refused, `folder.refused_way` where this one
+  is): a device that finds the folder missing from what a member shares asks whether that is only for the way it asked
+  (`Request::OtherWay`). A device on an earlier version doesn't know the question, and neither side says anything.
+  A change of the choice holds from the moment it is saved, also for files on their way: a run drops what it asked for
+  over a connection that no longer fits and starts another round over one that does (it waits 10 seconds for it), and
+  an answer still going out to a member that asked another way is cut. Neither counts as a mistake.
+  A save of the whole pair by an app that doesn't know `find_by` leaves it as stored.
+  An answer goes to the whole network a typed address is on, since a device may send from another of its addresses.
+  A folder is still offered to a new device over any connection it may use.
+  The choice only narrows. Members alone are answered, and a typed address on the internet needs reach
+  `lan_and_internet` (`pair.address_needs_internet` otherwise). A folder kept to the home network, Tailscale or an address there no longer
+  counts as using the internet. A typed address is an IP address, not a name; without a port it gets the usual one.
+  When the one connection to a device does not take a folder's way, a further one is made for such folders, with
+  waits of its own and after the automatic round (`Devices::redial`), and closed within a minute of no folder
+  asking for it. Those waits also start again when the device sends an address it left out the time before, as when
+  its Tailscale is back on. If the usual connection ends, the automatic round
+  runs at once, and only where it leads nowhere a further one takes its place. Membership news,
+  names and addresses keep going over the usual connection. A folder whose way leads to none of its devices says so in one sentence
+  (`FolderStatus.route_note`: `folder.none_at_home`, `folder.none_on_tailscale`, `folder.none_at_address`).
 - **What a device is**: each member tells the others whether it is a desktop, a laptop or a phone
   (`Request::About`), for the icon beside its name. A computer with a battery of its own is a laptop.
   The answer is kept, so it also shows while the device is away. A device on an earlier version
@@ -400,6 +430,7 @@ A folder that will stay, because something in it is edited or left out, isn't li
 
 Its notes and reasons are catalogue entries, in English and Arabic. A `wait.*` key is something to
 wait for, a `refused.*` key stays until the person changes something; a preview with no device to
-compare with is refused with one of them. The preview is listed like a Drive one
+compare with is refused with one of them, or with `folder.refused_way` when the other device shares
+the folder only another way. The preview is listed like a Drive one
 (`preview_progress`, `cancel_preview`): it counts the files it reads, and cancelling it stops the
 reading and records nothing.

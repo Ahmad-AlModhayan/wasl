@@ -35,7 +35,7 @@ use futures_util::StreamExt;
 use futures_util::stream::{self, FuturesUnordered};
 use tokio::sync::mpsc;
 use wasl_chunk::{ChunkList, Hash};
-use wasl_core::{PlanSummary, RunStatus};
+use wasl_core::{FindBy, PlanSummary, RunStatus};
 use wasl_engine::{
     DeviceService, DeviceSync, EngineError, Phase, Preview, PreviewWatch, RunOutcome, SystemClock, Trigger,
 };
@@ -51,7 +51,7 @@ use wasl_proto::Note;
 use wasl_proto::words::Values;
 use wasl_proto::{
     DeviceFacts, DeviceKind, DeviceNeedsUpdate, DeviceStatus, DeviceWasReset, FolderPeer, FolderStatus, Lang,
-    ResetSide, UpdateSide, device_status,
+    OtherWay, ResetSide, UpdateSide, device_status,
     devices::{UNNAMED_DEVICE, fit_name},
 };
 use wasl_store::{LogValue, NewOffer, OfferState, Pair, RunStats, SharedStore};
@@ -237,6 +237,8 @@ pub type OpenFolder = Arc<dyn Fn(&Pair) -> wasl_engine::Result<Arc<dyn LocalFs>>
 /// How long a device run waits for a Drive run of the same pair before it reports "already
 /// syncing".
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long a run waits for a connection the way that was chosen in the middle of it.
+const NEW_WAY_WAIT: Duration = Duration::from_secs(10);
 
 /// A pair's place in `Devices::running`, freed when dropped.
 struct RunningPlace<'a> {
@@ -347,6 +349,19 @@ fn admitting(store: &SharedStore, nets: &Nets) -> Admit {
     })
 }
 
+/// This device's addresses on the networks `by` asks for, when it listens at `bound`.
+fn own_addrs_by(nets: &Nets, bound: SocketAddr, by: &FindBy, max: usize) -> Vec<SocketAddr> {
+    let mut addrs = if bound.ip().is_unspecified() {
+        // Room for all of both networks before the choice.
+        nets.own_addrs(bound, if by.is_automatic() { max } else { 2 * max })
+    } else {
+        vec![bound]
+    };
+    addrs.retain(|a| nets.takes(by, a.ip()));
+    addrs.truncate(max);
+    addrs
+}
+
 /// The port the person chose, if any.
 fn chosen_port(store: &SharedStore) -> Option<u16> {
     let saved = store.lock().setting(PORT_SETTING).ok().flatten()?;
@@ -379,6 +394,9 @@ pub struct Devices {
     links: Mutex<HashMap<DeviceId, QuicLink>>,
     /// How each link was made (kept with the link it describes).
     paths: Mutex<HashMap<DeviceId, LinkPath>>,
+    /// Further connections, for folders whose chosen way ([`FindBy`]) the one in `links` does not
+    /// take. Only those folders use them. Members only, like `links`.
+    routed: Mutex<Vec<(QuicLink, LinkPath)>>,
     store: SharedStore,
     open_folder: OpenFolder,
     /// Shared with the engine ([`Devices::set_pair_locks`]), so a device run and a Drive run of
@@ -390,6 +408,12 @@ pub struct Devices {
     lan: Mutex<Option<Lan>>,
     /// Background work (group exchange, discovery), stopped by [`Devices::close`].
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Sent to after every save of a folder: what is on its way looks again whether it may go on.
+    saved: Arc<tokio::sync::watch::Sender<()>>,
+    /// This device's own service, which knows whom it refused a folder for its way.
+    service: Arc<DeviceService>,
+    /// Members that refuse this device a folder only for the way it asks, and the way it asked by.
+    refused_by: Mutex<HashMap<(String, DeviceId), FindBy>>,
     /// This device is on a metered network (mobile data): ask peers to compress harder.
     metered: AtomicBool,
     /// Told when arrivals, offers or names change (see [`Devices::on_change`]).
@@ -494,6 +518,7 @@ impl Devices {
         let (group_tx, group_rx) = mpsc::unbounded_channel();
         let on_change: Arc<Mutex<Option<OnChange>>> = Arc::new(Mutex::new(None));
         let folders = open_folder.clone();
+        let saved = Arc::new(tokio::sync::watch::Sender::new(()));
         let service = DeviceService::new(
             store.clone(),
             move |p| folders(p),
@@ -501,11 +526,13 @@ impl Devices {
                 let _ = tx.send(pair_id);
             },
         )
-        .with_nets(cfg.nets.clone());
+        .with_nets(cfg.nets.clone())
+        .with_saves(saved.clone());
+        let service = Arc::new(service);
         let listening = endpoint.local_addr().ok();
         let addresses = Arc::new(AddressBook::new(store.clone(), cfg.nets.clone(), listening));
         endpoint.serve(Arc::new(Gate {
-            inner: Arc::new(service),
+            inner: service.clone(),
             addresses: addresses.clone(),
             kind: cfg.kind,
             group: group.clone(),
@@ -517,6 +544,9 @@ impl Devices {
         }));
         let devices = Arc::new_cyclic(|me| Devices {
             me: me.clone(),
+            saved: saved.clone(),
+            service: service.clone(),
+            refused_by: Mutex::default(),
             key,
             default_name: default_name.to_owned(),
             rt,
@@ -531,6 +561,7 @@ impl Devices {
             port,
             links: Mutex::new(HashMap::new()),
             paths: Mutex::new(HashMap::new()),
+            routed: Mutex::new(Vec::new()),
             store,
             open_folder,
             pair_locks: Mutex::new(wasl_engine::PairLocks::default()),
@@ -934,13 +965,10 @@ impl Devices {
                 let Ok(Some(sharing)) = self.sharing(&status.pair_id) else {
                     return status;
                 };
-                let route = self
-                    .store
-                    .lock()
-                    .get_pair(&status.pair_id)
-                    .ok()
-                    .flatten()
-                    .map(|p| p.route);
+                let pair = self.store.lock().get_pair(&status.pair_id).ok().flatten();
+                let only_devices = pair
+                    .as_ref()
+                    .is_some_and(|p| p.route == wasl_core::Route::Devices);
                 let peers: Vec<FolderPeer> = devices
                     .iter()
                     .filter(|d| !d.this_device)
@@ -957,9 +985,51 @@ impl Devices {
                         state: d.state,
                     })
                     .collect();
-                wasl_proto::with_peers(status, peers, route == Some(wasl_core::Route::Devices), lang)
+                // Asked only for a chosen way: automatic says nothing about it.
+                let reached = pair.as_ref().is_none_or(|p| {
+                    p.find_by.is_automatic()
+                        || peers.iter().any(|d| {
+                            DeviceId::parse(&d.device_id).is_ok_and(|id| self.link_for(id, p).is_some())
+                        })
+                });
+                let other_way = pair.as_ref().and_then(|p| self.other_way(p, &peers));
+                let status = wasl_proto::with_peers(status, peers, only_devices, lang);
+                let status = match pair {
+                    Some(p) => wasl_proto::with_route(status, p.find_by, reached, only_devices, lang),
+                    None => status,
+                };
+                match other_way {
+                    Some((name, which)) => {
+                        wasl_proto::with_other_way(status, &name, which, only_devices, lang)
+                    }
+                    None => status,
+                }
             })
             .collect()
+    }
+
+    /// The first of `peers` that is there but kept from `pair`, or keeps it from this device, only
+    /// for the way the two find each other: its name, and which of the two refuses.
+    fn other_way(&self, pair: &Pair, peers: &[FolderPeer]) -> Option<(String, OtherWay)> {
+        let there = self.connected();
+        let refused_by = self.refused_by().clone();
+        peers.iter().find_map(|p| {
+            let id = DeviceId::parse(&p.device_id)
+                .ok()
+                .filter(|id| there.contains(id))?;
+            let which = if refused_by.get(&(pair.id.clone(), id)) == Some(&pair.find_by) {
+                OtherWay::RefusedThere
+            } else if self.service.refused_way(pair, id) {
+                OtherWay::RefusedHere
+            } else {
+                return None;
+            };
+            Some((p.name.clone(), which))
+        })
+    }
+
+    fn refused_by(&self) -> std::sync::MutexGuard<'_, HashMap<(String, DeviceId), FindBy>> {
+        self.refused_by.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Asks the member at the other end of `link` for the folders it offers this device and keeps
@@ -1259,6 +1329,39 @@ impl Devices {
         self.addresses.keep_only(&members);
     }
 
+    /// The addresses to put in a pairing code for a device that is to reach this one `by` one way,
+    /// at most `max`: home network first, then Tailscale's. An error is the catalogue entry that
+    /// says why there is none.
+    pub(crate) fn invite_addrs(&self, by: &FindBy, max: usize) -> Result<Vec<SocketAddr>, &'static str> {
+        let bound = self.local_addr().map_err(|_| "pair.no_network")?;
+        if let FindBy::Address { .. } = by {
+            let addr = by.socket_addr(bound.port()).ok_or("pair.bad_address")?;
+            if wasl_net::nets::in_tailscale_range(addr.ip()) && !self.nets.is_private_net(addr.ip()) {
+                return Err("pair.tailscale_off");
+            }
+            // Nobody from there is let in then, so the code would lead nowhere.
+            let far = wasl_net::nets::may_leave_home(by);
+            if far && !crate::reach::uses_internet(&self.store.lock(), true) {
+                return Err("pair.address_too_far");
+            }
+            return Ok(vec![addr]);
+        }
+        let addrs = own_addrs_by(&self.nets, bound, by, max);
+        match by {
+            _ if !addrs.is_empty() => Ok(addrs),
+            FindBy::Tailscale => Err("pair.tailscale_off"),
+            FindBy::HomeNetwork => Err("pair.not_at_home"),
+            _ => Err("pair.no_network"),
+        }
+    }
+
+    /// A folder was saved: a way it is the first to ask for is looked for at once, and files on
+    /// their way over a connection its choice no longer takes are stopped, in both directions.
+    pub fn folder_saved(&self) {
+        self.saved.send_replace(());
+        self.addresses.news.notify_one();
+    }
+
     /// Looks for the devices that are not connected now, not when their wait is over: a person
     /// opened the app, or asked for a sync or a connection.
     pub fn look_for_devices(&self) {
@@ -1280,25 +1383,46 @@ impl Devices {
         // (Not above: `on_lan` takes the links lock again.)
         let (near, far): (Vec<_>, Vec<_>) = links.iter().partition(|l| self.on_lan(l));
         let has = |links: &[&QuicLink], id: DeviceId| links.iter().any(|l| l.peer() == id);
-        let mut missing = self.members();
-        self.addresses.expect(&missing);
-        missing.retain(|m| m.id != self.id() && !has(&near, m.id));
-        let ids: Vec<DeviceId> = missing.iter().map(|m| m.id).collect();
-        if missing.is_empty() {
-            return self.addresses.next_round(&ids);
-        }
+        let mut others = self.members();
+        self.addresses.expect(&others);
+        others.retain(|m| m.id != self.id());
+        let others: Vec<DeviceId> = others.iter().map(|m| m.id).collect();
+        // The ways folders ask for.
+        let mut ways = self.chosen_ways(&others);
+        self.drop_unasked(&ways);
+        let asked: Vec<(DeviceId, FindBy)> = ways.iter().map(|w| (w.0, w.1.clone())).collect();
+        self.addresses.keep_ways(&asked);
         let internet = crate::reach::uses_internet(&self.store.lock(), false);
+        let missing = others.into_iter().filter(|id| !has(&near, *id));
+        let missing: Vec<_> = missing
+            .map(|id| (id, FindBy::Automatic, internet && !has(&far, id)))
+            .collect();
+        let mut ids: Vec<(DeviceId, FindBy)> = missing.iter().map(|w| (w.0, w.1.clone())).collect();
+        self.dial_round(missing, &heard).await;
+        // A device the automatic way didn't lead to may still have a folder's connection.
+        self.promote();
+        // Only then, and where no connection takes them: the usual one is made the automatic way,
+        // not the way of one folder. Asked now, since that round may have replaced one they used.
+        ways.retain(|(id, by, internet)| self.link_by(*id, by, *internet).is_none());
+        ids.extend(ways.iter().map(|w| (w.0, w.1.clone())));
+        let mut heard = heard;
+        heard.extend(self.addresses.take_back());
+        self.dial_round(ways, &heard).await;
+        self.addresses.next_round(&ids)
+    }
+
+    /// Dials each of `looked_for`, one way each and with the internet or not, that takes part in
+    /// the round starting now.
+    async fn dial_round(&self, looked_for: Vec<(DeviceId, FindBy, bool)>, heard: &[DeviceId]) {
         let metered = self.metered.load(Ordering::Relaxed);
-        let far = &far;
-        let round = missing.into_iter().filter_map(|m| {
-            let internet = internet && !has(far, m.id);
+        let round = looked_for.into_iter().filter_map(|(id, by, internet)| {
             let addrs = self
                 .addresses
-                .round(m.id, heard.contains(&m.id), internet, metered)?;
-            Some((m.id, addrs, internet))
+                .round(id, &by, heard.contains(&id), internet, metered)?;
+            Some((id, internet, addrs))
         });
         stream::iter(round)
-            .for_each_concurrent(DISCOVERY_DIALS, |(id, groups, internet)| async move {
+            .for_each_concurrent(DISCOVERY_DIALS, |(id, internet, groups)| async move {
                 // At home first; Tailscale only when nothing there answers, then typed addresses.
                 for addrs in groups {
                     if self.dial_first(id, &addrs, internet).await {
@@ -1307,7 +1431,6 @@ impl Devices {
                 }
             })
             .await;
-        self.addresses.next_round(&ids)
     }
 
     /// Dials `id` at `addrs`, each a moment after the one before, and keeps the first connection
@@ -1419,6 +1542,142 @@ impl Devices {
         self.links.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn routed(&self) -> std::sync::MutexGuard<'_, Vec<(QuicLink, LinkPath)>> {
+        self.routed.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Tests only: the ways folders ask for to reach `id`, and whether with the internet.
+    #[doc(hidden)]
+    pub fn ways_to(&self, id: &DeviceId) -> Vec<(String, bool)> {
+        let ways = self.chosen_ways(&[*id]).into_iter();
+        ways.map(|(_, by, far)| (by.as_str().to_owned(), far)).collect()
+    }
+
+    /// Tests only: ends the usual connection to `id`, as a network that went away would.
+    #[doc(hidden)]
+    pub fn end_usual_connection(&self, id: &DeviceId) {
+        let link = self.links().get(id).cloned();
+        if let Some(link) = link {
+            link.close();
+        }
+    }
+
+    /// How many connections are open beside the usual ones, for folders that ask for their own way.
+    pub fn further_connections(&self) -> usize {
+        self.routed().iter().filter(|(l, _)| l.is_open()).count()
+    }
+
+    /// The ways the folders shared with `ids` ask for, other than automatic, and whether the folder
+    /// may use the internet. Takes no lock of the group.
+    fn chosen_ways(&self, ids: &[DeviceId]) -> Vec<(DeviceId, FindBy, bool)> {
+        let s = self.store.lock();
+        let mut out: Vec<(DeviceId, FindBy, bool)> = Vec::new();
+        for p in s.list_pairs().unwrap_or_default() {
+            // A paused one too: a person may still press Sync now. The internet is not used for it.
+            let syncs = p.enabled && p.route != wasl_core::Route::Drive;
+            if p.find_by.is_automatic() || !syncs || s.share_id(&p.id).ok().flatten().is_none() {
+                continue;
+            }
+            let internet = p.reach == wasl_core::Reach::LanAndInternet && !p.paused;
+            for id in ids {
+                if !s.share_allows(&p.id, &id.to_string()).unwrap_or(false) {
+                    continue;
+                }
+                // Once for each way, with the internet if any of its folders may use it: they share
+                // the connection and the waits, and each asks again what it may use itself.
+                match out.iter_mut().find(|(i, by, _)| i == id && *by == p.find_by) {
+                    Some((_, _, far)) => *far |= internet,
+                    None => out.push((*id, p.find_by.clone(), internet)),
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether a folder that asks for `by` may use `link`, made over `path`. Without `internet` it
+    /// stays on the home network or this device's Tailscale network, as things stand now, and is
+    /// not one made through a hole punched in a router.
+    fn takes(&self, link: &QuicLink, path: LinkPath, by: &FindBy, internet: bool) -> bool {
+        let ip = link.remote_addr().ip();
+        let near = self.nets.kind(ip) != NetKind::Public && path != LinkPath::Punched;
+        let far = internet && wasl_net::nets::may_leave_home(by);
+        (near || far) && self.nets.takes(by, ip)
+    }
+
+    /// The open connection to `id` that `by` may use: the one everything else uses if it can.
+    fn link_by(&self, id: DeviceId, by: &FindBy, internet: bool) -> Option<QuicLink> {
+        // (Statements of their own: `path_of` takes the links lock again.)
+        let main = self.links().get(&id).cloned();
+        let main = main.map(|l| (l, self.path_of(&id).unwrap_or(LinkPath::Punched)));
+        let further: Vec<_> = self
+            .routed()
+            .iter()
+            .filter(|(l, _)| l.peer() == id)
+            .cloned()
+            .collect();
+        main.into_iter()
+            .chain(further)
+            .find(|(l, path)| l.is_open() && self.takes(l, *path, by, internet))
+            .map(|(l, _)| l)
+    }
+
+    /// The connection `pair` may sync with `id` over.
+    fn link_for(&self, id: DeviceId, pair: &Pair) -> Option<QuicLink> {
+        self.link_by(id, &pair.find_by, pair.reach != wasl_core::Reach::Lan)
+    }
+
+    /// Keeps `link`, which is not the one everything uses, for the folders that ask for its way and
+    /// have no other; closes it when there is none. The caller holds the group locked and saw the
+    /// device in it, so a removal closes it like any other.
+    fn keep_for_folders(&self, link: &QuicLink, path: LinkPath) {
+        let id = link.peer();
+        let ways = self.chosen_ways(&[id]);
+        let wanted = ways.iter().any(|(_, by, internet)| {
+            self.takes(link, path, by, *internet) && self.link_by(id, by, *internet).is_none()
+        });
+        if !wanted || !link.is_open() {
+            link.close();
+            return;
+        }
+        self.tune(link, path);
+        self.routed().push((link.clone(), path));
+        self.watch_link(link);
+    }
+
+    /// Makes a further connection the usual one where a device has no other: everything but one
+    /// folder's files goes over the usual one, and the device reads as offline without it. With the
+    /// group locked, so that a removal finds the connection in one place or the other.
+    fn promote(&self) {
+        let _g = self.group();
+        let mut routed = self.routed();
+        routed.retain(|(l, _)| l.is_open());
+        let mut links = self.links();
+        let mut paths = self.paths.lock().unwrap_or_else(|p| p.into_inner());
+        routed.retain(|(link, path)| {
+            let id = link.peer();
+            if links.get(&id).is_some_and(QuicLink::is_open) {
+                return true;
+            }
+            links.insert(id, link.clone());
+            paths.insert(id, *path);
+            false
+        });
+    }
+
+    /// Closes further connections whose way no folder asks for any more.
+    fn drop_unasked(&self, ways: &[(DeviceId, FindBy, bool)]) {
+        let all = self.routed().clone();
+        for (link, path) in all {
+            let asked = ways
+                .iter()
+                .any(|(id, by, internet)| *id == link.peer() && self.takes(&link, path, by, *internet));
+            if !asked {
+                link.close();
+                self.routed().retain(|(l, _)| !l.is_same(&link));
+            }
+        }
+    }
+
     /// Closes connections to devices no longer in the group (to every device, once this one is
     /// no longer in it).
     fn drop_untrusted(&self) {
@@ -1437,6 +1696,13 @@ impl Devices {
         }
         self.links().retain(|id, link| {
             let keep = members.contains(id);
+            if !keep {
+                link.close();
+            }
+            keep
+        });
+        self.routed().retain(|(link, _)| {
+            let keep = members.contains(&link.peer());
             if !keep {
                 link.close();
             }
@@ -1495,6 +1761,9 @@ impl Devices {
             if let Some(path) = paths.get(id) {
                 link.set_compression(compression_level(*path, metered));
             }
+        }
+        for (link, path) in self.routed().iter() {
+            link.set_compression(compression_level(*path, metered));
         }
     }
 
@@ -1729,7 +1998,7 @@ impl Devices {
             }
             self.addresses.linked(id);
             if let Some(old) = old.filter(|_| stays) {
-                link.close();
+                self.keep_for_folders(link, path);
                 self.note_seen(id);
                 return Some(old);
             }
@@ -1772,6 +2041,13 @@ impl Devices {
             d.note_seen(link.peer());
             d.addresses.linked(link.peer());
             d.links().retain(|_, l| l.is_open());
+            let id = link.peer();
+            d.routed().retain(|(l, _)| l.is_open());
+            let further = d.routed().iter().any(|(l, _)| l.peer() == id);
+            if further && !d.links().contains_key(&id) {
+                // The automatic way first; then the other takes its place ([`Devices::redial`]).
+                d.addresses.lost_usual(id);
+            }
             d.changed();
         });
     }
@@ -1901,15 +2177,25 @@ impl Devices {
         self.exchange_groups().await;
         let started = std::time::Instant::now();
         self.note("devices.start", &pair.id, &[]);
-        let (mut result, mut ignored);
+        let (mut result, mut ignored, mut left);
+        let mut untold = false;
+        let mut now = self.as_saved(pair);
         loop {
-            (result, ignored) = self.sync_once(pair).await;
+            (result, ignored, left) = self.sync_once(&now, &mut untold).await;
             let more = self
                 .again
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&pair.id);
-            if !more {
+            if !more && !left {
+                break;
+            }
+            now = if left {
+                self.new_way(pair).await
+            } else {
+                self.as_saved(pair)
+            };
+            if !syncs(&now) {
                 break;
             }
         }
@@ -1928,6 +2214,26 @@ impl Devices {
             self.record(pair, &result, ignored, trigger);
         }
         result
+    }
+
+    /// `pair` as it is saved now: each round of a run starts from that.
+    fn as_saved(&self, pair: &Pair) -> Pair {
+        let stored = self.store.lock().get_pair(&pair.id).ok().flatten();
+        stored.unwrap_or_else(|| pair.clone())
+    }
+
+    /// Waits a moment for a connection `pair` may use, after its person chose another way in the
+    /// middle of a run: it is looked for from the moment that was saved. Returns the pair as it is
+    /// saved by then: the person may choose again, or take the choice back, meanwhile.
+    async fn new_way(&self, pair: &Pair) -> Pair {
+        let until = tokio::time::Instant::now() + NEW_WAY_WAIT;
+        loop {
+            let now = self.as_saved(pair);
+            if !syncs(&now) || !self.links_for(&now).is_empty() || tokio::time::Instant::now() >= until {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     /// A new pair waits for its preview with devices too: nothing moves until the person starts it
@@ -2032,22 +2338,29 @@ impl Devices {
         let _ = s.set_pair_status(&pair.id, &st);
     }
 
+    /// The member at the other end of `link` leaves the folder out of what it shares: asks whether
+    /// that is only for the way this device asked, keeps the answer for the folder's status and
+    /// returns it. A member on an earlier version doesn't know the question, and nothing is said.
+    async fn ask_other_way(&self, link: &RunLink<'_>, share: ShareId, pair: &Pair) -> bool {
+        let refused = link.link.other_way(share).await.unwrap_or(false);
+        let key = (pair.id.clone(), link.peer());
+        let new = if refused {
+            self.refused_by().insert(key, pair.find_by.clone()).is_none()
+        } else {
+            self.refused_by().remove(&key).is_some()
+        };
+        if new {
+            self.changed();
+        }
+        refused
+    }
+
     /// The connected devices this pair syncs with.
     fn links_for(&self, pair: &Pair) -> Vec<QuicLink> {
         let members: HashSet<DeviceId> = self.members().iter().map(|m| m.id).collect();
         // A pair kept to the LAN is never synced over a link beyond it (security review 2026-10,
-        // FR-N11).
-        let links: Vec<QuicLink> = self
-            .links()
-            .values()
-            .filter(|l| members.contains(&l.peer()))
-            .cloned()
-            .collect();
-        // (A statement of its own: `on_lan` takes the links lock again.)
-        let links: Vec<QuicLink> = links
-            .into_iter()
-            .filter(|l| pair.reach != wasl_core::Reach::Lan || self.on_lan(l))
-            .collect();
+        // FR-N11), nor one whose devices are to find each other one way over another.
+        let links: Vec<QuicLink> = members.iter().filter_map(|id| self.link_for(*id, pair)).collect();
         // Only the devices this pair is shared with here, by the rule that decides whom it is
         // served to (docs/INTRODUCTIONS.md §3.2): nothing is taken from, or announced to, a
         // device off its list or still new here (security review 2026-10).
@@ -2061,7 +2374,8 @@ impl Devices {
     /// What the pair's next sync with the connected devices would do: this folder is scanned and
     /// compared with what each device that shares the pair reports. No file is moved, changed or
     /// asked for. Refused with [`EngineError::Said`] when there is no device to compare with yet
-    /// (`wait.*`) or there won't be until something is changed (`refused.*`).
+    /// (`wait.*`) or there won't be until something is changed (`refused.*`, or `folder.refused_way`
+    /// as the folder says it when the other device shares it only another way).
     pub async fn preview(&self, pair: &Pair) -> wasl_engine::Result<Preview> {
         let watch = PreviewWatch::new(&pair.id, Arc::default(), None);
         self.preview_watched(pair, &watch).await
@@ -2096,19 +2410,48 @@ impl Devices {
             self.key.id(),
             Arc::new(SystemClock),
         );
-        let links = tokio::select! {
-            l = self.links_sharing(pair, share) => l?,
-            () = stop.cancelled() => return Err(EngineError::Cancelled),
-        };
         // The scan keeps the lock too: a caller that drops this preview doesn't free the pair while
         // its files are still being read.
         let pair_lock = Arc::new(pair_lock);
-        sync.scan_watched(watch, pair_lock.clone()).await?;
-        watch.enter(Phase::ListingRemote);
-        let peers: Vec<&dyn PeerLink> = links.iter().map(|l| l as &dyn PeerLink).collect();
-        let (mut preview, silent) = tokio::select! {
-            p = sync.preview(&peers) => p?,
-            () = stop.cancelled() => return Err(EngineError::Cancelled),
+        let mut scanned = false;
+        let (mut preview, silent) = loop {
+            // As in a run: the way chosen by now, and the devices that share the pair for it.
+            let (now, left) = (self.as_saved(pair), AtomicBool::new(false));
+            let links = tokio::select! {
+                l = self.links_sharing(&now, share, &left) => l?,
+                () = stop.cancelled() => return Err(EngineError::Cancelled),
+            };
+            if !scanned {
+                sync.scan_watched(watch, pair_lock.clone()).await?;
+                watch.enter(Phase::ListingRemote);
+                scanned = true;
+            }
+            let peers: Vec<&dyn PeerLink> = links.iter().map(|l| l as &dyn PeerLink).collect();
+            let heard = async {
+                let e = match sync.preview(&peers).await {
+                    Ok(done) => return Ok(Some(done)),
+                    Err(e) => e,
+                };
+                // Cut short by a choice on either side: once more, with those that share it now.
+                for link in &links {
+                    if link.left() || link.shared().await.is_ok_and(|s| !s.contains(&share)) {
+                        return Ok(None);
+                    }
+                }
+                // Left, and the choice taken back since.
+                if left.load(Ordering::Relaxed) {
+                    Ok(None)
+                } else {
+                    Err(e)
+                }
+            };
+            let heard = tokio::select! {
+                h = heard => h?,
+                () = stop.cancelled() => return Err(EngineError::Cancelled),
+            };
+            if let Some(done) = heard {
+                break done;
+            }
         };
         if preview.plan.summary.local_files > 0 {
             for m in self.members().iter().filter(|m| silent.contains(&m.id)) {
@@ -2130,7 +2473,12 @@ impl Devices {
     }
 
     /// The connected devices that have the pair's folder, or why there are none.
-    async fn links_sharing(&self, pair: &Pair, share: ShareId) -> wasl_engine::Result<Vec<QuicLink>> {
+    async fn links_sharing<'a>(
+        &'a self,
+        pair: &'a Pair,
+        share: ShareId,
+        left: &'a AtomicBool,
+    ) -> wasl_engine::Result<Vec<RunLink<'a>>> {
         let names = |of: &[DeviceId]| {
             let members = self.members();
             let named = members.iter().filter(|m| of.contains(&m.id));
@@ -2153,10 +2501,12 @@ impl Devices {
                 Values::default(),
             ));
         }
-        let (mut links, mut without) = (Vec::new(), Vec::new());
+        let (mut links, mut without, mut another_way) = (Vec::new(), Vec::new(), Vec::new());
         for link in self.links_for(pair) {
+            let link = RunLink::new(self, link, pair, left);
             match link.shared().await {
                 Ok(s) if s.contains(&share) => links.push(link),
+                Ok(_) if self.ask_other_way(&link, share, pair).await => another_way.push(link.peer()),
                 Ok(_) => without.push(link.peer()),
                 // A connection that no longer answers is no connection.
                 Err(_) => {}
@@ -2165,14 +2515,24 @@ impl Devices {
         if !links.is_empty() {
             return Ok(links);
         }
-        Err(if without.is_empty() {
+        Err(if !another_way.is_empty() {
+            EngineError::said("folder.refused_way", names(&another_way).folder(&pair.name))
+        } else if without.is_empty() {
             EngineError::said("wait.device_not_connected", names(&offered))
         } else {
             EngineError::said("wait.folder_not_accepted", names(&without))
         })
     }
 
-    async fn sync_once(&self, pair: &Pair) -> (RunOutcome, u32) {
+    /// Also returns whether a connection was left because the person chose another way meanwhile.
+    /// `untold`: something changed here that the round before couldn't tell every device.
+    async fn sync_once(&self, pair: &Pair, untold: &mut bool) -> (RunOutcome, u32, bool) {
+        let left = AtomicBool::new(false);
+        let (outcome, ignored) = self.sync_over_links(pair, &left, untold).await;
+        (outcome, ignored, left.into_inner())
+    }
+
+    async fn sync_over_links(&self, pair: &Pair, left: &AtomicBool, untold: &mut bool) -> (RunOutcome, u32) {
         let stored = self.store.lock().share_id(&pair.id);
         let share = match stored {
             Ok(Some(s)) => match ShareId::from_hex(&s) {
@@ -2208,16 +2568,26 @@ impl Devices {
             Ok(s) => s,
             Err(e) => return (failed(e), 0),
         };
+        *untold |= scan.changed > 0;
         let links = self.links_for(pair);
+        let links: Vec<RunLink<'_>> = links
+            .into_iter()
+            .map(|l| RunLink::new(self, l, pair, left))
+            .collect();
         let (mut taken, mut deferred, mut failures) = (0, 0, Vec::new());
-        let mut news = scan.changed > 0;
         let (mut synced_with, mut summary) = (0usize, PlanSummary::default());
         let mut clashes: Vec<String> = Vec::new();
         let mut changed_since_planned: Vec<String> = Vec::new();
         for link in &links {
             match link.shared().await {
-                Ok(shared) if shared.contains(&share) => synced_with += 1,
+                Ok(shared) if shared.contains(&share) => {
+                    self.refused_by().remove(&(pair.id.clone(), link.peer()));
+                    synced_with += 1;
+                }
+                // The person chose another way: the next round goes that way.
+                _ if link.left() => continue,
                 Ok(_) => {
+                    self.ask_other_way(link, share, pair).await;
                     if let Err(e) = sync.not_shared_by(link.peer()) {
                         failures.push(format!("{}: {e}", link.peer()));
                     }
@@ -2225,16 +2595,36 @@ impl Devices {
                 }
                 Err(_) => {
                     // Only this one: a newer connection may have taken its place meanwhile.
-                    self.links().retain(|_, l| !l.is_same(link));
+                    self.links().retain(|_, l| !l.is_same(&link.link));
+                    self.routed().retain(|(l, _)| {
+                        let other = !l.is_same(&link.link);
+                        if !other {
+                            l.close();
+                        }
+                        other
+                    });
                     continue;
                 }
             }
-            match sync.pull(link).await {
-                Ok(r) => {
-                    taken += r.taken + r.conflicts;
+            let pulled = sync.pull(link).await;
+            // What was cut short by a choice on either side is no mistake: files that came stay, and
+            // the rest comes the way that was chosen.
+            let short = !matches!(&pulled, Ok(r) if r.deferred == 0);
+            if short && !link.left() && link.shared().await.is_ok_and(|s| !s.contains(&share)) {
+                self.ask_other_way(link, share, pair).await;
+            }
+            let cut =
+                short && (link.left() || self.refused_by().contains_key(&(pair.id.clone(), link.peer())));
+            match pulled {
+                Err(_) if cut => synced_with -= 1,
+                Ok(mut r) => {
                     // Also what only this device's index says anew, for the others to read again. Not
                     // while something waits: that pull reads the same again, and says the same.
-                    news |= r.taken + r.conflicts > 0 || (r.adopted > 0 && r.deferred == 0);
+                    *untold |= r.taken + r.conflicts > 0 || (r.adopted > 0 && r.deferred == 0);
+                    if cut {
+                        r.deferred = 0;
+                    }
+                    taken += r.taken + r.conflicts;
                     deferred += r.deferred + usize::from(r.truncated);
                     summary.downloads += r.received as u32;
                     summary.download_bytes += r.bytes_fetched;
@@ -2246,7 +2636,7 @@ impl Devices {
                 Err(e) => failures.push(format!("{}: {e}", link.peer())),
             }
         }
-        if news {
+        if *untold {
             // Tell the others to pull; a pull here is enough to learn our new sequence.
             let seq = self
                 .store
@@ -2260,6 +2650,8 @@ impl Devices {
                     let _ = link.notify(share, seq).await;
                 }
             }
+            // One left on the way here is told in the next round.
+            *untold = left.load(Ordering::Relaxed);
         }
         if synced_with == 0 && failures.is_empty() {
             // Nothing was synced: no device that has this folder is connected (#148).
@@ -2337,6 +2729,115 @@ impl Drop for Devices {
 /// Who answers pairing rounds while a code is open.
 type PairingHost = Arc<Mutex<Option<Arc<dyn PeerService>>>>;
 
+/// Whether `pair` syncs with devices.
+fn syncs(pair: &Pair) -> bool {
+    pair.enabled && pair.route != wasl_core::Route::Drive
+}
+
+/// A connection as one round of a run uses it. It ends for that round once the person chooses a way
+/// ([`Pair::find_by`]) the connection doesn't go: what was asked for is dropped, and nothing more is
+/// asked for.
+struct RunLink<'a> {
+    devices: &'a Devices,
+    link: QuicLink,
+    path: LinkPath,
+    /// The pair as the round began.
+    pair: &'a Pair,
+    /// Set for the round once one of its connections was left.
+    any_left: &'a AtomicBool,
+}
+
+impl<'a> RunLink<'a> {
+    fn new(devices: &'a Devices, link: QuicLink, pair: &'a Pair, any_left: &'a AtomicBool) -> Self {
+        let further = devices
+            .routed()
+            .iter()
+            .find(|(l, _)| l.is_same(&link))
+            .map(|f| f.1);
+        let path = further
+            .or_else(|| devices.path_of(&link.peer()))
+            .unwrap_or(LinkPath::Punched);
+        Self {
+            devices,
+            link,
+            path,
+            pair,
+            any_left,
+        }
+    }
+
+    /// Whether the choice was changed to one this connection doesn't fit.
+    fn left(&self) -> bool {
+        let now = self.devices.as_saved(self.pair);
+        // As saved together with the choice.
+        let internet = now.reach != wasl_core::Reach::Lan;
+        let left = now.find_by != self.pair.find_by
+            && !self.devices.takes(&self.link, self.path, &now.find_by, internet);
+        if left {
+            self.any_left.store(true, Ordering::Relaxed);
+        }
+        left
+    }
+
+    /// `asked`, unless the connection is left before the answer is there.
+    async fn unless_left<T>(&self, asked: impl Future<Output = PeerResult<T>>) -> PeerResult<T> {
+        let mut saved = self.devices.saved.subscribe();
+        tokio::pin!(asked);
+        loop {
+            if self.left() {
+                return Err(PeerError::NotShared);
+            }
+            tokio::select! {
+                biased;
+                Ok(()) = saved.changed() => {}
+                answer = &mut asked => return answer,
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PeerLink for RunLink<'_> {
+    fn peer(&self) -> DeviceId {
+        self.link.peer()
+    }
+    async fn shared(&self) -> PeerResult<Vec<ShareId>> {
+        self.unless_left(self.link.shared()).await
+    }
+    async fn changes_since(&self, pair: ShareId, since: u64, limit: usize) -> PeerResult<IndexPage> {
+        self.unless_left(self.link.changes_since(pair, since, limit))
+            .await
+    }
+    async fn chunk_list(&self, pair: ShareId, key: &str, blake3: Hash) -> PeerResult<ChunkList> {
+        self.unless_left(self.link.chunk_list(pair, key, blake3)).await
+    }
+    async fn chunk(&self, pair: ShareId, hash: Hash) -> PeerResult<Vec<u8>> {
+        self.unless_left(self.link.chunk(pair, hash)).await
+    }
+    async fn notify(&self, pair: ShareId, seq: u64) -> PeerResult<()> {
+        self.unless_left(self.link.notify(pair, seq)).await
+    }
+    // A run asks for nothing else.
+    async fn pair(&self, round: PairRound) -> PeerResult<PairReply> {
+        self.link.pair(round).await
+    }
+    async fn group_ops(&self, heads: Vec<OpId>) -> PeerResult<Vec<GroupOp>> {
+        self.link.group_ops(heads).await
+    }
+    async fn group_changed(&self) -> PeerResult<()> {
+        self.link.group_changed().await
+    }
+    async fn offers(&self) -> PeerResult<Vec<wasl_net::Offer>> {
+        self.link.offers().await
+    }
+    async fn addresses(&self, ours: Vec<SocketAddr>) -> PeerResult<Vec<SocketAddr>> {
+        self.link.addresses(ours).await
+    }
+    async fn about(&self) -> PeerResult<wasl_net::peer::About> {
+        self.link.about().await
+    }
+}
+
 /// What the endpoint serves: sync requests for members only, pairing rounds while a code is open.
 struct Gate {
     inner: Arc<DeviceService>,
@@ -2361,6 +2862,16 @@ impl Gate {
             self.addresses.heard_from(peer);
         }
         member
+    }
+
+    /// Tells the app when a member was refused a folder for its way, or is served it again.
+    fn tell_refusals(&self) {
+        if self.inner.refusals_changed() {
+            let told = self.on_change.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(told) = told {
+                told();
+            }
+        }
     }
 }
 
@@ -2387,7 +2898,9 @@ impl PeerService for Gate {
         if !self.member(peer) {
             return Err(PeerError::NotShared);
         }
-        self.inner.changes_since(peer, pair, since, limit).await
+        let page = self.inner.changes_since(peer, pair, since, limit).await;
+        self.tell_refusals();
+        page
     }
 
     async fn chunk_list(
@@ -2478,6 +2991,16 @@ impl PeerService for Gate {
         wasl_net::peer::About {
             kind: self.member(peer).then(|| self.kind.as_str().to_owned()),
         }
+    }
+
+    async fn other_way(&self, peer: DeviceId, pair: ShareId) -> bool {
+        let refused = self.member(peer) && self.inner.other_way(peer, pair).await;
+        self.tell_refusals();
+        refused
+    }
+
+    async fn way_left(&self, peer: DeviceId, pair: ShareId) {
+        self.inner.way_left(peer, pair).await;
     }
 
     fn for_remote(&self, remote: SocketAddr) -> Option<Arc<dyn PeerService>> {
@@ -2664,7 +3187,33 @@ mod tests {
     }
 
     #[test]
-    fn of_several_failures_the_update_is_told_else_the_last_address() {
+    fn a_code_carries_the_addresses_of_the_networks_asked_for() {
+        let adapter = |name: &str, ip: &str| wasl_net::nets::Interface {
+            name: name.into(),
+            ip: ip.parse().unwrap(),
+            up: true,
+            broadcast: None,
+        };
+        let mut all = vec![adapter("tailscale0", "100.64.0.1")];
+        all.extend((1..=9).map(|i| adapter("eth0", &format!("192.168.{i}.4"))));
+        let own: std::net::IpAddr = "100.64.0.1".parse().unwrap();
+        let nets = Nets::new(Arc::new(move || Ok(all.clone())), Arc::new(move |_| Some(own)));
+        let of = |by: FindBy| {
+            let addrs = own_addrs_by(&nets, "0.0.0.0:4242".parse().unwrap(), &by, 8);
+            addrs.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        let auto = of(FindBy::Automatic);
+        assert_eq!(8, auto.len());
+        assert_eq!("192.168.1.4:4242", auto[0], "home first");
+        assert_eq!("100.64.0.1:4242", auto[7], "Tailscale always fits");
+        assert_eq!(vec!["100.64.0.1:4242"], of(FindBy::Tailscale));
+        let home = of(FindBy::HomeNetwork);
+        assert_eq!(8, home.len());
+        assert!(home.iter().all(|a| a.starts_with("192.168.")), "{home:?}");
+    }
+
+    #[test]
+    fn of_several_failures_the_update_is_told_then_the_reset_else_the_last_address() {
         let failed = |at, m: &str| (at, ConnectError::Failed(m.into()));
         let update = |at| {
             let n = DeviceNeedsUpdate::new(wasl_proto::UpdateSide::Peer, "x", None, Lang::En);
@@ -2675,7 +3224,16 @@ mod tests {
         assert_eq!(refused, telling(refused.clone(), silent.clone()));
         assert_eq!(refused, telling(silent, refused.clone()));
         assert_eq!(update(0), telling(update(0), refused.clone()));
-        assert_eq!(update(0), telling(refused, update(0)));
+        assert_eq!(update(0), telling(refused.clone(), update(0)));
+        // A device that was reset says less than an update and more than any other failure.
+        let reset = {
+            let r = DeviceWasReset::new(ResetSide::Peer, "x", "Phone", Lang::En);
+            (0, ConnectError::WasReset(Box::new(r)))
+        };
+        assert_eq!(reset, telling(reset.clone(), refused.clone()));
+        assert_eq!(reset, telling(refused, reset.clone()));
+        assert_eq!(update(0), telling(reset.clone(), update(0)));
+        assert_eq!(update(0), telling(update(0), reset));
     }
 
     #[test]
