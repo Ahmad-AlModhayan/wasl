@@ -3201,3 +3201,32 @@ async fn the_warning_for_an_edited_export_that_moves_says_where_it_goes() {
         assert_eq!(usize::from(case != "format"), binned, "{case}");
     }
 }
+
+/// The window is each file's own: one recorded just after it was modified stays untrusted even
+/// when the run goes on long after it (an edit in the same tick of a coarse clock keeps both its
+/// size and its time).
+#[tokio::test]
+async fn a_file_recorded_just_after_it_was_modified_is_not_as_last_synced_however_late_the_run_ends() {
+    let w = World::new();
+    let real_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    // The run ends an hour after the file was modified.
+    w.clock.0.store(real_now + 3_600_000, Ordering::SeqCst);
+    w.write("early.txt", "early");
+    w.write("older.txt", "older");
+    filetime::set_file_mtime(
+        w.path("older.txt"),
+        filetime::FileTime::from_unix_time(real_now / 1000 - 3600, 0),
+    )
+    .unwrap();
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    let id = w.pair_id.clone();
+    assert!(!w.engine.as_last_synced(&id, "early.txt"));
+    assert!(w.engine.as_last_synced(&id, "older.txt"));
+    // And the mark costs no second upload: the next run finds nothing to do.
+    let again = w.sync().await;
+    assert_eq!(RunStatus::Success, again.status);
+    assert_eq!(0, again.summary.map_or(0, |s| s.uploads));
+}
