@@ -43,6 +43,17 @@ pub struct RemoteInfo {
     pub version: Option<i64>,
 }
 
+/// Where an item is, asked by its id ([`Remote::whereabouts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Whereabouts {
+    /// This remote cannot tell.
+    Unknown,
+    /// In the bin, or no longer there for this account.
+    Gone,
+    /// There, in this folder. `None`: in no folder this account can see.
+    In(Option<String>),
+}
+
 /// One upload.
 pub struct UploadSpec<'a> {
     pub src: &'a Path,
@@ -173,6 +184,13 @@ pub trait Remote: Send + Sync {
     /// in the bin itself, about what was put in it meanwhile. The default can't tell, and says no.
     async fn is_empty_folder(&self, _id: &str, _drive_id: Option<&str>) -> Result<bool> {
         Ok(false)
+    }
+
+    /// Where the item is now, read past any listing cache: a listing can leave out an item that is
+    /// there, so one that is missing from it is asked about before anything is deleted for it. For
+    /// files and folders. A gone item is an answer, not an error.
+    async fn whereabouts(&self, _id: &str) -> Result<Whereabouts> {
+        Ok(Whereabouts::Unknown)
     }
 
     async fn create_folder(&self, parent_id: &str, name: &str) -> Result<RemoteInfo>;

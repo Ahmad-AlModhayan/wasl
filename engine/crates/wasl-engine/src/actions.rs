@@ -6,6 +6,7 @@ use crate::apply::{Apply, BIN_RETENTION_MS, local_versions_kept};
 use crate::engine::Engine;
 use crate::error::{EngineError, Result};
 use crate::executor::Executor;
+use crate::missing::Missing;
 use crate::support::{CancelToken, Tracker, new_id};
 use std::sync::{Arc, Mutex};
 use wasl_core::names::conflict_name;
@@ -112,6 +113,12 @@ impl Engine {
         .expecting(prepared.input.local.values());
         #[cfg(any(test, feature = "test-support"))]
         let apply = apply.with_fault(self.fault());
+        let missing = Missing::new(
+            &plan,
+            &prepared.input.baseline,
+            &prepared.input.remote,
+            prepared.listed,
+        );
         let exec = Arc::new(Executor {
             pair: pair.clone(),
             run_id: run_id.clone(),
@@ -132,6 +139,7 @@ impl Engine {
             fatal: Mutex::new(None),
             first_error: Mutex::new(None),
             incoming: Mutex::new(Default::default()),
+            missing,
         });
         exec.execute(&plan).await;
         let stats = exec.stats.lock().unwrap_or_else(|p| p.into_inner()).clone();

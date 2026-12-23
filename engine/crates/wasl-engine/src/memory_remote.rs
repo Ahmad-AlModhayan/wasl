@@ -1,7 +1,9 @@
 //! An in-memory Drive: real ids, versions, MD5s, a bin, duplicate names and failure injection, so
 //! whole runs can be tested without the network.
 
-use crate::remote::{ItemUpdate, Listing, Named, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec};
+use crate::remote::{
+    ItemUpdate, Listing, Named, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec, Whereabouts,
+};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
@@ -50,6 +52,8 @@ pub enum Op {
     Upload,
     CreateFolder,
     Trash,
+    /// [`Remote::whereabouts`].
+    Whereabouts,
 }
 
 #[derive(Default)]
@@ -525,6 +529,20 @@ impl Remote for MemoryRemote {
             Some(n) if !n.trashed => Ok(Some(info(id, n))),
             _ => Err(DriveError::NotFound(id.into())),
         }
+    }
+
+    async fn whereabouts(&self, id: &str) -> Result<Whereabouts> {
+        self.enter(Op::Whereabouts, None)?;
+        let s = self.st();
+        // As on Drive, what is in a folder in the bin is in the bin too.
+        let mut at = Some(id);
+        while let Some(i) = at {
+            match s.nodes.get(i) {
+                Some(n) if !n.trashed => at = n.parent.as_deref(),
+                _ => return Ok(Whereabouts::Gone),
+            }
+        }
+        Ok(Whereabouts::In(s.nodes.get(id).and_then(|n| n.parent.clone())))
     }
 
     async fn upload_with_properties(

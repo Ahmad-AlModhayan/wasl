@@ -6,6 +6,7 @@ use crate::apply::{Apply, count_setting};
 use crate::beside_devices;
 use crate::error::{EngineError, Result};
 use crate::executor::Executor;
+use crate::missing::Missing;
 use crate::remote::Remote;
 use crate::support::{CancelToken, Clock, HashCache, Phase, Progress, ProgressListener, Tracker, new_id};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -269,6 +270,8 @@ pub(crate) struct Prepared {
     pub(crate) local: Arc<dyn LocalFs>,
     pub(crate) remote: Arc<dyn Remote>,
     pub(crate) remote_ids: HashMap<String, String>,
+    /// Ids of everything Drive listed, what the rules leave out too, and of the folders it is in.
+    pub(crate) listed: HashSet<String>,
     pub(crate) hashes: Arc<HashCache>,
     /// The trees the plan was made from (ignored and unreadable keys already removed).
     pub(crate) input: PlanInput,
@@ -951,6 +954,27 @@ impl Engine {
         .expecting(prepared.input.local.values());
         #[cfg(any(test, feature = "test-support"))]
         let apply = apply.with_fault(self.fault.clone());
+        // A folder replaced on Drive by another of its name: the one that is there now is the one to
+        // ask about if a later listing lacks it.
+        for (key, r) in prepared.input.remote.iter().filter(|(_, r)| r.is_dir) {
+            if let Some(b) = prepared.input.baseline.get(key)
+                && b.is_dir
+                // Still listed elsewhere, the old one tells where the files of this folder went.
+                && b.remote_id.as_ref().is_some_and(|id| *id != r.id && !prepared.listed.contains(id))
+            {
+                let b = wasl_core::BaselineEntry {
+                    remote_id: Some(r.id.clone()),
+                    ..b.clone()
+                };
+                self.store.lock().put_baseline(&pair.id, &b)?;
+            }
+        }
+        let missing = Missing::new(
+            &prepared.plan,
+            &prepared.input.baseline,
+            &prepared.input.remote,
+            prepared.listed,
+        );
         let exec = Arc::new(Executor {
             pair: pair.clone(),
             run_id: run_id.to_owned(),
@@ -970,6 +994,7 @@ impl Engine {
             fatal: Mutex::new(None),
             first_error: Mutex::new(None),
             incoming: Mutex::new(HashSet::new()),
+            missing,
             apply,
         });
         exec.execute(&prepared.plan).await;
@@ -1260,6 +1285,12 @@ impl Engine {
             }
         };
 
+        let listed_ids = listing
+            .entries
+            .iter()
+            .flat_map(|e| [Some(e.id.clone()), e.parent_id.clone()])
+            .flatten()
+            .collect();
         let listed = started.elapsed();
         tracker.update(|p| p.phase = Phase::ScanningLocal);
         let builder = rules_builder(pair);
@@ -1665,6 +1696,7 @@ impl Engine {
             local,
             remote,
             remote_ids,
+            listed: listed_ids,
             hashes,
             input,
             unreadable,

@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use wasl_core::RunStatus;
 use wasl_core::conditions::{Conditions, DeviceState};
 use wasl_drive::{DriveClient, DriveClientConfig, DriveEndpoints, DriveError, DriveNodeCache, TokenProvider};
-use wasl_engine::{DriveRemote, Engine, EngineConfig, Environment, Remote, SystemClock, Trigger};
+use wasl_engine::{
+    DriveRemote, Engine, EngineConfig, Environment, Remote, SystemClock, Trigger, Whereabouts,
+};
 use wasl_fs::{LocalFs, StdFs};
 use wasl_store::{Pair, SharedStore, Store};
 use wiremock::matchers::{method, path, query_param};
@@ -556,4 +558,56 @@ async fn an_item_found_by_name_is_in_the_next_listing_though_the_change_list_is_
     assert_eq!(vec!["A", "ROOT"], remote.folders_above("A").await.unwrap());
     // My Drive's alias is answered with its own ID.
     assert_eq!(vec!["ROOT"], remote.folders_above("root").await.unwrap());
+}
+
+/// Where an item is, asked by its id: an item in the bin and one that isn't there are answers, and
+/// Drive not answering is an error, never "gone".
+#[tokio::test]
+async fn drive_says_where_an_item_is_by_its_id() {
+    let server = MockServer::builder().start().await;
+    for (id, more) in [
+        ("here", r#""trashed":false,"parents":["DIR"]"#),
+        ("binned", r#""trashed":true,"parents":["DIR"]"#),
+        ("shared", r#""trashed":false"#),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/drive/v3/files/{id}")))
+            .respond_with(json(format!(
+                r#"{{"id":"{id}","name":"{id}","mimeType":"text/plain",{more}}}"#
+            )))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/drive/v3/files/refused"))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = SharedStore::new(Store::open(dir.path().join("wasl.db")).unwrap());
+    let client = Arc::new(DriveClient::with_http(
+        DriveClient::http_client_builder().build().unwrap(),
+        Arc::new(Tokens),
+        DriveClientConfig {
+            endpoints: DriveEndpoints {
+                base: format!("{}/drive/v3", server.uri()),
+                upload: format!("{}/upload/drive/v3", server.uri()),
+            },
+            ..DriveClientConfig::default()
+        },
+    ));
+    let remote = DriveRemote {
+        account: ACCOUNT.into(),
+        client: client.clone(),
+        cache: Arc::new(DriveNodeCache::new(client, Arc::new(store.clone()))),
+        sessions: Arc::new(store.clone()),
+        flagged: Default::default(),
+    };
+
+    let here = remote.whereabouts("here").await.unwrap();
+    assert_eq!(Whereabouts::In(Some("DIR".into())), here);
+    assert_eq!(Whereabouts::Gone, remote.whereabouts("binned").await.unwrap());
+    assert_eq!(Whereabouts::Gone, remote.whereabouts("nothing").await.unwrap());
+    assert_eq!(Whereabouts::In(None), remote.whereabouts("shared").await.unwrap());
+    assert!(remote.whereabouts("refused").await.is_err());
 }

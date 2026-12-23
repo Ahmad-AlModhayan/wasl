@@ -20,6 +20,7 @@ mod executor;
 pub mod fault;
 mod journal;
 mod memory_remote;
+mod missing;
 mod on_demand;
 mod oplog;
 mod pair_lock;
@@ -59,7 +60,9 @@ pub use on_demand::{DriveSource, RemoteSource, VaultV1Source, view_tree};
 pub use oplog::{OPLOG_FORMAT_VERSION, OplogEntry, OplogOpEntry, OplogPage, rfc3339};
 pub use pair_lock::{PairGuard, PairLocks};
 pub use plain_guard::PlainGuard;
-pub use remote::{ItemUpdate, Listing, Named, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec};
+pub use remote::{
+    ItemUpdate, Listing, Named, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec, Whereabouts,
+};
 pub use support::{CancelToken, Clock, Phase, Progress, ProgressListener, SystemClock, stamp_utc};
 pub use syncthing::syncthing_folder;
 pub use undo::{
