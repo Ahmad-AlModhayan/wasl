@@ -49,6 +49,9 @@ pub struct PairingStatus {
     /// agents read this, not the sentence.
     #[serde(default)]
     pub failure: Option<String>,
+    /// How the other device is to reach this one, as chosen when the code was made (inviter).
+    #[serde(default)]
+    pub find_by: crate::FindBy,
 }
 
 /// What a device is, for the icon and the word beside its name.

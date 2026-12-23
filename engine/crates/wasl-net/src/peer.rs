@@ -231,6 +231,18 @@ pub trait PeerService: Send + Sync {
         None
     }
 
+    /// Whether `pair` is kept from `peer` only because of the way this request came
+    /// ([`crate::proto::Request::OtherWay`]).
+    async fn other_way(&self, _peer: DeviceId, _pair: ShareId) -> bool {
+        false
+    }
+
+    /// Ends once `pair` may no longer go to `peer` the way this request came, because its person
+    /// chose another one meanwhile: what is still on its way out is cut then.
+    async fn way_left(&self, _peer: DeviceId, _pair: ShareId) {
+        std::future::pending().await
+    }
+
     /// A connection `peer` made itself, and asked something over, has ended.
     fn disconnected(&self, _peer: DeviceId) {}
 }
@@ -259,6 +271,11 @@ pub trait PeerLink: Send + Sync {
     async fn addresses(&self, ours: Vec<SocketAddr>) -> PeerResult<Vec<SocketAddr>>;
     /// What the peer says it is. A device from before this request answers with a protocol error.
     async fn about(&self) -> PeerResult<About>;
+    /// Whether the peer keeps `pair` from this device only because of the way this link goes. A
+    /// device from before this request answers with a protocol error.
+    async fn other_way(&self, _pair: ShareId) -> PeerResult<bool> {
+        Ok(false)
+    }
 }
 
 /// A link that calls the other device's service directly, as `me`.
@@ -341,6 +358,10 @@ impl PeerLink for LocalLink {
 
     async fn addresses(&self, ours: Vec<SocketAddr>) -> PeerResult<Vec<SocketAddr>> {
         Ok(self.service.addresses(self.me, ours).await)
+    }
+
+    async fn other_way(&self, pair: ShareId) -> PeerResult<bool> {
+        Ok(self.service.other_way(self.me, pair).await)
     }
 
     async fn about(&self) -> PeerResult<About> {

@@ -27,7 +27,10 @@ use wasl_net::{
 };
 
 use crate::devices::{Devices, clean_name, one_after_another};
-use wasl_proto::UpdateSide;
+use wasl_core::FindBy;
+use wasl_net::pairing::MAX_ADDRS;
+use wasl_proto::words::{Rendered, Values, render};
+use wasl_proto::{Lang, UpdateSide};
 
 /// How often the joiner asks the inviter for news.
 const POLL: Duration = Duration::from_millis(300);
@@ -38,7 +41,6 @@ const CANDIDATE_WAIT: Duration = Duration::from_secs(15);
 
 /// The catalogue words of a pairing failure, in English: what `PairingStatus::message` carries.
 fn words_en(key: &str) -> String {
-    use wasl_proto::words::{Lang, Values, render};
     render(key, &Values::default(), Lang::En, None, &[], &mut |_| {}).text
 }
 
@@ -71,8 +73,38 @@ fn idle() -> PairingStatus {
         confirmed_here: false,
         message: None,
         failure: None,
+        find_by: FindBy::Automatic,
     }
 }
+
+/// Why no pairing code was made: a catalogue entry (`pair.*`) and its values. Its `Display` is the
+/// English.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotInvited {
+    pub key: &'static str,
+    pub values: Box<Values>,
+}
+
+impl NotInvited {
+    fn new(key: &'static str) -> Self {
+        Self {
+            key,
+            values: Box::default(),
+        }
+    }
+
+    pub fn words(&self, lang: Lang) -> Rendered {
+        render(self.key, &self.values, lang, None, &[], &mut |_| {})
+    }
+}
+
+impl std::fmt::Display for NotInvited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.words(Lang::En).text)
+    }
+}
+
+impl std::error::Error for NotInvited {}
 
 /// The one pairing this daemon runs at a time, and what the screens show about it.
 pub struct Pairing {
@@ -113,23 +145,29 @@ impl Pairing {
         matches!(self.status().stage, PairingStage::Waiting | PairingStage::Confirm)
     }
 
-    /// Opens an invitation: a pairing endpoint on every interface, and the code to show.
-    pub fn invite(&self) -> Result<PairingStatus, String> {
+    /// [`Pairing::invite_by`] with the way left to the devices.
+    pub fn invite(&self) -> Result<PairingStatus, NotInvited> {
+        self.invite_by(&FindBy::Automatic)
+    }
+
+    /// Opens an invitation: a pairing endpoint on every interface, and the code to show. The code
+    /// (not the 8 characters, which carry no address) holds the addresses that fit `find_by`: all
+    /// of this device's by default, at home first and then over Tailscale. Without one that fits
+    /// nothing is opened. Who is answered does not depend on it.
+    pub fn invite_by(&self, find_by: &FindBy) -> Result<PairingStatus, NotInvited> {
         if self.busy() {
-            return Err("A device is already being added. Finish or cancel that first.".into());
+            return Err(NotInvited::new("pair.already_open"));
         }
+        let addrs = self.devices.invite_addrs(find_by, MAX_ADDRS).map_err(|key| {
+            let mut e = NotInvited::new(key);
+            if let FindBy::Address { address } = find_by {
+                *e.values = Values::default().device(address.clone());
+            }
+            e
+        })?;
         self.epoch.fetch_add(1, Ordering::SeqCst);
-        let bound = self.devices.local_addr().map_err(|e| e.to_string())?;
-        // Listening everywhere: every LAN address; listening on one address: that one.
-        let addrs = if bound.ip().is_unspecified() {
-            wasl_net::holepunch::local_addrs(bound, wasl_core::Reach::Lan).lan
-        } else {
-            vec![bound]
-        };
-        if addrs.is_empty() {
-            return Err("This computer has no network address other devices could reach.".into());
-        }
-        let mut invitation = Invitation::new(self.devices.id(), addrs, now()).map_err(|e| e.to_string())?;
+        let mut invitation =
+            Invitation::new(self.devices.id(), addrs, now()).map_err(|_| NotInvited::new("pair.other"))?;
         // The same invitation also reads as 8 characters a person can type.
         let short = invitation.enable_short_code().to_string();
         let code = invitation.code().to_qr();
@@ -172,6 +210,7 @@ impl Pairing {
             code: Some(code),
             short_code: Some(short),
             expires_at: Some(expires_at),
+            find_by: find_by.clone(),
             ..idle()
         };
         *self.status.lock().unwrap_or_else(|p| p.into_inner()) = status.clone();
