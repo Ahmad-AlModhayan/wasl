@@ -3,8 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 use wasl_proto::{
-    BinEntry, ConflictChoice, ConflictUndo, DeviceStatus, FolderStatus, Lang, OplogStatus, OverallState,
-    OverallStatus, Pair, Progress, RunOutcome, SignInCause, Trigger, VersionRef,
+    BinEntry, ConflictChoice, ConflictUndo, DeviceStatus, FindBy, FolderStatus, Lang, OplogStatus,
+    OverallState, OverallStatus, Pair, Progress, RunOutcome, SignInCause, Trigger, VersionRef,
 };
 pub use wasl_proto::{
     DeviceInfo, DeviceKind, DevicePort, DevicesInfo, LinkPath, OfferInfo, OfferStatus, PairSharing,
@@ -64,6 +64,54 @@ impl VersionRange {
     }
 }
 
+/// A pair as a client saves it whole: on the wire the same object as [`Pair`]. An app from before
+/// `find_by` leaves that field out, and so says nothing about it. (Every other field is required, or
+/// has "as stored" as its empty value.)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WholePair {
+    pair: Pair,
+    knows_find_by: bool,
+}
+
+impl WholePair {
+    /// The pair to save over `stored`: what the client said nothing about is as stored.
+    pub fn over(self, stored: Option<&Pair>) -> Pair {
+        let mut pair = self.pair;
+        if let Some(stored) = stored.filter(|_| !self.knows_find_by) {
+            pair.find_by = stored.find_by.clone();
+        }
+        pair
+    }
+
+    pub fn id(&self) -> &str {
+        &self.pair.id
+    }
+}
+
+impl From<Pair> for WholePair {
+    fn from(pair: Pair) -> Self {
+        Self {
+            pair,
+            knows_find_by: true,
+        }
+    }
+}
+
+impl Serialize for WholePair {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.pair.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for WholePair {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let fields = serde_json::Value::deserialize(d)?;
+        let knows_find_by = fields.get("find_by").is_some();
+        let pair = serde_json::from_value(fields).map_err(serde::de::Error::custom)?;
+        Ok(Self { pair, knows_find_by })
+    }
+}
+
 /// What a client asks. Results are typed per request (see `Client`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -87,9 +135,10 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lang: Option<Lang>,
     },
-    /// As [`Request::CreatePair`] for the `lang`.
+    /// As [`Request::CreatePair`] for the `lang`. A field the client leaves out because it doesn't
+    /// know it stays as stored ([`WholePair`]).
     UpdatePair {
-        pair: Pair,
+        pair: WholePair,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lang: Option<Lang>,
     },
@@ -342,7 +391,12 @@ pub enum Request {
         id: String,
     },
     /// Opens a pairing code for a new device to join this computer's group.
-    InviteDevice,
+    InviteDevice {
+        /// How that device is to reach this one: `automatic` (also when absent, as an older app
+        /// asks), `home_network`, `tailscale` or a typed address.
+        #[serde(default, skip_serializing_if = "FindBy::is_automatic")]
+        find_by: FindBy,
+    },
     /// Joins the device whose code was scanned or pasted.
     JoinDevice {
         code: String,
@@ -1166,7 +1220,23 @@ pub enum Frame {
 #[cfg(test)]
 mod tests {
     use super::{DaemonStatus, ErrorKind, OPLOG_LIST_MAX, Overall, RemoteError, Request};
+    use wasl_proto::FindBy;
     use wasl_proto::OverallState;
+
+    #[test]
+    fn an_older_apps_request_for_a_code_still_asks_for_automatic() {
+        let old = r#"{"op":"invite_device"}"#;
+        let Request::InviteDevice { find_by } = serde_json::from_str(old).unwrap() else {
+            panic!("another request");
+        };
+        assert_eq!(FindBy::Automatic, find_by);
+        // And automatic is asked for as an older daemon reads it.
+        let sent = serde_json::to_string(&Request::InviteDevice { find_by }).unwrap();
+        assert_eq!(old, sent);
+        let find_by = FindBy::Tailscale;
+        let chosen = serde_json::to_value(Request::InviteDevice { find_by }).unwrap();
+        assert_eq!("tailscale", chosen["find_by"]);
+    }
 
     #[test]
     fn an_oplog_list_request_without_limit_gets_the_daemon_cap() {

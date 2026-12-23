@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use wasl_core::conditions::DeviceState;
-use wasl_core::{Reach, Route, RunStatus, SyncMode};
+use wasl_core::{FindBy, Reach, Route, RunStatus, SyncMode};
 use wasl_devices::{DeviceConfig, Devices};
 use wasl_drive::DriveError;
 use wasl_engine::{
@@ -219,6 +219,8 @@ async fn the_devices_side_stays_as_it_was() {
         .unwrap();
     a.write("old.txt", "old");
     settle(&a, &b).await;
+    // Chosen once they are in step: these devices have no Tailscale between them.
+    a.change(|p| p.find_by = FindBy::Tailscale);
     let index = a.store.lock().load_index("p").unwrap();
     assert!(index.is_some());
 
@@ -229,8 +231,8 @@ async fn the_devices_side_stays_as_it_was() {
         (p.account_id.as_deref(), Some(&*p.remote_path))
     );
     assert_eq!(
-        (Reach::LanAndInternet, SyncMode::TwoWay, 45),
-        (p.reach, p.method, p.interval_minutes)
+        (Reach::LanAndInternet, FindBy::Tailscale, SyncMode::TwoWay, 45),
+        (p.reach, p.find_by.clone(), p.method, p.interval_minutes)
     );
     let s = a.store.lock();
     assert_eq!(Some(SHARE.to_hex()), s.share_id("p").unwrap());

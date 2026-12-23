@@ -139,6 +139,8 @@ fn canned_status(id: &str, name: &str, lang: wasl_proto::Lang) -> wasl_proto::Fo
         last_synced_at: None,
         last_runs: Vec::new(),
         peers: Vec::new(),
+        find_by: Default::default(),
+        route_note: None,
     }
 }
 

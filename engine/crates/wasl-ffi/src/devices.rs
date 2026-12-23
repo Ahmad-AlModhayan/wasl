@@ -41,6 +41,16 @@ pub enum ConnectError {
     Failed { detail: String },
 }
 
+/// Why [`WaslDevices::invite_by`] made no code.
+// A uniffi error enum can't box a record, and the refusal is returned once per tap.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum InviteError {
+    /// The catalogue's entry (`pair.*`), in the language asked for.
+    #[error("{}", words.text)]
+    Refused { words: wasl_proto::Rendered },
+}
+
 /// Where the phone keeps its device key's 32-byte seed: wrapped by an Android Keystore key, so it
 /// never leaves the device in the clear.
 #[uniffi::export(with_foreign)]
@@ -244,7 +254,23 @@ impl WaslDevices {
     /// Opens a pairing code (shown as a QR) for a new device.
     pub fn invite(&self) -> Result<PairingStatus, WaslError> {
         let _rt = self.rt.enter();
-        self.pairing.invite().map_err(other)
+        self.pairing.invite().map_err(|e| other(e.to_string()))
+    }
+
+    /// [`WaslDevices::invite`] with a code that leads to this phone one chosen way. A way that
+    /// isn't there now (Tailscale is off, the address can't be one) is refused with the
+    /// catalogue's words in `lang`, before a code is made.
+    // A uniffi error enum can't box a record, and the refusal is returned once per tap.
+    #[allow(clippy::result_large_err)]
+    pub fn invite_by(
+        &self,
+        find_by: wasl_core::FindBy,
+        lang: wasl_proto::Lang,
+    ) -> Result<PairingStatus, InviteError> {
+        let _rt = self.rt.enter();
+        self.pairing
+            .invite_by(&find_by)
+            .map_err(|e| InviteError::Refused { words: e.words(lang) })
     }
 
     /// Joins the device whose code was scanned, or whose 8 characters were typed (any case, dash

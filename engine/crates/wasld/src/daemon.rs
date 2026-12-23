@@ -805,17 +805,25 @@ impl Daemon {
                     .update(e, patched(&pair, changes)?)
                     .await
                     .map_err(|err| pair_err(err, lang))?;
+                if let Some(d) = &self.devices {
+                    d.folder_saved();
+                }
                 self.emit(Event::Changed);
                 ok(())
             }
             Request::UpdatePair { pair, lang } => {
-                let _edit = self.editing(&pair.id).await;
+                let _edit = self.editing(pair.id()).await;
+                let stored = self.store.lock().get_pair(pair.id()).map_err(store_err)?;
+                let pair = pair.over(stored.as_ref());
                 // The same pair rules and the same save as the phone's (ADR-0001, wasl#12).
                 let lang = lang.unwrap_or(Lang::En);
                 self.pairs
                     .update(e, pair)
                     .await
                     .map_err(|err| pair_err(err, lang))?;
+                if let Some(d) = &self.devices {
+                    d.folder_saved();
+                }
                 self.emit(Event::Changed);
                 ok(())
             }
@@ -1517,7 +1525,11 @@ impl Daemon {
                 self.emit(Event::Changed);
                 ok(())
             }
-            Request::InviteDevice => ok(self.pairing_or_off()?.invite().map_err(refusal)?),
+            Request::InviteDevice { find_by } => {
+                ok(self.pairing_or_off()?.invite_by(&find_by).map_err(|e| {
+                    RemoteError::refused(ErrorKind::Invalid, e.key, (*e.values).clone(), e.to_string())
+                })?)
+            }
             Request::JoinDevice { code, addresses } => {
                 self.pairing_or_off()?
                     .join_at(&code, &addresses)

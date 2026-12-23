@@ -13,7 +13,7 @@ mod saf;
 mod status;
 mod vaults;
 
-pub use devices::{ConnectError, DeviceEvents, DeviceKeyStore, DevicesInit, WaslDevices};
+pub use devices::{ConnectError, DeviceEvents, DeviceKeyStore, DevicesInit, InviteError, WaslDevices};
 pub use on_demand::{
     CacheUsage, DEFAULT_CACHE_LIMIT, OnDemandFile, OnDemandOrigin, OnDemandReader, OnDemandRemotes,
     VaultItem, VaultLocks,
@@ -726,7 +726,7 @@ impl WaslEngine {
         let saved = right_away(self.pairs.update(&self.engine, pair))?
             .map(|_| ())
             .map_err(pair_err);
-        self.touched();
+        self.folder_saved();
         saved
     }
 
@@ -747,7 +747,7 @@ impl WaslEngine {
             .map_err(failed)?
             .map(|_| ())
             .map_err(|e| pair_rule_err(e, lang));
-        self.touched();
+        self.folder_saved();
         saved
     }
 

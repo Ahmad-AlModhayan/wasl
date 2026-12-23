@@ -24,10 +24,11 @@ pub struct Device {
     pub folder: PathBuf,
     pub log: PathBuf,
     bin: String,
+    drive: Option<String>,
     child: Child,
 }
 
-fn spawn(bin: &str, home: &Path, log: &Path, name: &str) -> Child {
+fn spawn(bin: &str, home: &Path, log: &Path, name: &str, drive: Option<&str>) -> Child {
     // Appended, so a restarted device keeps the log of its first run.
     let out = std::fs::OpenOptions::new()
         .create(true)
@@ -35,7 +36,12 @@ fn spawn(bin: &str, home: &Path, log: &Path, name: &str) -> Child {
         .open(log)
         .unwrap();
     let err = out.try_clone().unwrap();
-    Command::new(bin)
+    let mut command = Command::new(bin);
+    match drive {
+        Some(url) => command.env("WASL_MIQYAS_DRIVE_URL", url),
+        None => command.env_remove("WASL_MIQYAS_DRIVE_URL"),
+    };
+    command
         .arg("--home")
         .arg(home)
         .env("WASL_MIQYAS_NAME", name)
@@ -50,18 +56,24 @@ fn spawn(bin: &str, home: &Path, log: &Path, name: &str) -> Child {
 impl Device {
     /// Starts the daemon `bin` for `name` under `root`, and waits until it answers.
     pub async fn start(bin: &str, root: &Path, name: &str) -> Device {
+        Self::start_with_drive(bin, root, name, None).await
+    }
+
+    /// As [`Device::start`], with a fake Drive at `drive`.
+    pub async fn start_with_drive(bin: &str, root: &Path, name: &str, drive: Option<String>) -> Device {
         let dir = root.join(name);
         let (home, folder, log) = (dir.join("home"), dir.join("folder"), dir.join("wasld.log"));
         for d in [&home, &folder] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let child = spawn(bin, &home, &log, name);
+        let child = spawn(bin, &home, &log, name, drive.as_deref());
         let mut device = Device {
             name: name.into(),
             home,
             folder,
             log,
             bin: bin.into(),
+            drive,
             child,
         };
         device.wait_ready().await;
@@ -77,7 +89,13 @@ impl Device {
     /// Stops the daemon and starts it again on the same home, and waits until it answers.
     pub async fn restart(&mut self) {
         self.stop();
-        self.child = spawn(&self.bin, &self.home, &self.log, &self.name);
+        self.child = spawn(
+            &self.bin,
+            &self.home,
+            &self.log,
+            &self.name,
+            self.drive.as_deref(),
+        );
         self.wait_ready().await;
     }
 
