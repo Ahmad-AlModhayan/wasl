@@ -115,13 +115,23 @@ kept locally on each device and changed only by pairing.
 ## 4. The sync model: version vectors (`wasl-core::vv`, `wasl-core::nway`)
 
 Today's planner compares two sides with one baseline. Device sync has N participants, so each
-file version carries a **version vector** (FR-C4): a map from short device ID to a counter.
+file version carries a **version vector** (FR-C4): a map from an index's short ID to a counter.
 
 - **Local index** per pair on each device: for each key, `{hash (BLAKE3), size, mtime, vv,
   deleted, seq}`. `seq` is a per-device sequence number that grows with each change, so peers ask
   "what changed since seq N".
+- **A new index** (a new pair, a pair pointed at another folder, a share accepted again after its
+  pair was removed) starts its `seq` above every number this device used before, and counts its
+  changes under a short ID of its own. Peers remember how far they read by pair and device, so they
+  read the new index from its first change, whatever release they run, and a file in it that has
+  the name of an earlier one is a conflict, not an older version.
+- **A device on an earlier release** starts at 0 again when it accepts a share again. A peer reads it
+  from the start when it finds nothing at or after the point it had read to, or was told meanwhile
+  that the device doesn't share the pair. Two things stay as they were for an index
+  started on the earlier release, and updating the device later doesn't repair them: changes are missed if its new count passed that point before the peer asked at all, and its own
+  file with the name of an earlier one is taken for the older version (its content goes to the bin).
 - **A local change** (scan finds size/mtime/hash differs from the index, FR-C1) increments this
-  device's counter in the key's vv. A deletion keeps a tombstone (`deleted: true`) with its vv
+  index's counter in the key's vv. A deletion keeps a tombstone (`deleted: true`) with its vv
   for 90 days, so a delete propagates instead of being undone by a peer that still has the file.
 - **Comparing a key** between local `L` and remote `R` (FR-C5):
   - `R.vv` dominates (≥ everywhere, > somewhere): take R (download, delete or rename).

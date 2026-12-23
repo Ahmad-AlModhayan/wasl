@@ -43,7 +43,7 @@ pub use agent_undo::{
     DEFAULT_WATCH_IGNORES, JournalEntry, NextMeta, SnapshotOrigin, SnapshotRow, StatKey, Watch, WatchGap,
 };
 pub use bin::{BinEntry, BinSide, NewBinEntry, OVERWRITTEN};
-pub use devices::{ChunkRow, IndexRow};
+pub use devices::{ChunkRow, IndexRow, OLD_INDEX_LIMIT};
 pub use history::{ConflictRecord, EventLevel, RunEvent, RunRecord, RunStats};
 pub use introductions::{NewOffer, OfferState, ReceivedOffer};
 pub use oplog::{
