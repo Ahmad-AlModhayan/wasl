@@ -269,6 +269,12 @@ pairing any key (step 2 then decides). One connection per peer; streams:
   (COMPRESSION.md §2). Requests without the field (older
   devices) get raw bytes.
 - `notify`: "pair P changed, seq is now N", so peers pull promptly.
+  - What a device hasn't been told yet is kept in the store (`device_news`), saved together with the change.
+    It is told when a connection to it is made, so a change made while it was away comes over as soon as it is
+    back, also after a restart or a crash. A row goes once the device has answered.
+  - The device that is told keeps that too, until it has read everything. It may have no connection of its own
+    yet, or stop before it has read: it reads at the next connection.
+  - There is news only when something changed or came here. With no news nothing is sent.
 
 Messages are length-prefixed CBOR. Limits on every length; unknown message types close the stream.
 

@@ -2701,6 +2701,14 @@ pub const ENTRIES: &[Entry] = &[
         "No preview yet, wait: the devices that sync the folder are not connected. {device} is their names, separated by commas.",
     ),
     e(
+        "wait.device_no_answer",
+        Forms::single("Wasl couldn't finish comparing {folder} with {device}. Look again in a moment."),
+        Forms::single("لم يتمكن وصل من إكمال مقارنة {folder} مع {device}. انظر من جديد بعد قليل."),
+        Some(Retry),
+        &[Folder, Device],
+        "No preview yet, wait: the device {device} is connected but couldn't answer, or the connection to it broke again and again.",
+    ),
+    e(
         "wait.folder_not_accepted",
         Forms::single(
             "Waiting for this folder to be accepted on {device}. Accept it there, then look again.",

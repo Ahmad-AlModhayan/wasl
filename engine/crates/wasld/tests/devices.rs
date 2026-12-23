@@ -1112,6 +1112,43 @@ async fn a_run_whose_connection_is_replaced_leaves_the_new_one() {
     assert_eq!(vec![b.id()], da.connected());
 }
 
+/// A computer on a network that blocks discovery finds nobody, and the other device finds it. The
+/// link that device opens counts on both sides, and the computer keeps the address it came from:
+/// it dials the device back by itself, also after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_the_other_device_opened_counts_on_both_and_is_dialed_back() {
+    let (pc, pp) = (free_port(), free_port());
+    // At an address of the home network: a loopback one is never passed on to other devices.
+    let on = |port: u16| {
+        move |c: &mut DeviceConfig| {
+            c.listen.set_port(port);
+            c.nets = at("192.168.1.9", false);
+        }
+    };
+    let (computer, phone) = (node_with("Computer", on(pc)), node_with("Phone", on(pp)));
+    let (dc, dp) = (
+        computer.daemon.devices.clone().unwrap(),
+        phone.daemon.devices.clone().unwrap(),
+    );
+    dc.add_member(dp.public_key(), "Phone", 1).unwrap();
+    dp.join(&dc.group_ops(), &dc.public_key()).unwrap();
+
+    // Discovery is off on both here. Only the phone is told where the computer is, as if it had
+    // found it; the computer is never told anything.
+    assert_eq!(Some(dc.id()), dp.connect_found(&[dc.local_addr().unwrap()]).await);
+    linked(&computer.daemon, &phone.daemon).await;
+    linked(&phone.daemon, &computer.daemon).await;
+
+    // Started again on another port, the computer can't be found at its old one: the link that
+    // comes back is the one the computer opens.
+    // Not within two seconds of its last message: what a device repeats that soon isn't looked at.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    dc.close();
+    let again = restarted(&computer, "Computer", |c| c.nets = at("192.168.1.9", false));
+    linked(&again, &phone.daemon).await;
+    linked(&phone.daemon, &again).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_typed_address_is_dialed_again_after_a_restart() {
     // Beyond both networks, where only what was typed is known, with a pair that may go there.
@@ -3634,6 +3671,7 @@ fn rows_about(n: &Node, id: &str) -> Vec<(&'static str, i64)> {
         ("pair_share_devices", "device_id"),
         ("received_offers", "from_device"),
         ("peer_progress", "peer"),
+        ("device_news", "device_id"),
     ]
     .into_iter()
     .map(|(table, col)| {
@@ -3694,6 +3732,7 @@ async fn removing_a_device_clears_every_row_kept_about_it() {
         .unwrap();
         s.set_peer_since("p", &idb, 7).unwrap();
         s.note_device_seen(&idb, 5).unwrap();
+        s.note_news_from("p", &idb).unwrap();
     }
     let before: Vec<_> = rows_about(&a, &idb).into_iter().map(|(t, _)| t).collect();
     for t in [
@@ -3702,6 +3741,7 @@ async fn removing_a_device_clears_every_row_kept_about_it() {
         "pair_share_devices",
         "received_offers",
         "peer_progress",
+        "device_news",
     ] {
         assert!(before.contains(&t), "A holds a {t} row about B: {before:?}");
     }
@@ -4626,6 +4666,8 @@ async fn a_code_leads_to_this_device_the_way_that_was_chosen() {
 
 // macOS has no loopback address but 127.0.0.1.
 #[cfg(not(target_os = "macos"))]
+#[path = "devices/news.rs"]
+mod news;
 #[path = "devices/ways.rs"]
 mod ways;
 
@@ -4867,6 +4909,15 @@ impl wasl_net::PeerService for Lists {
         self.asked.notify_one();
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let mut left = self.answers.lock().unwrap();
+        if left.is_empty() {
+            // Says that there is more, and never gets there.
+            return Ok(wasl_net::IndexPage {
+                entries: Vec::new(),
+                next_since: since,
+                more: true,
+                waits_for_preview: false,
+            });
+        }
         if left.len() > 1 { left.remove(0) } else { left[0] }
             .then(|| wasl_net::IndexPage {
                 entries: Vec::new(),
@@ -4939,6 +4990,23 @@ async fn a_sync_another_device_breaks_off_is_tried_again_and_then_needs_the_pers
     let now = folder_now(&b);
     assert_eq!((FolderState::NeedsYou, None), (now.state, now.retry), "{now:?}");
     assert!(!now.words.text.contains("Google"), "{}", now.words.text);
+}
+
+/// Never a raw error: the words name the device, whether its connection broke or it couldn't answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_another_device_breaks_off_says_what_happened() {
+    let b = node("Desktop");
+    let (c, asked) = with_lists(&b, &[false]).await;
+    refused_as(&b, "wait.device_no_answer", Some("Tablet")).await;
+    asked.notified().await;
+    let cut = async {
+        asked.notified().await;
+        c.close();
+    };
+    tokio::join!(refused_as(&b, "wait.device_not_connected", Some("Tablet")), cut);
+    let b = node("Desktop");
+    let _c = with_lists(&b, &[]).await;
+    refused_as(&b, "wait.device_no_answer", Some("Tablet")).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

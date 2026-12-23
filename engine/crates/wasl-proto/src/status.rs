@@ -816,6 +816,12 @@ pub fn with_other_way(
     let values = Values::default().folder(status.name.clone()).device(device);
     let note = words::render(key, &values, lang, None, &[], &mut |_| {});
     waits_with(&mut status, &note, only_devices, lang);
+    // The refusal is why that device isn't there, so "when it is back online" would be wrong.
+    let gone = status.words.key == "folder.waiting_device" || status.words.key == "folder.cant_reach_device";
+    if which == OtherWay::RefusedThere && gone && status.words.values.device.as_deref() == Some(device) {
+        status.words = note.clone();
+        status.short = Some(short_words(&status, lang));
+    }
     status.route_note = Some(note);
     status
 }

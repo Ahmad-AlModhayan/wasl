@@ -70,6 +70,21 @@ const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 const CLOSE_VERSION: u32 = 1;
 const CLOSE_PROTOCOL: u32 = 2;
 const CLOSE_UNTRUSTED: u32 = 3;
+/// The folders named in the reason ([`ShareId`]s, one after the other) are served another way only.
+const CLOSE_OTHER_WAY: u32 = 4;
+/// So many fit in the one packet a connection ends with. Of a folder past them the device learns only
+/// that the connection ended.
+const CLOSE_NAMES: usize = 60;
+
+/// Closes `conn`, naming the folders `other_way` that its device may have another way only: on a slow
+/// connection the end comes before it could ask. A device from before this sees a plain end.
+fn close_naming(conn: &Connection, other_way: &[ShareId]) {
+    if other_way.is_empty() {
+        return conn.close(VarInt::from_u32(0), b"closing");
+    }
+    let names: Vec<u8> = other_way.iter().take(CLOSE_NAMES).flat_map(|s| s.0).collect();
+    conn.close(VarInt::from_u32(CLOSE_OTHER_WAY), &names);
+}
 
 /// PKCS#8 v1 for an Ed25519 key: this prefix, then the 32-byte seed (RFC 8410).
 const ED25519_PKCS8_PREFIX: [u8; 16] = [
@@ -405,13 +420,19 @@ impl Endpoint {
         }
     }
 
-    /// Closes the connections devices have open to this one from an address `beyond` is true for.
-    pub fn close_accepted_from(&self, beyond: impl Fn(DeviceId, SocketAddr) -> bool) {
+    /// Closes the connections devices have open to this one from an address `beyond` is true for,
+    /// naming the folders each may have `other_way` only.
+    pub fn close_accepted_from(
+        &self,
+        beyond: impl Fn(DeviceId, SocketAddr) -> bool,
+        other_way: impl Fn(DeviceId, SocketAddr) -> Vec<ShareId>,
+    ) {
         // Asked without the lock: it may take a while, and every new connection needs the lock.
         let open: Vec<_> = self.accepted.open().values().cloned().collect();
         for (peer, conn) in open {
-            if beyond(peer, plain(conn.remote_address())) {
-                conn.close(VarInt::from_u32(0), b"closing");
+            let from = plain(conn.remote_address());
+            if beyond(peer, from) {
+                close_naming(&conn, &other_way(peer, from));
             }
         }
     }
@@ -614,6 +635,22 @@ impl QuicLink {
     /// Closes the connection.
     pub fn close(&self) {
         self.conn.close(VarInt::from_u32(0), b"closing");
+    }
+
+    /// Closes the connection, naming the folders the peer may have `other_way` only.
+    pub fn close_for_other_way(&self, other_way: &[ShareId]) {
+        close_naming(&self.conn, other_way);
+    }
+
+    /// Whether the peer closed the connection saying that it serves `share` another way only.
+    pub fn closed_for_other_way(&self, share: ShareId) -> bool {
+        match self.conn.close_reason() {
+            Some(quinn::ConnectionError::ApplicationClosed(end)) => {
+                end.error_code == VarInt::from_u32(CLOSE_OTHER_WAY)
+                    && end.reason.as_chunks::<16>().0.contains(&share.0)
+            }
+            _ => false,
+        }
     }
 
     /// Tells the peer the name this device goes by and returns the peer's. A peer from before

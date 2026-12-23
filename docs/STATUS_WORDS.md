@@ -2106,6 +2106,14 @@ falling back to English.
 - English: Not connected: {device}. Open Wasl there, then look again.
 - Arabic: غير متصل: {device}. افتح وصل هناك، ثم انظر من جديد.
 
+## `wait.device_no_answer`
+
+- Note: No preview yet, wait: the device {device} is connected but couldn't answer, or the connection to it broke again and again.
+- Values: folder, device
+- Fix: `retry`
+- English: Wasl couldn't finish comparing {folder} with {device}. Look again in a moment.
+- Arabic: لم يتمكن وصل من إكمال مقارنة {folder} مع {device}. انظر من جديد بعد قليل.
+
 ## `wait.folder_not_accepted`
 
 - Note: No preview yet, wait: a connected device has not accepted the folder. {device} is the names of the devices, separated by commas.
