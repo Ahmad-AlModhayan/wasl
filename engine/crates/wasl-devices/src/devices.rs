@@ -574,7 +574,7 @@ impl Devices {
             on_change,
         });
         devices.note_members();
-        devices.forget_strangers_notes();
+        devices.finish_stopped_join();
         devices.forget_strangers_addresses();
         let exchange = tokio::spawn(exchange_groups(Arc::downgrade(&devices), group_rx));
         let redial = tokio::spawn(redial_saved(Arc::downgrade(&devices), devices.addresses.clone()));
@@ -838,12 +838,16 @@ impl Devices {
         arrived
     }
 
-    /// Drops the notes on devices that aren't in the group: a join notes the other device just
-    /// before the group is saved, and stopped in between it leaves such a note. The device would
-    /// then be known here, without the person keeping it, once another one brings it in.
-    fn forget_strangers_notes(&self) {
-        let members: Vec<String> = self.members().iter().map(|m| m.id.to_string()).collect();
-        let _ = self.store.lock().keep_device_notes_of(&members);
+    /// Ends a join that a stop cut short ([`Store::start_join`](wasl_store::Store::start_join)): the
+    /// other device stays known only if the group that has it was saved. Otherwise it would be known
+    /// here, without the person keeping it, once another device brings it in.
+    fn finish_stopped_join(&self) {
+        // Before the store is locked: the members' names come from it.
+        let members = self.members();
+        let mut s = self.store.lock();
+        if let Ok(Some(peer)) = s.join_started() {
+            let _ = s.end_join(members.iter().any(|m| m.id.to_string() == peer));
+        }
     }
 
     /// The person here keeps a member another device added: it is known on this device and is
@@ -1569,17 +1573,11 @@ impl Devices {
         }
         // Before the group is in place: the peer may ask what it is offered as soon as it is in.
         let peer = DeviceId::from_public_key(peer_pk).to_string();
-        let before = {
-            let s = self.store.lock();
-            let before = s.device_known(&peer).map_err(|e| e.to_string())?;
-            s.set_device_known(&peer, true).map_err(|e| e.to_string())?;
-            before
-        };
-        if let Err(e) = save_group(&self.group_path, &joined) {
-            // Not joined: should another device bring the peer in later, it is new here.
-            let _ = self.store.lock().restore_device_known(&peer, before);
-            return Err(e);
-        }
+        self.store.lock().start_join(&peer).map_err(|e| e.to_string())?;
+        let saved = save_group(&self.group_path, &joined);
+        // Not joined: should another device bring the peer in later, it is new here.
+        let _ = self.store.lock().end_join(saved.is_ok());
+        saved?;
         let left = self.members();
         // In the same group a device can also be missing because the peer hasn't heard of it yet.
         let (same, removed) = {

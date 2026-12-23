@@ -4190,6 +4190,10 @@ async fn devices_of_the_group_left_for_another_are_forgotten() {
     db.add_member(dd.public_key(), "Tablet", 2).unwrap();
     db.join(&da.group_ops(), &da.public_key()).unwrap();
     assert_eq!((Some(true), Some(true)), (known(&a), known(&d)));
+    // It stays known through a restart, before the group's news of it is back.
+    let again = restarted(&b, "Desktop", |_| {});
+    let kept = again.store.lock().device_known(&id(&d)).unwrap();
+    assert_eq!(Some(true), kept);
 
     dc.add_member(db.public_key(), "Desktop", 1).unwrap();
     db.join(&dc.group_ops(), &dc.public_key()).unwrap();
@@ -4629,14 +4633,16 @@ async fn a_folder_shared_with_chosen_devices_in_one_call_is_seen_by_no_other() {
     offers_until(&b, "B is told at once", |o| o.iter().any(|o| o.share == code)).await;
 }
 
-/// A join stopped between its two saves leaves a note on a device that is not in the group. It says
-/// nothing when another device brings that one in later: it is new here until it is kept.
+/// A join stopped between its two saves has noted the other device as known, and the group doesn't
+/// have it. When another device brings that one in later, it is new here until it is kept.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_join_stopped_half_way_leaves_the_other_device_not_known() {
     let (a, b, d) = (node("Laptop"), node("Desktop"), node("Phone"));
     let devices = |n: &Node| n.daemon.devices.clone().unwrap();
-    b.daemon.store.lock().set_device_known(&id(&a), true).unwrap();
+    b.daemon.store.lock().start_join(&id(&a)).unwrap();
+    assert_eq!(Some(true), b.daemon.store.lock().device_known(&id(&a)).unwrap());
     let again = restarted(&b, "Desktop", |_| {});
+    assert_eq!(None, again.store.lock().device_known(&id(&a)).unwrap());
     let db = again.devices.clone().unwrap();
     db.add_member(devices(&d).public_key(), "Phone", 2).unwrap();
     devices(&d).join(&db.group_ops(), &db.public_key()).unwrap();

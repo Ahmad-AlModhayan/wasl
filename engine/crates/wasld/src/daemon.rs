@@ -459,13 +459,13 @@ impl Daemon {
     /// The code to share the pair `id` as: `share` when given, else the one it has, else a new one.
     /// Refused when it is no code or another pair here uses it. And the pair.
     fn share_to_use(
-        &self,
+        s: &wasl_store::Store,
         id: &str,
         share: Option<String>,
     ) -> Result<(wasl_net::ShareId, Pair), RemoteError> {
         // Without a code, a pair already shared keeps its code: a new one would cut off
         // the devices using it.
-        let existing = self.store.lock().share_id(id).map_err(store_err)?;
+        let existing = s.share_id(id).map_err(store_err)?;
         let share = match (share, existing) {
             (Some(code), _) => wasl_net::ShareId::from_hex(code.trim()).ok_or_else(|| {
                 RemoteError::refused(
@@ -485,7 +485,6 @@ impl Daemon {
             })?,
             (None, None) => wasl_net::ShareId::random(),
         };
-        let s = self.store.lock();
         let pair = s.get_pair(id).map_err(store_err)?.ok_or_else(|| {
             RemoteError::refused(
                 ErrorKind::NotFound,
@@ -504,7 +503,6 @@ impl Daemon {
                 "Another pair on this computer already uses that share code.",
             ));
         }
-        drop(s);
         Ok((share, pair))
     }
 
@@ -1390,8 +1388,10 @@ impl Daemon {
             Request::SharePair { id, share } => {
                 let _edit = self.editing(&id).await;
                 self.devices_or_off()?;
-                let (share, pair) = self.share_to_use(&id, share)?;
+                // Chosen and saved under one lock: an offer accepted onto this folder at the same
+                // moment keeps its share.
                 let s = self.store.lock();
+                let (share, pair) = Self::share_to_use(&s, &id, share)?;
                 s.set_share_id(&id, &share.to_hex()).map_err(store_err)?;
                 if pair.route == wasl_core::Route::Drive {
                     let route = if pair.drive_folder_id.is_some() {
@@ -1454,7 +1454,7 @@ impl Daemon {
                     .map(|s| device_id(s))
                     .collect::<Result<Vec<_>, _>>()?;
                 let given = share.is_some();
-                let (share, _) = self.share_to_use(&id, share)?;
+                let (share, _) = Self::share_to_use(&self.store.lock(), &id, share)?;
                 let share = d
                     .share_pair_with(&id, given.then_some(share), all, &ids)
                     .map_err(refusal)?;

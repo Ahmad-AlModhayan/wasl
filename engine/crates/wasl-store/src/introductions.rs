@@ -11,6 +11,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// The settings that keep where a device can be reached start with this, then its ID.
 const ADDRESSES: &str = "device_addresses:";
 
+/// The setting that is there while this device joins a group: the peer, then what was noted of it.
+const JOINING: &str = "joining_device";
+
 /// Where an offer this device received stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfferState {
@@ -286,16 +289,51 @@ impl Store {
             .optional()?)
     }
 
-    /// Puts back what [`Store::device_known`] said about `device` before.
-    pub fn restore_device_known(&self, device: &str, before: Option<bool>) -> Result<()> {
-        match before {
-            Some(known) => self.set_device_known(device, known),
-            None => {
-                self.conn
-                    .execute("DELETE FROM device_notes WHERE device_id = ?1", [device])?;
-                Ok(())
-            }
+    /// Notes `peer`, whose group this device is about to join, as known, and what was noted before
+    /// beside it, until [`Store::end_join`]: a stop before the group is saved can then be undone.
+    pub fn start_join(&mut self, peer: &str) -> Result<()> {
+        let before = match self.device_known(peer)? {
+            Some(true) => "known",
+            Some(false) => "new",
+            None => "none",
+        };
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [JOINING, &format!("{peer} {before}")],
+        )?;
+        tx.execute(
+            "INSERT INTO device_notes (device_id, known) VALUES (?1, 1)
+             ON CONFLICT (device_id) DO UPDATE SET known = 1",
+            [peer],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The device whose group this one was joining, while [`Store::end_join`] hasn't been called.
+    pub fn join_started(&self) -> Result<Option<String>> {
+        let started = self.setting(JOINING)?;
+        Ok(started.and_then(|s| Some(s.split_once(' ')?.0.to_owned())))
+    }
+
+    /// Ends what [`Store::start_join`] began. Not `joined`, the note on the peer is what it was.
+    pub fn end_join(&mut self, joined: bool) -> Result<()> {
+        let started = self.setting(JOINING)?;
+        let tx = self.conn.transaction()?;
+        if let Some((peer, before)) = started.as_deref().and_then(|s| s.split_once(' '))
+            && !joined
+        {
+            match before {
+                "known" => 0,
+                "new" => tx.execute("UPDATE device_notes SET known = 0 WHERE device_id = ?1", [peer])?,
+                _ => tx.execute("DELETE FROM device_notes WHERE device_id = ?1", [peer])?,
+            };
         }
+        tx.execute("DELETE FROM settings WHERE key = ?1", [JOINING])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Every note: (device, known).
@@ -305,17 +343,6 @@ impl Store {
             .prepare_cached("SELECT device_id, known FROM device_notes ORDER BY device_id")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Drops the notes on every device not in `devices`.
-    pub fn keep_device_notes_of(&self, devices: &[String]) -> Result<()> {
-        for (device, _) in self.device_notes()? {
-            if !devices.contains(&device) {
-                self.conn
-                    .execute("DELETE FROM device_notes WHERE device_id = ?1", [&device])?;
-            }
-        }
-        Ok(())
     }
 
     /// Keeps what `device` says it is in its note. True if that is new here; a device with no note
@@ -471,6 +498,7 @@ impl Store {
             // The names members said they go by (`peer_name:<id>`).
             "DELETE FROM settings WHERE key >= 'peer_name:' AND key < 'peer_name;'",
             "DELETE FROM settings WHERE key GLOB 'device_addresses:*'",
+            "DELETE FROM settings WHERE key = 'joining_device'",
         ] {
             tx.execute(sql, [])?;
         }
