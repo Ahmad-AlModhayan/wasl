@@ -212,12 +212,17 @@ impl Store {
         Ok(())
     }
 
-    /// The shared pairs that list `device` by name: (pair, share ID). What this device offers it.
+    /// The shared pairs [`Store::share_allows`] with `device`, each once: (pair, share ID). What this
+    /// device offers it (docs/INTRODUCTIONS.md §3.3). The ones that name it come first: an answer
+    /// holds so many offers and no more, and those were chosen for it.
     pub fn shares_offered_to(&self, device: &str) -> Result<Vec<(String, String)>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT s.pair_id, s.share_id FROM pair_shares s
-             JOIN pair_share_devices d ON d.pair_id = s.pair_id
-             WHERE d.device_id = ?1 ORDER BY s.pair_id",
+             LEFT JOIN pair_share_devices d ON d.pair_id = s.pair_id AND d.device_id = ?1
+             WHERE d.device_id IS NOT NULL
+                OR (s.all_devices = 1
+                    AND EXISTS (SELECT 1 FROM device_notes n WHERE n.device_id = ?1 AND n.known = 1))
+             ORDER BY d.device_id IS NULL, s.pair_id",
         )?;
         let rows = stmt.query_map([device], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -448,6 +453,23 @@ impl Store {
     /// stay; offers from `from` it no longer makes are dropped unless accepted. True if anything
     /// changed.
     pub fn put_received_offers(&mut self, from: &str, offers: &[NewOffer], now: i64) -> Result<bool> {
+        self.take_offers(from, offers, now, "accepted")
+    }
+
+    /// [`Store::put_received_offers`] for an answer that came from beyond the home network, where
+    /// `from` leaves out the folders it keeps to it. One that is missing may only be out of reach,
+    /// so what the person declined stays declined: it would be asked again back home.
+    pub fn put_received_offers_from_afar(
+        &mut self,
+        from: &str,
+        offers: &[NewOffer],
+        now: i64,
+    ) -> Result<bool> {
+        self.take_offers(from, offers, now, "declined")
+    }
+
+    /// `also_kept`: a state whose offers stay when `from` no longer makes them, besides accepted.
+    fn take_offers(&mut self, from: &str, offers: &[NewOffer], now: i64, also_kept: &str) -> Result<bool> {
         let tx = self.conn.transaction()?;
         let mut changed = 0;
         {
@@ -471,10 +493,11 @@ impl Store {
             }
             let keep: HashSet<&str> = offers.iter().map(|o| o.share.as_str()).collect();
             let mut stmt = tx.prepare_cached(
-                "SELECT share FROM received_offers WHERE from_device = ?1 AND state != 'accepted'",
+                "SELECT share FROM received_offers
+                 WHERE from_device = ?1 AND state NOT IN ('accepted', ?2)",
             )?;
             let held: Vec<String> = stmt
-                .query_map([from], |r| r.get(0))?
+                .query_map([from, also_kept], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             let mut del =
                 tx.prepare_cached("DELETE FROM received_offers WHERE share = ?1 AND from_device = ?2")?;
@@ -542,6 +565,16 @@ impl Store {
             }
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Answers every offer of `share` with no: the pair here that synced it is gone or not shared
+    /// any more, and the devices that still sync it would ask for it back at once.
+    pub(crate) fn decline_offers_of(&self, share: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE received_offers SET state = 'declined' WHERE share = ?1",
+            [share],
+        )?;
         Ok(())
     }
 

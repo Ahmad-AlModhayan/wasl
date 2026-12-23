@@ -328,7 +328,10 @@ impl Store {
     /// again on the same folders would sync the agent's files with no hold (security review M1,
     /// #134). The check is part of the delete statement, so nothing can open a changeset between
     /// the two.
+    ///
+    /// Other devices' offers of the same folder count as declined.
     pub fn delete_pair(&self, pair_id: &str) -> Result<()> {
+        let share = self.share_id(pair_id)?;
         let deleted = self.conn.execute(
             "DELETE FROM pairs WHERE id = ?1 AND NOT EXISTS (
                  SELECT 1 FROM agent_changesets WHERE pair_id = ?1 AND status IN ('open', 'held'))",
@@ -336,6 +339,9 @@ impl Store {
         )?;
         if deleted == 0 && self.pair_has_agent_changes(pair_id)? {
             return Err(StoreError::AgentChangesPending);
+        }
+        if let Some(share) = share {
+            self.decline_offers_of(&share)?;
         }
         self.remove_setting(&folder_bytes_key(pair_id))?;
         Ok(())

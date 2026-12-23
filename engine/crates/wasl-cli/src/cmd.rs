@@ -1453,8 +1453,8 @@ async fn named_devices(c: &Client, with: &[String]) -> R<Vec<(String, String)>> 
         .collect()
 }
 
-/// The devices `--all-devices` offers the folder to: every other one kept here. A folder is
-/// offered only to devices listed by name, so they are listed.
+/// The devices `--all-devices` offers the folder to now: every other one kept here. They are also
+/// named on the folder, for a background service from before it offered such a folder by itself.
 async fn other_devices(c: &Client) -> R<Vec<(String, String)>> {
     let info = c.devices().await?;
     let others: Vec<(String, String)> = info

@@ -47,8 +47,12 @@ impl Store {
     }
 
     /// Stops sharing a pair with devices; its device index stays (sharing again resumes it). Its
-    /// device list goes with the share: sharing again starts from "all my devices".
+    /// device list goes with the share: sharing again starts from "all my devices". Other devices'
+    /// offers of the same folder count as declined.
     pub fn remove_share_id(&self, pair_id: &str) -> Result<()> {
+        if let Some(share) = self.share_id(pair_id)? {
+            self.decline_offers_of(&share)?;
+        }
         self.conn
             .execute("DELETE FROM pair_shares WHERE pair_id = ?1", [pair_id])?;
         self.conn

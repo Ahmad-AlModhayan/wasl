@@ -803,8 +803,9 @@ impl Devices {
         arrived
     }
 
-    /// The person here keeps a member another device added: it is known on this device and
-    /// gets the folders shared with all devices (§3.1). Other devices decide for themselves.
+    /// The person here keeps a member another device added: it is known on this device and is
+    /// offered the folders shared with all devices (§3.1, §3.3), now if it is connected. Other
+    /// devices decide for themselves.
     pub fn keep_device(&self, id: DeviceId) -> Result<(), String> {
         if !self.members().iter().any(|m| m.id == id) {
             return Err(NOT_IN_GROUP.into());
@@ -814,6 +815,7 @@ impl Devices {
             .set_device_known(&id.to_string(), true)
             .map_err(|e| e.to_string())?;
         self.changed();
+        self.announce_group(None);
         Ok(())
     }
 
@@ -961,8 +963,8 @@ impl Devices {
 
     /// Asks the member at the other end of `link` for the folders it offers this device and keeps
     /// them (§3.3): under the member's authenticated ID, names cleaned, first seen by this device's
-    /// clock, offers it no longer makes dropped unless accepted, within the limits (§4). True if
-    /// anything changed.
+    /// clock, offers it no longer makes dropped unless accepted (or declined, when the link goes
+    /// beyond the home network), within the limits (§4). True if anything changed.
     pub async fn fetch_offers(&self, link: &QuicLink) -> Result<bool, String> {
         let peer = link.peer();
         if peer == self.key.id() || !self.members().iter().any(|m| m.id == peer) {
@@ -981,11 +983,15 @@ impl Devices {
                 })
             })
             .collect();
+        let near = self.on_lan(link);
         let changed = {
             let mut s = self.store.lock();
-            let changed = s
-                .put_received_offers(&peer.to_string(), &offers, now_ms())
-                .map_err(|e| e.to_string())?;
+            let changed = if near {
+                s.put_received_offers(&peer.to_string(), &offers, now_ms())
+            } else {
+                s.put_received_offers_from_afar(&peer.to_string(), &offers, now_ms())
+            }
+            .map_err(|e| e.to_string())?;
             s.trim_received_offers(MAX_OFFERS_PER_DEVICE, MAX_OFFERS_KEPT)
                 .map_err(|e| e.to_string())?;
             changed
@@ -1083,8 +1089,8 @@ impl Devices {
         }
     }
 
-    /// Who the shared pair `pair_id` is served to (§3.2): all devices known here, and the devices
-    /// it is shared with by name, which are offered it. Replaces the list; a device left off it is
+    /// Who the shared pair `pair_id` is served and offered to (§3.2): all devices known here, and
+    /// the devices it is shared with by name. Replaces the list; a device left off it is
     /// refused at its next request. Members tell each other their groups changed, so the devices
     /// listed ask for their offers now.
     pub fn share_with(&self, pair_id: &str, all_devices: bool, devices: &[DeviceId]) -> Result<(), String> {
@@ -1391,6 +1397,11 @@ impl Devices {
         if !joined.state().trusts_key(&self.key.public()) {
             return Err("That group does not list this computer yet.".into());
         }
+        // Before the group is in place: the peer may ask what it is offered as soon as it is in.
+        self.store
+            .lock()
+            .set_device_known(&DeviceId::from_public_key(peer_pk).to_string(), true)
+            .map_err(|e| e.to_string())?;
         save_group(&self.group_path, &joined)?;
         {
             let mut g = self.group();
@@ -1400,10 +1411,6 @@ impl Devices {
             self.endpoint.close_accepted(|id| g.state().device(id).is_some());
         }
         self.forget_strangers_addresses();
-        self.store
-            .lock()
-            .set_device_known(&DeviceId::from_public_key(peer_pk).to_string(), true)
-            .map_err(|e| e.to_string())?;
         // A new group makes an earlier "you were removed" note moot.
         let _ = self.store.lock().set_setting(REMOVED_SETTING, "");
         if self.note_members() {

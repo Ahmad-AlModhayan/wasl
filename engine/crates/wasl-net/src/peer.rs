@@ -114,7 +114,7 @@ pub struct About {
 pub const MAX_KIND_BYTES: usize = 32;
 
 /// A pair a device offers another (Introductions, 2026-10): one it would serve to that device,
-/// because the device is on the pair's list. Data to show, never a command: accepting it is the
+/// which is on the pair's list, or known there while the pair is for all devices. Data to show, never a command: accepting it is the
 /// person's choice on the receiving device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {

@@ -167,6 +167,43 @@ async fn this_release_gets_the_files_of_a_share_the_previous_one_accepts_again()
     accept_the_same_share_again(&new, &old).await;
 }
 
+/// `a` shares a folder with all its devices, then `b` is added: how many times `b` is offered it.
+/// With `name`, `a`'s app also names `b` on the folder, as apps do for a daemon that doesn't offer
+/// such a folder by itself.
+async fn offers_of_a_folder_for_all_devices(a: &Device, b: &Device, name: bool) -> usize {
+    let mut p = Pair::new(PAIR_ID, "Everyone's", &a.folder.display().to_string());
+    p.route = Route::Devices;
+    p.reach = Reach::Lan;
+    let (ca, cb) = (a.client().await, b.client().await);
+    ca.create_pair(p).await.unwrap();
+    let share = ca.share_pair(PAIR_ID, None).await.unwrap();
+    pair(a, b).await;
+    if name {
+        ca.share_with(PAIR_ID, true, vec![id_of(b).await]).await.unwrap();
+    }
+    eventually("the offer to reach the device added later", &[a, b], || async {
+        let offers = cb.offers().await.ok()?;
+        let of_it = offers.iter().filter(|o| o.share == share).count();
+        (of_it > 0).then_some(of_it)
+    })
+    .await
+}
+
+/// A device on the previous release that is added later is offered this tree's folders for all
+/// devices, with no app naming it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_previous_release_added_later_is_offered_a_folder_for_all_devices() {
+    let (_root, old, new) = mixed().await;
+    assert_eq!(1, offers_of_a_folder_for_all_devices(&new, &old, false).await);
+}
+
+/// The previous release offers only what names a device, so its app names it: that keeps working.
+#[tokio::test(flavor = "multi_thread")]
+async fn this_release_is_offered_a_folder_the_previous_one_names_it_on() {
+    let (_root, old, new) = mixed().await;
+    assert_eq!(1, offers_of_a_folder_for_all_devices(&old, &new, true).await);
+}
+
 /// The previous release's command line connects to this tree's daemon and lists its pairs.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_previous_releases_command_line_lists_the_pairs_of_this_daemon() {

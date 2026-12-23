@@ -317,6 +317,68 @@ fn received_offers_follow_what_the_sender_offers_now() {
 }
 
 #[test]
+fn a_share_for_all_devices_is_offered_to_the_ones_known_here() {
+    let mut s = store();
+    s.set_share_id("p", "aa").unwrap();
+    s.set_share_id("q", "bb").unwrap();
+    s.set_share_scope("q", false, &["WASL-A".into()]).unwrap();
+    s.set_device_known("WASL-KEPT", true).unwrap();
+    s.set_device_known("WASL-NEW", false).unwrap();
+    let offered = |s: &Store, device: &str| -> Vec<String> {
+        let rows = s.shares_offered_to(device).unwrap();
+        rows.into_iter().map(|(pair, _)| pair).collect()
+    };
+    assert_eq!(vec!["p"], offered(&s, "WASL-KEPT"), "not one for chosen devices");
+    assert!(offered(&s, "WASL-NEW").is_empty(), "not kept yet");
+    assert!(offered(&s, "WASL-NOBODY").is_empty());
+    // Named on it as well: offered once.
+    s.set_share_scope("p", true, &["WASL-KEPT".into(), "WASL-NEW".into()])
+        .unwrap();
+    assert_eq!(vec!["p"], offered(&s, "WASL-KEPT"));
+    assert_eq!(vec!["p"], offered(&s, "WASL-NEW"), "named, so also while new");
+    // The ones that name the device come first: an answer is cut to a number of folders.
+    s.set_share_scope("p", true, &[]).unwrap();
+    s.set_share_scope("q", false, &["WASL-KEPT".into()]).unwrap();
+    assert_eq!(vec!["q", "p"], offered(&s, "WASL-KEPT"));
+    s.forget_device("WASL-KEPT").unwrap();
+    assert!(offered(&s, "WASL-KEPT").is_empty(), "removed from the group");
+}
+
+#[test]
+fn removing_a_folder_answers_the_offers_of_it() {
+    for unshare in [true, false] {
+        let mut s = store();
+        s.set_share_id("p", "s1").unwrap();
+        s.put_received_offers("WASL-A", &[offer("s1", "Projects"), offer("s2", "Photos")], 1)
+            .unwrap();
+        s.put_received_offers("WASL-B", &[offer("s1", "Projects")], 1)
+            .unwrap();
+        s.set_offer_state("s1", "WASL-B", OfferState::Accepted).unwrap();
+        if unshare {
+            s.remove_share_id("p").unwrap();
+        } else {
+            s.delete_pair("p").unwrap();
+        }
+        let state = |share, from| s.received_offer(share, from).unwrap().unwrap().state;
+        assert_eq!(OfferState::Declined, state("s1", "WASL-A"));
+        assert_eq!(OfferState::Declined, state("s1", "WASL-B"));
+        assert_eq!(OfferState::New, state("s2", "WASL-A"), "another folder");
+    }
+}
+
+#[test]
+fn a_declined_offer_outlasts_an_answer_that_may_leave_folders_out() {
+    let mut s = store();
+    s.put_received_offers("WASL-A", &[offer("s1", "Projects"), offer("s2", "Photos")], 1)
+        .unwrap();
+    s.set_offer_state("s1", "WASL-A", OfferState::Declined).unwrap();
+    s.put_received_offers_from_afar("WASL-A", &[], 2).unwrap();
+    assert_eq!(vec![("s1".to_string(), "WASL-A".to_string())], shares(&s));
+    s.put_received_offers("WASL-A", &[], 3).unwrap();
+    assert!(shares(&s).is_empty(), "withdrawn");
+}
+
+#[test]
 fn a_device_offering_anothers_share_never_takes_its_place() {
     // Security review 2026-10: a rogue member offers the share ID B offers, first, under another
     // name. Both offers are kept, each with its own sender; B's stays B's.
