@@ -3214,13 +3214,13 @@ async fn a_file_recorded_just_after_it_was_modified_is_not_as_last_synced_howeve
         .as_millis() as i64;
     // The run ends an hour after the file was modified.
     w.clock.0.store(real_now + 3_600_000, Ordering::SeqCst);
-    w.write("early.txt", "early");
-    w.write("older.txt", "older");
-    filetime::set_file_mtime(
-        w.path("older.txt"),
-        filetime::FileTime::from_unix_time(real_now / 1000 - 3600, 0),
-    )
-    .unwrap();
+    // `World::write` gives files a time of its own; these need one near the real clock, which the
+    // store records by. A minute ahead, so a slow machine still records it inside the window.
+    for (name, ago) in [("early.txt", -60), ("older.txt", 3600)] {
+        w.write(name, name);
+        let modified = filetime::FileTime::from_unix_time(real_now / 1000 - ago, 0);
+        filetime::set_file_mtime(w.path(name), modified).unwrap();
+    }
     assert_eq!(RunStatus::Success, w.sync().await.status);
     let id = w.pair_id.clone();
     assert!(!w.engine.as_last_synced(&id, "early.txt"));
