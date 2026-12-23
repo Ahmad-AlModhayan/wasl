@@ -539,15 +539,21 @@ impl Handler for Fake {
                 self.introductions.lock().unwrap().push(format!("share {id}"));
                 ok("00112233445566778899aabbccddeeff")
             }
-            Request::ShareWith { .. } if self.share_refused.load(std::sync::atomic::Ordering::SeqCst) => {
+            Request::SharePairWith { .. } if self.share_refused.load(std::sync::atomic::Ordering::SeqCst) => {
                 Err(RemoteError::new(ErrorKind::Invalid, "not a device of yours"))
             }
-            Request::ShareWith { id, all, devices } => {
+            Request::SharePairWith {
+                id,
+                share,
+                all,
+                devices,
+            } => {
+                let code = share.map(|c| format!(" {c}")).unwrap_or_default();
                 self.introductions
                     .lock()
                     .unwrap()
-                    .push(format!("with {id} {all} {}", devices.join(",")));
-                ok(())
+                    .push(format!("share {id}{code} {all} {}", devices.join(",")));
+                ok("00112233445566778899aabbccddeeff")
             }
             Request::OpenConflicts { .. } => ok(Vec::<wasl_proto::ConflictRecord>::new()),
             Request::AgentChangesets { .. } => ok(Vec::<wasl_proto::Changeset>::new()),
@@ -2180,12 +2186,24 @@ async fn a_pair_is_shared_with_chosen_devices() {
     .await;
     assert_eq!(4, r.code, "an unknown device shares nothing");
     let calls = d.fake.introductions.lock().unwrap().clone();
-    assert_eq!(2, calls.len(), "{calls:?}");
-    assert!(calls[0].starts_with("share "));
-    assert!(calls[1].ends_with(" false WASL-BBBB"), "{calls:?}");
+    assert_eq!(1, calls.len(), "one step: {calls:?}");
+    assert!(calls[0].ends_with(" false WASL-BBBB"), "{calls:?}");
     // Without --with: as before, a share code.
     let r = wasl(d.dir.path(), "en", &["pair", "share", "Photos"]).await;
     assert!(r.stdout.contains("--code 00112233"), "{}", r.stdout);
+    let last = || d.fake.introductions.lock().unwrap().last().unwrap().clone();
+    assert_eq!(2, last().split(' ').count(), "no devices with it: {}", last());
+    assert_eq!(2, d.fake.introductions.lock().unwrap().len(), "one call");
+    // Another device's code and a device, in one step too.
+    let code = "ffeeddccbbaa99887766554433221100";
+    let args = ["pair", "share", "Photos", "--code", code, "--with", "هاتفي"];
+    let r = wasl(d.dir.path(), "en", &args).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert!(
+        last().ends_with(&format!(" {code} false WASL-BBBB")),
+        "{}",
+        last()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2964,10 +2982,7 @@ async fn pair_add_without_drive_shares_the_folder_with_the_devices_named() {
     assert_eq!("", p.remote_path);
     assert!(d.fake.resolved.lock().unwrap().is_empty());
     assert_eq!(
-        vec![
-            format!("share {}", p.id),
-            format!("with {} false WASL-CCCC,WASL-BBBB", p.id)
-        ],
+        vec![format!("share {} false WASL-CCCC,WASL-BBBB", p.id)],
         *d.fake.introductions.lock().unwrap()
     );
     assert!(r.stdout.contains("your devices"), "{}", r.stdout);
@@ -2997,8 +3012,8 @@ async fn pair_add_shares_with_all_devices_and_with_a_drive_folder_too() {
         r.stdout
     );
     assert_eq!(
-        format!("with {} true WASL-BBBB", p.id),
-        d.fake.introductions.lock().unwrap()[1]
+        format!("share {} true WASL-BBBB", p.id),
+        d.fake.introductions.lock().unwrap()[0]
     );
     let r = wasl(d.dir.path(), "ar", &["pair", "add", &folder, "--all-devices"]).await;
     assert!(r.stdout.contains("كل أجهزتك"), "{}", r.stdout);
@@ -3015,7 +3030,7 @@ async fn pair_add_shares_with_all_devices_and_with_a_drive_folder_too() {
     let p = d.fake.created.lock().unwrap().clone().unwrap();
     assert_eq!("My Drive/Backups/Camera", p.remote_path);
     assert_eq!(Some("acc1".into()), p.account_id);
-    assert_eq!(2, d.fake.introductions.lock().unwrap().len());
+    assert_eq!(1, d.fake.introductions.lock().unwrap().len());
 }
 
 #[tokio::test(flavor = "multi_thread")]
