@@ -415,6 +415,7 @@ messages! {
     ColEntity => "ENTITY", "الكيان";
 
     BinEmptyAlready => "The recycle bin is empty.", "سلة المحذوفات فارغة.";
+    BinMore => "Showing the newest {0} of {1}; use --limit for more.", "تُعرض أحدث {0} من {1}؛ استخدم --limit للمزيد.";
     ThisDevice => "This computer", "هذا الحاسوب";
     Restored => "Restored {0}.", "استُعيد {0}.";
     RestoreFailed => "Could not restore {0}: {1}", "تعذّرت استعادة {0}: {1}";
@@ -439,8 +440,8 @@ messages! {
         "لا يعمل wasld عند تسجيل دخولك. فعّل ذلك بالأمر: wasl service install";
 
     DevicesOff => "Device sync is off on this computer.", "المزامنة بين الأجهزة متوقفة على هذا الحاسوب.";
-    Connected => "connected", "متصل";
-    NotConnected => "not connected", "غير متصل";
+    Connected => "Connected", "متصل";
+    NotConnected => "Not connected", "غير متصل";
     PathLan => "same network", "الشبكة نفسها";
     PathPrivate => "over Tailscale", "عبر Tailscale";
     PathDirect => "over the internet", "عبر الإنترنت";
@@ -462,13 +463,13 @@ messages! {
     PairNotAdded => "Nothing was added. Make a new code to try again.",
         "لم يُضف شيء. أنشئ رمزًا جديدًا للمحاولة مرة أخرى.";
     PairWaitingOther => "Waiting for the other device to confirm…", "بانتظار تأكيد الجهاز الآخر…";
-    PairDone => "Paired with {0}. Share a folder with it: wasl pair share <pair>",
-        "تم الإقران مع {0}. شارك مجلدًا معه: wasl pair share <الربط>";
+    PairDone => "Added {0} to your devices. Share a folder with it: wasl pair share <pair>",
+        "أُضيف {0} إلى أجهزتك. شارك مجلدًا معه: wasl pair share <الربط>";
     AmbiguousDevice => "More than one device is named {0}; use its id:\n{1}", "أكثر من جهاز باسم {0}؛ استخدم المعرّف:\n{1}";
     NoSuchDevice => "No device {0} in your group. See: wasl device list",
         "لا يوجد جهاز {0} في مجموعتك. راجع: wasl device list";
-    RemoveDeviceWhat => "Remove {0} ({1}) from your devices? It will never sync with them again; pairing it again gives it a new identity.",
-        "إزالة {0} ({1}) من أجهزتك؟ لن يزامن معها مرة أخرى؛ وإقرانه من جديد يمنحه هوية جديدة.";
+    RemoveDeviceWhat => "Remove {0} ({1}) from your devices? It will never sync with them again; adding it again gives it a new identity.",
+        "إزالة {0} ({1}) من أجهزتك؟ لن يزامن معها مرة أخرى؛ وإضافته من جديد تمنحه هوية جديدة.";
     DeviceRemoved => "Removed {0} from your devices.", "أُزيل {0} من أجهزتك.";
     DeviceConnected => "Connected to {0} at {1}.", "تم الاتصال بـ {0} على {1}.";
     PairShared => "{0} now syncs with your devices too.", "يُزامَن {0} مع أجهزتك أيضًا.";
@@ -477,7 +478,7 @@ messages! {
     PairJoinedShare => "{0} syncs with the same folder on your other devices.",
         "يُزامَن {0} مع المجلد نفسه على أجهزتك الأخرى.";
     PairUnshared => "{0} no longer syncs with your devices.", "لم يعد {0} يُزامَن مع أجهزتك.";
-    DeviceNew => "new: not kept here yet", "جديد: لم يُعتمد هنا بعد";
+    DeviceNew => "New: not kept here yet", "جديد: لم يُعتمد هنا بعد";
     DeviceArrived => "{0} added {1} to your devices. Until you keep it, it gets no folder from this computer. Keep it: wasl device keep <device>. If it isn't yours, remove it: wasl device remove <device>",
         "أضاف {0} الجهاز {1} إلى أجهزتك. لن يصله أي مجلد من هذا الحاسوب حتى تعتمده. اعتمده: wasl device keep <الجهاز>. وإن لم يكن لك فأزله: wasl device remove <الجهاز>";
     DeviceKept => "{0} now gets the folders you share with all your devices.",

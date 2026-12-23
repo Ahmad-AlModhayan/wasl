@@ -504,8 +504,10 @@ pub const ENTRIES: &[Entry] = &[
     // ---- pairing a device
     e(
         "pair.bad_code",
-        Forms::single("That isn't a pairing code. It is 8 letters and numbers, like K7QM-2XNP."),
-        Forms::single("هذا ليس رمز اقتران. هو 8 أحرف وأرقام، مثل K7QM-2XNP."),
+        Forms::single(
+            "That isn't a code for adding a device. The code is 8 letters and numbers, like K7QM-2XNP.",
+        ),
+        Forms::single("هذا ليس رمز إضافة جهاز. الرمز 8 أحرف وأرقام، مثل K7QM-2XNP."),
         None,
         &[],
         "The person typed something that isn't an 8-character pairing code (or a scanned code). Case, spaces and dashes don't matter. Shown beside the code field.",
@@ -540,8 +542,10 @@ pub const ENTRIES: &[Entry] = &[
     ),
     e(
         "pair.this_needs_update",
-        Forms::single("This device needs an update before the two can pair. Update Wasl on this device."),
-        Forms::single("يحتاج هذا الجهاز إلى تحديث قبل الاقتران. حدّث وصل على هذا الجهاز."),
+        Forms::single(
+            "This device needs an update before you can add the other one. Update Wasl on this device.",
+        ),
+        Forms::single("يحتاج هذا الجهاز إلى تحديث قبل إضافة الجهاز الآخر. حدّث وصل على هذا الجهاز."),
         Some(UpdateWasl),
         &[],
         "Pairing was refused because this device's Wasl is too old for the other device. No name: the two have not told each other their names yet.",
@@ -549,9 +553,9 @@ pub const ENTRIES: &[Entry] = &[
     e(
         "pair.other_needs_update",
         Forms::single(
-            "The other device needs an update before the two can pair. Update Wasl on the other device.",
+            "The other device needs an update before you can add it. Update Wasl on the other device.",
         ),
-        Forms::single("يحتاج الجهاز الآخر إلى تحديث قبل الاقتران. حدّث وصل على الجهاز الآخر."),
+        Forms::single("يحتاج الجهاز الآخر إلى تحديث قبل إضافته. حدّث وصل على الجهاز الآخر."),
         None,
         &[],
         "Pairing was refused because the other device's Wasl is too old for this one. No name: the two have not told each other their names yet. No fix here: the update happens on the other device.",
@@ -579,7 +583,7 @@ pub const ENTRIES: &[Entry] = &[
     e(
         "pair.device_removed",
         Forms::single(
-            "This device was removed from your group. Restart Wasl on it, then pair it again as a new device.",
+            "This device was removed from your group. Restart Wasl on it, then add it again as a new device.",
         ),
         Forms::single("أُزيل هذا الجهاز من مجموعتك. أعد تشغيل وصل عليه، ثم أضِفه من جديد كجهاز جديد."),
         None,
@@ -589,10 +593,10 @@ pub const ENTRIES: &[Entry] = &[
     e(
         "pair.cancelled",
         Forms::single(
-            "Pairing was stopped on one of the devices. A mistyped code stops it too. Make a new code to try again.",
+            "Adding the device was stopped on one of the two devices. A mistyped code stops it too. Make a new code to try again.",
         ),
         Forms::single(
-            "أُوقف الاقتران على أحد الجهازين. وإدخال رمز خاطئ يوقفه أيضًا. أنشئ رمزًا جديدًا للمحاولة مجددًا.",
+            "أُوقفت إضافة الجهاز على أحد الجهازين. وإدخال رمز خاطئ يوقفها أيضًا. أنشئ رمزًا جديدًا للمحاولة مجددًا.",
         ),
         None,
         &[],
@@ -620,8 +624,8 @@ pub const ENTRIES: &[Entry] = &[
     ),
     e(
         "pair.other",
-        Forms::single("Pairing didn't work. Make a new code and try again."),
-        Forms::single("لم ينجح الاقتران. أنشئ رمزًا جديدًا وحاول مجددًا."),
+        Forms::single("The device couldn't be added. Make a new code and try again."),
+        Forms::single("تعذّرت إضافة الجهاز. أنشئ رمزًا جديدًا وحاول مجددًا."),
         None,
         &[],
         "Catch-all for a pairing that ended for a reason the catalogue doesn't name (the other device went quiet, the network broke).",
@@ -654,16 +658,16 @@ pub const ENTRIES: &[Entry] = &[
     ),
     e(
         "device.this_was_reset",
-        Forms::single("This device was reset. Pair it again."),
-        Forms::single("أعيد ضبط هذا الجهاز. اقرنه من جديد."),
+        Forms::single("This device was reset. Add it to your devices again."),
+        Forms::single("أُعيد ضبط هذا الجهاز. أضِفه إلى أجهزتك من جديد."),
         None,
         &[],
         "A connection to a device this one was paired with was refused because this device has a new key since (its key was cleared, or Wasl was installed again on its old data). The other device still lists the old one.",
     ),
     e(
         "device.peer_was_reset",
-        Forms::single("{device} was reset. Pair it again."),
-        Forms::single("أعيد ضبط {device}. اقرنه من جديد."),
+        Forms::single("{device} was reset. Add it again."),
+        Forms::single("أُعيد ضبط {device}. أضِفه من جديد."),
         None,
         &[Device],
         "A connection to one of the person's devices was refused because a device with another key answered at an address saved for {device}. {device} is the old entry's name; the app offers to remove that entry and asks first.",
@@ -1660,7 +1664,7 @@ pub const ENTRIES: &[Entry] = &[
     ),
     e(
         "pair.already_open",
-        Forms::single("A pairing is already open. Finish or cancel it first."),
+        Forms::single("A device is already being added. Finish or cancel that first."),
         Forms::single("توجد عملية إضافة جهاز مفتوحة. أكملها أو ألغها أولًا."),
         None,
         &[],
@@ -1826,8 +1830,8 @@ pub const ENTRIES: &[Entry] = &[
     ),
     e(
         "pair.none_waiting",
-        Forms::single("No pairing is waiting for you."),
-        Forms::single("لا توجد عملية إضافة جهاز تنتظرك."),
+        Forms::single("No device is waiting to be added."),
+        Forms::single("لا يوجد جهاز ينتظر إضافته."),
         None,
         &[],
         "Confirming when no pairing is open.",
