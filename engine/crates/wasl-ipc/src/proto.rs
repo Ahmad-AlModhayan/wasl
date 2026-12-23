@@ -23,7 +23,8 @@ fn oplog_list_max() -> u32 {
 /// request is added that a client must not send to an older daemon; a client and a daemon talk at
 /// the highest version both support (see [`VersionRange`]).
 ///
-/// 2: [`Request::PreviewProgress`] and [`Request::CancelPreview`].
+/// 2: [`Request::PreviewProgress`], [`Request::CancelPreview`], [`Request::SpeedLimits`] and
+/// [`Request::SetSpeedLimits`].
 pub const PROTOCOL_VERSION: u32 = 2;
 /// The oldest protocol version this build still speaks.
 pub const MIN_PROTOCOL_VERSION: u32 = 1;
@@ -295,6 +296,13 @@ pub enum Request {
     },
     /// This computer as a device and the devices in its group.
     Devices,
+    /// The speed limits on sending and receiving ([`wasl_proto::engine::SpeedLimits`]).
+    SpeedLimits,
+    /// Sets both, for transfers already running too. Answers like [`Request::SpeedLimits`], with
+    /// what now holds.
+    SetSpeedLimits {
+        limits: wasl_proto::engine::SpeedLimits,
+    },
     /// The name this computer goes by ([`wasl_proto::devices::DeviceName`]), with device sync on
     /// or off.
     DeviceName,

@@ -63,6 +63,8 @@ const KEEP_ALIVE: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest wait for one answer; a full-size chunk over a slow link fits well within it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// A chunk can take far longer: the other device may hold what it sends to a speed limit.
+const CHUNK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// How long a closing endpoint keeps its port to say goodbye.
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 const CLOSE_VERSION: u32 = 1;
@@ -626,9 +628,13 @@ impl QuicLink {
     /// One request and its answer, bounded: a peer whose connection stays alive (keep-alives keep it
     /// from idling out) but that never answers must not hold a sync forever (perf audit 2026-10-29).
     async fn request(&self, req: &Request) -> PeerResult<Response> {
-        tokio::time::timeout(REQUEST_TIMEOUT, self.exchange(req))
+        let limit = match req {
+            Request::Chunk { .. } => CHUNK_TIMEOUT,
+            _ => REQUEST_TIMEOUT,
+        };
+        tokio::time::timeout(limit, self.exchange(req))
             .await
-            .map_err(|_| PeerError::Connection(format!("no answer in {} s", REQUEST_TIMEOUT.as_secs())))?
+            .map_err(|_| PeerError::Connection(format!("no answer in {} s", limit.as_secs())))?
     }
 
     async fn exchange(&self, req: &Request) -> PeerResult<Response> {
@@ -934,6 +940,8 @@ async fn serve_stream(
             tokio::select! {
                 biased;
                 () = way_left(service.as_ref(), peer, pair) => Response::Error(PeerError::NotShared),
+                // The asker gave up, or is gone: a held answer (a speed limit) stops taking its turn.
+                _ = send.stopped() => return,
                 response = answer(service.as_ref(), peer, req, &squeeze) => response,
             }
         }
