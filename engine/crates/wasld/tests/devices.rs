@@ -432,6 +432,23 @@ async fn a_slow_home_address_of_a_name_still_takes_over() {
     .await;
 }
 
+/// Home addresses are dialed first, and what one of them said counts for more than what became of a
+/// public one.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_a_name_that_fails_everywhere_the_home_address_is_told() {
+    let public = "[::1]:1".parse().unwrap();
+    let a = node_with("Phone", |c| {
+        c.nets = at("192.168.1.2", false).with_one_as("::1".parse().unwrap(), "2001:db8::9".parse().unwrap());
+    });
+    let stranger = node("Stranger");
+    let refuses = stranger.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    let da = a.daemon.devices.clone().unwrap();
+    let alone = da.connect(refuses).await.unwrap_err();
+    for name in [[public, refuses], [refuses, public]] {
+        assert_eq!(alone, da.connect_any(&name).await.unwrap().unwrap_err());
+    }
+}
+
 /// Whoever answers for a name could give thousands of addresses.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_name_is_dialed_at_eight_addresses_at_most() {
