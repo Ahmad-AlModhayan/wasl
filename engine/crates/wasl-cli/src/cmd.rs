@@ -190,6 +190,12 @@ pub async fn run(cmd: Cmd) -> R<u8> {
             };
             pair_add(&local_folder, to, name, method.mode(), rules).await
         }
+        Cmd::Pair(PairCmd::AddDrive {
+            pair,
+            drive_path,
+            account,
+            create_drive_folder,
+        }) => pair_add_drive(&pair, &drive_path, account.as_deref(), create_drive_folder).await,
         Cmd::Pair(PairCmd::Remove { pair, yes }) => pair_remove(&pair, yes).await,
         Cmd::Pair(PairCmd::Preview { pair, limit, start }) => pair_preview(&pair, limit, start).await,
         Cmd::Ignore { explain, pair, path } => ignore(explain, &pair, &path).await,
@@ -479,6 +485,9 @@ fn pair_state(ps: &PairState, accounts: &[Account]) -> (String, Tone) {
     }
     if ps.open_conflicts > 0 {
         return (t!(StateConflicts, ps.open_conflicts), Tone::Bad);
+    }
+    if p.status.only_drive_waits() {
+        return (t!(StateDriveWaitingPreview), Tone::Quiet);
     }
     if p.status.hold_for_preview {
         return (t!(StateWaitingPreview), Tone::Quiet);
@@ -980,6 +989,20 @@ async fn pair_add(
         println!("{}", t!(PairOffered, pair.name, names_of(&devices)));
     }
     println!("{}", t!(PairAddedNext, pair.name));
+    Ok(OK)
+}
+
+async fn pair_add_drive(reference: &str, drive_path: &str, account: Option<&str>, create: bool) -> R<u8> {
+    let c = connect().await?;
+    let p = resolve(&c, reference).await?;
+    let accounts = c.accounts().await?;
+    let account = pick_account(&accounts, account)?;
+    let path = normalise_drive_path(drive_path);
+    let p = c
+        .add_drive(&p.id, &account.id, &path, create, words::lang())
+        .await?;
+    println!("{}", t!(DriveAdded, p.name, path));
+    println!("{}", t!(PairAddedNext, p.name));
     Ok(OK)
 }
 

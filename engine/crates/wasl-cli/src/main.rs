@@ -198,6 +198,21 @@ pub enum PairCmd {
         #[arg(long)]
         hidden: bool,
     },
+    /// Also syncs a folder with Google Drive, when it syncs with your devices only. Your devices go
+    /// on syncing; the Drive side waits until you start it from its preview.
+    ///
+    /// Example: wasl pair add-drive Notes "My Drive/Notes" --create-drive-folder
+    AddDrive {
+        pair: String,
+        /// The Drive folder, e.g. "My Drive/Photos" (a path without "My Drive/" is taken under it).
+        drive_path: String,
+        /// The Google account (email). Needed only when more than one is signed in.
+        #[arg(long)]
+        account: Option<String>,
+        /// Create the Drive folder when it does not exist yet.
+        #[arg(long)]
+        create_drive_folder: bool,
+    },
     /// Removes a folder pair. Files on both sides are not touched.
     Remove {
         pair: String,

@@ -4,7 +4,7 @@
 
 use crate::apply::{Apply, BIN_RETENTION_MS, CHANGED_SINCE_PLANNED, CHANGED_SINCE_PLANNED_MESSAGE};
 use crate::error::{EngineError, FILE_GONE, NAME_REFUSED, Result};
-use crate::remote::{Remote, RemoteInfo, UploadSpec};
+use crate::remote::{Named, Remote, RemoteInfo, UploadSpec};
 use crate::support::{CancelToken, Clock, HashCache, Phase, Tracker, new_id};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -12,7 +12,7 @@ use tokio::sync::Semaphore;
 use wasl_core::identity::name_key;
 use wasl_core::names::{conflict_name, numbered_conflict_name};
 use wasl_core::paths::{name_of, parent_of};
-use wasl_core::{Action, BaselineEntry, LocalEntry, RemoteEntry, SyncMode, SyncPlan};
+use wasl_core::{Action, BaselineEntry, LocalEntry, RemoteEntry, Route, SyncMode, SyncPlan};
 use wasl_fs::LocalFs;
 use wasl_proto::PlanReason;
 use wasl_store::{
@@ -467,7 +467,21 @@ impl Executor {
         let parent = self
             .remote_id(parent_key)
             .ok_or_else(|| EngineError::NotFound(format!("parent folder for {key} is missing on Drive")))?;
-        let info = self.remote.create_folder(&parent, name).await?;
+        let info = match self.first_named(&parent, name, |n| n.is_dir).await? {
+            Some(there) => there,
+            None => {
+                let made = self.remote.create_folder(&parent, name).await?;
+                match self.first_named(&parent, name, |n| n.is_dir).await? {
+                    // Another device made it a moment earlier. The one made here is still empty:
+                    // nothing was put in it, and no other device picks the later of the two.
+                    Some(first) if first.id != made.id => {
+                        self.remote.trash(&made.id).await?;
+                        first
+                    }
+                    _ => made,
+                }
+            }
+        };
         self.lock(&self.remote_ids)
             .insert(key.to_owned(), info.id.clone());
         let local_rel = self
@@ -542,6 +556,27 @@ impl Executor {
                 0,
             );
             return Ok(());
+        }
+        // A pair that removes what it uploaded has more to do with the file than record it.
+        if existing.is_none() && self.pair.method != SyncMode::UploadThenDelete {
+            let there = self.same_named(&parent, name, |n| !n.is_dir).await?;
+            if let Some(same) = there.iter().find(|n| is_content(&n.info, &hash.md5)) {
+                // Another device of this folder uploaded this very file since Drive was listed.
+                return self.record_uploaded(key, local, &hash.md5, &same.info);
+            }
+            if !there.is_empty() {
+                // Or another version of it: the next sync, listing it, keeps both.
+                self.lock(&self.stats).skipped += 1;
+                self.event(
+                    EventLevel::Warn,
+                    "SKIP",
+                    Some(key),
+                    PlanReason::ChangedOnDriveDuringSync.text(),
+                    None,
+                    0,
+                );
+                return Ok(());
+            }
         }
         let session_key = format!("{}|{}|{}", self.pair.id, key, hash.md5);
         self.tracker.update(|p| p.current_file = Some(local.rel.clone()));
@@ -648,22 +683,11 @@ impl Executor {
             }
         };
         let local = fresh.as_ref().unwrap_or(local);
-        self.lock(&self.remote_ids)
-            .insert(key.to_owned(), info.id.clone());
-        self.put_baseline(&BaselineEntry {
-            key: key.to_owned(),
-            local_rel: local.rel.clone(),
-            is_dir: false,
-            local_size: local.size,
-            local_mtime: local.mtime,
-            local_hash: Some(hash.md5.clone()),
-            remote_id: Some(info.id.clone()),
-            remote_md5: info.md5.clone(),
-            remote_size: info.size,
-            remote_mtime: Some(info.mtime),
-            remote_version: info.version,
-            export_mime: None,
-        })?;
+        let info = match existing {
+            None => self.keep_one_of(&parent, name, &hash.md5, info).await?,
+            Some(_) => info,
+        };
+        self.record_uploaded(key, local, &hash.md5, &info)?;
         {
             let mut s = self.lock(&self.stats);
             s.uploaded += 1;
@@ -708,6 +732,78 @@ impl Executor {
             );
         }
         Ok(())
+    }
+
+    /// Records that the device file and the Drive file hold the same content.
+    fn record_uploaded(&self, key: &str, local: &LocalEntry, md5: &str, info: &RemoteInfo) -> Result<()> {
+        self.lock(&self.remote_ids)
+            .insert(key.to_owned(), info.id.clone());
+        self.put_baseline(&BaselineEntry {
+            key: key.to_owned(),
+            local_rel: local.rel.clone(),
+            is_dir: false,
+            local_size: local.size,
+            local_mtime: local.mtime,
+            local_hash: Some(md5.to_owned()),
+            remote_id: Some(info.id.clone()),
+            remote_md5: info.md5.clone(),
+            remote_size: info.size,
+            remote_mtime: Some(info.mtime),
+            remote_version: info.version,
+            export_mime: None,
+        })
+    }
+
+    /// The items called `name` in `parent` that `want` picks, the one made first in front, for a
+    /// pair that syncs with Drive and devices: its other devices hold the same files and may put
+    /// them on Drive at the same moment, after this run listed it. Drive lets two items in one
+    /// folder have the same name, so without this look both would stay. No other pair asks.
+    async fn same_named(
+        &self,
+        parent: &str,
+        name: &str,
+        want: impl Fn(&Named) -> bool,
+    ) -> Result<Vec<Named>> {
+        if self.pair.route != Route::DriveAndDevices || !self.remote.plaintext_hashes() {
+            return Ok(Vec::new());
+        }
+        let drive_id = self.pair.drive_id.as_deref();
+        let mut found = self.remote.named(parent, name, drive_id).await?;
+        found.retain(|n| want(n));
+        found.sort_by(|a, b| (a.created, &a.info.id).cmp(&(b.created, &b.info.id)));
+        Ok(found)
+    }
+
+    async fn first_named(
+        &self,
+        parent: &str,
+        name: &str,
+        want: impl Fn(&Named) -> bool,
+    ) -> Result<Option<RemoteInfo>> {
+        let found = self.same_named(parent, name, want).await?;
+        Ok(found.into_iter().next().map(|n| n.info))
+    }
+
+    /// After a new file was uploaded: where another device uploaded the same content under the same
+    /// name meanwhile, the copy made first stays and the others go to Drive's bin. Every device
+    /// picks the same one, so the one that stays is never binned.
+    async fn keep_one_of(&self, parent: &str, name: &str, md5: &str, mine: RemoteInfo) -> Result<RemoteInfo> {
+        let mut found = self
+            .same_named(parent, name, |n| !n.is_dir && is_content(&n.info, md5))
+            .await?
+            .into_iter()
+            .map(|n| n.info);
+        let Some(first) = found.next() else {
+            return Ok(mine);
+        };
+        for extra in found {
+            match self.remote.trash(&extra.id).await {
+                // The other device was quicker.
+                Ok(()) | Err(wasl_drive::DriveError::NotFound(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(first)
     }
 
     /// True when the Drive file an upload would replace is no longer the version last synced, and
@@ -1253,6 +1349,10 @@ impl Executor {
         }
         Ok(())
     }
+}
+
+fn is_content(info: &RemoteInfo, md5: &str) -> bool {
+    info.md5.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(md5))
 }
 
 fn folder_entry(key: &str, local_rel: &str) -> BaselineEntry {

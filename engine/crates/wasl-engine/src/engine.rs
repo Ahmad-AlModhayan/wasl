@@ -518,6 +518,18 @@ impl Engine {
         Ok(s.update_pair(pair).map_err(EngineError::from)?)
     }
 
+    /// The pair's Drive folder and the folders above it, nearest first, as Drive has them now
+    /// ([`Remote::folders_above`]).
+    pub async fn drive_folders_above(&self, pair: &Pair) -> Result<Vec<String>> {
+        let folder = pair.drive_folder_id.as_deref().unwrap_or("root");
+        // The folder's place, not what is in it: a vault that is locked here has one too.
+        let plain = Pair {
+            vault_id: None,
+            ..pair.clone()
+        };
+        Ok(self.env.remote(&plain)?.folders_above(folder).await?)
+    }
+
     /// Stops a pair's preview; it ends with [`EngineError::Cancelled`].
     pub fn cancel_preview(&self, pair_id: &str) {
         if let Some(a) = self

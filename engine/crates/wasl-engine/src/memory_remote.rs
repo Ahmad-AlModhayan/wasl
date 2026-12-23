@@ -1,7 +1,7 @@
 //! An in-memory Drive: real ids, versions, MD5s, a bin, duplicate names and failure injection, so
 //! whole runs can be tested without the network.
 
-use crate::remote::{ItemUpdate, Listing, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec};
+use crate::remote::{ItemUpdate, Listing, Named, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
@@ -573,6 +573,39 @@ impl Remote for MemoryRemote {
             n.properties.insert((*k).into(), (*v).into());
         }
         Ok(info(&id, n))
+    }
+
+    async fn folders_above(&self, id: &str) -> Result<Vec<String>> {
+        let s = self.st();
+        if !s.nodes.get(id).is_some_and(|n| n.is_dir && !n.trashed) {
+            return Err(DriveError::NotFound(id.into()));
+        }
+        let mut above = vec![id.to_owned()];
+        while let Some(parent) = above
+            .last()
+            .and_then(|id| s.nodes.get(id))
+            .and_then(|n| n.parent.clone())
+        {
+            above.push(parent);
+        }
+        Ok(above)
+    }
+
+    async fn named(&self, parent_id: &str, name: &str, _drive_id: Option<&str>) -> Result<Vec<Named>> {
+        let s = self.st();
+        Ok(s.nodes
+            .iter()
+            .filter(|(_, n)| n.parent.as_deref() == Some(parent_id) && n.name == name && !n.trashed)
+            .map(|(id, n)| Named {
+                info: info(id, n),
+                is_dir: n.is_dir,
+                // IDs count up.
+                created: id
+                    .trim_start_matches(|c: char| !c.is_ascii_digit())
+                    .parse()
+                    .unwrap_or(0),
+            })
+            .collect())
     }
 
     async fn create_folder(&self, parent_id: &str, name: &str) -> Result<RemoteInfo> {

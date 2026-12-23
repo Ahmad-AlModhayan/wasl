@@ -390,6 +390,14 @@ falling back to English.
 - English: Look over what Wasl will do in {folder}, then start syncing.
 - Arabic: راجع ما سيفعله وصل في {folder} ثم ابدأ المزامنة.
 
+## `folder.drive_first_preview`
+
+- Note: Google Drive was added to a folder that syncs with devices. The devices go on; only the Drive side waits for the person to start it from the first preview.
+- Values: folder
+- Fix: `review`
+- English: {folder} still syncs with your devices. Look over what Wasl will do on Google Drive, then start syncing with it.
+- Arabic: ما زال {folder} يتزامن مع أجهزتك. راجع ما سيفعله وصل على Google Drive ثم ابدأ المزامنة معه.
+
 ## `folder.needs_approval`
 
 - Note: A safety guard (many deletions, for example) stopped the run and waits for the person's yes.
@@ -729,6 +737,54 @@ falling back to English.
 - Fix: `review`
 - English: This folder has an agent's changes waiting for your review. Accept or revert them in the Wasl app first.
 - Arabic: لدى هذا المجلد تغييرات من وكيل بانتظار مراجعتك. اقبلها أو تراجع عنها في تطبيق وصل أولًا.
+
+## `pair.has_drive`
+
+- Note: Refusing to add Google Drive to a folder that already syncs with it. `{folder}` is the synced folder's name.
+- Values: folder
+- Fix: none
+- English: {folder} already syncs with Google Drive.
+- Arabic: {folder} يتزامن مع Google Drive بالفعل.
+
+## `pair.drive_syncing`
+
+- Note: Refusing to add Google Drive to a folder while it syncs. `{folder}` is the synced folder's name.
+- Values: folder
+- Fix: none
+- English: {folder} is syncing right now. Let it finish or stop it, then add Google Drive.
+- Arabic: {folder} قيد المزامنة الآن. دعه ينتهِ أو أوقفه، ثم أضف Google Drive.
+
+## `pair.drive_agent_changes`
+
+- Note: Refusing to add Google Drive to a folder while an agent's changes on it wait. Review is where the person accepts or reverts them.
+- Values: folder
+- Fix: `review`
+- English: {folder} has an agent's changes waiting for your review. Accept or revert them, then add Google Drive.
+- Arabic: في {folder} تغييرات من وكيل بانتظار مراجعتك. اقبلها أو تراجع عنها، ثم أضف Google Drive.
+
+## `pair.drive_signed_out`
+
+- Note: Refusing to add Google Drive to a folder when the chosen account isn't signed in, or its sign-in has ended.
+- Values: folder
+- Fix: `sign_in_again`
+- English: Wasl isn't signed in to this Google account. Sign in, then add Google Drive to {folder}.
+- Arabic: لم يُسجَّل دخول وصل إلى حساب Google هذا. سجّل الدخول، ثم أضف Google Drive إلى {folder}.
+
+## `pair.drive_no_access`
+
+- Note: Refusing to add Google Drive to a folder when the account can't open the chosen Drive folder: gone, in the bin, not shared with it, or access to Drive wasn't given.
+- Values: none
+- Fix: none
+- English: This Google account can't open the Drive folder you chose. It may be deleted or not shared with this account. Choose another Drive folder.
+- Arabic: لا يستطيع حساب Google هذا فتح مجلد Drive الذي اخترته. ربما حُذف أو لم يُشارَك مع هذا الحساب. اختر مجلدًا آخر على Drive.
+
+## `pair.drive_overlaps`
+
+- Note: Refusing a Drive folder that another synced folder on this device uses. `{folder}` is the chosen Drive folder; `{other}` is the other synced folder's name.
+- Values: folder, other
+- Fix: none
+- English: {folder} on Drive is the same as, inside or around the Drive folder Wasl already syncs as {other}. Choose another Drive folder.
+- Arabic: المجلد {folder} على Drive هو نفسه مجلد Drive الذي يزامنه وصل باسم {other} أو داخله أو حوله. اختر مجلدًا آخر على Drive.
 
 ## `pair.offer_synced`
 

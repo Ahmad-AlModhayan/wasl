@@ -1,0 +1,584 @@
+//! Adding Google Drive to a folder that syncs with devices only (docs/DEVICES_ONLY.md, stories 27
+//! to 30): the devices go on as before, the Drive side waits for its first preview, and no file is
+//! lost, deleted or sent twice when it starts.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use wasl_core::conditions::DeviceState;
+use wasl_core::{Reach, Route, RunStatus, SyncMode};
+use wasl_devices::{DeviceConfig, Devices};
+use wasl_drive::DriveError;
+use wasl_engine::{
+    Engine, EngineConfig, Environment, MemoryRemote, Remote, RunOutcome, SystemClock, Trigger,
+};
+use wasl_fs::{LocalFs, StdFs};
+use wasl_net::{MemoryKeyStore, ShareId};
+use wasl_pairs::{DriveSide, PairError, Pairs, PairsEnv, Problem};
+use wasl_proto::Lang;
+use wasl_store::{Changeset, ChangesetStatus, Pair, SharedStore, Store};
+
+const SHARE: ShareId = ShareId([7; 16]);
+const ME: &str = "me@example.com";
+
+struct NoRules;
+#[async_trait::async_trait]
+impl PairsEnv for NoRules {
+    fn own_dirs(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+}
+
+struct Env {
+    remote: Arc<MemoryRemote>,
+    signed_out: Mutex<bool>,
+}
+impl Environment for Env {
+    fn local_fs(&self, p: &Pair) -> wasl_engine::Result<Arc<dyn LocalFs>> {
+        let root = Path::new(&p.local_root);
+        Ok(Arc::new(StdFs::new(root, root.parent().unwrap().join("bin"))))
+    }
+    fn remote(&self, _: &Pair) -> wasl_engine::Result<Arc<dyn Remote>> {
+        if *self.signed_out.lock().unwrap() {
+            let (message, user_action_required) = ("Sign in again".into(), true);
+            return Err(DriveError::Auth {
+                message,
+                user_action_required,
+            }
+            .into());
+        }
+        Ok(self.remote.clone())
+    }
+    fn device_state(&self) -> DeviceState {
+        DeviceState::unrestricted()
+    }
+}
+
+/// A device with one folder, "p", that syncs with devices only.
+struct Node {
+    store: SharedStore,
+    pairs: Pairs,
+    engine: Arc<Engine>,
+    devices: Arc<Devices>,
+    env: Arc<Env>,
+    root: PathBuf,
+    dir: tempfile::TempDir,
+}
+
+fn node(name: &str, drive: &Arc<MemoryRemote>) -> Node {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, data) = (dir.path().join("Shared"), dir.path().join("data"));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    let store = SharedStore::new(Store::open(&data.join("wasl.db")).unwrap());
+    let env = Arc::new(Env {
+        remote: drive.clone(),
+        signed_out: Mutex::new(false),
+    });
+    let engine = Arc::new(Engine::new(
+        store.clone(),
+        env.clone(),
+        Arc::new(SystemClock),
+        EngineConfig::default(),
+        None,
+    ));
+    let files = env.clone();
+    let (devices, _) = Devices::open(
+        &data,
+        &MemoryKeyStore::default(),
+        store.clone(),
+        Arc::new(move |p| files.local_fs(p)),
+        name,
+        &DeviceConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            discover: false,
+            ..DeviceConfig::default()
+        },
+    )
+    .unwrap();
+    devices.set_pair_locks(engine.pair_locks());
+    let mut pair = Pair::new("p", "Shared", root.to_str().unwrap());
+    pair.route = Route::Devices;
+    store.lock().create_pair(&pair).unwrap();
+    store.lock().set_share_id("p", &SHARE.to_hex()).unwrap();
+    Node {
+        pairs: Pairs::new(store.clone(), Arc::new(NoRules)),
+        store,
+        engine,
+        devices,
+        env,
+        root,
+        dir,
+    }
+}
+
+/// Two connected devices that share the folder, one Drive with an empty folder "Photos".
+async fn two() -> (Node, Node, Arc<MemoryRemote>) {
+    let drive = Arc::new(MemoryRemote::new());
+    drive.mkdirs("Photos");
+    let (a, b) = (node("Phone", &drive), node("Laptop", &drive));
+    let (da, db) = (&a.devices, &b.devices);
+    da.add_member(db.public_key(), "Laptop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    da.connect(db.local_addr().unwrap()).await.unwrap();
+    db.connect(da.local_addr().unwrap()).await.unwrap();
+    (a, b, drive)
+}
+
+fn photos(drive: &MemoryRemote) -> DriveSide {
+    DriveSide {
+        account_id: ME.into(),
+        folder_id: drive.id_of("Photos").unwrap(),
+        drive_id: None,
+        remote_path: "My Drive/Photos".into(),
+    }
+}
+
+impl Node {
+    fn write(&self, name: &str, text: &str) {
+        std::fs::write(self.root.join(name), text).unwrap();
+    }
+    fn read(&self, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.root.join(name)).ok()
+    }
+    /// Every file of the folder with its content.
+    fn files(&self) -> BTreeMap<String, String> {
+        std::fs::read_dir(&self.root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter_map(|n| self.read(&n).map(|t| (n, t)))
+            .collect()
+    }
+    fn pair(&self) -> Pair {
+        self.store.lock().get_pair("p").unwrap().unwrap()
+    }
+    fn change(&self, f: impl FnOnce(&mut Pair)) {
+        let mut p = self.pair();
+        f(&mut p);
+        self.store.lock().update_pair(&p).unwrap();
+        self.store.lock().set_pair_status("p", &p.status).unwrap();
+    }
+    async fn add_drive(&self, drive: &MemoryRemote) -> Result<Pair, PairError> {
+        self.pairs.add_drive(&self.engine, "p", photos(drive)).await
+    }
+    async fn run(&self, trigger: Trigger) -> RunOutcome {
+        let r = self
+            .pairs
+            .run(&self.engine, Some(&self.devices), "p", trigger)
+            .await;
+        r.outcome
+    }
+    async fn ok(&self, trigger: Trigger) -> RunOutcome {
+        let r = self.run(trigger).await;
+        assert_eq!(RunStatus::Success, r.status, "{r:?}");
+        r
+    }
+    fn bin(&self) -> usize {
+        self.store.lock().bin_entries(Some("p")).unwrap().len()
+    }
+}
+
+/// Runs both devices until each has what the other has.
+async fn settle(a: &Node, b: &Node) {
+    for _ in 0..2 {
+        a.ok(Trigger::Manual).await;
+        b.ok(Trigger::Manual).await;
+    }
+}
+
+fn on_drive(drive: &MemoryRemote) -> BTreeMap<String, String> {
+    let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+    let name = |k: String| k.strip_prefix("Photos/").unwrap_or(&k).to_owned();
+    drive
+        .files()
+        .into_iter()
+        .map(|(k, v)| (name(k), text(v)))
+        .collect()
+}
+
+fn problem(r: Result<Pair, PairError>) -> Problem {
+    match r {
+        Err(PairError::Rule(p)) => p,
+        other => panic!("expected a refusal with words, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_devices_side_stays_as_it_was() {
+    let (a, b, drive) = two().await;
+    a.change(|p| {
+        p.reach = Reach::LanAndInternet;
+        p.method = SyncMode::TwoWay;
+        p.interval_minutes = 45;
+    });
+    let laptop = b.devices.id().to_string();
+    a.store
+        .lock()
+        .set_share_scope("p", false, &[laptop.clone()])
+        .unwrap();
+    a.write("old.txt", "old");
+    settle(&a, &b).await;
+    let index = a.store.lock().load_index("p").unwrap();
+    assert!(index.is_some());
+
+    let p = a.add_drive(&drive).await.unwrap();
+    assert_eq!(Route::DriveAndDevices, p.route);
+    assert_eq!(
+        (Some(ME), Some("My Drive/Photos")),
+        (p.account_id.as_deref(), Some(&*p.remote_path))
+    );
+    assert_eq!(
+        (Reach::LanAndInternet, SyncMode::TwoWay, 45),
+        (p.reach, p.method, p.interval_minutes)
+    );
+    let s = a.store.lock();
+    assert_eq!(Some(SHARE.to_hex()), s.share_id("p").unwrap());
+    assert!(s.share_allows("p", &laptop).unwrap());
+    assert_eq!(index, s.load_index("p").unwrap());
+    assert!(p.status.hold_for_preview && p.status.drive_waits);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_devices_go_on_while_drive_waits_and_the_folder_says_so() {
+    let (a, b, drive) = two().await;
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.write("mine.txt", "mine");
+    b.write("theirs.txt", "theirs");
+    settle(&a, &b).await;
+    assert_eq!(Some("theirs"), a.read("theirs.txt").as_deref());
+    assert_eq!(Some("mine"), b.read("mine.txt").as_deref());
+    assert!(on_drive(&drive).is_empty(), "nothing on Drive before the preview");
+    let st = a.pair().status;
+    assert!(
+        st.hold_for_preview && st.drive_waits,
+        "the Drive side still waits: {st:?}"
+    );
+    assert!(st.last_success_at.is_some(), "the devices' runs count");
+
+    let plan = a.pairs.preview(&a.engine, Some(&a.devices), "p").await.unwrap();
+    assert_eq!(2, plan.plan.summary.uploads, "{plan:?}");
+    a.ok(Trigger::Preview).await;
+    assert_eq!(a.files(), on_drive(&drive));
+    let st = a.pair().status;
+    assert!(
+        !st.hold_for_preview && !st.drive_waits && !st.approve_once,
+        "{st:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_waited_for_its_own_preview_waits_whole() {
+    let (a, b, drive) = two().await;
+    b.write("theirs.txt", "theirs");
+    b.ok(Trigger::Manual).await;
+    a.change(|p| p.status.hold_for_preview = true);
+    a.add_drive(&drive).await.unwrap();
+    assert!(!a.pair().status.drive_waits);
+    assert_eq!(RunStatus::Skipped, a.run(Trigger::Manual).await.status);
+    assert!(a.files().is_empty(), "its devices were never approved either");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_only_in_drive_comes_to_every_device() {
+    let (a, b, drive) = two().await;
+    settle(&a, &b).await;
+    drive.put_file("Photos/drive.txt", b"from drive");
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    for n in [&a, &b] {
+        assert_eq!(Some("from drive"), n.read("drive.txt").as_deref());
+    }
+    assert_eq!(a.files(), on_drive(&drive));
+    assert_eq!((0, 0), (a.bin(), b.bin()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_only_here_goes_to_drive_and_stays() {
+    let (a, b, drive) = two().await;
+    a.write("here.txt", "here");
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    for files in [a.files(), b.files(), on_drive(&drive)] {
+        assert_eq!(BTreeMap::from([("here.txt".into(), "here".into())]), files);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_file_on_both_sides_is_not_sent() {
+    let (a, b, drive) = two().await;
+    a.write("same.txt", "same");
+    settle(&a, &b).await;
+    drive.put_file("Photos/same.txt", b"same");
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    assert_eq!(
+        (0, 0),
+        (drive.bytes_uploaded(), drive.bytes_downloaded()),
+        "nothing was sent"
+    );
+    for files in [a.files(), b.files(), on_drive(&drive)] {
+        assert_eq!(BTreeMap::from([("same.txt".into(), "same".into())]), files);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn different_content_on_both_sides_keeps_both() {
+    let (a, b, drive) = two().await;
+    a.write("notes.txt", "from here");
+    settle(&a, &b).await;
+    drive.put_file("Photos/notes.txt", b"from drive");
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    for files in [a.files(), b.files(), on_drive(&drive)] {
+        let mut texts: Vec<_> = files.values().map(String::as_str).collect();
+        texts.sort_unstable();
+        assert_eq!(
+            vec!["from drive", "from here"],
+            texts,
+            "both versions, once each: {files:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_deleted_on_a_device_while_drive_waits_is_not_lost() {
+    let (a, b, drive) = two().await;
+    a.write("gone.txt", "gone");
+    a.write("both.txt", "both");
+    settle(&a, &b).await;
+    drive.put_file("Photos/both.txt", b"both");
+    a.add_drive(&drive).await.unwrap();
+    std::fs::remove_file(b.root.join("gone.txt")).unwrap();
+    std::fs::remove_file(b.root.join("both.txt")).unwrap();
+    b.ok(Trigger::Manual).await;
+    a.ok(Trigger::Manual).await;
+    assert!(a.files().is_empty(), "the deletion reached this device");
+    assert_eq!(2, a.bin(), "and both files are in its bin");
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    // Drive's copy was never part of the deletion: it stays, and comes back to the devices.
+    for files in [a.files(), b.files(), on_drive(&drive)] {
+        assert_eq!(BTreeMap::from([("both.txt".into(), "both".into())]), files);
+    }
+    assert_eq!(2, a.bin());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_of_an_earlier_drive_folder_deletes_nothing() {
+    let (a, b, drive) = two().await;
+    a.write("kept.txt", "kept");
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    assert!(!a.store.lock().load_baseline("p").unwrap().is_empty());
+    a.change(|p| p.route = Route::Devices);
+    assert!(drive.trash_path("Photos/kept.txt"));
+    a.add_drive(&drive).await.unwrap();
+    assert!(a.store.lock().load_baseline("p").unwrap().is_empty());
+    a.ok(Trigger::Preview).await;
+    assert_eq!(Some("kept"), a.read("kept.txt").as_deref());
+    assert_eq!(a.files(), on_drive(&drive));
+}
+
+/// Both devices add the same Drive folder; `at_once` starts both Drive sides together.
+async fn both_add_drive(at_once: bool) {
+    let (a, b, drive) = two().await;
+    for i in 0..12 {
+        a.write(&format!("f{i}.txt"), &format!("file {i}"));
+    }
+    for n in [&a, &b] {
+        std::fs::create_dir(n.root.join("sub")).unwrap();
+        std::fs::write(n.root.join("sub/in.txt"), "inside").unwrap();
+    }
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    b.add_drive(&drive).await.unwrap();
+    if at_once {
+        let (x, y) = tokio::join!(a.run(Trigger::Preview), b.run(Trigger::Preview));
+        for r in [x, y] {
+            assert!(
+                matches!(r.status, RunStatus::Success | RunStatus::Partial),
+                "{r:?}"
+            );
+        }
+    } else {
+        a.ok(Trigger::Preview).await;
+        b.ok(Trigger::Preview).await;
+    }
+    settle(&a, &b).await;
+    let photos = drive.id_of("Photos").unwrap();
+    let listing = drive.list_subtree(&photos, None).await.unwrap();
+    assert!(listing.duplicates.is_empty(), "doubled: {:?}", listing.duplicates);
+    assert_eq!(14, listing.entries.len(), "12 files, a folder and the file in it");
+    assert_eq!((a.files(), 12), (b.files(), a.files().len()));
+    assert_eq!((0, 0), (a.bin(), b.bin()), "nothing was replaced or deleted here");
+    let moved = (drive.bytes_uploaded(), drive.bytes_downloaded());
+    for n in [&a, &b, &a, &b] {
+        let r = n.ok(Trigger::Manual).await;
+        let m = r.summary.unwrap();
+        assert_eq!(
+            (0, 0, 0, 0),
+            (m.uploads, m.downloads, m.delete_local, m.delete_remote),
+            "{m:?}"
+        );
+    }
+    assert_eq!(
+        moved,
+        (drive.bytes_uploaded(), drive.bytes_downloaded()),
+        "no endless rounds"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_devices_that_both_add_drive_double_nothing() {
+    both_add_drive(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_devices_that_start_drive_at_the_same_moment_double_nothing() {
+    for _ in 0..5 {
+        both_add_drive(true).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unshared_folder_takes_drive_alone() {
+    let (a, _b, drive) = two().await;
+    a.store.lock().remove_share_id("p").unwrap();
+    a.write("here.txt", "here");
+    let p = a.add_drive(&drive).await.unwrap();
+    assert_eq!((Route::Drive, false), (p.route, p.status.drive_waits));
+    assert_eq!(RunStatus::Skipped, a.run(Trigger::Manual).await.status);
+    a.ok(Trigger::Preview).await;
+    assert_eq!(a.files(), on_drive(&drive));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refusals_have_words_and_change_nothing() {
+    let (a, _b, drive) = two().await;
+    let before = a.pair();
+    let mut refused = Vec::new();
+
+    *a.env.signed_out.lock().unwrap() = true;
+    refused.push(problem(a.add_drive(&drive).await));
+    *a.env.signed_out.lock().unwrap() = false;
+
+    let to = DriveSide {
+        folder_id: "nowhere".into(),
+        ..photos(&drive)
+    };
+    refused.push(problem(a.pairs.add_drive(&a.engine, "p", to).await));
+
+    let lock = a.engine.pair_locks().try_acquire("p").unwrap();
+    refused.push(problem(a.add_drive(&drive).await));
+    drop(lock);
+
+    // Another folder here uses the chosen Drive folder, one inside it, or one around it.
+    drive.mkdirs("Photos/2026");
+    let other = a.dir.path().join("Other");
+    for theirs in ["Photos", "Photos/2026", ""] {
+        let mut p = Pair::new("other", "Other", other.to_str().unwrap());
+        p.account_id = Some("else@example.com".into());
+        p.drive_folder_id = Some(drive.id_of(theirs).unwrap_or_else(|| "root".into()));
+        a.store.lock().create_pair(&p).unwrap();
+        let why = problem(a.add_drive(&drive).await);
+        let (folder, pair) = ("My Drive/Photos".into(), "Other".into());
+        assert_eq!(Problem::DriveOverlaps { folder, pair }, why, "{theirs:?}");
+        a.store.lock().delete_pair("other").unwrap();
+        refused.push(why);
+    }
+    assert_eq!(before, a.pair(), "a refusal changes nothing");
+
+    a.add_drive(&drive).await.unwrap();
+    refused.push(problem(a.add_drive(&drive).await));
+    refused.push(Problem::DriveAgentChanges {
+        pair: "Shared".into(),
+    });
+    let keys: Vec<_> = refused.iter().map(Problem::key).collect();
+    assert_eq!(
+        vec![
+            "pair.drive_signed_out",
+            "pair.drive_no_access",
+            "pair.drive_syncing",
+            "pair.drive_overlaps",
+            "pair.drive_overlaps",
+            "pair.drive_overlaps",
+            "pair.has_drive",
+            "pair.drive_agent_changes",
+        ],
+        keys
+    );
+    for p in refused {
+        let (en, ar) = (p.words(Lang::En), p.words(Lang::Ar));
+        assert_eq!((p.key(), p.key()), (&*en.key, &*ar.key));
+        assert_ne!(en.text, ar.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_waiting_changes_refuse_it() {
+    let (a, _b, drive) = two().await;
+    let changes = Changeset {
+        id: "cs".into(),
+        pair_id: Some("p".into()),
+        actor: "agent:test".into(),
+        label: None,
+        scope: String::new(),
+        session: None,
+        status: ChangesetStatus::Open,
+        started_at: 1,
+        ended_at: None,
+        decided_at: None,
+    };
+    a.store.lock().create_changeset(&changes, &[]).unwrap();
+    let why = problem(a.add_drive(&drive).await);
+    assert_eq!(
+        Problem::DriveAgentChanges {
+            pair: "Shared".into()
+        },
+        why
+    );
+    assert_eq!(Route::Devices, a.pair().route);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_in_or_out_changes_no_folder() {
+    let (a, b, _drive) = two().await;
+    settle(&a, &b).await;
+    let before = Pair {
+        status: Default::default(),
+        ..a.pair()
+    };
+    let same = |n: &Node| {
+        let now = Pair {
+            status: Default::default(),
+            ..n.pair()
+        };
+        assert_eq!(before, now);
+    };
+    a.store.lock().set_account_email(ME, ME).unwrap(); // signed in
+    same(&a);
+    a.write("in.txt", "in");
+    settle(&a, &b).await;
+    a.store
+        .lock()
+        .set_account_auth_error(ME, Some("signed out"))
+        .unwrap();
+    assert!(a.store.lock().remove_account(ME).unwrap());
+    *a.env.signed_out.lock().unwrap() = true;
+    same(&a);
+    a.write("out.txt", "out");
+    settle(&a, &b).await;
+    assert_eq!(a.files(), b.files());
+    assert_eq!(
+        2,
+        b.files().len(),
+        "a devices-only folder syncs without an account"
+    );
+}

@@ -41,6 +41,25 @@ pub struct PairStatus {
     pub approve_once: bool,
     /// A new or re-pointed pair waits for "Start sync" on the preview.
     pub hold_for_preview: bool,
+    /// Only the Drive side waits for that preview: Drive was added to a folder that already synced
+    /// with devices, and it goes on syncing with them. Read together with `hold_for_preview`
+    /// ([`PairStatus::only_drive_waits`], [`PairStatus::waits_for_preview`]). Off from a build that
+    /// doesn't know it, which holds the whole folder.
+    #[serde(default)]
+    #[cfg_attr(feature = "ffi", uniffi(default = false))]
+    pub drive_waits: bool,
+}
+
+impl PairStatus {
+    /// The devices side goes on while the Drive side waits for its first preview.
+    pub fn only_drive_waits(&self) -> bool {
+        self.hold_for_preview && self.drive_waits && !self.approve_once
+    }
+
+    /// Nothing of the folder moves until the person has seen the first preview and started it.
+    pub fn waits_for_preview(&self) -> bool {
+        self.hold_for_preview && !self.drive_waits && !self.approve_once
+    }
 }
 
 /// A folder pair. Fields mirror 1.1.4's `FolderPairEntity` plus the Wasl 2 route and reach.

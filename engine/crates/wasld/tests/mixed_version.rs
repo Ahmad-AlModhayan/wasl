@@ -167,6 +167,57 @@ async fn this_release_gets_the_files_of_a_share_the_previous_one_accepts_again()
     accept_the_same_share_again(&new, &old).await;
 }
 
+/// Drive is added on this tree's device to a folder it shares with the previous release: the other
+/// device keeps syncing with it, before and after, while the Drive side waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_previous_release_keeps_syncing_a_folder_drive_is_added_to() {
+    let (_root, old, mut new) = mixed().await;
+    pair(&new, &old).await;
+    share_folder(&new, &old).await;
+    std::fs::write(new.path("before.txt"), "before").unwrap();
+    expect_file(&old, &[&new, &old], "before.txt", Some("before")).await;
+    add_drive(&mut new);
+    new.restart().await;
+    std::fs::write(new.path("from-new.txt"), "new").unwrap();
+    std::fs::write(old.path("from-old.txt"), "old").unwrap();
+    expect_file(&old, &[&new, &old], "from-new.txt", Some("new")).await;
+    expect_file(&new, &[&new, &old], "from-old.txt", Some("old")).await;
+    let p = new.client().await.status().await.unwrap().pairs.remove(0).pair;
+    assert_eq!(Route::DriveAndDevices, p.route);
+    assert!(
+        p.status.hold_for_preview && p.status.drive_waits,
+        "{:?}",
+        p.status
+    );
+}
+
+/// The previous release opens what this tree wrote when it added Drive: it reads the folder and
+/// holds all of it for the preview.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_previous_release_opens_a_folder_drive_was_added_to() {
+    let (root, old, mut new) = mixed().await;
+    pair(&new, &old).await;
+    share_folder(&new, &old).await;
+    add_drive(&mut new);
+    let back = Device::start(&previous(PREVIOUS_WASLD), root.path(), "New").await;
+    let p = back.client().await.status().await.unwrap().pairs.remove(0).pair;
+    assert_eq!(Route::DriveAndDevices, p.route);
+    assert_eq!(Some("folder"), p.drive_folder_id.as_deref());
+    assert!(p.status.hold_for_preview, "{:?}", p.status);
+}
+
+/// Stops the device and adds Drive to its folder in its store, as the daemon does once Drive has
+/// shown it the folder (there is no Drive here).
+fn add_drive(device: &mut Device) {
+    device.stop();
+    let paths = wasl_ipc::Paths::at(&device.home);
+    let store = wasl_store::Store::open(paths.data.join("wasl.db")).unwrap();
+    let mut p = store.list_pairs().unwrap().remove(0);
+    p.account_id = Some("me@example.com".into());
+    p.drive_folder_id = Some("folder".into());
+    store.add_drive(&p).unwrap();
+}
+
 /// The previous release's command line connects to this tree's daemon and lists its pairs.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_previous_releases_command_line_lists_the_pairs_of_this_daemon() {

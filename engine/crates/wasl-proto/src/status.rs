@@ -327,8 +327,11 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
             raw.filter(|_| kind == ErrorKind::Auth),
         ));
     }
-    if st.hold_for_preview && !st.approve_once {
+    if st.waits_for_preview() {
         needs.push(say("folder.first_preview", &values, None));
+    }
+    if st.only_drive_waits() {
+        needs.push(say("folder.drive_first_preview", &values, None));
     }
     if st.pending_approval {
         needs.push(say("folder.needs_approval", &values, None));

@@ -1924,7 +1924,9 @@ impl Devices {
                 ("ms", LogValue::Num(ms)),
             ],
         );
-        if pair.route == wasl_core::Route::Devices {
+        // While the Drive side waits this is the pair's whole run.
+        let whole = pair.route == wasl_core::Route::Devices || pair.status.only_drive_waits();
+        if whole {
             self.record(pair, &result, ignored, trigger);
         }
         result
@@ -1935,11 +1937,14 @@ impl Devices {
     /// starting from the preview clears the hold after the caller loaded the pair. Starting a
     /// devices-only pair (`approve_once`) lifts its hold here; a Drive-and-devices pair's approval
     /// is the Drive run's to use, so it is only checked (review of #28: an offer accepted on the
-    /// phone synced files before its preview).
+    /// phone synced files before its preview). A pair whose Drive side alone waits goes on here.
     fn held_for_preview(&self, pair: &Pair) -> Option<RunOutcome> {
         let s = self.store.lock();
-        let mut st = s.get_pair(&pair.id).ok().flatten()?.status;
-        if !st.hold_for_preview {
+        // The route too: Drive may have been added since the caller loaded the pair, and then the
+        // approval is the Drive run's.
+        let now = s.get_pair(&pair.id).ok().flatten()?;
+        let (route, mut st) = (now.route, now.status);
+        if !st.hold_for_preview || st.only_drive_waits() {
             return None;
         }
         if !st.approve_once {
@@ -1948,7 +1953,7 @@ impl Devices {
                 Some(wasl_engine::HOLD_MESSAGE.into()),
             ));
         }
-        if pair.route == wasl_core::Route::Devices {
+        if route == wasl_core::Route::Devices {
             // An unshared pair has nothing to preview: the hold stays, and the approval is
             // used up, so the first run after sharing waits for a fresh preview (#94).
             let shared = match s.share_id(&pair.id) {

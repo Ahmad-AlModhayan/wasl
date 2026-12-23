@@ -45,7 +45,8 @@ impl PairRun {
 impl Pairs {
     /// Runs the pair once by its route: through Drive, with the connected devices, or both, Drive
     /// first. `devices` is this device in the group, `None` while it takes no part. A pair held for
-    /// its preview runs only on [`Trigger::Preview`] (or an approval given before).
+    /// its preview runs only on [`Trigger::Preview`] (or an approval given before); while only its
+    /// Drive side waits for it, the devices part runs alone.
     pub async fn run(
         &self,
         engine: &Engine,
@@ -54,8 +55,19 @@ impl Pairs {
         trigger: Trigger,
     ) -> PairRun {
         let pair = self.store.lock().get_pair(pair_id).ok().flatten();
-        if let Some(pair) = pair.filter(|p| p.route == Route::Devices) {
-            return self.run_with_devices_only(devices, &pair, trigger).await;
+        if let Some(pair) = pair {
+            let drive_waits = pair.status.only_drive_waits();
+            if pair.route == Route::Devices || (drive_waits && trigger != Trigger::Preview) {
+                return self.run_with_devices_only(devices, &pair, trigger).await;
+            }
+            // The devices sync all the while, and one of their runs may be on: the approval is kept
+            // for the next run then, not lost.
+            if drive_waits
+                && stopped(&pair, trigger).is_none()
+                && let Err(e) = self.store.lock().set_approve_once(&pair.id)
+            {
+                return PairRun::drive(skipped(&e.to_string()));
+            }
         }
         let drive = engine.sync(pair_id, trigger).await;
         let Some(devices) = devices else {

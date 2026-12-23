@@ -103,6 +103,28 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lang: Option<Lang>,
     },
+    /// Adds Google Drive to a pair that syncs with devices only. Its share, devices, options and
+    /// what it knows of the other devices' files stay, and it goes on syncing with them; the Drive
+    /// side waits for the usual first preview (`drive_waits` and `hold_for_preview` in the pair's
+    /// status), started like a new pair's. The Drive folder is `folder_id` (with `drive_id` for one
+    /// in a shared drive), or, without it, the one at `remote_path`, made on the way with `create`
+    /// as [`Request::ResolveDrivePath`] does, once nothing about the pair itself is in the way.
+    /// Answers with the pair. A refusal changes nothing; the `lang` is as for
+    /// [`Request::CreatePair`].
+    AddDrive {
+        id: String,
+        account: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drive_id: Option<String>,
+        /// The folder's path on Drive, e.g. "My Drive/Photos".
+        remote_path: String,
+        #[serde(default)]
+        create: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lang: Option<Lang>,
+    },
     /// As [`Request::CreatePair`] for the `lang`.
     DeletePair {
         id: String,

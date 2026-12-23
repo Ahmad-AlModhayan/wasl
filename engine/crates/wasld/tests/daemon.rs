@@ -7,7 +7,7 @@ use wasl_core::RunStatus;
 use wasl_core::conditions::Conditions;
 use wasl_drive::DriveEndpoints;
 use wasl_engine::Trigger;
-use wasl_ipc::{Client, ErrorKind, Event, Overall, Paths};
+use wasl_ipc::{Client, ClientError, ErrorKind, Event, Overall, Paths};
 use wasl_proto::{FolderState, FolderStatus, Lang, OverallState, WaitReason};
 use wasl_store::{ChangesetExt, Pair, StorageMode};
 use wasld::daemon::DaemonConfig;
@@ -2583,5 +2583,48 @@ async fn a_folder_that_comes_back_gets_a_run_at_once_also_on_an_interval() {
         .await
         .unwrap();
     assert_eq!(2, c.runs(Some("p1"), 9).await.unwrap().len());
+    c.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drive_is_added_to_a_folder_that_syncs_with_devices() {
+    let g = google().await;
+    let d = start(&g, true).await;
+    let c = Client::connect(&d.paths).await.unwrap();
+    let mut p = pair(&d.root);
+    (p.route, p.account_id, p.drive_folder_id) = (wasl_core::Route::Devices, None, None);
+    c.create_pair(p).await.unwrap();
+    let key = |e: ClientError| match e {
+        ClientError::Remote(r) => {
+            let entry = r.pair_rule.or(r.entry);
+            entry.unwrap_or_else(|| panic!("{} has no words", r.message)).key
+        }
+        other => panic!("{other}"),
+    };
+
+    let gone = c
+        .add_drive("p1", "nobody@example.com", "My Drive/Sync", false, Lang::Ar)
+        .await;
+    assert_eq!("pair.drive_signed_out", key(gone.unwrap_err()));
+    let missing = c.add_drive("p1", ME, "My Drive/Nowhere", false, Lang::En).await;
+    assert_eq!("refused.no_drive_folder_named", key(missing.unwrap_err()));
+
+    let added = c
+        .add_drive("p1", ME, "My Drive/Sync", false, Lang::En)
+        .await
+        .unwrap();
+    assert_eq!(Some("A"), added.drive_folder_id.as_deref());
+    assert!(added.status.hold_for_preview);
+    assert!(g.uploads.lock().unwrap().is_empty(), "nothing before the preview");
+    let twice = c.add_drive("p1", ME, "My Drive/Sync", false, Lang::En).await;
+    assert_eq!("pair.has_drive", key(twice.unwrap_err()));
+
+    std::fs::write(d.root.join("mine.txt"), "mine").unwrap();
+    let plan = c.preview("p1").await.unwrap().plan.summary;
+    assert_eq!((1, 1), (plan.uploads, plan.downloads));
+    let run = c.sync("p1", Trigger::Preview).await.unwrap();
+    assert_eq!(RunStatus::Success, run.status, "{:?}", run.message);
+    assert!(d.root.join("remote.txt").exists());
+    assert_eq!(vec!["mine.txt"], *g.uploads.lock().unwrap());
     c.shutdown().await.unwrap();
 }

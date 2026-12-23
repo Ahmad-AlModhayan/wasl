@@ -689,6 +689,18 @@ pub const ENTRIES: &[Entry] = &[
         "A new folder waits for the person to start it from the first preview. Nothing moves until then.",
     ),
     e(
+        "folder.drive_first_preview",
+        Forms::single(
+            "{folder} still syncs with your devices. Look over what Wasl will do on Google Drive, then start syncing with it.",
+        ),
+        Forms::single(
+            "ما زال {folder} يتزامن مع أجهزتك. راجع ما سيفعله وصل على Google Drive ثم ابدأ المزامنة معه.",
+        ),
+        Some(Review),
+        &[Folder],
+        "Google Drive was added to a folder that syncs with devices. The devices go on; only the Drive side waits for the person to start it from the first preview.",
+    ),
+    e(
         "folder.needs_approval",
         Forms::single("Wasl stopped {folder} to check with you before a large change."),
         Forms::single("أوقف وصل {folder} ليسألك قبل إجراء تغيير كبير."),
@@ -1073,6 +1085,69 @@ pub const ENTRIES: &[Entry] = &[
         Some(Review),
         &[],
         "Refusing to remove a folder, or point it at other files, while an agent's changes on it wait. Review is where the person accepts or reverts them.",
+    ),
+    // Adding Google Drive to a folder that syncs with devices only.
+    e(
+        "pair.has_drive",
+        Forms::single("{folder} already syncs with Google Drive."),
+        Forms::single("{folder} يتزامن مع Google Drive بالفعل."),
+        None,
+        &[Folder],
+        "Refusing to add Google Drive to a folder that already syncs with it. `{folder}` is the synced folder's name.",
+    ),
+    e(
+        "pair.drive_syncing",
+        Forms::single("{folder} is syncing right now. Let it finish or stop it, then add Google Drive."),
+        Forms::single("{folder} قيد المزامنة الآن. دعه ينتهِ أو أوقفه، ثم أضف Google Drive."),
+        None,
+        &[Folder],
+        "Refusing to add Google Drive to a folder while it syncs. `{folder}` is the synced folder's name.",
+    ),
+    e(
+        "pair.drive_agent_changes",
+        Forms::single(
+            "{folder} has an agent's changes waiting for your review. Accept or revert them, then add Google Drive.",
+        ),
+        Forms::single(
+            "في {folder} تغييرات من وكيل بانتظار مراجعتك. اقبلها أو تراجع عنها، ثم أضف Google Drive.",
+        ),
+        Some(Review),
+        &[Folder],
+        "Refusing to add Google Drive to a folder while an agent's changes on it wait. Review is where the person accepts or reverts them.",
+    ),
+    e(
+        "pair.drive_signed_out",
+        Forms::single(
+            "Wasl isn't signed in to this Google account. Sign in, then add Google Drive to {folder}.",
+        ),
+        Forms::single("لم يُسجَّل دخول وصل إلى حساب Google هذا. سجّل الدخول، ثم أضف Google Drive إلى {folder}."),
+        Some(SignInAgain),
+        &[Folder],
+        "Refusing to add Google Drive to a folder when the chosen account isn't signed in, or its sign-in has ended.",
+    ),
+    e(
+        "pair.drive_no_access",
+        Forms::single(
+            "This Google account can't open the Drive folder you chose. It may be deleted or not shared with this account. Choose another Drive folder.",
+        ),
+        Forms::single(
+            "لا يستطيع حساب Google هذا فتح مجلد Drive الذي اخترته. ربما حُذف أو لم يُشارَك مع هذا الحساب. اختر مجلدًا آخر على Drive.",
+        ),
+        None,
+        &[],
+        "Refusing to add Google Drive to a folder when the account can't open the chosen Drive folder: gone, in the bin, not shared with it, or access to Drive wasn't given.",
+    ),
+    e(
+        "pair.drive_overlaps",
+        Forms::single(
+            "{folder} on Drive is the same as, inside or around the Drive folder Wasl already syncs as {other}. Choose another Drive folder.",
+        ),
+        Forms::single(
+            "المجلد {folder} على Drive هو نفسه مجلد Drive الذي يزامنه وصل باسم {other} أو داخله أو حوله. اختر مجلدًا آخر على Drive.",
+        ),
+        None,
+        &[Folder, Other],
+        "Refusing a Drive folder that another synced folder on this device uses. `{folder}` is the chosen Drive folder; `{other}` is the other synced folder's name.",
     ),
     // ---- refusing to accept another device's offer (ADR-0001): `{folder}` is the pair on this device.
     e(

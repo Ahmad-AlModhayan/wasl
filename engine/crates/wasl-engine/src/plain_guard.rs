@@ -107,6 +107,19 @@ impl Remote for PlainGuard {
         self.inner.prepare(root_id, drive_id).await
     }
 
+    async fn folders_above(&self, id: &str) -> DriveResult<Vec<String>> {
+        self.inner.folders_above(id).await
+    }
+
+    async fn named(
+        &self,
+        parent_id: &str,
+        name: &str,
+        drive_id: Option<&str>,
+    ) -> DriveResult<Vec<crate::remote::Named>> {
+        self.inner.named(parent_id, name, drive_id).await
+    }
+
     async fn list_subtree(&self, root_id: &str, drive_id: Option<&str>) -> DriveResult<crate::Listing> {
         let listing = self.inner.list_subtree(root_id, drive_id).await?;
         for entry in manifests(&listing) {

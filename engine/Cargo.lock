@@ -4259,6 +4259,7 @@ dependencies = [
  "tokio",
  "wasl-core",
  "wasl-devices",
+ "wasl-drive",
  "wasl-engine",
  "wasl-fs",
  "wasl-ignore",

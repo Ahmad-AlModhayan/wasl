@@ -367,7 +367,7 @@ impl Daemon {
             .pairs()?
             .into_iter()
             .filter(|p| p.vault_id.as_deref() == Some(vault_id))
-            .filter(|p| p.enabled && !p.paused && !p.status.hold_for_preview)
+            .filter(|p| p.enabled && !p.paused && !p.status.waits_for_preview())
             .map(|p| p.id)
             .collect();
         let (me, id) = (self.clone(), vault_id.to_owned());
@@ -808,6 +808,56 @@ impl Daemon {
                     .map_err(|err| pair_err(err, lang))?;
                 self.emit(Event::Changed);
                 ok(())
+            }
+            Request::AddDrive {
+                id,
+                account,
+                folder_id,
+                drive_id,
+                remote_path,
+                create,
+                lang,
+            } => {
+                let lang = lang.unwrap_or(Lang::En);
+                let _edit = self.editing(&id).await;
+                let to = match folder_id.filter(|f| !f.trim().is_empty()) {
+                    Some(folder_id) => wasl_pairs::DriveSide {
+                        account_id: account,
+                        folder_id,
+                        drive_id,
+                        remote_path,
+                    },
+                    None => {
+                        // Asked first, so a refusal leaves no new folder on Drive.
+                        let pair = self
+                            .pairs
+                            .can_add_drive(e, &id)
+                            .map_err(|err| pair_err(err, lang))?;
+                        let found = self
+                            .resolve_drive_path(&account, &remote_path, create)
+                            .await
+                            .map_err(|err| match err.kind {
+                                ErrorKind::Auth => pair_err(
+                                    wasl_pairs::Problem::DriveSignedOut { pair: pair.name }.into(),
+                                    lang,
+                                ),
+                                _ => err,
+                            })?;
+                        wasl_pairs::DriveSide {
+                            account_id: account,
+                            folder_id: found.id,
+                            drive_id: found.drive_id,
+                            remote_path,
+                        }
+                    }
+                };
+                let pair = self
+                    .pairs
+                    .add_drive(e, &id, to)
+                    .await
+                    .map_err(|err| pair_err(err, lang))?;
+                self.emit(Event::Changed);
+                ok(pair)
             }
             Request::DeletePair { id, lang } => {
                 // Refused while an agent's changes on the pair wait (#134); a running sync is

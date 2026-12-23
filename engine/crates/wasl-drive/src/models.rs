@@ -28,6 +28,9 @@ pub struct DriveFile {
     pub md5_checksum: Option<String>,
     #[serde(default)]
     pub modified_time: Option<String>,
+    /// Only where it is asked for ([`crate::DriveClient::list_named`]).
+    #[serde(default)]
+    pub created_time: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
     #[serde(default)]

@@ -68,6 +68,15 @@ pub struct Revision {
     pub modified_by: Option<String>,
 }
 
+/// An item found by its name in one folder ([`Remote::named`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    pub info: RemoteInfo,
+    pub is_dir: bool,
+    /// When the remote made it (ms). Two devices order the same items the same way by this and the ID.
+    pub created: i64,
+}
+
 /// Bytes moved so far in one transfer.
 pub type ProgressFn<'a> = &'a (dyn Fn(u64) + Send + Sync);
 
@@ -128,6 +137,19 @@ pub trait Remote: Send + Sync {
     /// `NotFound`.
     async fn current(&self, _id: &str) -> Result<Option<RemoteInfo>> {
         Ok(None)
+    }
+
+    /// The folder `id` and the folders above it, nearest first, by their real IDs. A folder that
+    /// is gone or in the remote's bin, or an item that isn't a folder, fails with `NotFound`. The
+    /// default knows only the folder it was asked for.
+    async fn folders_above(&self, id: &str) -> Result<Vec<String>> {
+        Ok(vec![id.to_owned()])
+    }
+
+    /// The items called exactly `name` directly in `parent_id`, read past any listing cache. The
+    /// default, and a remote whose names can't be asked for (a vault), finds none.
+    async fn named(&self, _parent_id: &str, _name: &str, _drive_id: Option<&str>) -> Result<Vec<Named>> {
+        Ok(Vec::new())
     }
 
     async fn create_folder(&self, parent_id: &str, name: &str) -> Result<RemoteInfo>;

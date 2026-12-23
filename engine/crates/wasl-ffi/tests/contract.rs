@@ -530,6 +530,42 @@ async fn the_typed_pair_methods_word_a_refusal_in_the_language_asked_for() {
 }
 
 #[tokio::test]
+async fn drive_is_added_to_a_folder_that_syncs_with_devices_only() {
+    let server = mock_drive("x").await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = WaslEngine::new(
+        init(dir.path(), &server),
+        Arc::new(Tokens { asked: Mutex::new(0) }),
+        Arc::new(Device { saf: None }),
+        None,
+    )
+    .unwrap();
+    let root = dir.path().join("pair");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut p = pair(root.to_str().unwrap(), StorageMode::Files);
+    let drive = wasl_ffi::DriveSide {
+        account_id: p.account_id.take().unwrap(),
+        folder_id: p.drive_folder_id.take().unwrap(),
+        drive_id: None,
+        remote_path: "My Drive/Photos".into(),
+    };
+    p.route = wasl_core::Route::Devices;
+    engine.create_pair(p.clone()).unwrap();
+    engine.can_add_drive(p.id.clone(), wasl_proto::Lang::En).unwrap();
+    let added = engine
+        .add_drive(p.id.clone(), drive.clone(), wasl_proto::Lang::En)
+        .await
+        .unwrap();
+    assert_eq!(Some(drive.folder_id.clone()), added.drive_folder_id);
+    assert!(added.status.hold_for_preview);
+    let again = engine.add_drive(p.id, drive, wasl_proto::Lang::Ar).await;
+    let Err(wasl_ffi::PairRuleError::Refused { words }) = again else {
+        panic!("{again:?}");
+    };
+    assert_eq!("pair.has_drive", words.key);
+}
+
+#[tokio::test]
 async fn a_locked_vault_pair_fails_clearly() {
     let server = mock_drive("x").await;
     let dir = tempfile::tempdir().unwrap();

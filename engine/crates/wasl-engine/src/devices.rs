@@ -2012,11 +2012,10 @@ impl DeviceService {
     /// for its preview. It is still listed and offered then, but nothing of it leaves this device,
     /// also when it has an index from an earlier share. Once the person starts it the hold can stay
     /// a while longer, until a Drive run gets past its plan; this device takes files then, so it
-    /// gives them too.
+    /// gives them too. A pair whose Drive side alone waits goes on giving them.
     fn started(&self, share: ShareId, peer: DeviceId) -> PeerResult<Option<Pair>> {
         let pair = self.pair(share, peer)?;
-        let waits = pair.status.hold_for_preview && !pair.status.approve_once;
-        Ok((!waits).then_some(pair))
+        Ok((!pair.status.waits_for_preview()).then_some(pair))
     }
 }
 

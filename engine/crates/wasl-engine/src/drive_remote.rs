@@ -1,7 +1,7 @@
 //! [`Remote`] over Google Drive: the Drive client for transfers, the account's node cache for
 //! listings (one crawl, then Changes deltas), and the store for resumable sessions.
 
-use crate::remote::{Listing, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec};
+use crate::remote::{Listing, Named, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec};
 use async_trait::async_trait;
 use std::path::Path;
 use std::sync::Arc;
@@ -140,6 +140,42 @@ impl Remote for DriveRemote {
             )));
         }
         Ok(Some(info(&f)))
+    }
+
+    async fn folders_above(&self, id: &str) -> Result<Vec<String>> {
+        let mut above: Vec<String> = Vec::new();
+        let mut next = Some(id.to_owned());
+        while let Some(id) = next {
+            let f = match self.client.get_file(&self.account, &id).await {
+                // A folder shared with this account: what is above it isn't.
+                Err(wasl_drive::DriveError::NotFound(_)) if !above.is_empty() => break,
+                other => other?,
+            };
+            if above.is_empty() && (f.trashed || !f.is_folder()) {
+                return Err(wasl_drive::DriveError::NotFound(format!("the folder {}", f.name)));
+            }
+            if above.contains(&f.id) {
+                break;
+            }
+            above.push(f.id);
+            next = f.parents.and_then(|p| p.into_iter().next());
+        }
+        Ok(above)
+    }
+
+    async fn named(&self, parent_id: &str, name: &str, drive_id: Option<&str>) -> Result<Vec<Named>> {
+        let found = self
+            .client
+            .list_named(&self.account, parent_id, name, drive_id)
+            .await?;
+        Ok(found
+            .iter()
+            .map(|f| Named {
+                info: info(f),
+                is_dir: f.is_folder(),
+                created: parse_rfc3339(f.created_time.as_deref()).unwrap_or(i64::MAX),
+            })
+            .collect())
     }
 
     async fn create_folder(&self, parent_id: &str, name: &str) -> Result<RemoteInfo> {
