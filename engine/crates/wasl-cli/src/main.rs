@@ -3,6 +3,10 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+// First, so that its macros stand in for std's in every module below.
+#[macro_use]
+mod print;
+
 mod agent;
 mod cmd;
 mod oplog;
@@ -13,12 +17,23 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::process::ExitCode;
 use wasl_cli::{i18n, t};
 
+/// The codes of `cmd`, for scripts.
+const EXIT_CODES: &str = "Exit codes:
+  0  done
+  1  something went wrong
+  2  the command was not understood, or asks for something Wasl can't do
+  3  Wasl is not running
+  4  what you named was not found
+  5  a sign-in is needed
+  6  something needs you (wasl problems)";
+
 #[derive(Parser, Debug)]
 #[command(
     name = "wasl",
     version,
     about = "Wasl: sync folders on this computer with Google Drive",
     long_about = None,
+    after_help = EXIT_CODES,
 )]
 pub struct Cli {
     /// With an error, also print its Details: the cause, with tokens and account IDs left out.
@@ -76,7 +91,7 @@ pub enum Cmd {
         /// Only this pair.
         pair: Option<String>,
         /// How many runs to show.
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
         limit: u32,
         /// One run, by its ID or the start of it (4+ characters): how it ended and which files it
         /// left out, and what to do about each.
@@ -111,14 +126,14 @@ pub enum Cmd {
     #[command(subcommand)]
     View(ViewCmd),
     /// What AI agents changed in your synced folders: held on this computer until you accept or
-    /// revert it (docs/AGENT_CHANGES.md).
+    /// revert it.
     #[command(subcommand)]
     Agent(AgentCmd),
-    /// The op-log: every actor's changesets, read-only (docs/adr/0002-one-op-log.md). Accepting
-    /// stays in the Wasl window.
+    /// The op-log: every actor's changesets, read-only. Accepting stays in the Wasl window.
     #[command(subcommand)]
     Oplog(OplogCmd),
     /// Files on demand: see `wasl view pin`.
+    #[command(hide = true)]
     Pin {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
         args: Vec<String>,
@@ -537,8 +552,7 @@ pub enum VaultCmd {
     },
     /// Copies a vault of an older format (v1 or 2.0) into a new vault of the current format
     /// (2.1) in a new or empty Drive folder, with the same passphrase. The old vault and its pairs
-    /// stay as they are; move them over afterwards (docs/ENCRYPTION.md §11.12). Run it again to
-    /// finish an interrupted copy.
+    /// stay as they are; move them over afterwards. Run it again to finish an interrupted copy.
     Upgrade {
         /// The vault's id, id prefix (4+ characters) or name. It must be unlocked here.
         vault: String,
@@ -622,6 +636,9 @@ pub enum BinCmd {
     List {
         /// Only this pair.
         pair: Option<String>,
+        /// Only the newest so many files. All of them when left out.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        limit: Option<u32>,
         #[arg(long)]
         json: bool,
     },
