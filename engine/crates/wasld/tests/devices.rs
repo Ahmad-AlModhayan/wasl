@@ -1215,6 +1215,34 @@ async fn a_stranger_at_a_tailscale_address_is_refused() {
     assert!(link.is_err(), "a stranger got a link");
 }
 
+/// A run that left something asks for the next one itself, and only until nothing is left.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_run_left_starts_the_next_run() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (a, b) = pair_up().await;
+    std::fs::write(a.root.join("f.txt"), b"one").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    b.daemon.run("p", Trigger::Manual).await;
+    std::fs::write(a.root.join("f.txt"), b"edited").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    // Open in a program on B that lets it be read, not replaced.
+    let mut how = std::fs::OpenOptions::new();
+    let open = how.read(true).share_mode(1).open(b.root.join("f.txt")).unwrap();
+    let mut asked = b.daemon.take_notifications().unwrap();
+    while asked.try_recv().is_ok() {}
+    b.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(b"one".to_vec(), std::fs::read(b.root.join("f.txt")).unwrap());
+    assert!(asked.try_recv().is_err(), "not at once: the file is still open");
+    drop(open);
+    let next = tokio::time::timeout(Duration::from_secs(30), asked.recv()).await;
+    assert_eq!(Some("p".to_owned()), next.expect("no run was asked for"));
+    b.daemon.run("p", Trigger::Instant).await;
+    assert_eq!(b"edited".to_vec(), std::fs::read(b.root.join("f.txt")).unwrap());
+    let more = tokio::time::timeout(Duration::from_secs(35), asked.recv()).await;
+    assert!(more.is_err(), "nothing is left, and a run was asked for");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn two_daemons_sync_a_pair_and_notify_each_other() {
     let (a, b) = pair_up().await;

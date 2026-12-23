@@ -124,7 +124,7 @@ impl Daemon {
         store.lock().set_log(log.clone());
         let mut failed = StartFailed(Some(log));
         let tokens = Arc::new(DesktopTokens::new(cfg.oauth, cfg.secrets.clone(), store.clone()));
-        let client = Arc::new(match cfg.drive_endpoints {
+        let client = match cfg.drive_endpoints {
             Some(endpoints) => DriveClient::with_http(
                 DriveClient::http_client_builder()
                     .build()
@@ -136,7 +136,12 @@ impl Daemon {
                 },
             ),
             None => DriveClient::new(tokens.clone()).map_err(|e| e.to_string())?,
-        });
+        };
+        let limits = {
+            let s = store.lock();
+            (s.upload_limiter(), s.download_limiter())
+        };
+        let client = Arc::new(client.with_limiters(limits.0, limits.1));
         let vaults = Arc::new(Vaults::new(
             store.clone(),
             cfg.vault_keys.clone(),
@@ -775,7 +780,7 @@ impl Daemon {
             .unwrap_or(trimmed)
             .trim_matches('/');
         let mut current = DriveFolder {
-            id: "root".into(),
+            id: wasl_drive::MY_DRIVE.into(),
             name: "My Drive".into(),
             drive_id: None,
         };
@@ -1301,6 +1306,12 @@ impl Daemon {
                 create,
             } => ok(self.resolve_drive_path(&account, &path, create).await?),
             Request::Devices => ok(self.devices_info()),
+            Request::SpeedLimits => ok(self.store.lock().speed_limits()),
+            Request::SetSpeedLimits { limits } => {
+                self.store.lock().set_speed_limits(limits).map_err(store_err)?;
+                self.emit(Event::Changed);
+                ok(self.store.lock().speed_limits())
+            }
             Request::DeviceName => ok(self.device_name()?),
             Request::SetDeviceName { name } => ok(self.set_device_name(&name)?),
             Request::DevicePort { lang } => ok(self.devices_or_off()?.port(lang)),

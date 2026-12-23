@@ -11,7 +11,10 @@
 //! - **Only the participant holding the losing content resolves a conflict**: it keeps that
 //!   content as a conflict copy ([`ConflictMode::KeepBoth`]) or sends it to the bin
 //!   ([`ConflictMode::NewestWins`]), takes the winner and records the merged vector. A participant
-//!   whose content wins does nothing; the merged version reaches it later from the loser's side.
+//!   whose content wins changes nothing, and only gives its entry a new sequence number, so the
+//!   loser reads it again. (The loser may have read past it while its own version still won. Without
+//!   that, both would wait for each other for good.) The merged version reaches it later from the
+//!   loser's side.
 //!   (If the winning side merged too, its merged vector would dominate the loser's version on a
 //!   third participant, which would then overwrite the losing content without saving it. The
 //!   property tests found exactly that.)
@@ -112,11 +115,13 @@ impl Index {
         self.entries.get(key).map(|e| &e.version)
     }
 
-    /// Whether a scanned file must be hashed: unknown, gone before, or size or mtime differ.
+    /// Whether a scanned file must be hashed: unknown, gone before, or size or mtime differ. Also
+    /// one whose version has another size than the file: it was recorded wrongly
+    /// ([`Index::apply_scan`] makes it again).
     pub fn needs_hash(&self, key: &str, size: u64, mtime: i64) -> bool {
         match self.entries.get(key) {
             Some(e) if !e.version.deleted && !e.version.is_dir => {
-                e.local_size != size || e.local_mtime != mtime
+                e.local_size != size || e.local_mtime != mtime || e.version.size != size
             }
             _ => true,
         }
@@ -216,7 +221,9 @@ impl Index {
                 Some(e) if !e.version.deleted && e.version.is_dir == s.is_dir => {
                     s.is_dir
                         || (s.hash.is_none() && e.local_size == s.size && e.local_mtime == s.mtime)
-                        || e.version.hash == s.hash
+                        // A version with its content's hash and another size was recorded wrongly
+                        // by an earlier release, and the others refused it: it is made again.
+                        || (e.version.hash == s.hash && e.version.size == s.size)
                 }
                 _ => false,
             };
@@ -248,9 +255,12 @@ impl Index {
             self.put(&s.key, version);
             changes.changed.push(s.key.clone());
         }
+        // What was in a folder before the folder itself: whoever reads only the first part of these
+        // changes must not find a folder gone and its files still there.
         let gone: Vec<(String, Version)> = self
             .entries
             .iter()
+            .rev()
             .filter(|(k, e)| !e.version.deleted && !seen.contains_key(k.as_str()))
             .map(|(k, e)| (k.clone(), e.version.clone()))
             .collect();
@@ -311,7 +321,8 @@ pub enum Step {
     /// the local item to the bin), then record it.
     Take { key: String, version: Version },
     /// The content already matches: only record the merged vector, and the canonical authored
-    /// time and author (the later of the two versions').
+    /// time and author (the later of the two versions'). Also our own version unchanged, when it
+    /// wins: recording it makes the other side read it again.
     Adopt {
         key: String,
         vv: VersionVector,
@@ -375,6 +386,16 @@ pub fn conflict_key(key: &str, loser: &Version) -> String {
     }
 }
 
+/// Records `ours` as it is, so its sequence number is new and the others read it again.
+fn say_again(key: &str, ours: &Version) -> Step {
+    Step::Adopt {
+        key: key.to_owned(),
+        vv: ours.vv.clone(),
+        mtime: ours.mtime,
+        author: ours.author,
+    }
+}
+
 /// Steps that bring `local` up to date with what `remote` reported, in key order.
 pub fn plan_with(local: &Index, remote: &[(String, Version)], mode: ConflictMode) -> Vec<Step> {
     let mut steps = Vec::new();
@@ -396,6 +417,7 @@ pub fn plan_with(local: &Index, remote: &[(String, Version)], mode: ConflictMode
                     copy_key,
                 });
             }
+            Causality::Equal if !l.same_content(r) => steps.push(say_again(key, l)),
             Causality::Equal | Causality::Dominates => {}
             Causality::DominatedBy => steps.push(Step::Take {
                 key: key.clone(),
@@ -415,6 +437,7 @@ pub fn plan_with(local: &Index, remote: &[(String, Version)], mode: ConflictMode
                 }
                 if wins(l, r) {
                     // Ours wins: the side holding the other content resolves (see the module docs).
+                    steps.push(say_again(key, l));
                     continue;
                 }
                 // Content worth keeping is a file that loses; a lost delete or folder needs no copy.
