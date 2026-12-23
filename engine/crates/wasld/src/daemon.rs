@@ -1288,30 +1288,23 @@ impl Daemon {
                         )
                     })?
                     .collect();
-                let mut last = format!("Can't find {address}");
-                let mut needs_update = None;
-                let mut was_reset = None;
-                for a in addrs {
-                    match d.connect(a).await {
-                        Ok(id) => {
-                            self.emit(Event::Changed);
-                            return ok(id.to_string());
-                        }
-                        // The device is there but too old (or this one is): that says more than
-                        // a later address that simply wasn't reachable.
-                        Err(wasl_devices::ConnectError::NeedsUpdate(n)) => {
-                            last = n.words.text.clone();
-                            needs_update = Some(n);
-                        }
-                        Err(e) if needs_update.is_some() => drop(e),
-                        Err(wasl_devices::ConnectError::WasReset(r)) => {
-                            last = r.words.text.clone();
-                            was_reset = Some(r);
-                        }
-                        Err(e) if was_reset.is_none() => last = e.to_string(),
-                        Err(_) => {}
+                let (mut needs_update, mut was_reset) = (None, None);
+                let last = match d.connect_any(&addrs).await {
+                    Some(Ok(id)) => {
+                        self.emit(Event::Changed);
+                        return ok(id.to_string());
                     }
-                }
+                    Some(Err(e)) => {
+                        let said = e.to_string();
+                        match e {
+                            wasl_devices::ConnectError::NeedsUpdate(n) => needs_update = Some(n),
+                            wasl_devices::ConnectError::WasReset(r) => was_reset = Some(r),
+                            wasl_devices::ConnectError::Failed(_) => {}
+                        }
+                        said
+                    }
+                    None => format!("Can't find {address}"),
+                };
                 // Still a network failure to a client from before `needs_update` existed.
                 let mut err = RemoteError::refused(
                     ErrorKind::Network,

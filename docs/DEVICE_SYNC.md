@@ -243,7 +243,8 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   ("Can't reach <device> from this network") and accepts a typed address (Tailscale/WireGuard IP, a
   self-hosted `AGPL-3.0-only` relay, or an optional Kahf Managed Relay / Blind-Cache endpoint).
 - Reach `lan` never contacts STUN, Drive rendezvous or any internet address (FR-N11).
-- **The port**: a device listens on UDP port 29275, or the one its person chose
+- **The port**: a device listens on UDP port 29275, for IPv4 and IPv6 (IPv4 alone on a system without
+  IPv6), or the one its person chose
   (`wasl device port`), so saved addresses and firewall rules outlive a restart. When another
   program holds that port, the device takes a free one until its next start and says so
   (`device.port_taken`).
@@ -286,6 +287,9 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
 - **One connection to each device:** when a handshake shows that a device is connected already, the
   new connection is closed and the old one stays, since a transfer may be running on it. The old one gives way
   when it no longer answers (2 seconds), or when it goes beyond the home network and the new one does not.
+  A device linked only beyond the home network is therefore still dialed, by the same waits, at its home and Tailscale
+  addresses. The addresses of a typed name are dialed nearest first (home, Tailscale, public), 8 at most, and when a
+  public one answers first the nearer ones are still tried: a folder kept to the home network never uses such a link.
 - **What a device is**: each member tells the others whether it is a desktop, a laptop or a phone
   (`Request::About`), for the icon beside its name. A computer with a battery of its own is a laptop.
   The answer is kept, so it also shows while the device is away. A device on an earlier version

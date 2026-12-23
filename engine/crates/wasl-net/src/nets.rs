@@ -117,6 +117,8 @@ pub struct Nets {
     route: Route,
     /// Tests only: loopback addresses count as this one.
     loopback_as: Option<IpAddr>,
+    /// The same for one address each.
+    one_as: Vec<(IpAddr, IpAddr)>,
     seen: Arc<Mutex<Option<Seen>>>,
     known: Arc<Mutex<Known>>,
     /// There is something to look up in `known`.
@@ -230,6 +232,7 @@ impl Nets {
             interfaces,
             route,
             loopback_as: None,
+            one_as: Vec::new(),
             seen: Arc::default(),
             known: Arc::default(),
             work: Arc::default(),
@@ -244,8 +247,18 @@ impl Nets {
         self
     }
 
+    /// The same for the address `one` alone, so that a test can reach one device in two ways.
+    #[doc(hidden)]
+    pub fn with_one_as(mut self, one: IpAddr, ip: IpAddr) -> Self {
+        self.one_as.push((one, ip));
+        self
+    }
+
     /// `ip` in its plain form, and in a test what the loopback interface plays.
     fn seen_as(&self, ip: IpAddr) -> IpAddr {
+        if let Some((_, other)) = self.one_as.iter().find(|(one, _)| *one == ip.to_canonical()) {
+            return *other;
+        }
         match (ip.to_canonical(), self.loopback_as) {
             (ip, Some(other)) if ip.is_loopback() => other,
             (ip, _) => ip,
@@ -415,12 +428,14 @@ impl Nets {
         };
         let mut private = tailscale_addrs(&all);
         private.retain(usable);
+        private.sort_by_key(IpAddr::is_ipv6);
         private.truncate(max);
         let mut out: Vec<IpAddr> = Vec::new();
         // An address nobody has (RFC 5737), so its route is the default one. Nothing is sent.
         let main = (self.route)(Ipv4Addr::new(192, 0, 2, 1).into());
         let mut home: Vec<&Interface> = all.iter().filter(|i| i.up && !in_tailscale_range(i.ip)).collect();
-        home.sort_by_key(|i| Some(i.ip) != main);
+        // IPv4 before IPv6: one interface may hold many IPv6 addresses, and every device has IPv4.
+        home.sort_by_key(|i| (Some(i.ip) != main, i.ip.is_ipv6()));
         for i in home {
             if out.len() + private.len() < max && usable(&i.ip) && !out.contains(&i.ip) {
                 out.push(i.ip);
@@ -577,6 +592,18 @@ mod tests {
         ];
         assert_eq!(both.to_vec(), own("[::]:4000", 8));
         assert_eq!(vec![both[0], both[2], both[3]], own("[::]:4000", 3));
+        // IPv4 before IPv6, whatever the order the system lists them in.
+        let n = nets(vec![
+            iface("Wi-Fi", "fd00::4", true),
+            iface("Wi-Fi", "fd00::5", true),
+            iface("Ethernet", "192.168.1.4", true),
+            iface("Wi-Fi", "10.0.0.4", true),
+        ]);
+        let two = n.own_addrs("[::]:4000".parse().unwrap(), 2);
+        assert_eq!(
+            vec!["10.0.0.4:4000", "192.168.1.4:4000"],
+            two.iter().map(ToString::to_string).collect::<Vec<_>>()
+        );
         // The one the system goes out through is kept before others.
         let n = nets(vec![
             iface("vEthernet", "172.17.0.1", true),

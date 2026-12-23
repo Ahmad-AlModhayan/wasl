@@ -167,7 +167,9 @@ impl AddressBook {
 
     /// Notes that `id` was reached at `addr`, when that is an address on a network of its own.
     pub(crate) fn note_worked(&self, id: DeviceId, addr: SocketAddr) {
-        if self.nets.kind(addr.ip()) != NetKind::Public {
+        // A link-local IPv6 address means nothing without its interface, which is not kept.
+        let link_local = matches!(addr.ip(), IpAddr::V6(v6) if v6.is_unicast_link_local());
+        if !link_local && self.nets.kind(addr.ip()) != NetKind::Public {
             self.update(id, |s| s.worked = Some(plain(addr)));
         }
     }
@@ -255,10 +257,16 @@ impl AddressBook {
         self.news.notify_one();
     }
 
+    /// `id` is linked beyond the home network: its home addresses are dialed now.
+    pub(crate) fn look_nearer(&self, id: DeviceId) {
+        self.rounds().again(id);
+        self.news.notify_one();
+    }
+
     /// Tells [`Nets`] where `members` may send from, so their packets are let in whatever else
     /// comes in.
     pub(crate) fn expect(&self, members: &[wasl_net::GroupDevice]) {
-        // Locked to the end, so that nothing saved meanwhile is dropped again.
+        // Locked to the end, so that nothing saved for them meanwhile is dropped again.
         let store = self.store.lock();
         let saved = members.iter().map(|m| {
             let row = store.device_addresses(&m.id.to_string());
@@ -397,6 +405,16 @@ mod tests {
         let [home, _, typed] = b.to_dial(id(), false, false);
         assert!(!home.contains(&near));
         assert_eq!(vec![near, a("192.168.8.8:3333")], typed);
+    }
+
+    #[test]
+    fn a_link_local_address_that_worked_is_not_kept() {
+        let b = book(false);
+        // It means nothing without its interface, which is not kept.
+        b.note_worked(id(), a("[fe80::2%3]:4000"));
+        assert_eq!(None, b.load(id()).worked);
+        b.note_worked(id(), a("[fd12::2]:4000"));
+        assert_eq!(Some(a("[fd12::2]:4000")), b.load(id()).worked);
     }
 
     #[test]

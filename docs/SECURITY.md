@@ -35,14 +35,24 @@ Android app) plus dependency audits; each finding was checked against the code b
 - Device links: TLS 1.3 only, Ed25519 only, the handshake signature is verified against the pinned key, no session
   resumption, trust re-checked on every request; pairing secret 160 bits, single use, 10 minutes, HMAC proofs with
   constant-time checks, four confirmation words.
-- Device port: one UDP port, open on every network interface of the device. It answers only addresses on the home network
+- Device port: one UDP port, open on every network interface of the device, for IPv4 and IPv6. The same rule holds for
+  both: with IPv6 the home network is its link-local (`fe80::/10`) and unique local (`fc00::/7`) addresses, and
+  Tailscale's is `fd7a:115c:a1e0::/48`. A home router gives every device a public IPv6 address as well; whoever sends
+  from a public address is outside, a device in the same home included. It answers only addresses on the home network
   (any private address: a café's Wi-Fi and a mobile carrier that hands out private addresses look the same) and on this
   device's own Tailscale network, plus addresses this device itself is dialing or still connected to. While a pair set to
   "LAN and internet" is on (a paused one counts), it answers any address. Packets from anywhere else are dropped: no
   packet comes back, so no certificate and no refusal. (A closed port usually answers "unreachable", so a scanner can
   still tell that something holds this one.) A source address can be forged, but the answer then goes to
-  the forged address, and no connection comes of it. So pairing with a device at a public address also needs such a pair
-  on the device that shows the code.
+  the forged address, and no connection comes of it. That holds for home senders too: where a router lets IPv6 in, a
+  packet from outside to this device's public address with an invented `fd..` sender is answered, and the answer goes to
+  the invented address, not to whoever sent it. So pairing with a device at a public address also needs such a pair
+  on the device that shows the code. Known limit on Windows: a program already running on that computer can open the same
+  port on `0.0.0.0` after Wasl and then gets the IPv4 packets. It can stop IPv4 links and see who dials: the address, the
+  time, and that it is Wasl. It cannot read or change what is synced, nor stand in for the device: a member accepts only
+  the key it expects, and packets passed on stay encrypted.
+- A typed name is dialed at 8 of its addresses at most, home ones first, then Tailscale, then public ones, so whoever
+  answers for the name cannot make this device send to thousands.
 - Vault v2: Argon2id (64 MiB, t=3) → HKDF subkeys, AES-256-GCM chunks bound to file id and keyed chunk id, AES-SIV names
   bound to their folder, authenticated manifests, per-device rollback protection, zeroized keys.
 - Local: the daemon's IPC uses a mutual HMAC challenge over a per-start token, a first-instance named pipe that refuses

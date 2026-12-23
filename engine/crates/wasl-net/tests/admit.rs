@@ -41,8 +41,12 @@ fn loopback() -> SocketAddr {
 
 /// A serving endpoint for key `n` that lets in what `admit` says, and trusts everyone.
 fn device(n: u8, admit: Option<Admit>) -> Endpoint {
+    device_at(loopback(), n, admit)
+}
+
+fn device_at(at: SocketAddr, n: u8, admit: Option<Admit>) -> Endpoint {
     let key = DeviceKey::from_seed(&[n; 32]);
-    let e = Endpoint::bind_admitting(loopback(), &key, Arc::new(|_| true), admit).unwrap();
+    let e = Endpoint::bind_admitting(at, &key, Arc::new(|_| true), admit).unwrap();
     e.serve(Arc::new(Echo));
     e
 }
@@ -224,4 +228,51 @@ async fn closing_a_devices_connections_reaches_the_device_and_nobody_else() {
         .await
         .expect("told at once");
     assert_eq!(vec![PAIR], kept.shared().await.unwrap());
+}
+
+/// A device at `listen` keeps the rule for what comes from `near`, and each reaches the other. The
+/// rule and everyone who asks for a link's address see it in its own form.
+async fn keeps_the_rule(listen: &str, near: &str) {
+    let near: SocketAddr = near.parse().unwrap();
+    let open = Arc::new(AtomicBool::new(false));
+    let now = open.clone();
+    let ours = near.ip();
+    let admit: Admit = Arc::new(move |from| from.ip() == ours && now.load(Ordering::SeqCst));
+    let server = device_at(listen.parse().unwrap(), 1, Some(admit));
+    let port = server.local_addr().unwrap().port();
+    let to = SocketAddr::new(near.ip(), port);
+    let scan = UdpSocket::bind(near).await.unwrap();
+    assert!(!answered(&scan, &unknown_version(), to).await, "{listen}: silent");
+    open.store(true, Ordering::SeqCst);
+    assert!(answered(&scan, &unknown_version(), to).await, "{listen}: let in");
+
+    // Each reaches the other, the one for both kinds by the plain address too.
+    let other = device_at(near, 2, None);
+    let link = other.connect(to, None).await.unwrap();
+    assert_eq!(vec![PAIR], link.shared().await.unwrap());
+    let back = server.connect(other.local_addr().unwrap(), None).await.unwrap();
+    assert_eq!(other.local_addr().unwrap(), back.remote_addr(), "{listen}");
+    assert_eq!(vec![PAIR], back.shared().await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rule_holds_over_ipv6() {
+    keeps_the_rule("[::1]:0", "[::1]:0").await;
+}
+
+/// A socket for IPv6 and IPv4 names an IPv4 sender `::ffff:a.b.c.d`.
+#[cfg(not(windows))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rule_holds_for_ipv4_on_a_socket_for_both() {
+    keeps_the_rule("[::ffff:127.0.0.1]:0", "127.0.0.1:0").await;
+}
+
+/// The real thing. Windows has no socket for both kinds on the loopback interface alone, and this
+/// one can make its firewall ask, so there it runs only when asked for: `-- --ignored`.
+#[cfg_attr(windows, ignore = "listens on every address")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rule_holds_for_both_kinds_on_every_address() {
+    // every address: this is what it tests. Not run on Windows unless asked for.
+    keeps_the_rule("[::]:0", "127.0.0.1:0").await;
+    keeps_the_rule("[::]:0", "[::1]:0").await;
 }

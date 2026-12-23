@@ -85,6 +85,13 @@ impl Rounds {
         }
     }
 
+    /// The next round for `id` is now.
+    pub(crate) fn again(&mut self, id: DeviceId) {
+        if let Some(r) = self.0.get_mut(&id) {
+            (r.last, r.failed) = (None, 0);
+        }
+    }
+
     /// A person wants to see the devices now.
     pub(crate) fn asked(&mut self, now: Instant) {
         for r in self.0.values_mut() {

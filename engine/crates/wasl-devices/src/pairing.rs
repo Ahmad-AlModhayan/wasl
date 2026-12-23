@@ -19,13 +19,14 @@ use std::time::Duration;
 
 use crate::status::{PairingStage, PairingStatus};
 use async_trait::async_trait;
+use futures_util::StreamExt as _;
 use wasl_net::pairing::{Invitation, JoinCode, PairingCode, Session, ShortCode, State};
 use wasl_net::{
     DeviceId, Endpoint, IndexPage, PairReply, PairRound, PeerError, PeerLink, PeerResult, PeerService,
     ShareId, Trust,
 };
 
-use crate::devices::{Devices, clean_name};
+use crate::devices::{Devices, clean_name, one_after_another};
 use wasl_proto::UpdateSide;
 
 /// How often the joiner asks the inviter for news.
@@ -121,7 +122,7 @@ impl Pairing {
         let bound = self.devices.local_addr().map_err(|e| e.to_string())?;
         // Listening everywhere: every LAN address; listening on one address: that one.
         let addrs = if bound.ip().is_unspecified() {
-            wasl_net::holepunch::local_addrs(bound.port(), wasl_core::Reach::Lan).lan
+            wasl_net::holepunch::local_addrs(bound, wasl_core::Reach::Lan).lan
         } else {
             vec![bound]
         };
@@ -354,7 +355,7 @@ impl Pairing {
         result
     }
 
-    /// Reaches the inviter at the first of `addrs` that answers and runs the rounds to the end.
+    /// Reaches the inviter at whichever of `addrs` answers first and runs the rounds to the end.
     /// `Err(None)`: no address answered at all, so nothing was used up anywhere.
     async fn try_inviter(
         &self,
@@ -366,8 +367,9 @@ impl Pairing {
     ) -> Result<(), Option<Stop>> {
         let mut link = None;
         let mut update = None;
-        for addr in addrs {
-            match endpoint.connect(*addr, pinned).await {
+        let mut dials = one_after_another(addrs, |addr| endpoint.connect(addr, pinned));
+        while let Some(dialed) = dials.next().await {
+            match dialed {
                 Ok(l) => {
                     link = Some(l);
                     break;
@@ -382,6 +384,7 @@ impl Pairing {
                 Err(_) => {}
             }
         }
+        drop(dials);
         let Some(link) = link else {
             return Err(update.map(Stop::Update));
         };
