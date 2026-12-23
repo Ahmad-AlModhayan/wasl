@@ -2520,3 +2520,105 @@ async fn a_stop_while_a_rule_comes_or_goes_leaves_no_two_devices_different() {
         }
     }
 }
+
+/// Every mix of what happened to one file here and there while a rule left it out here, who synced
+/// first once the rule went, and what the person did here then. C has been away since before it all.
+#[tokio::test(flavor = "multi_thread")]
+async fn whatever_happened_under_a_rule_no_text_is_lost_and_a_later_deletion_stays_one() {
+    const T0: u64 = 1_700_000_000;
+    let mut cases = Vec::new();
+    for here in ["", "made again", "edited", "deleted"] {
+        for there in ["", "edited later", "edited earlier", "deleted"] {
+            for first in ["", "a from b", "b from a", "a from c", "a from b, stopped"] {
+                for then in ["", "deleted", "edited"] {
+                    cases.push((here, there, first, then));
+                }
+            }
+        }
+    }
+    let run = |(here, there, first, then): (&'static str, &'static str, &'static str, &'static str)| async move {
+        let case = format!("here {here:?}, there {there:?}, first {first:?}, then {then:?}");
+        let (mut a, b, c) = (Device::new(1), Device::new(2), Device::new(3));
+        let now = |d: &Device| std::fs::read_to_string(d.root.join("x.tmp")).ok();
+        let delete = |d: &Device| std::fs::remove_file(d.root.join("x.tmp")).unwrap();
+        write_at(&a, "x.tmp", "text", T0);
+        a.sync.scan().await.unwrap();
+        b.pull_from(&a).await;
+        c.pull_from(&a).await;
+        a.pull_from(&b).await;
+        set_rules(&mut a, &["*.tmp"]);
+        a.sync.scan().await.unwrap();
+        match here {
+            "edited" => write_at(&a, "x.tmp", "from A", T0 + 5),
+            "made again" | "deleted" => delete(&a),
+            _ => {}
+        }
+        a.sync.scan().await.unwrap();
+        if here == "made again" {
+            write_at(&a, "x.tmp", "text", T0 + 5);
+        }
+        match there {
+            "edited later" => write_at(&b, "x.tmp", "from B", T0 + 9),
+            "edited earlier" => write_at(&b, "x.tmp", "from B", T0 - 9),
+            "deleted" => delete(&b),
+            _ => {}
+        }
+        b.sync.scan().await.unwrap();
+        set_rules(&mut a, &[]);
+        a.sync.scan().await.unwrap();
+        match first {
+            "a from b" => drop(a.pull_from(&b).await),
+            "b from a" => drop(b.pull_from(&a).await),
+            "a from c" => drop(a.pull_from(&c).await),
+            "a from b, stopped" => {
+                a.restart(Some(FaultPlan::stop_at(2)));
+                a.sync.scan().await.unwrap();
+                let _ = a.sync.pull(&a.link_to(&b)).await;
+                a.restart(None);
+            }
+            _ => {}
+        }
+        let (mine, theirs) = (now(&a), texts(&b));
+        match then {
+            "deleted" if mine.is_some() => delete(&a),
+            "edited" if mine.is_some() => write_at(&a, "x.tmp", "again", T0 + 20),
+            _ => {}
+        }
+        let mut kept = texts(&a);
+        if here == "deleted" && first == "a from c" {
+            kept.remove("text"); // C's old copy: what B did with it since then holds.
+        }
+        settle(&[&a, &b, &c]).await;
+        let end = texts(&a);
+        assert!(kept.is_subset(&end), "{case}: A had {kept:?}, left {end:?}");
+        // B's text may go only when the person had it here and deleted or replaced it, and the text
+        // of before the rule only when a later one took its place.
+        for t in theirs
+            .iter()
+            .filter(|t| *t != "text" && mine.as_ref() != Some(*t))
+        {
+            assert!(end.contains(t), "{case}: {t:?} of B is lost, left {end:?}");
+        }
+        // wasl#126, which needs no rule: B took its deletion back and A doesn't know yet.
+        let known = there == "deleted" && first == "b from a";
+        let same_here = matches!(here, "" | "made again");
+        if then == "deleted" && same_here && !there.starts_with("edited") && !known {
+            assert!(end.is_empty(), "{case}: came back as {end:?}");
+        }
+    };
+    let mut cases = cases.into_iter();
+    let (mut running, mut wrong) = (tokio::task::JoinSet::new(), Vec::new());
+    loop {
+        while running.len() < 8
+            && let Some(case) = cases.next()
+        {
+            running.spawn(run(case));
+        }
+        match running.join_next().await {
+            Some(Ok(())) => {}
+            Some(Err(e)) => wrong.push(e.to_string()),
+            None => break,
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

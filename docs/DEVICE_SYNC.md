@@ -347,7 +347,8 @@ Syncthing's mark (`.stfolder`) or rules (`.stignore`), and what the rules become
   - A file that stops being left out and still has the content it had keeps its history, and gets one
     more version of this device. So it comes back to a device that deleted it meanwhile, and a text
     changed meanwhile elsewhere is a conflict. Deleting it here from then on deletes it on the others
-    too, also on one that was away the whole time.
+    too, also on one that was away the whole time. (Known limit, with or without rules: one that
+    had deleted it itself and just took it back can return it, wasl#126.)
   - With another content this device starts over with it: a first version, with no history, under a
     participant id this device didn't use before. The same content everywhere merges without a copy.
     A file that differs is a conflict, and both texts are kept, also when only one side changed it.
