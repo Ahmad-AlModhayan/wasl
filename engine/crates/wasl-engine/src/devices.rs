@@ -25,7 +25,7 @@ use wasl_core::nway::{
 };
 use wasl_core::vv::{Causality, ShortId, VersionVector};
 use wasl_core::{Action, LocalEntry, PlanSummary, RemoteEntry, SyncPlan};
-use wasl_fs::LocalFs;
+use wasl_fs::{FsEntry, LocalFs};
 use wasl_ignore::{FileKind, IgnoreRules};
 use wasl_net::{DeviceId, IndexPage, Offer, PeerError, PeerLink, PeerResult, PeerService, ShareId};
 use wasl_proto::words::{Lang, Values};
@@ -511,6 +511,7 @@ impl DeviceSync {
             !matches!(known, Some(Causality::Equal | Causality::Dominates))
         });
         let mut files = Vec::new();
+        let since = SystemClock.now_ms();
         for (key, v) in arriving.iter().filter(|(_, v)| !v.is_dir) {
             let rel = self.lp(key);
             let found = self.fs.stat(&rel)?;
@@ -546,7 +547,7 @@ impl DeviceSync {
         }
         for (key, v, found) in files {
             bring_back_folders(index, key);
-            record(index, key, v.clone(), found.size, found.mtime_ms);
+            record_file(index, key, v.clone(), &found, since);
         }
         // Deepest folder first. One that holds something stays, and the scan counts it.
         for (key, v) in arriving.iter().rev() {
@@ -1433,6 +1434,7 @@ impl DeviceSync {
                 .keep_folder_and_file(index, key, v, &list, staged, waiting, report)
                 .await;
         }
+        let since = SystemClock.now_ms();
         // The old copy, if any, goes to the bin from beside the swap, under the one bin policy.
         let Some(installed) = apply
             .install(staged, key, &rel, Some(v.mtime), OVERWRITTEN)
@@ -1445,7 +1447,7 @@ impl DeviceSync {
         apply.before_record().map_err(later)?;
         remember_chunks(&self.store, &self.pair.id, key, &list).map_err(later)?;
         bring_back_folders(index, key);
-        record(index, key, v.clone(), installed.size, installed.mtime_ms);
+        record_file(index, key, v.clone(), &installed, since);
         report.taken += 1;
         report.received += 1;
         Ok(())
@@ -1514,6 +1516,7 @@ impl DeviceSync {
             // Another device may have made the same copy already.
             if index.get(&copy).is_none_or(|c| c.deleted || c.hash != v.hash) {
                 let copy = self.free_copy_name(index, &copy)?;
+                let since = SystemClock.now_ms();
                 let installed = self
                     .apply_for(index, &[&copy])
                     .install(staged.clone(), &copy, &self.lp(&copy), Some(v.mtime), OVERWRITTEN)
@@ -1527,7 +1530,7 @@ impl DeviceSync {
                     author: index.me,
                     ..v.clone()
                 };
-                record(index, &copy, version, installed.size, installed.mtime_ms);
+                record_file(index, &copy, version, &installed, since);
             }
             self.keep_folder(index, key, v, waiting, report)
         }
@@ -1926,20 +1929,27 @@ fn entry_bytes(key: &str, v: &Version) -> usize {
     key.len() + 128 + v.vv.entries().count() * 16
 }
 
-/// Records `v`, and what this disk shows for it: a file just read or put in place. One saved again
-/// with the same size and, on a coarse clock, the same time would look untouched, so a file this
-/// new is read again by the next scan.
+/// Records `v`, and the size and time this disk shows for it.
 fn record(index: &mut Index, key: &str, v: Version, local_size: u64, local_mtime: i64) {
     let marked = index
         .entries
         .get(key)
         .is_some_and(|e| e.read_again && (e.local_size, e.local_mtime) == (local_size, local_mtime));
-    let new = !v.is_dir && !v.deleted && is_racy(local_mtime, SystemClock.now_ms());
     index.record(key, v);
     if let Some(e) = index.entries.get_mut(key) {
         e.local_size = local_size;
         e.local_mtime = local_mtime;
-        e.read_again = marked || new;
+        e.read_again = marked;
+    }
+}
+
+/// [`record`] for a file read or put in place since `since`. Saved again with the same size and, on
+/// a coarse clock, the same time it would look untouched, so one this new is read again by the next
+/// scan.
+fn record_file(index: &mut Index, key: &str, v: Version, file: &FsEntry, since: i64) {
+    record(index, key, v, file.size, file.mtime_ms);
+    if let Some(e) = index.entries.get_mut(key) {
+        e.read_again |= is_racy(file.mtime_ms, since);
     }
 }
 

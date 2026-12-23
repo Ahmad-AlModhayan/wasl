@@ -676,7 +676,9 @@ impl Engine {
                 if let Some((parent, _)) = rel.rsplit_once('/') {
                     fs.mkdir(parent)?;
                 }
-                fs.install_new(&staging, &rel, mtime)
+                fs.install_new(&staging, &rel, mtime).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&staging);
+                })
             })
             .await
             .map_err(|e| EngineError::Other(e.to_string()))??;

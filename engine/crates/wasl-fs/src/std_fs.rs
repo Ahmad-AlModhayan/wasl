@@ -149,27 +149,40 @@ fn move_file(from: &Path, to: &Path) -> io::Result<()> {
     fs::remove_file(from)
 }
 
-/// Gives the file `from` the name `to`, which must be free: an error of kind `AlreadyExists` when
-/// it is not, in whatever spelling the disk takes for the same name. The disk decides in one step.
-/// Some can't (Android's shared storage, some network drives): there the look right before the
-/// move is all there is, and a file made between the two is still replaced. The look comes first
-/// everywhere, because Windows lets a name go over another name of the same file.
-fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+/// Whether nothing has the name `to`: an error of kind `AlreadyExists` when something has, in
+/// whatever spelling the disk takes for the same name.
+fn free(to: &Path) -> io::Result<()> {
     match fs::symlink_metadata(to) {
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("{} exists", to.display()),
-            ));
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} exists", to.display()),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
+}
+
+/// Gives the staged file `from` the name `to`, which must be [`free`]. The disk decides in one
+/// step. Some can't (Android's shared storage, some network drives): there the look right before
+/// the move is all there is, and a file made between the two is still replaced. The look comes
+/// first everywhere, because Windows lets a name go over another name of the same file.
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    free(to)?;
     moment!("after the look");
     match offered().and_then(|()| rename_new(from, to)) {
         Err(e) if not_offered(&e) => fs::rename(from, to),
         done => done,
     }
+}
+
+/// [`move_new`] for a person's own file or folder. On Windows the look is all there is: the step
+/// used for staged files resets a file's attributes.
+fn move_own(from: &Path, to: &Path) -> io::Result<()> {
+    if cfg!(windows) {
+        free(to)?;
+        return fs::rename(from, to);
+    }
+    move_new(from, to)
 }
 
 /// The disk's own rename that never replaces.
@@ -202,15 +215,54 @@ fn long_path(p: &Path) -> PathBuf {
     }
 }
 
-/// Lets two files change places in one step. Windows has no such step.
+/// Lets two files change places in one step.
 #[cfg(unix)]
-fn exchange(a: &Path, b: &Path) -> io::Result<()> {
+fn swap(a: &Path, b: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     Ok(renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE)?)
 }
+/// Windows has no such step.
 #[cfg(not(unix))]
-fn exchange(_: &Path, _: &Path) -> io::Result<()> {
+fn swap(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Puts the staged file at `target` and returns where the file that was there is now. That is a
+/// name of its own: the staged file's name is written to by the next download, and what is there
+/// may share its bytes with a copy in the bin, or be the only copy after a stop right here.
+fn exchange(staged: &Path, target: &Path) -> io::Result<PathBuf> {
+    if !cfg!(unix) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let held = held_name(target);
+    fs::rename(staged, &held)?;
+    match swap(&held, target) {
+        Ok(()) => Ok(held),
+        Err(e) => {
+            fs::rename(&held, staged)?;
+            Err(e)
+        }
+    }
+}
+
+/// A name next to `target` that no scan sees and nothing else uses.
+fn held_name(target: &Path) -> PathBuf {
+    let n = BIN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    target.with_file_name(format!("{}_{}_{n}{PART_SUFFIX}", now_ms(), std::process::id()))
+}
+
+/// `held` is a person's file that can't have its name back because of `e`: it gets a name that can
+/// be seen, or stays where it is.
+fn keep_beside(held: &Path, target: &Path, e: io::Error) -> io::Error {
+    let to = beside(target);
+    let at = match move_new(held, &to) {
+        Ok(()) => to,
+        Err(_) => held.to_owned(),
+    };
+    io::Error::new(
+        e.kind(),
+        format!("a file saved during the sync was kept as {}: {e}", at.display()),
+    )
 }
 
 /// A test can take away the steps that not every disk has.
@@ -223,9 +275,15 @@ fn offered() -> io::Result<()> {
 }
 
 /// Whether `e` says that this disk or system doesn't know the step, not that the step failed. Linux
-/// says "invalid argument" for a disk that doesn't.
+/// says "invalid argument" for a disk that doesn't, and macOS a code the standard library doesn't
+/// name.
 fn not_offered(e: &io::Error) -> bool {
-    matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput)
+    #[cfg(unix)]
+    if let Some(code) = rustix::io::Errno::from_io_error(e) {
+        use rustix::io::Errno;
+        return [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS, Errno::INVAL].contains(&code);
+    }
+    e.kind() == io::ErrorKind::Unsupported
 }
 
 /// What tells one saved state of a file from another.
@@ -243,7 +301,7 @@ fn put_back(held: &Path, target: &Path, ours: Stamp) -> io::Result<()> {
     let mut expected = ours;
     loop {
         let putting = stamp(held)?;
-        match exchange(held, target) {
+        match swap(held, target) {
             Ok(()) if stamp(held)? == expected => return fs::remove_file(held),
             Ok(()) => expected = putting,
             Err(e) if e.kind() == io::ErrorKind::NotFound => match move_new(held, target) {
@@ -257,7 +315,10 @@ fn put_back(held: &Path, target: &Path, ours: Stamp) -> io::Result<()> {
 
 /// A name next to `target` for a file that can't have its own back.
 fn beside(target: &Path) -> PathBuf {
-    let part = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
+    // Short enough to fit where a long name just fits.
+    let part = |p: Option<&std::ffi::OsStr>| -> String {
+        p.unwrap_or_default().to_string_lossy().chars().take(50).collect()
+    };
     let ext = match part(target.extension()) {
         e if e.is_empty() => e,
         e => format!(".{e}"),
@@ -385,43 +446,63 @@ impl LocalFs for StdFs {
             return Ok(None);
         }
         let ours = stamp(staged)?;
-        // The copy is a second name of the file being replaced: what is written into that file up
-        // to the swap can be read there after it.
+        // The old file stays within reach, so that what is written into it up to the swap can be
+        // read after it: through its copy, a second name of the same file, or through a handle.
+        // Not a handle on Windows, where some disks refuse to replace a file that is open.
         let linked = copy
             .as_deref()
             .filter(|c| same_file::is_same_file(c, &target).unwrap_or(false));
+        let mut open = match linked {
+            None if cfg!(unix) => fs::File::open(&target).ok(),
+            _ => None,
+        };
         moment!("before the swap");
         match offered().and_then(|()| exchange(staged, &target)) {
             // The two files changed places in one step, so what was replaced is there to look at.
-            Ok(()) => {
+            Ok(held) => {
                 moment!("after the swap");
-                if as_seen(staged).unwrap_or(false) {
-                    let _ = fs::remove_file(staged);
+                if as_seen(&held).unwrap_or(false) {
+                    let _ = fs::remove_file(held);
                     return Ok(Some(settled(&target, new)));
                 }
-                if let Err(e) = put_back(staged, &target, ours) {
-                    // It must not go with the staged file: it stays in the folder under a name of
-                    // its own.
-                    let _ = move_new(staged, &beside(&target));
-                    return Err(e);
-                }
-                return Ok(None);
+                return match put_back(&held, &target, ours) {
+                    Ok(()) => Ok(None),
+                    Err(e) => Err(keep_beside(&held, &target, e)),
+                };
             }
             Err(e) if not_offered(&e) => {}
             Err(e) => return Err(e),
         }
-        // Here the swap can't hand back what it replaced. A save that wrote into the old file is
-        // found through its copy. One that put another file in its place since the look above is
-        // not: that is the gap left on Windows and on disks that can't exchange two files.
+        // Here the swap can't hand back what it replaced. A program that put another file in the
+        // place since the look above is not noticed: that is the gap left on Windows and on disks
+        // that can't exchange two files.
         fs::rename(staged, &target)?;
         moment!("after the swap");
-        if let Some(copy) = linked
-            && !as_seen(copy).unwrap_or(true)
-            && stamp(&target).is_ok_and(|now| now == ours)
-            && fs::hard_link(copy, staged).is_ok()
-            && fs::rename(staged, &target).is_ok()
+        let held = held_name(&target);
+        if let Some(copy) = linked {
+            if !as_seen(copy).unwrap_or(true)
+                && stamp(&target).is_ok_and(|now| now == ours)
+                && fs::hard_link(copy, &held).is_ok()
+            {
+                if fs::rename(&held, &target).is_ok() {
+                    return Ok(None);
+                }
+                // What was saved is in the bin; the live file must not share its bytes.
+                let _ = fs::remove_file(&held);
+            }
+        } else if let Some(old) = &mut open
+            && let Ok(m) = old.metadata()
+            && !(m.len() == seen.size && self::mtime_ms(&m) == seen.mtime_ms)
         {
-            return Ok(None);
+            let read = fs::File::create_new(&held)
+                .and_then(|mut to| io::copy(old, &mut to))
+                .and_then(|_| filetime::set_file_mtime(&held, FileTime::from_last_modification_time(&m)));
+            let ours_there = stamp(&target).is_ok_and(|now| now == ours);
+            if read.is_ok() && ours_there && fs::rename(&held, &target).is_ok() {
+                return Ok(None);
+            }
+            // Saved once more since: that one has the name, and this one stays next to it.
+            let _ = move_new(&held, &beside(&target));
         }
         Ok(Some(settled(&target, new)))
     }
@@ -478,7 +559,7 @@ impl LocalFs for StdFs {
         let (from, to) = (self.path(from)?, self.path(to)?);
         match in_place {
             true => fs::rename(from, to),
-            false => move_new(&from, &to),
+            false => move_own(&from, &to),
         }
     }
 
@@ -565,7 +646,7 @@ impl LocalFs for StdFs {
             fs::create_dir_all(parent)?;
         }
         let binned = self.bin_path(location)?;
-        match move_new(&binned, &target) {
+        match move_own(&binned, &target) {
             Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
             done => return done,
         }
@@ -646,7 +727,7 @@ mod tests {
             let (x, y) = (self.root.join("x"), self.root.join("y"));
             fs::write(&x, "x").unwrap();
             fs::write(&y, "y").unwrap();
-            let can = offered().and_then(|()| exchange(&x, &y)).is_ok();
+            let can = offered().and_then(|()| swap(&x, &y)).is_ok();
             assert_eq!(can, self.read("x") == "y");
             fs::remove_file(x).unwrap();
             fs::remove_file(y).unwrap();
@@ -654,11 +735,14 @@ mod tests {
         }
         /// Replaces `a.txt`, which holds "earlier" and is years old, with "arrived".
         fn replace(&self) -> io::Result<Option<FsEntry>> {
+            self.replace_with(true)
+        }
+        fn replace_with(&self, copy: bool) -> io::Result<Option<FsEntry>> {
             let a = self.root.join("a.txt");
             fs::write(&a, "earlier").unwrap();
             filetime::set_file_mtime(&a, FileTime::from_unix_time(1_700_000_000, 0)).unwrap();
             let seen = self.fs.stat("a.txt").unwrap().unwrap();
-            let copy = self.fs.bin_copy("a.txt").unwrap();
+            let copy = copy.then(|| self.fs.bin_copy("a.txt").unwrap().unwrap());
             let staged = self.staged("a.txt");
             self.fs
                 .install_over(&staged, "a.txt", Some(1_700_000_500_000), &seen, copy.as_deref())
@@ -783,6 +867,94 @@ mod tests {
                 assert_eq!(None, f.replace().unwrap(), "{plain} {point}");
                 assert_eq!("by hand!", f.read("a.txt"), "{plain} {point}");
             }
+        }
+    }
+
+    /// Without a second name in the bin (the bin is on another disk, or this one has no links).
+    #[cfg(unix)]
+    #[test]
+    fn a_save_into_the_old_file_is_found_without_a_linked_copy() {
+        for plain in [false, true] {
+            PLAIN_DISK.set(plain);
+            let f = Folder::new();
+            let a = f.root.join("a.txt");
+            at("before the swap", write_into(&a, "by hand!"));
+            assert_eq!(None, f.replace_with(false).unwrap());
+            assert_eq!("by hand!", f.read("a.txt"));
+            assert_eq!(vec!["a.txt"], f.names());
+        }
+    }
+
+    /// The staged file's name is written to by the next download: nothing a person needs may be
+    /// there, whatever stops the swap.
+    #[test]
+    fn a_stop_right_after_the_swap_leaves_nothing_the_next_download_writes_into() {
+        for point in ["before the swap", "after the swap"] {
+            let f = Folder::new();
+            let a = f.root.join("a.txt");
+            at("before the swap", write_into(&a, "by hand!"));
+            if point == "after the swap" {
+                at(point, || panic!("stopped"));
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.replace())).unwrap_err();
+            } else {
+                f.replace().unwrap();
+            }
+            fs::write(f.fs.staging_path("a.txt").unwrap(), "next one").unwrap();
+            let kept = fs::read_dir(&f.fs.bin_dir).unwrap().next().unwrap().unwrap();
+            assert_eq!("by hand!", fs::read_to_string(kept.path()).unwrap(), "{point}");
+        }
+    }
+
+    /// Another program has the new file open and doesn't share it, so the save can't go back.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_that_cannot_go_back_stays_in_the_bin() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = Folder::new();
+        let a = f.root.join("a.txt");
+        at("before the swap", write_into(&a, "by hand!"));
+        let busy = std::rc::Rc::new(RefCell::new(None));
+        let (slot, place) = (busy.clone(), a.clone());
+        at("after the swap", move || {
+            let file = fs::OpenOptions::new().read(true).share_mode(1).open(place);
+            *slot.borrow_mut() = Some(file.unwrap());
+        });
+        assert!(f.replace().unwrap().is_some());
+        assert_eq!(vec!["a.txt"], f.names());
+        let kept = fs::read_dir(&f.fs.bin_dir).unwrap().next().unwrap().unwrap();
+        assert_eq!("by hand!", fs::read_to_string(kept.path()).unwrap());
+        drop(busy);
+    }
+
+    /// Hidden, read-only or a folder's own icon: a rename leaves a person's file as it is.
+    #[cfg(windows)]
+    #[test]
+    fn a_rename_keeps_the_attributes() {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        let f = Folder::new();
+        const HIDDEN: u32 = 2;
+        let a = f.root.join("a.txt");
+        fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .attributes(HIDDEN)
+            .open(a)
+            .unwrap();
+        f.fs.rename("a.txt", "b.txt").unwrap();
+        let now = fs::metadata(f.root.join("b.txt")).unwrap().file_attributes();
+        assert_eq!(HIDDEN, now & HIDDEN);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_way_to_say_not_supported_is_understood() {
+        use rustix::io::Errno;
+        for code in [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS, Errno::INVAL] {
+            assert!(not_offered(&code.into()), "{code}");
+        }
+        for code in [Errno::EXIST, Errno::NOENT, Errno::ACCESS, Errno::XDEV] {
+            assert!(!not_offered(&code.into()), "{code}");
         }
     }
 

@@ -174,11 +174,12 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
   size and time, and a file read within two seconds of its own time is read once more by the next
   scan, because a coarse clock can give a later save the same time.
 - **What is left of that gap.** Windows can't let two files change places, and neither can some
-  disks (Android's shared storage, some network drives). There a save that writes into the old file
-  is still found through its bin copy and put back, but a program that puts a new file over the old
-  one between the last look and the swap (well under a millisecond) loses it. A disk that can't
-  refuse a taken name (Android's shared storage, folders reached through the folder picker, some
-  network drives) has the same short gap for a new file.
+  disks (Android's shared storage, FAT, some network drives). There a save that writes into the old
+  file is still found after the swap and put back, except on Windows when the bin couldn't take a
+  link to the file (FAT, or a bin on another disk). A program that puts a new file over the old one
+  between the last look and the swap (well under a millisecond) loses it. A disk that can't refuse
+  a taken name (Android's shared storage, some network drives) has the same short gap for a new
+  file, and folders reached through Android's folder picker have it for both.
 
 **Drive as a participant** (route `drive_and_devices`): each file Wasl uploads carries its vv in
 `appProperties["wasl.vv"]` (compact: per entry a varint short-ID index into the group's device
