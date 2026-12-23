@@ -1018,10 +1018,14 @@ async fn pair_remove(reference: &str, yes: bool) -> R<u8> {
     Ok(OK)
 }
 
-fn action_line(a: &Action, sizes: &HashMap<String, u64>) -> Option<(String, String, String)> {
+/// `devices`: a pair synced with devices only, whose other side is not Drive.
+fn action_line(a: &Action, sizes: &HashMap<String, u64>, devices: bool) -> Option<(String, String, String)> {
     let size_of = |key: &str| sizes.get(key).map(|s| out::size(*s)).unwrap_or_default();
     Some(match a {
-        Action::Upload { key, local, .. } => (t!(ActUpload), key.clone(), out::size(local.size)),
+        Action::Upload { key, local, .. } => {
+            let act = if devices { t!(ActSend) } else { t!(ActUpload) };
+            (act, key.clone(), out::size(local.size))
+        }
         Action::Download { key, remote, .. } => (
             t!(ActDownload),
             key.clone(),
@@ -1029,10 +1033,24 @@ fn action_line(a: &Action, sizes: &HashMap<String, u64>) -> Option<(String, Stri
         ),
         Action::Export { key, .. } => (t!(ActExport), key.clone(), String::new()),
         Action::DeleteLocal { key, .. } => (t!(ActDeleteLocal), key.clone(), size_of(key)),
-        Action::DeleteRemote { key, .. } => (t!(ActDeleteRemote), key.clone(), size_of(key)),
+        Action::DeleteRemote { key, .. } => {
+            let act = if devices {
+                t!(ActDeleteThere)
+            } else {
+                t!(ActDeleteRemote)
+            };
+            (act, key.clone(), size_of(key))
+        }
         Action::Conflict { key, .. } => (t!(ActConflict), key.clone(), String::new()),
         Action::MkdirLocal { key, .. } => (t!(ActMkdirLocal), key.clone(), String::new()),
-        Action::MkdirRemote { key, .. } => (t!(ActMkdirRemote), key.clone(), String::new()),
+        Action::MkdirRemote { key, .. } => {
+            let act = if devices {
+                t!(ActMkdirThere)
+            } else {
+                t!(ActMkdirRemote)
+            };
+            (act, key.clone(), String::new())
+        }
         Action::Skip { key, reason, why, .. } => {
             let why = why
                 .filter(|w| *w != wasl_proto::PlanReason::Other)
@@ -1066,26 +1084,40 @@ fn in_words(texts: &[String], entries: &[wasl_proto::Rendered]) -> Vec<String> {
 async fn pair_preview(reference: &str, limit: usize, start: bool) -> R<u8> {
     let c = connect().await?;
     let p = resolve(&c, reference).await?;
-    if p.route == wasl_proto::Route::Devices {
-        // No Drive plan to show: a pair synced with devices only (an accepted offer) starts here.
-        println!("{}", t!(PreviewDevicesOnly, p.name));
-        return start_after_preview(reference, start).await;
-    }
+    let devices = p.route == wasl_proto::Route::Devices;
     let pv = c.preview(&p.id).await?;
     let s = &pv.plan.summary;
     println!("{}", t!(PreviewOf, p.name, folders(&p)));
+    if devices {
+        println!("{}", t!(PreviewDevicesOnly, p.name));
+    }
     println!();
     let rows = vec![
         vec![
-            t!(SumUploads),
+            if devices {
+                t!(SumSendDevices)
+            } else {
+                t!(SumUploads)
+            },
             t!(FilesSized, s.uploads, out::size(s.upload_bytes)),
         ],
         vec![
-            t!(SumDownloads),
+            if devices {
+                t!(SumFromDevices)
+            } else {
+                t!(SumDownloads)
+            },
             t!(FilesSized, s.downloads + s.exports, out::size(s.download_bytes)),
         ],
         vec![t!(SumDeleteLocal), s.delete_local.to_string()],
-        vec![t!(SumDeleteRemote), s.delete_remote.to_string()],
+        vec![
+            if devices {
+                t!(SumDeleteThere)
+            } else {
+                t!(SumDeleteRemote)
+            },
+            s.delete_remote.to_string(),
+        ],
         vec![t!(SumConflicts), s.conflicts.to_string()],
         vec![t!(SumUnchanged), s.unchanged.to_string()],
     ];
@@ -1126,17 +1158,20 @@ async fn pair_preview(reference: &str, limit: usize, start: bool) -> R<u8> {
             )
         );
     }
-    for w in in_words(&s.warnings, &s.warning_words) {
+    let warnings = in_words(&s.warnings, &s.warning_words);
+    for w in &warnings {
         println!("{}", t!(Warning, w));
     }
-    for n in in_words(&pv.notes, &pv.note_words).iter().chain(&pv.infos) {
+    // The warnings are among the notes too: each is said once.
+    let notes = in_words(&pv.notes, &pv.note_words);
+    for n in notes.iter().filter(|n| !warnings.contains(n)).chain(&pv.infos) {
         println!("{}", t!(Note, n));
     }
     let lines: Vec<(String, String, String)> = pv
         .plan
         .actions
         .iter()
-        .filter_map(|a| action_line(a, &pv.sizes))
+        .filter_map(|a| action_line(a, &pv.sizes, devices))
         .collect();
     println!();
     if lines.is_empty() {
