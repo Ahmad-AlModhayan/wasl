@@ -722,18 +722,19 @@ async fn an_encrypted_my_drive_named_by_its_alias_lists_the_same() {
     }
 }
 
-/// A Drive with the items it is given: `(id, name, folders it is in, content)`, a folder without
-/// content. Answers the crawl, live listings, the change feed and downloads.
+/// Id, name, the folders it is in, and its content; none for a folder.
+type FakeItem = (
+    &'static str,
+    &'static str,
+    Vec<&'static str>,
+    Option<&'static str>,
+);
+
+/// A Drive with the items it is given. Answers the crawl, live listings, the change feed, downloads
+/// and taking an item out of a folder.
 #[derive(Default)]
 struct FakeDrive {
-    items: Mutex<
-        Vec<(
-            &'static str,
-            &'static str,
-            Vec<&'static str>,
-            Option<&'static str>,
-        )>,
-    >,
+    items: Mutex<Vec<FakeItem>>,
     changed: Mutex<Vec<&'static str>>,
 }
 
@@ -989,4 +990,22 @@ async fn a_live_and_a_cached_listing_have_an_item_in_each_of_its_folders() {
     assert_eq!("D", above[0]);
     above.sort();
     assert_eq!(vec!["1", "2", "A", "D", "E", "L", "ROOT"], above);
+
+    // Taken out of one folder, the item stays in its others; in its only one, nothing is done.
+    let answers = drive.clone();
+    Mock::given(method("PATCH"))
+        .and(path("/drive/v3/files/X"))
+        .and(query_param("removeParents", "1"))
+        .respond_with(move |_: &Request| {
+            answers.now_in("X", &["E", "2"]);
+            json(answers.item("X").unwrap())
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(remote.leave_folder("X", "1").await.unwrap());
+    assert!(!remote.leave_folder("X", "1").await.unwrap());
+    assert!(!remote.leave_folder("F", "D").await.unwrap());
+    let left: Vec<&str> = all.into_iter().filter(|k| *k != "one/x.txt").collect();
+    assert_eq!(left, keys().await);
 }

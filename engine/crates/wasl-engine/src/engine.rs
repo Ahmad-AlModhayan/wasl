@@ -980,6 +980,7 @@ impl Engine {
             &prepared.input.baseline,
             &prepared.input.remote,
             prepared.listed,
+            prepared.remote_ids.get("").map_or("", String::as_str),
         );
         let exec = Arc::new(Executor {
             pair: pair.clone(),
@@ -1001,6 +1002,7 @@ impl Engine {
             first_error: Mutex::new(None),
             incoming: Mutex::new(HashSet::new()),
             missing,
+            several: Default::default(),
             apply,
         });
         exec.execute(&prepared.plan).await;
@@ -1756,7 +1758,13 @@ impl Engine {
                 by_id.entry(id).or_default().push(b);
             }
         }
-        let dir = |k: &str| k.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
+        // Whether the row is for the folder `e` is in now, whatever that folder is called.
+        let same_folder = |b: &wasl_core::BaselineEntry, e: &RemoteEntry| {
+            let dir = |k: &str| k.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
+            let was = dir(&b.key);
+            let id = baseline.get(&was).and_then(|d| d.remote_id.as_ref());
+            was == dir(&e.key) || (id.is_some() && id == e.parent_id.as_ref())
+        };
         // A synced name Drive now spells differently (case, accents) is the same file even under a
         // new id: a device that renamed it uploaded it again (#137).
         let by_name: HashMap<String, &wasl_core::BaselineEntry> = baseline
@@ -1771,7 +1779,7 @@ impl Engine {
             // old place is gone.
             let same = by_id.get(e.id.as_str()).and_then(|rows| {
                 rows.iter()
-                    .min_by_key(|b| (dir(&b.key) != dir(&e.key), listed.contains(b.key.as_str())))
+                    .min_by_key(|b| (!same_folder(b, e), listed.contains(b.key.as_str())))
             });
             let Some(b) = same.or_else(|| by_name.get(&name_key(&e.key))) else {
                 continue;

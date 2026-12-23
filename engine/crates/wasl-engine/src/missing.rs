@@ -16,9 +16,9 @@ const ASKED_AT_ONCE: usize = 16;
 pub(crate) struct Asked {
     /// The item: the topmost folder missing with a deletion, or the file itself.
     id: String,
-    /// Key of the one folder it is asked about (`""` for the pair's own). The item was in several
-    /// folders of the pair and is still listed in another, so being somewhere in the pair says
-    /// nothing. `None`: anywhere in the pair.
+    /// The one folder it is asked about, by its id. The item was in several folders of the pair and
+    /// is still listed in another, so being somewhere in the pair says nothing. `None`: anywhere in
+    /// the pair.
     folder: Option<String>,
 }
 
@@ -29,6 +29,10 @@ pub(crate) struct Missing {
     ask: HashMap<String, Asked>,
     /// Ids of everything listed, what the rules leave out too, and of the pair's own folder.
     listed: HashSet<String>,
+    /// Ids of the items Drive lists in more than one place of the pair.
+    several: HashSet<String>,
+    /// Keys of those folders this plan deletes on Drive.
+    leaving: HashSet<String>,
 }
 
 /// What Drive said about one missing item.
@@ -42,12 +46,14 @@ pub(crate) enum Answer {
 }
 
 impl Missing {
-    /// `at` is Drive's item at each key the plan was made from, and `listed` the ids Drive listed.
+    /// `at` is Drive's item at each key the plan was made from, `listed` the ids Drive listed, and
+    /// `root` the id the pair's own folder was listed by.
     pub(crate) fn new(
         plan: &SyncPlan,
         baseline: &BTreeMap<String, BaselineEntry>,
         at: &BTreeMap<String, RemoteEntry>,
         listed: HashSet<String>,
+        root: &str,
     ) -> Missing {
         // Synced in more than one place of the pair, and still listed in one of them.
         let mut places: HashMap<&str, usize> = HashMap::new();
@@ -61,12 +67,11 @@ impl Missing {
             .filter(|(k, id)| at.get(*k).is_some_and(|r| r.id == *id))
             .map(|(_, id)| id)
             .collect();
-        let dir = |k: &str| k.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
-        // Listed in the same folder under a new name, the old one is gone.
-        let renamed: HashSet<(&str, String)> = at
-            .iter()
-            .filter(|(_, r)| elsewhere.contains(r.id.as_str()))
-            .map(|(k, r)| (r.id.as_str(), dir(k)))
+        // Where each of those is listed, by the folder's id: a renamed folder is the same one.
+        let there: HashSet<(&str, &str)> = at
+            .values()
+            .filter(|r| elsewhere.contains(r.id.as_str()))
+            .filter_map(|r| Some((r.id.as_str(), r.parent_id.as_deref()?)))
             .collect();
         let missing = |k: &str| {
             let id = baseline.get(k)?.remote_id.as_ref()?;
@@ -75,8 +80,16 @@ impl Missing {
             }
             let folder = if !listed.contains(id) {
                 None
-            } else if elsewhere.contains(id.as_str()) && !renamed.contains(&(id.as_str(), dir(k))) {
-                Some(dir(k))
+            } else if elsewhere.contains(id.as_str()) {
+                let folder = match k.rsplit_once('/') {
+                    Some((dir, _)) => baseline.get(dir)?.remote_id.as_deref()?,
+                    None => root,
+                };
+                // Listed in that very folder, it is there under another name, and this one is gone.
+                if there.contains(&(id.as_str(), folder)) {
+                    return None;
+                }
+                Some(folder.to_owned())
             } else {
                 return None;
             };
@@ -95,7 +108,43 @@ impl Missing {
                 Some((key.to_owned(), above.or_else(|| missing(key))?))
             })
             .collect();
-        Missing { ask, listed }
+        let mut once: HashSet<&str> = HashSet::new();
+        let several: HashSet<String> = at
+            .values()
+            .filter(|r| !once.insert(&r.id))
+            .map(|r| r.id.clone())
+            .collect();
+        let leaving = plan
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::DeleteRemote {
+                    key,
+                    remote_id,
+                    is_dir: true,
+                    ..
+                } if several.contains(remote_id) => Some(key.clone()),
+                _ => None,
+            })
+            .collect();
+        Missing {
+            ask,
+            listed,
+            several,
+            leaving,
+        }
+    }
+
+    /// Whether Drive lists the item in more than one place of the pair.
+    pub(crate) fn in_several(&self, id: &str) -> bool {
+        self.several.contains(id)
+    }
+
+    /// Whether `key` is in a folder this plan takes out of one place while it stays in another: what
+    /// is inside stays in it.
+    pub(crate) fn goes_with_folder(&self, key: &str) -> bool {
+        key.match_indices('/')
+            .any(|(i, _)| self.leaving.contains(&key[..i]))
     }
 
     /// What to ask before `key` is deleted here.
@@ -124,7 +173,7 @@ impl Executor {
             }
         };
         let folders: Arc<Mutex<HashMap<String, bool>>> = Arc::new(Mutex::new(
-            [root, real_root.clone()]
+            [root.clone(), real_root.clone()]
                 .into_iter()
                 .map(|id| (id, true))
                 .collect(),
@@ -137,10 +186,10 @@ impl Executor {
             {
                 let me = self.clone();
                 let folders = folders.clone();
-                let one = id.folder.as_deref().and_then(|key| match key {
-                    "" => Some(real_root.clone()),
-                    key => self.remote_id(key),
-                });
+                let one = id
+                    .folder
+                    .clone()
+                    .map(|f| if f == root { real_root.clone() } else { f });
                 open.spawn(async move {
                     let asked = async {
                         match one {

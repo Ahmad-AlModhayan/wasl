@@ -102,6 +102,9 @@ pub(crate) struct Executor {
     pub incoming: Mutex<HashSet<String>>,
     /// What to ask Drive about before it is deleted here.
     pub missing: Missing,
+    /// Held while an item that is in several places of the pair is uploaded: an edit made in another
+    /// place must see this one on Drive, or it would replace it.
+    pub several: tokio::sync::Mutex<()>,
     /// Every change to a local file goes through here.
     pub apply: Apply,
 }
@@ -567,6 +570,10 @@ impl Executor {
             .hash(&self.local, local)
             .await
             .map_err(EngineError::file_read)?;
+        let _one_at_a_time = match existing {
+            Some(id) if self.missing.in_several(id) => Some(self.several.lock().await),
+            _ => None,
+        };
         if let Some(id) = existing
             && self.replaced_on_drive(key, id, &hash.md5).await?
         {
@@ -1207,13 +1214,27 @@ impl Executor {
     }
 
     async fn delete_remote(&self, key: &str, remote_id: &str, is_dir: bool, reason: &str) -> Result<()> {
+        if self.missing.goes_with_folder(key) {
+            // It stays in its folder, which leaves this place next, and its record goes then.
+            return Ok(());
+        }
         let prev = self.store.lock().baseline_entry(&self.pair.id, key)?;
-        self.remote.trash(remote_id).await?;
+        // In several places of the pair, it goes from this one only.
+        let parent = key.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let left = match self.remote_id(parent) {
+            Some(parent) if self.missing.in_several(remote_id) => {
+                self.remote.leave_folder(remote_id, &parent).await?
+            }
+            _ => false,
+        };
+        if !left {
+            self.remote.trash(remote_id).await?;
+        }
         let now = self.clock.now_ms();
         let size = prev.as_ref().and_then(|p| p.remote_size).unwrap_or(0);
         {
             let s = self.store.lock();
-            s.add_to_bin(&NewBinEntry {
+            let binned = NewBinEntry {
                 id: new_id(self.clock.as_ref()),
                 pair_id: self.pair.id.clone(),
                 side: BinSide::Drive,
@@ -1227,7 +1248,10 @@ impl Executor {
                 remote_file_id: Some(remote_id.to_owned()),
                 display_name: Some(name_of(key).to_owned()),
                 pair_name: Some(self.pair.name.clone()),
-            })?;
+            };
+            if !left {
+                s.add_to_bin(&binned)?;
+            }
             if is_dir {
                 s.remove_baseline_subtree(&self.pair.id, key)?;
             } else {
@@ -1239,7 +1263,10 @@ impl Executor {
             EventLevel::Info,
             "DELETE_REMOTE",
             Some(key),
-            &format!("Moved to Drive's bin ({reason})"),
+            &match left {
+                true => format!("Taken out of this folder on Drive, it stays in its others ({reason})"),
+                false => format!("Moved to Drive's bin ({reason})"),
+            },
             None,
             size,
         );

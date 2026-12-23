@@ -86,6 +86,13 @@ impl Node {
     fn parents(&self) -> impl Iterator<Item = &String> {
         self.parent.iter().chain(&self.also_in)
     }
+
+    fn leave(&mut self, folder: &str) {
+        let left: Vec<String> = self.parents().filter(|p| *p != folder).cloned().collect();
+        let mut left = left.into_iter();
+        (self.parent, self.also_in) = (left.next(), left.collect());
+        self.version += 1;
+    }
 }
 
 pub struct MemoryRemote {
@@ -225,14 +232,7 @@ impl MemoryRemote {
         let Some(n) = s.nodes.get_mut(&id) else {
             return false;
         };
-        let mut left = n
-            .parents()
-            .filter(|p| **p != folder)
-            .cloned()
-            .collect::<Vec<_>>()
-            .into_iter();
-        (n.parent, n.also_in) = (left.next(), left.collect());
-        n.version += 1;
+        n.leave(&folder);
         true
     }
 
@@ -776,6 +776,20 @@ impl Remote for MemoryRemote {
         }
         n.version += 1;
         Ok(info(id, n))
+    }
+
+    async fn leave_folder(&self, id: &str, folder: &str) -> Result<bool> {
+        self.enter(Op::Trash, None)?;
+        let mut s = self.st();
+        let n = s
+            .nodes
+            .get_mut(id)
+            .ok_or_else(|| DriveError::NotFound(id.into()))?;
+        let more = !n.trashed && !n.also_in.is_empty() && n.is_in(folder);
+        if more {
+            n.leave(folder);
+        }
+        Ok(more)
     }
 
     async fn trash(&self, id: &str) -> Result<()> {

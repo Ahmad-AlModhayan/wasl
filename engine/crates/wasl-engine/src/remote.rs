@@ -237,6 +237,12 @@ pub trait Remote: Send + Sync {
         Ok(())
     }
 
+    /// Takes an item that is in several folders out of `folder`. `false`: it is in no other one, and
+    /// nothing was done. The default knows of no item in several.
+    async fn leave_folder(&self, _id: &str, _folder: &str) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Moves to the remote's bin (recoverable).
     async fn trash(&self, id: &str) -> Result<()>;
 

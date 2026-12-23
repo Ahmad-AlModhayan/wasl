@@ -325,6 +325,22 @@ impl Remote for DriveRemote {
         Ok(out)
     }
 
+    async fn leave_folder(&self, id: &str, folder: &str) -> Result<bool> {
+        let folder = self.real_id(folder).await?;
+        let f = self.client.get_file(&self.account, id).await?;
+        let folders = f.parents.unwrap_or_default();
+        if f.trashed || folders.len() < 2 || !folders.contains(&folder) {
+            return Ok(false);
+        }
+        let same = wasl_drive::PatchFileMetadata::default();
+        let f = self
+            .client
+            .patch(&self.account, id, &same, None, Some(&folder))
+            .await?;
+        self.cache.remember(&self.account, &f).await?;
+        Ok(true)
+    }
+
     async fn trash(&self, id: &str) -> Result<()> {
         self.client.trash(&self.account, id).await?;
         self.cache.forget(&self.account, id).await
