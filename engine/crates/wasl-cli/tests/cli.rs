@@ -405,6 +405,7 @@ impl Handler for Fake {
                     &["acc1"],
                 ))
             }
+            Request::Preview { .. } => ok(device_preview()),
             Request::Devices if self.request_error.lock().unwrap().is_some() => Err(RemoteError {
                 kind: self.request_error.lock().unwrap().unwrap(),
                 message: self
@@ -2754,6 +2755,88 @@ async fn a_device_that_needs_an_update_or_was_reset_is_worded_in_both_languages(
     }
 }
 
+/// What the daemon says a first sync between devices would do.
+fn device_preview() -> wasl_proto::Preview {
+    use wasl_proto::{Action, LocalEntry, PlanReason, RemoteEntry};
+    let local = |rel: &str| LocalEntry {
+        rel: rel.into(),
+        is_dir: false,
+        size: 10,
+        mtime: 0,
+    };
+    let why = |r: PlanReason| (r.text().to_owned(), Some(r));
+    let (up, del, skip) = (
+        why(PlanReason::NewHere),
+        why(PlanReason::DeletedHere),
+        why(PlanReason::SameNameTwoSpellings),
+    );
+    let actions = vec![
+        Action::Upload {
+            key: "mine.jpg".into(),
+            local: local("mine.jpg"),
+            existing_remote_id: None,
+            parent_key: String::new(),
+            name: "mine.jpg".into(),
+            reason: up.0,
+            why: up.1,
+        },
+        Action::Download {
+            key: "theirs.jpg".into(),
+            remote: RemoteEntry {
+                key: "theirs.jpg".into(),
+                id: String::new(),
+                name: "theirs.jpg".into(),
+                is_dir: false,
+                size: Some(20),
+                md5: None,
+                mtime: 0,
+                version: None,
+                google_mime: None,
+                parent_id: None,
+            },
+            local_rel: "theirs.jpg".into(),
+            overwrites: false,
+            reason: "new on the other device".into(),
+            why: Some(PlanReason::NewThere),
+        },
+        Action::DeleteRemote {
+            key: "gone.jpg".into(),
+            remote_id: String::new(),
+            is_dir: false,
+            reason: del.0,
+            why: del.1,
+        },
+        Action::Skip {
+            key: "Twice.jpg".into(),
+            reason: skip.0,
+            why: skip.1,
+            warn: true,
+        },
+    ];
+    wasl_proto::Preview {
+        plan: wasl_proto::SyncPlan {
+            actions,
+            summary: PlanSummary {
+                uploads: 1,
+                upload_bytes: 10,
+                downloads: 1,
+                download_bytes: 20,
+                delete_remote: 1,
+                skips: 1,
+                // The daemon gives a warning among the notes too.
+                warnings: vec!["held back".into()],
+                ..PlanSummary::default()
+            },
+            blocked: false,
+        },
+        notes: vec!["held back".into()],
+        infos: Vec::new(),
+        sizes: Default::default(),
+        note_words: Vec::new(),
+        reason_words: Vec::new(),
+    }
+}
+
 /// A folder to add, in its own temporary folder.
 fn camera() -> (tempfile::TempDir, String) {
     let local = tempfile::tempdir().unwrap();
@@ -2761,6 +2844,47 @@ fn camera() -> (tempfile::TempDir, String) {
     std::fs::create_dir(&folder).unwrap();
     let folder = folder.display().to_string();
     (local, folder)
+}
+
+/// What happens on another device is never said to happen on Drive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_between_devices_names_the_other_devices_not_drive() {
+    let d = start();
+    d.fake
+        .accounts_empty
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_local, folder) = camera();
+    let r = wasl(
+        d.dir.path(),
+        "en",
+        &["pair", "add", &folder, "--with", "Work laptop"],
+    )
+    .await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    for (lang, sent, gone, skipped, drive) in [
+        (
+            "en",
+            "Send to your other devices",
+            "delete there",
+            "The same name is spelled in two ways",
+            "Drive",
+        ),
+        (
+            "ar",
+            "إرسال إلى أجهزتك الأخرى",
+            "حذف من هناك",
+            "الاسم نفسه مكتوب بطريقتين",
+            "Drive",
+        ),
+    ] {
+        let r = wasl(d.dir.path(), lang, &["pair", "preview", "Camera"]).await;
+        assert_eq!(0, r.code, "{}", r.stderr);
+        for want in [sent, gone, skipped, "mine.jpg", "theirs.jpg", "gone.jpg"] {
+            assert!(r.stdout.contains(want), "{lang} {want}: {}", r.stdout);
+        }
+        assert!(!r.stdout.contains(drive), "{lang}: {}", r.stdout);
+        assert_eq!(1, r.stdout.matches("held back").count(), "{}", r.stdout);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

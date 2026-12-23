@@ -396,3 +396,10 @@ The first preview of a pair that syncs only with devices compares the folder wit
 device reports: files with the same content count as unchanged whatever their times, and none is sent.
 A device whose own folder still waits for its preview reports nothing, so it is started there first.
 Names that differ only in case or accents are one name (ADR-0004): they are listed and held.
+A folder that will stay, because something in it is edited or left out, isn't listed as deleted.
+
+Its notes and reasons are catalogue entries, in English and Arabic. A `wait.*` key is something to
+wait for, a `refused.*` key stays until the person changes something; a preview with no device to
+compare with is refused with one of them. The preview is listed like a Drive one
+(`preview_progress`, `cancel_preview`): it counts the files it reads, and cancelling it stops the
+reading and records nothing.

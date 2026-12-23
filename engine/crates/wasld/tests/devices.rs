@@ -420,12 +420,11 @@ async fn a_slow_home_address_of_a_name_still_takes_over() {
     );
     let (home, to) = (silent(), db.local_addr().unwrap());
     let name = [public, home.local_addr().unwrap()];
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        passage_from(home, to);
-    });
     assert_eq!(db.id(), da.connect_any(&name).await.unwrap().unwrap());
     assert_eq!(Some(wasl_devices::LinkPath::Direct), da.path_of(&db.id()));
+    // The home address answers only now, after the link is up: what was sent to it has waited.
+    // (Opened after a fixed time, a busy computer could get it answering first.)
+    passage_from(home, to);
     eventually("linked at home", || {
         da.path_of(&db.id()) == Some(wasl_devices::LinkPath::Lan)
     })
@@ -1508,6 +1507,13 @@ async fn a_folder_taken_over_from_syncthing_sends_only_what_differs() {
         "{:?}",
         early.notes
     );
+    let wait = early
+        .note_words
+        .iter()
+        .find(|w| w.key == "wait.start_there_first")
+        .unwrap_or_else(|| panic!("{:?}", early.note_words));
+    assert_eq!(Some("Laptop"), wait.values.device.as_deref());
+    assert_ne!(wait.text, wait.in_lang(Lang::Ar).text);
     assert_eq!(0, early.plan.summary.unchanged);
 
     a.daemon.run("p", Trigger::Preview).await;
@@ -1566,12 +1572,72 @@ async fn a_folder_taken_over_from_syncthing_sends_only_what_differs() {
     );
 }
 
-/// The preview of a pair that syncs only with devices says why there is nothing to compare with.
+/// The preview of a pair that syncs only with devices says why there is nothing to compare with,
+/// and by the entry's key whether that is something to wait for (`wait.`) or to change
+/// (`refused.`).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_devices_only_preview_names_why_it_cannot_compare() {
+    // Offered to no device: nothing to wait for.
     let a = node("Solo");
-    let e = preview_of(&a).await.unwrap_err();
-    assert_eq!(wasl_devices::NO_PEER, e.message);
+    refused_as(&a, "refused.no_device_for_folder", None).await;
+
+    // Its device is not connected.
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let db = b.daemon.devices.clone().unwrap();
+    a.daemon
+        .devices
+        .clone()
+        .unwrap()
+        .add_member(db.public_key(), &db.name(), 1)
+        .unwrap();
+    refused_as(&a, "wait.device_not_connected", Some("Desktop")).await;
+
+    // Connected, and it has not accepted the folder.
+    let (a, b) = pair_up().await;
+    b.daemon
+        .store
+        .lock()
+        .set_share_id("p", &ShareId([9; 16]).to_hex())
+        .unwrap();
+    refused_as(&a, "wait.folder_not_accepted", Some("Desktop")).await;
+}
+
+async fn refused_as(n: &Node, key: &str, device: Option<&str>) {
+    let e = preview_of(n).await.unwrap_err();
+    let entry = e.entry.unwrap_or_else(|| panic!("no entry for {}", e.message));
+    assert_eq!(key, entry.key, "{}", e.message);
+    assert_eq!(device, entry.values.device.as_deref(), "{}", e.message);
+    assert_eq!(e.message, entry.text);
+    assert_ne!(entry.text, entry.in_lang(Lang::Ar).text);
+}
+
+/// A preview that is waiting or reading is listed for its progress, and "cancel preview" ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_devices_only_preview_can_be_watched_and_stopped() {
+    let (a, _b) = pair_up().await;
+    // A run holds the folder: the preview waits for it.
+    let held = a.daemon.engine.pair_locks().try_acquire("p").unwrap();
+    let waiting = {
+        let d = a.daemon.clone();
+        tokio::spawn(async move { d.handle(wasl_ipc::Request::Preview { id: "p".into() }).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while a.daemon.engine.preview_progress("p").is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the preview is not listed");
+    a.daemon.engine.cancel_preview("p");
+    let e = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("cancel did not end the preview")
+        .unwrap()
+        .unwrap_err();
+    assert!(e.message.contains("cancelled"), "{}", e.message);
+    drop(held);
+    assert!(a.daemon.engine.preview_progress("p").is_none());
+    preview_of(&a).await.unwrap();
 }
 
 /// The removed device's own connection, on which it asks nothing, ends with the removal: also while

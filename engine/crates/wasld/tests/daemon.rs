@@ -2379,6 +2379,16 @@ async fn pausing_a_pair_does_not_wait_for_another_pairs_edit() {
         })
         .mount(&g.server)
         .await;
+    // The second pair's Drive folder: a folder of its own, which Drive answers for however far
+    // the first read of the account has got. (`B` is a file, and passed only once it was read.)
+    Mock::given(method("GET"))
+        .and(path("/drive/v3/files/OTHERDIR"))
+        .respond_with(json(
+            r#"{"id":"OTHERDIR","name":"Other","mimeType":"application/vnd.google-apps.folder","parents":["ROOT"]}"#
+                .into(),
+        ))
+        .mount(&g.server)
+        .await;
     let d = start(&g, true).await;
     let second = d.root.with_file_name("Second");
     std::fs::create_dir_all(&second).unwrap();
@@ -2386,7 +2396,7 @@ async fn pausing_a_pair_does_not_wait_for_another_pairs_edit() {
     c.create_pair(pair(&d.root)).await.unwrap();
     let mut other = pair(&second);
     other.id = "p2".into();
-    other.drive_folder_id = Some("B".into());
+    other.drive_folder_id = Some("OTHERDIR".into());
     c.create_pair(other).await.unwrap();
 
     let mover = Client::connect(&d.paths).await.unwrap();
