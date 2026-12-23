@@ -261,7 +261,8 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                             .flatten()
                             .is_some_and(|p| policy.plan(&p.status).is_some());
                     let wait = after_run(lock(&ch).get_mut(&id), &outcome, now, retried);
-                    // A run that ended in part counts as a success: its own doesn't end the wait.
+                    // A partial run can still have a success to note (its Drive half): its own
+                    // doesn't end the wait.
                     let after = d.store.lock().get_pair(&id).ok().flatten();
                     let as_of = after.map(|p| Standing {
                         last_success_at: p.status.last_success_at,
