@@ -2334,8 +2334,9 @@ impl Devices {
             self.key.id(),
             Arc::new(SystemClock),
         );
-        let mut links = Vec::new();
+        let (mut links, left) = (Vec::new(), AtomicBool::new(false));
         for link in self.links_for(pair) {
+            let link = RunLink::new(self, link, pair, &left);
             if link.shared().await.is_ok_and(|s| s.contains(&share)) {
                 links.push(link);
             }
@@ -2345,7 +2346,12 @@ impl Devices {
         }
         sync.scan().await?;
         let peers: Vec<&dyn PeerLink> = links.iter().map(|l| l as &dyn PeerLink).collect();
-        let (mut preview, silent) = sync.preview(&peers).await?;
+        let previewed = sync.preview(&peers).await;
+        // The person chose another way meanwhile: nobody was heard in full.
+        if left.load(Ordering::Relaxed) {
+            return Err(refused(NO_PEER));
+        }
+        let (mut preview, silent) = previewed?;
         if preview.plan.summary.local_files > 0 {
             for m in self.members().iter().filter(|m| silent.contains(&m.id)) {
                 let note = format!(
