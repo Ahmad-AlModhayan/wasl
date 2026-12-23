@@ -545,6 +545,7 @@ impl DeviceSync {
                 s.save_scan(&pair_id, &index, &touched, &pruned, note, read_again)?;
                 save_unused(&s, &pair_id, &unused, now)?;
                 s.remove_setting(&arriving_key(&pair_id))?;
+                s.remove_setting(&renaming_key(&pair_id))?;
             }
             if recut && report.unread_files.is_empty() {
                 store.lock().set_setting(&tier_key, CHUNK_TIER)?;
@@ -577,6 +578,11 @@ impl DeviceSync {
         if note.is_none() && unused.is_empty() {
             return Ok((Vec::new(), unused));
         }
+        let renaming = self.store.lock().setting(&renaming_key(&self.pair.id))?;
+        let renaming: Vec<(String, String)> = renaming
+            .and_then(|note| serde_json::from_str(&note).ok())
+            .unwrap_or_default();
+        self.undo_renames(&renaming);
         let note = note.unwrap_or_default();
         // One that can't be read is as good as none, and must not end every scan.
         let mut arriving: Vec<(String, Version)> = serde_json::from_str(&note).unwrap_or_default();
@@ -1311,6 +1317,7 @@ impl DeviceSync {
                 unused.retain(|k| waiting.keys.contains(k) || index.get(k).is_none_or(|l| l.deleted));
                 save_unused(&s, &self.pair.id, &unused, now)?;
                 s.remove_setting(&arriving_key)?;
+                s.remove_setting(&renaming_key(&self.pair.id))?;
             }
         }
         Ok(report)
@@ -1538,6 +1545,34 @@ impl DeviceSync {
             .store
             .lock()
             .set_setting(&arriving_key(&self.pair.id), &note)?)
+    }
+
+    /// Notes down the renames that following one folder takes, for [`Self::undo_renames`] after a stop.
+    fn note_renaming(&self, pairs: &[(&str, &str)]) -> Result<()> {
+        let note = serde_json::to_string(pairs).map_err(|e| EngineError::Other(e.to_string()))?;
+        Ok(self
+            .store
+            .lock()
+            .set_setting(&renaming_key(&self.pair.id), &note)?)
+    }
+
+    /// Takes back the renames made inside a folder that did not get its own new name, the last of
+    /// `pairs`. Under the new names in the old folder no device knows them, so the next scan would take
+    /// them for files made here, and a folder that was deleted meanwhile would come back.
+    fn undo_renames<S: AsRef<str>>(&self, pairs: &[(S, S)]) {
+        let there = |rel: &str| self.spelled_so(rel, &mut HashMap::new());
+        let Some(((_, new), inside)) = pairs.split_last() else {
+            return;
+        };
+        if there(new.as_ref()) {
+            return;
+        }
+        for (from, to) in inside.iter().rev().map(|(f, t)| (f.as_ref(), t.as_ref())) {
+            if there(to) && !there(from) {
+                // One that can't be renamed now (it is open) keeps the new name, as a file of its own.
+                let _ = self.fs.rename(to, from);
+            }
+        }
     }
 
     /// Whether the folders down to `rel` list it under exactly this spelling.
@@ -1786,17 +1821,29 @@ impl DeviceSync {
         if self.note_arriving(noted).is_err() {
             return Follow::Later;
         }
+        // What gets another name of its own, in its folder as it is named until then; `old` comes last.
+        let renames: Vec<(&str, String, String)> = moving
+            .iter()
+            .rev()
+            .filter(|(k, _)| !gone_already(k))
+            .map(|(k, _)| {
+                let name = name_of(&to[k.as_str()]);
+                let there = parent_of(k).map_or_else(|| name.to_owned(), |p| format!("{p}/{name}"));
+                (k.as_str(), self.lp(k), self.lp(&there))
+            })
+            .filter(|(k, from, there)| from != there || *k == old)
+            .collect();
+        let pairs: Vec<(&str, &str)> = renames.iter().map(|(_, f, t)| (f.as_str(), t.as_str())).collect();
+        if pairs.len() > 1 && self.note_renaming(&pairs).is_err() {
+            return Follow::Later;
+        }
         let mut last = None;
-        for (k, _) in moving.iter().rev() {
-            if gone_already(k) {
-                continue;
-            }
-            let name = name_of(&to[k.as_str()]);
-            let there = parent_of(k).map_or_else(|| name.to_owned(), |p| format!("{p}/{name}"));
-            let apply = self.apply_for(index, &[k.as_str()]);
-            if self.lp(k) != self.lp(&there)
-                && !matches!(apply.rename(&self.lp(k), &self.lp(&there)).await, Ok(true))
-            {
+        for (k, from, there) in &renames {
+            let apply = self.apply_for(index, &[k]);
+            if from != there && !matches!(apply.rename(from, there).await, Ok(true)) {
+                if !self.killed() {
+                    self.undo_renames(&pairs);
+                }
                 return Follow::Later;
             }
             last = Some(apply);
@@ -2647,6 +2694,12 @@ fn bring_back_folders(index: &mut Index, key: &str) {
 fn made_again(index: &Index, key: &str, is_dir: bool) -> bool {
     let other = |k: &str, is_dir: bool| index.get(k).is_some_and(|l| l.deleted || l.is_dir != is_dir);
     other(key, is_dir) || key.match_indices('/').any(|(i, _)| other(&key[..i], true))
+}
+
+/// The setting that holds the renames a pull makes in a folder it renames, until the index is saved:
+/// `[[from, to], ...]`, the folder itself last.
+fn renaming_key(pair_id: &str) -> String {
+    format!("renaming:{pair_id}")
 }
 
 /// The setting that holds what a pull is putting where something was deleted, until the index is

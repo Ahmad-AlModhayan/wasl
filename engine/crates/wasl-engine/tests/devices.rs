@@ -4675,3 +4675,69 @@ async fn a_big_folder_rename_read_in_parts_is_followed() {
     }
     assert_eq!(a.files(), b.files());
 }
+
+/// As above, with renames inside the folder too: a stop between those and the folder's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_deleted_after_a_stopped_rename_with_renames_inside_stays_deleted() {
+    for (n, old, new) in [(0, "Docs", "docs"), (1, "Caf\u{e9}", "Cafe\u{301}")] {
+        let (sub, new_sub) = [("Sub", "sub"), ("\u{e9}", "e\u{301}")][n];
+        for at in 0.. {
+            let (a, mut b) = (Device::new(1), Device::new(2));
+            a.write(&format!("{old}/a.txt"), b"one");
+            a.write(&format!("{old}/{sub}/B.txt"), b"two");
+            a.sync.scan().await.unwrap();
+            b.pull_from(&a).await;
+            let mv = |from: &str, to: &str| std::fs::rename(a.root.join(from), a.root.join(to)).unwrap();
+            mv(&format!("{old}/{sub}/B.txt"), &format!("{old}/{sub}/b.txt"));
+            mv(&format!("{old}/{sub}"), &format!("{old}/{new_sub}"));
+            mv(old, new);
+            a.sync.scan().await.unwrap();
+            let plan = FaultPlan::stop_at(at);
+            b.restart(Some(plan.clone()));
+            b.sync.scan().await.unwrap();
+            let _ = b.sync.pull(&b.link_to(&a)).await;
+            let stopped = plan.stopped_at();
+            b.restart(None);
+            std::fs::remove_dir_all(a.root.join(new)).unwrap();
+            until_quiet(&[&a, &b]).await;
+            for d in [&a, &b] {
+                assert!(dirs(d).is_empty(), "{old}, stop {at} {stopped:?}: {:?}", dirs(d));
+                assert!(
+                    names_of(d).is_empty(),
+                    "{old}, stop {at} {stopped:?}: {:?}",
+                    names_of(d)
+                );
+            }
+            if stopped.is_none() {
+                break;
+            }
+        }
+    }
+}
+
+/// A file open in the folder keeps the folder from being renamed: what was renamed inside it goes back, so
+/// a deletion of the folder still reaches it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_could_not_be_renamed_keeps_its_names_inside() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("Docs/a.txt", b"one");
+    a.write("Docs/Sub/b.txt", b"two");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    std::fs::rename(a.root.join("Docs/Sub"), a.root.join("Docs/sub")).unwrap();
+    std::fs::rename(a.root.join("Docs"), a.root.join("docs")).unwrap();
+    a.sync.scan().await.unwrap();
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(b.root.join("Docs/a.txt"))
+        .unwrap();
+    assert!(b.pull_from(&a).await.deferred > 0);
+    assert_eq!(["Docs/Sub/b.txt", "Docs/a.txt"], names_of(&b)[..]);
+    drop(open);
+    std::fs::remove_dir_all(a.root.join("docs")).unwrap();
+    until_quiet(&[&a, &b]).await;
+    assert!(names_of(&a).is_empty() && names_of(&b).is_empty());
+}
