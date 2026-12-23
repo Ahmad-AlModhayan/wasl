@@ -420,12 +420,11 @@ async fn a_slow_home_address_of_a_name_still_takes_over() {
     );
     let (home, to) = (silent(), db.local_addr().unwrap());
     let name = [public, home.local_addr().unwrap()];
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        passage_from(home, to);
-    });
     assert_eq!(db.id(), da.connect_any(&name).await.unwrap().unwrap());
     assert_eq!(Some(wasl_devices::LinkPath::Direct), da.path_of(&db.id()));
+    // The home address answers only now, after the link is up: what was sent to it has waited.
+    // (Opened after a fixed time, a busy computer could get it answering first.)
+    passage_from(home, to);
     eventually("linked at home", || {
         da.path_of(&db.id()) == Some(wasl_devices::LinkPath::Lan)
     })
