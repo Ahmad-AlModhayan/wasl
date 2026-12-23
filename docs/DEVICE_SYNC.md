@@ -166,7 +166,7 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
   A folder like that which a program has open can't be removed yet. It stays noted (`unused:<pair>`),
   and every scan leaves it out and tries again. It is given up, and counts like any other folder, once
   something is in it, once a folder is there again for the other devices and no step for it waits here,
-  or after a day.
+  or after a day. When another device has that folder again, it arrives in the empty one's place.
 - **What a pull leaves.** A step that waits for something the same pull deals with later is tried once
   more at its end. What is left then (a file open in a program, say) makes the folder run again by
   itself after 15 seconds, then after twice as long each time while nothing arrives, six times at most.
@@ -202,7 +202,7 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
   - Folders reached through Android's folder picker have the gap in all these cases, and a file
     saved there in the moment it is deleted is in the bin. With "upload then delete" it is lost.
   - If Wasl is stopped in the same moment, the file can be left in its folder under a name of digits
-    that ends in `.wasl-part`.
+    that ends in `.wasl-part`. No scan sees it there, and it goes when that folder is deleted.
 
 **Drive as a participant** (route `drive_and_devices`): each file Wasl uploads carries its vv in
 `appProperties["wasl.vv"]` (compact: per entry a varint short-ID index into the group's device

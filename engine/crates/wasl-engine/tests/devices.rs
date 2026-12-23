@@ -3566,7 +3566,8 @@ async fn a_noted_folder_made_and_deleted_again_elsewhere_stays_deleted() {
         .read(true)
         .share_mode(3)
         .custom_flags(0x0200_0000)
-        .open(a.root.join("d"));
+        .open(a.root.join("d"))
+        .unwrap();
     std::fs::remove_dir_all(b.root.join("d")).unwrap();
     settle(&[&a, &b]).await;
     b.write("d/e/x.txt", b"made again");
