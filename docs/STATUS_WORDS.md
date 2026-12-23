@@ -395,8 +395,8 @@ falling back to English.
 - Note: Google Drive was added to a folder that syncs with devices. The devices go on; only the Drive side waits for the person to start it from the first preview.
 - Values: folder
 - Fix: `review`
-- English: {folder} still syncs with your devices. Look over what Wasl will do on Google Drive, then start syncing with it.
-- Arabic: ما زال {folder} يتزامن مع أجهزتك. راجع ما سيفعله وصل على Google Drive ثم ابدأ المزامنة معه.
+- English: Look over what Wasl will do between {folder} and Google Drive, then start syncing with it. Your devices don't wait for this.
+- Arabic: راجع ما سيفعله وصل بين {folder} وGoogle Drive ثم ابدأ المزامنة معه. أجهزتك لا تنتظر ذلك.
 
 ## `folder.needs_approval`
 

@@ -787,7 +787,7 @@ impl Executor {
                 continue;
             }
             if mine != Some(n.info.id.as_str()) {
-                match self.remote.take_in(&n.info.id).await? {
+                match self.remote.take_in(parent, &n.info.id).await? {
                     Some(now) if now.name == name => n.info = now,
                     _ => continue,
                 }

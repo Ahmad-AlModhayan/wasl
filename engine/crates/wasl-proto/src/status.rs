@@ -336,6 +336,8 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
         if ran == Some(RunStatus::Failed) && !kind.transient() {
             let key = failed_key.unwrap_or(words::FALLBACK);
             needs.push(say(key, &failure_values(&values, raw), raw));
+        } else if ran == Some(RunStatus::Partial) {
+            needs.push(partial_words(&mut say, &values, partial_count, raw));
         }
     }
     if st.pending_approval {

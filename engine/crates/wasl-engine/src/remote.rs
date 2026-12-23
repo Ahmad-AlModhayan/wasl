@@ -155,8 +155,8 @@ pub trait Remote: Send + Sync {
     /// The item as the remote has it now, read past any listing cache, and part of every listing
     /// from here on, like one this device made: what [`Remote::named`] found can be recorded as
     /// synced only then, or a listing that lags behind would read it as deleted. `None` when it is
-    /// gone or in the bin.
-    async fn take_in(&self, _id: &str) -> Result<Option<RemoteInfo>> {
+    /// gone, in the bin, or no longer in `parent_id`.
+    async fn take_in(&self, _parent_id: &str, _id: &str) -> Result<Option<RemoteInfo>> {
         Ok(None)
     }
 

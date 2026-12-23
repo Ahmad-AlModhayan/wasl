@@ -70,7 +70,7 @@ fn node(name: &str, drive: &Arc<MemoryRemote>) -> Node {
     let (root, data) = (dir.path().join("Shared"), dir.path().join("data"));
     std::fs::create_dir(&root).unwrap();
     std::fs::create_dir(&data).unwrap();
-    let store = SharedStore::new(Store::open(&data.join("wasl.db")).unwrap());
+    let store = SharedStore::new(Store::open(data.join("wasl.db")).unwrap());
     let env = Arc::new(Env {
         remote: drive.clone(),
         signed_out: Mutex::new(false),
@@ -215,7 +215,7 @@ async fn the_devices_side_stays_as_it_was() {
     let laptop = b.devices.id().to_string();
     a.store
         .lock()
-        .set_share_scope("p", false, &[laptop.clone()])
+        .set_share_scope("p", false, std::slice::from_ref(&laptop))
         .unwrap();
     a.write("old.txt", "old");
     settle(&a, &b).await;
@@ -474,6 +474,29 @@ async fn a_start_pressed_while_the_devices_sync_takes_its_turn() {
     });
     assert_eq!(RunStatus::Success, r.status, "{r:?}");
     assert_eq!(a.files(), on_drive(&drive));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_waited_is_dropped_when_the_folder_was_paused_or_moved_meanwhile() {
+    let paused = |p: &mut Pair| p.paused = true;
+    let moved = |p: &mut Pair| p.drive_folder_id = Some("elsewhere".into());
+    for change in [&paused as &(dyn Fn(&mut Pair) + Sync), &moved] {
+        let (a, b, drive) = two().await;
+        a.write("here.txt", "here");
+        settle(&a, &b).await;
+        a.add_drive(&drive).await.unwrap();
+        let run = a.engine.pair_locks().try_acquire("p").unwrap();
+        let (r, ()) = tokio::join!(a.run(Trigger::Preview), async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let mut p = a.pair();
+            change(&mut p);
+            a.store.lock().update_pair(&p).unwrap();
+            drop(run);
+        });
+        assert_eq!(RunStatus::Skipped, r.status, "{r:?}");
+        assert!(a.pair().status.hold_for_preview && !a.pair().status.approve_once);
+        assert!(on_drive(&drive).is_empty());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

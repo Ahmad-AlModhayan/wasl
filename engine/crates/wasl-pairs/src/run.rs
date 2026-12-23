@@ -10,7 +10,7 @@ use wasl_store::Pair;
 pub const DEVICES_OFF: &str = "Device sync is off on this device.";
 
 /// How long the start of a Drive side waits for a run with devices to end.
-const DEVICES_RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+const DEVICES_RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How a pair's run ended across its route.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +72,19 @@ impl Pairs {
                         .acquire_within(pair_id, DEVICES_RUN_WAIT)
                         .await,
                 );
+                // The start was for what the person saw: not for a folder turned off, paused or
+                // given another Drive folder while it waited.
+                let now = self.store.lock().get_pair(pair_id).ok().flatten();
+                let same = now.is_some_and(|now| {
+                    now.enabled
+                        && (pair.paused || !now.paused)
+                        && now.status.hold_for_preview
+                        && now.status.drive_waits
+                        && !wasl_store::repointed(&pair, &now)
+                });
+                if !same {
+                    return PairRun::drive(skipped(HOLD_MESSAGE));
+                }
             }
         }
         let drive = engine.sync(pair_id, trigger).await;

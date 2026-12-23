@@ -240,7 +240,6 @@ async fn a_download_that_does_not_match_drives_md5_is_rejected() {
     let root = dir.path().join("pair");
     std::fs::create_dir_all(&root).unwrap();
     let store = SharedStore::new(Store::open_in_memory().unwrap());
-    store.lock().set_account_email(ACCOUNT, ACCOUNT).unwrap();
     let client = Arc::new(DriveClient::with_http(
         DriveClient::http_client_builder().build().unwrap(),
         Arc::new(Tokens),
@@ -517,6 +516,7 @@ async fn an_item_found_by_name_is_in_the_next_listing_though_the_change_list_is_
         .await;
 
     let store = SharedStore::new(Store::open_in_memory().unwrap());
+    store.lock().set_account_email(ACCOUNT, ACCOUNT).unwrap();
     let client = Arc::new(DriveClient::with_http(
         DriveClient::http_client_builder().build().unwrap(),
         Arc::new(Tokens),
@@ -541,7 +541,11 @@ async fn an_item_found_by_name_is_in_the_next_listing_though_the_change_list_is_
     let found = remote.named("A", "late.txt", None).await.unwrap();
     let ids: Vec<_> = found.iter().map(|n| n.info.id.as_str()).collect();
     assert_eq!(vec!["C"], ids);
-    remote.take_in("C").await.unwrap().expect("it is there");
+    remote.take_in("A", "C").await.unwrap().expect("it is there");
+    assert!(
+        remote.take_in("ROOT", "C").await.unwrap().is_none(),
+        "it is elsewhere"
+    );
     let listed = remote.list_subtree("A", None).await.unwrap().entries;
     assert_eq!(
         vec!["late.txt"],

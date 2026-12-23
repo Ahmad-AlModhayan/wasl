@@ -34,6 +34,13 @@ fn info(f: &DriveFile) -> RemoteInfo {
     }
 }
 
+/// Not in the bin, and directly in the folder `parent_id` ("root" is an alias Drive never answers
+/// with).
+fn is_in(f: &DriveFile, parent_id: &str) -> bool {
+    let here = |p: &Vec<String>| parent_id == "root" || p.iter().any(|p| p == parent_id);
+    !f.trashed && f.parents.as_ref().is_none_or(here)
+}
+
 fn listing(l: wasl_drive::SubtreeListing) -> Listing {
     let properties = l
         .entries
@@ -147,8 +154,14 @@ impl Remote for DriveRemote {
         let mut next = Some(id.to_owned());
         while let Some(id) = next {
             let f = match self.client.get_file(&self.account, &id).await {
-                // A folder shared with this account: what is above it isn't.
-                Err(wasl_drive::DriveError::NotFound(_)) if !above.is_empty() => break,
+                // A folder shared with this account: what is above it can't be read, but its ID
+                // is known, and it is a folder above all the same.
+                Err(wasl_drive::DriveError::NotFound(_)) if !above.is_empty() => {
+                    if !above.contains(&id) {
+                        above.push(id);
+                    }
+                    break;
+                }
                 other => other?,
             };
             if above.is_empty() && (f.trashed || !f.is_folder()) {
@@ -171,10 +184,7 @@ impl Remote for DriveRemote {
         Ok(found
             .iter()
             // A search can lag behind too.
-            .filter(|f| {
-                let here = |p: &Vec<String>| parent_id == "root" || p.iter().any(|p| p == parent_id);
-                !f.trashed && f.parents.as_ref().is_none_or(here)
-            })
+            .filter(|f| is_in(f, parent_id))
             .map(|f| Named {
                 info: info(f),
                 is_dir: f.is_folder(),
@@ -183,9 +193,9 @@ impl Remote for DriveRemote {
             .collect())
     }
 
-    async fn take_in(&self, id: &str) -> Result<Option<RemoteInfo>> {
+    async fn take_in(&self, parent_id: &str, id: &str) -> Result<Option<RemoteInfo>> {
         match self.client.get_file(&self.account, id).await {
-            Ok(f) if !f.trashed => {
+            Ok(f) if is_in(&f, parent_id) => {
                 self.cache.remember(&self.account, &f).await?;
                 Ok(Some(info(&f)))
             }

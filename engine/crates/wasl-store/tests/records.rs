@@ -95,6 +95,7 @@ fn full_pair() -> Pair {
             pending_approval: true,
             approve_once: true,
             hold_for_preview: true,
+            drive_waits: false,
         },
     }
 }
