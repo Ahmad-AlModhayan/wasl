@@ -39,6 +39,12 @@ pub(crate) fn drive_waits_key(pair_id: &str) -> String {
     format!("drive_waits:{pair_id}")
 }
 
+/// The settings row of a pair Drive was added to, until its first sync with Drive went through
+/// ([`Store::first_drive_sync`]).
+fn first_drive_key(pair_id: &str) -> String {
+    format!("drive_first:{pair_id}")
+}
+
 /// What this device recorded about the Drive side of a pair: the baseline, the vault's version and
 /// orphan records, conflicts, and a stopped plan.
 const DRIVE_TABLES: [&str; 5] = [
@@ -256,7 +262,9 @@ impl Store {
                 "pair_share_devices",
             ],
         )?;
-        tx.execute("DELETE FROM settings WHERE key = ?1", [drive_waits_key(&p.id)])?;
+        for key in [drive_waits_key(&p.id), first_drive_key(&p.id)] {
+            tx.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        }
         tx.execute(
             "UPDATE pairs SET hold_for_preview = 1, pending_approval = 0, approve_once = 0 WHERE id = ?1",
             [&p.id],
@@ -312,6 +320,12 @@ impl Store {
         forget(&tx, &p.id, &DRIVE_TABLES)?;
         let key = drive_waits_key(&p.id);
         tx.execute("DELETE FROM settings WHERE key = ?1", [&key])?;
+        if shared {
+            tx.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, '1')",
+                [first_drive_key(&p.id)],
+            )?;
+        }
         if shared && !before.status.waits_for_preview() {
             tx.execute(
                 &format!(
@@ -321,6 +335,19 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether Drive was added to a pair that syncs with devices ([`Store::add_drive`]) and no run
+    /// has brought the whole folder in line with Drive yet. Its other devices hold the same files,
+    /// and may be putting them on Drive at the same time.
+    pub fn first_drive_sync(&self, pair_id: &str) -> Result<bool> {
+        Ok(self.setting(&first_drive_key(pair_id))?.is_some())
+    }
+
+    /// A run brought the whole folder in line with Drive ([`Store::first_drive_sync`]).
+    pub fn end_first_drive_sync(&self, pair_id: &str) -> Result<()> {
+        self.remove_setting(&first_drive_key(pair_id))?;
         Ok(())
     }
 
@@ -438,6 +465,7 @@ impl Store {
         }
         self.remove_setting(&folder_bytes_key(pair_id))?;
         self.remove_setting(&drive_waits_key(pair_id))?;
+        self.remove_setting(&first_drive_key(pair_id))?;
         Ok(())
     }
 

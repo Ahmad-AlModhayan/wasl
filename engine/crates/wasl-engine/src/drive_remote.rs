@@ -170,12 +170,33 @@ impl Remote for DriveRemote {
             .await?;
         Ok(found
             .iter()
+            // A search can lag behind too.
+            .filter(|f| {
+                let here = |p: &Vec<String>| parent_id == "root" || p.iter().any(|p| p == parent_id);
+                !f.trashed && f.parents.as_ref().is_none_or(here)
+            })
             .map(|f| Named {
                 info: info(f),
                 is_dir: f.is_folder(),
                 created: parse_rfc3339(f.created_time.as_deref()).unwrap_or(i64::MAX),
             })
             .collect())
+    }
+
+    async fn take_in(&self, id: &str) -> Result<Option<RemoteInfo>> {
+        match self.client.get_file(&self.account, id).await {
+            Ok(f) if !f.trashed => {
+                self.cache.remember(&self.account, &f).await?;
+                Ok(Some(info(&f)))
+            }
+            Ok(_) | Err(wasl_drive::DriveError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn is_empty_folder(&self, id: &str, drive_id: Option<&str>) -> Result<bool> {
+        let children = self.client.list_children(&self.account, id, drive_id).await?;
+        Ok(children.is_empty())
     }
 
     async fn create_folder(&self, parent_id: &str, name: &str) -> Result<RemoteInfo> {

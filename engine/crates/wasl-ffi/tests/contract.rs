@@ -543,11 +543,12 @@ async fn drive_is_added_to_a_folder_that_syncs_with_devices_only() {
     let root = dir.path().join("pair");
     std::fs::create_dir_all(&root).unwrap();
     let mut p = pair(root.to_str().unwrap(), StorageMode::Files);
-    let drive = wasl_ffi::DriveSide {
+    let drive = wasl_mobile::DriveSide {
         account_id: p.account_id.take().unwrap(),
         folder_id: p.drive_folder_id.take().unwrap(),
         drive_id: None,
         remote_path: "My Drive/Photos".into(),
+        vault_id: None,
     };
     p.route = wasl_core::Route::Devices;
     engine.create_pair(p.clone()).unwrap();
@@ -559,7 +560,7 @@ async fn drive_is_added_to_a_folder_that_syncs_with_devices_only() {
     assert_eq!(Some(drive.folder_id.clone()), added.drive_folder_id);
     assert!(added.status.hold_for_preview);
     let again = engine.add_drive(p.id, drive, wasl_proto::Lang::Ar).await;
-    let Err(wasl_ffi::PairRuleError::Refused { words }) = again else {
+    let Err(wasl_mobile::PairRuleError::Refused { words }) = again else {
         panic!("{again:?}");
     };
     assert_eq!("pair.has_drive", words.key);

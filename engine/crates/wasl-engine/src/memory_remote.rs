@@ -608,6 +608,19 @@ impl Remote for MemoryRemote {
             .collect())
     }
 
+    async fn take_in(&self, id: &str) -> Result<Option<RemoteInfo>> {
+        let s = self.st();
+        Ok(s.nodes.get(id).filter(|n| !n.trashed).map(|n| info(id, n)))
+    }
+
+    async fn is_empty_folder(&self, id: &str, _drive_id: Option<&str>) -> Result<bool> {
+        let s = self.st();
+        Ok(!s
+            .nodes
+            .values()
+            .any(|n| n.parent.as_deref() == Some(id) && !n.trashed))
+    }
+
     async fn create_folder(&self, parent_id: &str, name: &str) -> Result<RemoteInfo> {
         self.create_folder_with_properties(parent_id, name, &[]).await
     }

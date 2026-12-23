@@ -1324,6 +1324,8 @@ pub struct DriveSide {
     pub drive_id: Option<String>,
     /// The folder's path on Drive, e.g. `My Drive/Photos`.
     pub remote_path: String,
+    /// The vault the folder is, when it is one, as in a new pair.
+    pub vault_id: Option<String>,
 }
 
 impl From<DriveSide> for wasl_pairs::DriveSide {
@@ -1333,6 +1335,7 @@ impl From<DriveSide> for wasl_pairs::DriveSide {
             folder_id: d.folder_id,
             drive_id: d.drive_id,
             remote_path: d.remote_path,
+            vault_id: d.vault_id,
         }
     }
 }

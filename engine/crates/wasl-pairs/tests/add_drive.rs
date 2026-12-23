@@ -131,6 +131,7 @@ fn photos(drive: &MemoryRemote) -> DriveSide {
         folder_id: drive.id_of("Photos").unwrap(),
         drive_id: None,
         remote_path: "My Drive/Photos".into(),
+        vault_id: None,
     }
 }
 
@@ -397,6 +398,8 @@ async fn both_add_drive(at_once: bool) {
         std::fs::write(n.root.join("sub/in.txt"), "inside").unwrap();
     }
     settle(&a, &b).await;
+    // Drive holds another version of one of them: both devices meet the same conflict.
+    drive.put_file("Photos/f0.txt", b"another file 0");
     a.add_drive(&drive).await.unwrap();
     b.add_drive(&drive).await.unwrap();
     if at_once {
@@ -415,9 +418,20 @@ async fn both_add_drive(at_once: bool) {
     let photos = drive.id_of("Photos").unwrap();
     let listing = drive.list_subtree(&photos, None).await.unwrap();
     assert!(listing.duplicates.is_empty(), "doubled: {:?}", listing.duplicates);
-    assert_eq!(14, listing.entries.len(), "12 files, a folder and the file in it");
-    assert_eq!((a.files(), 12), (b.files(), a.files().len()));
-    assert_eq!((0, 0), (a.bin(), b.bin()), "nothing was replaced or deleted here");
+    let names: Vec<_> = listing.entries.iter().map(|e| &e.key).collect();
+    assert_eq!(
+        15,
+        names.len(),
+        "12 files, one copy, a folder and the file in it: {names:?}"
+    );
+    assert_eq!((a.files(), 13), (b.files(), a.files().len()));
+    for (n, text) in [("f0.txt", "another file 0"), ("f1.txt", "file 1")] {
+        assert_eq!(Some(text), a.read(n).as_deref());
+    }
+    assert!(
+        a.files().values().any(|t| t == "file 0"),
+        "the devices' version is kept"
+    );
     let moved = (drive.bytes_uploaded(), drive.bytes_downloaded());
     for n in [&a, &b, &a, &b] {
         let r = n.ok(Trigger::Manual).await;
@@ -445,6 +459,32 @@ async fn two_devices_that_start_drive_at_the_same_moment_double_nothing() {
     for _ in 0..5 {
         both_add_drive(true).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_pressed_while_the_devices_sync_takes_its_turn() {
+    let (a, b, drive) = two().await;
+    a.write("here.txt", "here");
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    let run = a.engine.pair_locks().try_acquire("p").unwrap();
+    let (r, ()) = tokio::join!(a.run(Trigger::Preview), async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(run);
+    });
+    assert_eq!(RunStatus::Success, r.status, "{r:?}");
+    assert_eq!(a.files(), on_drive(&drive));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_out_while_drive_waits_leaves_the_devices_syncing() {
+    let (a, b, drive) = two().await;
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    *a.env.signed_out.lock().unwrap() = true;
+    a.write("out.txt", "out");
+    settle(&a, &b).await;
+    assert_eq!(Some("out"), b.read("out.txt").as_deref());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -152,6 +152,19 @@ pub trait Remote: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// The item as the remote has it now, read past any listing cache, and part of every listing
+    /// from here on, like one this device made: what [`Remote::named`] found can be recorded as
+    /// synced only then, or a listing that lags behind would read it as deleted. `None` when it is
+    /// gone or in the bin.
+    async fn take_in(&self, _id: &str) -> Result<Option<RemoteInfo>> {
+        Ok(None)
+    }
+
+    /// Whether the folder holds nothing now. The default can't tell, and says no.
+    async fn is_empty_folder(&self, _id: &str, _drive_id: Option<&str>) -> Result<bool> {
+        Ok(false)
+    }
+
     async fn create_folder(&self, parent_id: &str, name: &str) -> Result<RemoteInfo>;
 
     /// [`Self::upload`] that also sets item properties in the same write. The default drops the

@@ -120,6 +120,14 @@ impl Remote for PlainGuard {
         self.inner.named(parent_id, name, drive_id).await
     }
 
+    async fn take_in(&self, id: &str) -> DriveResult<Option<crate::RemoteInfo>> {
+        self.inner.take_in(id).await
+    }
+
+    async fn is_empty_folder(&self, id: &str, drive_id: Option<&str>) -> DriveResult<bool> {
+        self.inner.is_empty_folder(id, drive_id).await
+    }
+
     async fn list_subtree(&self, root_id: &str, drive_id: Option<&str>) -> DriveResult<crate::Listing> {
         let listing = self.inner.list_subtree(root_id, drive_id).await?;
         for entry in manifests(&listing) {

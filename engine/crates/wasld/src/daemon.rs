@@ -712,6 +712,35 @@ impl Daemon {
         Ok(out)
     }
 
+    /// The deepest folder of the path that exists, and the names below it that don't yet.
+    async fn walk_drive_path(
+        &self,
+        account: &str,
+        path: &str,
+    ) -> Result<(DriveFolder, Vec<String>), RemoteError> {
+        let trimmed = path.trim().trim_matches('/');
+        let rest = trimmed
+            .strip_prefix("My Drive")
+            .unwrap_or(trimmed)
+            .trim_matches('/');
+        let parts: Vec<&str> = rest.split('/').filter(|p: &&str| !p.is_empty()).collect();
+        let mut found = 0;
+        let mut current = DriveFolder {
+            id: "root".into(),
+            name: "My Drive".into(),
+            drive_id: None,
+        };
+        for part in &parts {
+            let children = self.drive_folders(account, &current.id).await?;
+            let Some(child) = children.into_iter().find(|f| f.name == *part) else {
+                break;
+            };
+            current = child;
+            found += 1;
+        }
+        Ok((current, parts[found..].iter().map(|p| (*p).to_owned()).collect()))
+    }
+
     /// "My Drive/Photos/2026" (or "/Photos/2026") to the folder, made on the way when `create`.
     async fn resolve_drive_path(
         &self,
@@ -719,44 +748,25 @@ impl Daemon {
         path: &str,
         create: bool,
     ) -> Result<DriveFolder, RemoteError> {
-        let trimmed = path.trim().trim_matches('/');
-        let rest = trimmed
-            .strip_prefix("My Drive")
-            .unwrap_or(trimmed)
-            .trim_matches('/');
-        let mut current = DriveFolder {
-            id: "root".into(),
-            name: "My Drive".into(),
-            drive_id: None,
-        };
-        for part in rest.split('/').filter(|p| !p.is_empty()) {
-            let found = self
-                .drive_folders(account, &current.id)
-                .await?
-                .into_iter()
-                .find(|f| f.name == part);
-            current = match found {
-                Some(f) => f,
-                None if create => {
-                    let f = self
-                        .client
-                        .create_folder(account, &current.id, part)
-                        .await
-                        .map_err(drive_err)?;
-                    DriveFolder {
-                        id: f.id,
-                        name: f.name,
-                        drive_id: f.drive_id,
-                    }
-                }
-                None => {
-                    return Err(RemoteError::refused(
-                        ErrorKind::NotFound,
-                        "refused.no_drive_folder_named",
-                        Values::default().file(part).folder(&current.name),
-                        format!("There is no folder \"{part}\" in {} on Drive", current.name),
-                    ));
-                }
+        let (mut current, missing) = self.walk_drive_path(account, path).await?;
+        for part in missing {
+            if !create {
+                return Err(RemoteError::refused(
+                    ErrorKind::NotFound,
+                    "refused.no_drive_folder_named",
+                    Values::default().file(&part).folder(&current.name),
+                    format!("There is no folder \"{part}\" in {} on Drive", current.name),
+                ));
+            }
+            let f = self
+                .client
+                .create_folder(account, &current.id, &part)
+                .await
+                .map_err(drive_err)?;
+            current = DriveFolder {
+                id: f.id,
+                name: f.name,
+                drive_id: f.drive_id,
             };
         }
         Ok(current)
@@ -826,6 +836,7 @@ impl Daemon {
                         folder_id,
                         drive_id,
                         remote_path,
+                        vault_id: None,
                     },
                     None => {
                         // Asked first, so a refusal leaves no new folder on Drive.
@@ -833,22 +844,35 @@ impl Daemon {
                             .pairs
                             .can_add_drive(e, &id)
                             .map_err(|err| pair_err(err, lang))?;
+                        let signed_in = |err: RemoteError| match err.kind {
+                            ErrorKind::Auth => {
+                                let pair = pair.name.clone();
+                                pair_err(wasl_pairs::Problem::DriveSignedOut { pair }.into(), lang)
+                            }
+                            _ => err,
+                        };
+                        let side = |found: DriveFolder| wasl_pairs::DriveSide {
+                            account_id: account.clone(),
+                            folder_id: found.id,
+                            drive_id: found.drive_id,
+                            remote_path: remote_path.clone(),
+                            vault_id: None,
+                        };
+                        let (there, missing) = self
+                            .walk_drive_path(&account, &remote_path)
+                            .await
+                            .map_err(signed_in)?;
+                        if create && !missing.is_empty() {
+                            self.pairs
+                                .can_add_drive_in(e, &id, &side(there))
+                                .await
+                                .map_err(|err| pair_err(err, lang))?;
+                        }
                         let found = self
                             .resolve_drive_path(&account, &remote_path, create)
                             .await
-                            .map_err(|err| match err.kind {
-                                ErrorKind::Auth => pair_err(
-                                    wasl_pairs::Problem::DriveSignedOut { pair: pair.name }.into(),
-                                    lang,
-                                ),
-                                _ => err,
-                            })?;
-                        wasl_pairs::DriveSide {
-                            account_id: account,
-                            folder_id: found.id,
-                            drive_id: found.drive_id,
-                            remote_path,
-                        }
+                            .map_err(signed_in)?;
+                        side(found)
                     }
                 };
                 let pair = self

@@ -15,6 +15,9 @@ pub struct DriveSide {
     pub drive_id: Option<String>,
     /// The folder's path on Drive for the person, e.g. `My Drive/Photos`.
     pub remote_path: String,
+    /// The vault the folder is, for an app that tells vaults itself (the phone); `None` where
+    /// [`crate::PairsEnv::link_vault`] finds it.
+    pub vault_id: Option<String>,
 }
 
 impl Pairs {
@@ -24,6 +27,19 @@ impl Pairs {
     pub fn can_add_drive(&self, engine: &Engine, id: &str) -> Result<Pair, PairError> {
         let free = engine.pair_locks().try_acquire(id).is_some();
         ready(&self.store.lock(), id, free)
+    }
+
+    /// As [`Pairs::can_add_drive`], for a new Drive folder to be made in the folder `parent` names:
+    /// also refused when that is another pair's Drive folder or inside one.
+    pub async fn can_add_drive_in(
+        &self,
+        engine: &Engine,
+        id: &str,
+        parent: &DriveSide,
+    ) -> Result<(), PairError> {
+        let mut pair = self.can_add_drive(engine, id)?;
+        side(&mut pair, parent);
+        self.check_drive_folder(engine, &pair, false).await
     }
 
     /// Adds Drive to a pair that syncs with devices only. The devices side stays as it is (its
@@ -40,7 +56,7 @@ impl Pairs {
             return Err(Problem::NoDriveFolder.into());
         }
         self.check(&wanted)?;
-        self.check_drive_folder(engine, &wanted).await?;
+        self.check_drive_folder(engine, &wanted, true).await?;
         // The last remote call, as in `create`: a refusal before it leaves no vault linked.
         self.env.link_vault(&mut wanted).await.map_err(PairError::Vault)?;
 
@@ -65,8 +81,8 @@ impl Pairs {
     }
 
     /// Asks Drive for the chosen folder and where it is: refused when the account can't open it, or
-    /// when another pair's Drive folder is the same, above it or below it.
-    async fn check_drive_folder(&self, engine: &Engine, pair: &Pair) -> Result<(), PairError> {
+    /// when another pair's Drive folder is the same, above it or (`below`) below it.
+    async fn check_drive_folder(&self, engine: &Engine, pair: &Pair, below: bool) -> Result<(), PairError> {
         let above = engine
             .drive_folders_above(pair)
             .await
@@ -81,7 +97,7 @@ impl Pairs {
             };
             let inside = theirs.first().is_some_and(|id| above.contains(id));
             let around = above.first().is_some_and(|id| theirs.contains(id));
-            if inside || around {
+            if inside || (below && around) {
                 return Err(overlaps(pair, other));
             }
         }
@@ -95,8 +111,7 @@ fn side(pair: &mut Pair, to: &DriveSide) {
     pair.drive_id = to.drive_id.clone().filter(|d| !d.is_empty());
     pair.remote_path = to.remote_path.clone();
     pair.route = Route::DriveAndDevices;
-    // Whether the folder is a vault's is for `link_vault` to say.
-    pair.vault_id = None;
+    pair.vault_id = to.vault_id.clone();
 }
 
 /// The pair, when Drive can be added to it. `free`: no run of it is on.

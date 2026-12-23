@@ -332,6 +332,11 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
     }
     if st.only_drive_waits() {
         needs.push(say("folder.drive_first_preview", &values, None));
+        // The devices side runs meanwhile: what stopped it is the person's to see too.
+        if ran == Some(RunStatus::Failed) && !kind.transient() {
+            let key = failed_key.unwrap_or(words::FALLBACK);
+            needs.push(say(key, &failure_values(&values, raw), raw));
+        }
     }
     if st.pending_approval {
         needs.push(say("folder.needs_approval", &values, None));

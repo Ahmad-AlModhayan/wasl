@@ -691,10 +691,10 @@ pub const ENTRIES: &[Entry] = &[
     e(
         "folder.drive_first_preview",
         Forms::single(
-            "{folder} still syncs with your devices. Look over what Wasl will do on Google Drive, then start syncing with it.",
+            "Look over what Wasl will do between {folder} and Google Drive, then start syncing with it. Your devices don't wait for this.",
         ),
         Forms::single(
-            "ما زال {folder} يتزامن مع أجهزتك. راجع ما سيفعله وصل على Google Drive ثم ابدأ المزامنة معه.",
+            "راجع ما سيفعله وصل بين {folder} وGoogle Drive ثم ابدأ المزامنة معه. أجهزتك لا تنتظر ذلك.",
         ),
         Some(Review),
         &[Folder],

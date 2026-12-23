@@ -928,6 +928,7 @@ impl Engine {
             remote_ids: Mutex::new(prepared.remote_ids),
             hashes: prepared.hashes,
             concurrency,
+            first_beside_devices: self.store.lock().first_drive_sync(&pair.id)?,
             device_name,
             clock: self.clock.clone(),
             tracker: active.tracker.clone(),
@@ -994,6 +995,7 @@ impl Engine {
             // Drive answered, so an earlier "sign in again" was a passing problem.
             self.store.lock().set_account_auth_error(a, None)?;
         }
+        self.store.lock().end_first_drive_sync(&pair.id)?;
         Ok((RunStatus::Success, None, Some(summary), None, stats))
     }
 

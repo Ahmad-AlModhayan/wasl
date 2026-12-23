@@ -371,6 +371,18 @@ impl Handler for Fake {
             Request::DeletePair { .. } if self.delete_refused.load(std::sync::atomic::Ordering::SeqCst) => {
                 Err(RemoteError::new(ErrorKind::Other, "disk is full"))
             }
+            Request::AddDrive {
+                id,
+                account,
+                remote_path,
+                create,
+                lang,
+                ..
+            } => {
+                let asked = format!("add drive {id} {account} {remote_path} {create} {lang:?}");
+                self.introductions.lock().unwrap().push(asked);
+                ok(pair(&id, "Photos"))
+            }
             Request::DeletePair { id, .. } => {
                 self.introductions.lock().unwrap().push(format!("delete {id}"));
                 ok(())
@@ -904,6 +916,28 @@ async fn status_draws_what_the_daemon_decided_in_the_clis_language() {
     );
     assert!(r.stdout.contains("يحتاج إليك"), "{}", r.stdout);
     assert!(r.stdout.contains("آخر ظهور قبل 3 أيام"), "{}", r.stdout);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drive_is_added_to_a_folder_by_name() {
+    let d = start();
+    let args = [
+        "pair",
+        "add-drive",
+        "Photos",
+        "/New/Photos",
+        "--create-drive-folder",
+    ];
+    let r = wasl(d.dir.path(), "ar", &args).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    let asked = d.fake.introductions.lock().unwrap().join("\n");
+    assert!(asked.contains("My Drive/New/Photos true Some(Ar)"), "{asked}");
+    assert!(r.stdout.contains("My Drive/New/Photos"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("--start"),
+        "how to start the Drive side: {}",
+        r.stdout
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -12,7 +12,7 @@ use tokio::sync::Semaphore;
 use wasl_core::identity::name_key;
 use wasl_core::names::{conflict_name, numbered_conflict_name};
 use wasl_core::paths::{name_of, parent_of};
-use wasl_core::{Action, BaselineEntry, LocalEntry, RemoteEntry, Route, SyncMode, SyncPlan};
+use wasl_core::{Action, BaselineEntry, LocalEntry, RemoteEntry, SyncMode, SyncPlan};
 use wasl_fs::LocalFs;
 use wasl_proto::PlanReason;
 use wasl_store::{
@@ -85,6 +85,9 @@ pub(crate) struct Executor {
     pub hashes: Arc<HashCache>,
     pub concurrency: usize,
     pub device_name: String,
+    /// The first sync with Drive of a folder that syncs with devices already
+    /// ([`wasl_store::Store::first_drive_sync`]): the other devices hold the same files.
+    pub first_beside_devices: bool,
     pub clock: Arc<dyn Clock>,
     pub tracker: Arc<Tracker>,
     pub cancel: Arc<CancelToken>,
@@ -467,15 +470,21 @@ impl Executor {
         let parent = self
             .remote_id(parent_key)
             .ok_or_else(|| EngineError::NotFound(format!("parent folder for {key} is missing on Drive")))?;
-        let info = match self.first_named(&parent, name, |n| n.is_dir).await? {
+        let info = match self.first_named(&parent, name, None, |n| n.is_dir).await? {
             Some(there) => there,
             None => {
                 let made = self.remote.create_folder(&parent, name).await?;
-                match self.first_named(&parent, name, |n| n.is_dir).await? {
-                    // Another device made it a moment earlier. The one made here is still empty:
-                    // nothing was put in it, and no other device picks the later of the two.
+                match self
+                    .first_named(&parent, name, Some(&made.id), |n| n.is_dir)
+                    .await?
+                {
+                    // Another device made it a moment earlier: that one is used by all. The one made
+                    // here goes, unless a device put something in it already.
                     Some(first) if first.id != made.id => {
-                        self.remote.trash(&made.id).await?;
+                        let drive_id = self.pair.drive_id.as_deref();
+                        if self.remote.is_empty_folder(&made.id, drive_id).await? {
+                            self.remote.trash(&made.id).await?;
+                        }
                         first
                     }
                     _ => made,
@@ -559,7 +568,9 @@ impl Executor {
         }
         // A pair that removes what it uploaded has more to do with the file than record it.
         if existing.is_none() && self.pair.method != SyncMode::UploadThenDelete {
-            let there = self.same_named(&parent, name, |n| !n.is_dir).await?;
+            // Only stored files: a Google document or a shortcut with this title is another item.
+            let file = |n: &Named| !n.is_dir && n.info.md5.is_some();
+            let there = self.same_named(&parent, name, None, file).await?;
             if let Some(same) = there.iter().find(|n| is_content(&n.info, &hash.md5)) {
                 // Another device of this folder uploaded this very file since Drive was listed.
                 return self.record_uploaded(key, local, &hash.md5, &same.info);
@@ -754,22 +765,37 @@ impl Executor {
         })
     }
 
-    /// The items called `name` in `parent` that `want` picks, the one made first in front, for a
-    /// pair that syncs with Drive and devices: its other devices hold the same files and may put
-    /// them on Drive at the same moment, after this run listed it. Drive lets two items in one
-    /// folder have the same name, so without this look both would stay. No other pair asks.
+    /// The items called `name` in `parent` that `want` picks, the one made first in front, while a
+    /// pair that syncs with devices has its first sync with Drive: its other devices hold the same
+    /// files and may put them on Drive at the same moment, after this run listed it. Drive lets two
+    /// items in one folder have the same name, so without this look both would stay. No other run
+    /// asks. Each is read again before it is relied on, except `mine`, just made here.
     async fn same_named(
         &self,
         parent: &str,
         name: &str,
+        mine: Option<&str>,
         want: impl Fn(&Named) -> bool,
     ) -> Result<Vec<Named>> {
-        if self.pair.route != Route::DriveAndDevices || !self.remote.plaintext_hashes() {
+        if !self.first_beside_devices || !self.remote.plaintext_hashes() {
             return Ok(Vec::new());
         }
         let drive_id = self.pair.drive_id.as_deref();
-        let mut found = self.remote.named(parent, name, drive_id).await?;
-        found.retain(|n| want(n));
+        let mut found = Vec::new();
+        for mut n in self.remote.named(parent, name, drive_id).await? {
+            if !want(&n) {
+                continue;
+            }
+            if mine != Some(n.info.id.as_str()) {
+                match self.remote.take_in(&n.info.id).await? {
+                    Some(now) if now.name == name => n.info = now,
+                    _ => continue,
+                }
+            }
+            if want(&n) {
+                found.push(n);
+            }
+        }
         found.sort_by(|a, b| (a.created, &a.info.id).cmp(&(b.created, &b.info.id)));
         Ok(found)
     }
@@ -778,18 +804,22 @@ impl Executor {
         &self,
         parent: &str,
         name: &str,
+        mine: Option<&str>,
         want: impl Fn(&Named) -> bool,
     ) -> Result<Option<RemoteInfo>> {
-        let found = self.same_named(parent, name, want).await?;
+        let found = self.same_named(parent, name, mine, want).await?;
         Ok(found.into_iter().next().map(|n| n.info))
     }
 
     /// After a new file was uploaded: where another device uploaded the same content under the same
     /// name meanwhile, the copy made first stays and the others go to Drive's bin. Every device
-    /// picks the same one, so the one that stays is never binned.
+    /// picks the same one, so the one that stays is never binned. Only a copy that still has this
+    /// content goes ([`Self::same_named`] has just read it).
     async fn keep_one_of(&self, parent: &str, name: &str, md5: &str, mine: RemoteInfo) -> Result<RemoteInfo> {
         let mut found = self
-            .same_named(parent, name, |n| !n.is_dir && is_content(&n.info, md5))
+            .same_named(parent, name, Some(&mine.id), |n| {
+                !n.is_dir && is_content(&n.info, md5)
+            })
             .await?
             .into_iter()
             .map(|n| n.info);
@@ -1193,17 +1223,38 @@ impl Executor {
         local_rel: &str,
         parent_key: &str,
     ) -> Result<()> {
-        let (name, device, stamp) = (
+        let (name, mut device, mut stamp) = (
             name_of(local_rel).to_owned(),
             self.device_name.clone(),
             self.clock.stamp(),
         );
+        let mut by_content = None;
+        if self.first_beside_devices && !local.is_dir && !remote.is_dir {
+            // Every device of the folder meets this same conflict: named by its content, the copy is
+            // one file on all of them, not one more from each.
+            let hash = self
+                .hashes
+                .hash(&self.local, local)
+                .await
+                .map_err(EngineError::file_read)?;
+            device = "your devices".into();
+            stamp = hash.md5.chars().take(8).collect();
+            by_content = Some(hash.md5);
+        }
         let parent_rel = parent_of(local_rel).to_owned();
         let from = local_rel.to_owned();
         let (copy_name, copy_rel, renamed) = self
             .fs(move |fs| {
                 let mut copy = conflict_name(&name, &device, &stamp);
                 let mut copy_rel = child(&parent_rel, &copy);
+                if let Some(md5) = &by_content
+                    && fs.stat(&copy_rel)?.is_some_and(|c| !c.is_dir)
+                    && crate::support::read_hash(fs, &copy_rel)?.md5 == *md5
+                {
+                    // Another device kept this very content as this very copy, and it is here
+                    // already: Drive's version takes the name, and this one goes to the bin.
+                    return Ok((copy, copy_rel, None));
+                }
                 if fs.stat(&from)?.is_some() {
                     // The stamp is to the minute: a second conflict on this file within it numbers
                     // its copy rather than fail on the first one's name (#145).

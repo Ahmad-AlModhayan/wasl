@@ -9,6 +9,9 @@ use wasl_store::Pair;
 /// Why a Devices-only pair didn't run: this device takes no part in device sync now.
 pub const DEVICES_OFF: &str = "Device sync is off on this device.";
 
+/// How long the start of a Drive side waits for a run with devices to end.
+const DEVICES_RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// How a pair's run ended across its route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairRun {
@@ -60,13 +63,15 @@ impl Pairs {
             if pair.route == Route::Devices || (drive_waits && trigger != Trigger::Preview) {
                 return self.run_with_devices_only(devices, &pair, trigger).await;
             }
-            // The devices sync all the while, and one of their runs may be on: the approval is kept
-            // for the next run then, not lost.
-            if drive_waits
-                && stopped(&pair, trigger).is_none()
-                && let Err(e) = self.store.lock().set_approve_once(&pair.id)
-            {
-                return PairRun::drive(skipped(&e.to_string()));
+            // The devices sync all the while: a start pressed during one of their runs takes its
+            // turn after it.
+            if drive_waits {
+                drop(
+                    engine
+                        .pair_locks()
+                        .acquire_within(pair_id, DEVICES_RUN_WAIT)
+                        .await,
+                );
             }
         }
         let drive = engine.sync(pair_id, trigger).await;
@@ -135,11 +140,17 @@ impl Pairs {
         };
         // Starting from the preview is the approval the first sync waits for, as in `Engine::sync`;
         // `Devices::sync_pair` uses it up.
-        if held
-            && trigger == Trigger::Preview
-            && let Err(e) = self.store.lock().set_approve_once(&pair.id)
-        {
-            return PairRun::devices(skipped(&e.to_string()));
+        if held && trigger == Trigger::Preview {
+            let s = self.store.lock();
+            // Drive added a moment ago: this start was not for its side.
+            let same = matches!(s.get_pair(&pair.id), Ok(Some(p)) if p.route == Route::Devices);
+            if let Err(e) = if same {
+                s.set_approve_once(&pair.id)
+            } else {
+                Ok(())
+            } {
+                return PairRun::devices(skipped(&e.to_string()));
+            }
         }
         PairRun::devices(devices.sync_pair(pair, trigger).await)
     }
