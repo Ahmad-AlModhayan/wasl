@@ -73,7 +73,7 @@ The command line does not open the database. It asks `wasld`.
 
 ## The two sync pipelines
 
-The route picks the pipeline. On a computer, `wasld` reads it. A pair with both routes runs Drive first, then devices, and reports one result. On a phone, the app reads the route, runs each pipeline and joins the results.
+The route picks the pipeline. On a computer, `wasld` reads it. A pair with both routes runs Drive first, then devices, and reports one result. If the devices deleted or replaced files here, the Drive part runs once more in the same run; and until the first sync with a Drive folder added later has gone through, the devices go before Drive too. On a phone, the app reads the route, runs each pipeline and joins the results.
 
 ### Drive
 

@@ -207,6 +207,7 @@ messages! {
     StateApprove => "Needs your approval", "ينتظر موافقتك";
     StateConflicts => "{0} conflicts", "تعارضات: {0}";
     StateWaitingPreview => "Waiting for preview", "بانتظار المعاينة";
+    StateDriveWaitingPreview => "Drive waiting for preview", "Drive بانتظار المعاينة";
     StateFailed => "Failed: {0}", "فشلت: {0}";
     StateNeverSynced => "Not synced yet", "لم تتم المزامنة بعد";
 
@@ -275,6 +276,8 @@ messages! {
         "أُضيف {0} لكن مشاركته لم تكتمل. أزِله بالأمر: wasl pair remove \"{0}\"";
     PickOtherDevice => "A folder is always on this computer: name another device.",
         "المجلد موجود على هذا الحاسوب أصلًا: سمِّ جهازًا آخر.";
+    DriveAdded => "\"{0}\" goes on syncing with your devices, and will also sync with {1} on Google Drive",
+        "يستمر \"{0}\" في المزامنة مع أجهزتك، وسيتزامن أيضًا مع {1} على Google Drive";
     PairAddedNext => "It waits for you: see what the first sync will do, then start it: wasl pair preview \"{0}\" --start",
         "ينتظرك: اطّلع على ما ستفعله المزامنة الأولى ثم ابدأها: wasl pair preview \"{0}\" --start";
     StartWithPreview => "A new pair starts after its preview: wasl pair preview \"{0}\" --start",

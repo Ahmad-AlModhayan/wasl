@@ -275,6 +275,27 @@ impl Client {
         })
         .await
     }
+    /// Adds Google Drive, the folder at `path`, to a pair that syncs with devices only
+    /// ([`Request::AddDrive`]). An older daemon can't be asked: [`ClientError::NeedsUpdate`].
+    pub async fn add_drive(
+        &self,
+        id: &str,
+        account: &str,
+        path: &str,
+        create: bool,
+        lang: Lang,
+    ) -> Result<Pair, ClientError> {
+        self.call(Request::AddDrive {
+            id: id.into(),
+            account: account.into(),
+            folder_id: None,
+            drive_id: None,
+            remote_path: path.into(),
+            create,
+            lang: Some(lang),
+        })
+        .await
+    }
     pub async fn delete_pair(&self, id: &str) -> Result<(), ClientError> {
         self.call(Request::DeletePair {
             id: id.into(),

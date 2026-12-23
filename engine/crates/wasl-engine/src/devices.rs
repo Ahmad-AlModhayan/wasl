@@ -1697,6 +1697,8 @@ impl DeviceSync {
         let mut wanted: Vec<Hash> = plan.to_fetch().iter().map(|c| c.hash).collect();
         let lens: HashMap<Hash, usize> = list.chunks.iter().map(|c| (c.hash, c.len as usize)).collect();
         let mut result = None;
+        // Whether the staging file is this pull's own, to take away again when the file can't be made.
+        let mut made = false;
         // Several chunks in flight hide the round trip of each request (most of the time on an
         // internet path); fewer for large chunks, so memory stays bounded.
         let in_flight = if list.size <= wasl_chunk::TIER_LIMIT {
@@ -1704,7 +1706,7 @@ impl DeviceSync {
         } else {
             FETCH_AHEAD_LARGE
         };
-        for _ in 0..2 {
+        'tries: for _ in 0..2 {
             let todo: Vec<Hash> = wanted
                 .drain(..)
                 .collect::<HashSet<_>>()
@@ -1724,20 +1726,18 @@ impl DeviceSync {
                 .buffer_unordered(in_flight);
             while let Some((h, got)) = fetches.next().await {
                 let Ok(bytes) = got else {
-                    let _ = std::fs::remove_dir_all(&spool);
-                    return None;
+                    break 'tries;
                 };
                 if *blake3::hash(&bytes).as_bytes() != h {
-                    let _ = std::fs::remove_dir_all(&spool);
-                    return None;
+                    break 'tries;
                 }
                 report.bytes_fetched += bytes.len() as u64;
                 if std::fs::write(spool.join(wasl_chunk::to_hex(&h)), &bytes).is_err() {
-                    let _ = std::fs::remove_dir_all(&spool);
-                    return None;
+                    break 'tries;
                 }
             }
             let (fs, plan2, staged2, spool2) = (self.fs.clone(), plan.clone(), staged.clone(), spool.clone());
+            made = true;
             let outcome = tokio::task::spawn_blocking(move || {
                 let mut out = io::BufWriter::new(File::create(&staged2)?);
                 let stats = wasl_chunk::assemble(
@@ -1749,9 +1749,10 @@ impl DeviceSync {
                 out.flush()?;
                 Ok::<_, io::Error>(stats)
             })
-            .await
-            .ok()?
-            .ok()?;
+            .await;
+            let Ok(Ok(outcome)) = outcome else {
+                break;
+            };
             match outcome {
                 Ok(stats) => {
                     report.bytes_local += plan.bytes_local().saturating_sub(stats.bytes_fetched);
@@ -1767,7 +1768,7 @@ impl DeviceSync {
             }
         }
         let _ = std::fs::remove_dir_all(&spool);
-        if result.is_none() {
+        if made && result.is_none() {
             let _ = std::fs::remove_file(&staged);
         }
         result
@@ -2542,14 +2543,13 @@ impl DeviceService {
     /// for its preview. It is still listed and offered then, but nothing of it leaves this device,
     /// also when it has an index from an earlier share. Once the person starts it the hold can stay
     /// a while longer, until a Drive run gets past its plan; this device takes files then, so it
-    /// gives them too.
+    /// gives them too. A pair whose Drive side alone waits goes on giving them.
     fn started(&self, share: ShareId, peer: DeviceId) -> PeerResult<Option<Pair>> {
         let pair = self.pair(share, peer)?;
         if self.refused().remove(&(pair.id.clone(), peer)).is_some() {
             self.note_refusals_changed();
         }
-        let waits = pair.status.hold_for_preview && !pair.status.approve_once;
-        Ok((!waits).then_some(pair))
+        Ok((!pair.status.waits_for_preview()).then_some(pair))
     }
 }
 

@@ -139,6 +139,7 @@ impl Request {
     pub fn since(&self) -> u32 {
         match self {
             Request::PatchPair { .. }
+            | Request::AddDrive { .. }
             | Request::PreviewProgress { .. }
             | Request::CancelPreview { .. }
             | Request::EmptyBinExpecting { .. }
@@ -299,6 +300,28 @@ pub enum Request {
     PatchPair {
         id: String,
         changes: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lang: Option<Lang>,
+    },
+    /// Adds Google Drive to a pair that syncs with devices only. Its share, devices, options and
+    /// what it knows of the other devices' files stay, and it goes on syncing with them; the Drive
+    /// side waits for the usual first preview (`drive_waits` and `hold_for_preview` in the pair's
+    /// status), started like a new pair's. The Drive folder is `folder_id` (with `drive_id` for one
+    /// in a shared drive), or, without it, the one at `remote_path`, made on the way with `create`
+    /// as [`Request::ResolveDrivePath`] does, once nothing about the pair itself is in the way.
+    /// Answers with the pair. A refusal changes nothing; the `lang` is as for
+    /// [`Request::CreatePair`].
+    AddDrive {
+        id: String,
+        account: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drive_id: Option<String>,
+        /// The folder's path on Drive, e.g. "My Drive/Photos".
+        remote_path: String,
+        #[serde(default)]
+        create: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lang: Option<Lang>,
     },
@@ -1403,7 +1426,7 @@ mod tests {
         ),
         (
             2,
-            "patch_pair preview_progress cancel_preview empty_bin_expecting suggested_folders \
+            "patch_pair add_drive preview_progress cancel_preview empty_bin_expecting suggested_folders \
          syncthing_folder speed_limits set_speed_limits device_name set_device_name device_port \
          set_device_port look_for_devices share_pair_with diagnostics",
         ),
@@ -1430,7 +1453,7 @@ mod tests {
         let made = |op: &str| {
             let mut fields = serde_json::json!({
                 "id": "p", "changes": {}, "expected": 1, "folder": "f", "name": "n", "lang": "en",
-                "port": 1, "limits": {"up": 0, "down": 0},
+                "port": 1, "limits": {"up": 0, "down": 0}, "account": "a", "remote_path": "My Drive/F",
             });
             fields["op"] = op.into();
             serde_json::from_value::<Request>(fields)

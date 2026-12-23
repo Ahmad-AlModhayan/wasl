@@ -467,6 +467,103 @@ async fn a_permanent_delete_spares_a_file_that_is_not_in_drives_bin() {
     );
 }
 
+/// What another device uploaded a moment ago, found by its name before Drive's change list has it,
+/// is in every listing once it is taken in: a listing without it would read as deleted on Drive.
+#[tokio::test]
+async fn an_item_found_by_name_is_in_the_next_listing_though_the_change_list_is_late() {
+    let server = MockServer::builder().start().await;
+    let get = |p: &str| Mock::given(method("GET")).and(path(format!("/drive/v3/{p}")));
+    let folder = r#""mimeType":"application/vnd.google-apps.folder""#;
+    let late = |id: &str, more: &str| {
+        format!(
+            r#"{{"id":"{id}","name":"late.txt","mimeType":"text/plain","size":"4","md5Checksum":"{}","version":"1","createdTime":"2026-01-03T00:00:00.000Z",{more}}}"#,
+            md5("late")
+        )
+    };
+    let c = late("C", r#""parents":["A"]"#);
+    let answers = [
+        (
+            "files/root",
+            format!(r#"{{"id":"ROOT","name":"My Drive",{folder}}}"#),
+        ),
+        (
+            "files/A",
+            format!(r#"{{"id":"A","name":"Sync",{folder},"parents":["ROOT"]}}"#),
+        ),
+        ("files/C", c.clone()),
+        ("changes/startPageToken", r#"{"startPageToken":"7"}"#.into()),
+        ("changes", r#"{"newStartPageToken":"7","changes":[]}"#.into()),
+    ];
+    for (p, body) in answers {
+        get(p).respond_with(json(body)).mount(&server).await;
+    }
+    // The search still shows one that is in the bin, one that was moved away,
+    // and one whose folder this account can no longer see.
+    let hidden = late("F", r#""trashed":false"#);
+    let (binned, moved) = (
+        late("D", r#""parents":["A"],"trashed":true"#),
+        late("E", r#""parents":["ROOT"]"#),
+    );
+    get("files")
+        .and(query_param(
+            "q",
+            "'A' in parents and name = 'late.txt' and trashed = false",
+        ))
+        .respond_with(json(format!(r#"{{"files":[{binned},{hidden},{moved},{c}]}}"#)))
+        .mount(&server)
+        .await;
+    get("files")
+        .respond_with(json(format!(
+            r#"{{"files":[{{"id":"A","name":"Sync",{folder},"parents":["ROOT"]}}]}}"#
+        )))
+        .mount(&server)
+        .await;
+
+    let store = SharedStore::new(Store::open_in_memory().unwrap());
+    store.lock().set_account_email(ACCOUNT, ACCOUNT).unwrap();
+    let client = Arc::new(DriveClient::with_http(
+        DriveClient::http_client_builder().build().unwrap(),
+        Arc::new(Tokens),
+        DriveClientConfig {
+            endpoints: DriveEndpoints {
+                base: format!("{}/drive/v3", server.uri()),
+                upload: format!("{}/upload/drive/v3", server.uri()),
+            },
+            ..DriveClientConfig::default()
+        },
+    ));
+    let cache = Arc::new(DriveNodeCache::new(client.clone(), Arc::new(store.clone())));
+    let remote = DriveRemote {
+        account: ACCOUNT.into(),
+        client,
+        cache: cache.clone(),
+        sessions: Arc::new(store.clone()),
+        flagged: Default::default(),
+    };
+    cache.refresh(ACCOUNT, None, true).await.unwrap();
+    assert!(remote.list_subtree("A", None).await.unwrap().entries.is_empty());
+    let found = remote.named("A", "late.txt", None).await.unwrap();
+    let ids: Vec<_> = found.iter().map(|n| n.info.id.as_str()).collect();
+    assert_eq!(vec!["C"], ids);
+    remote.take_in("A", "C").await.unwrap().expect("it is there");
+    assert!(
+        remote.take_in("ROOT", "C").await.unwrap().is_none(),
+        "it is elsewhere"
+    );
+    let listed = remote.list_subtree("A", None).await.unwrap().entries;
+    assert_eq!(
+        vec!["late.txt"],
+        listed.iter().map(|e| &e.key).collect::<Vec<_>>()
+    );
+    assert_eq!(vec!["A", "ROOT"], remote.folders_above("A").await.unwrap());
+    // My Drive's alias is answered with its own ID.
+    assert_eq!(vec!["ROOT"], remote.folders_above("root").await.unwrap());
+    // And a folder saved as all of My Drive finds what is directly in it.
+    let found = remote.named("root", "Sync", None).await.unwrap();
+    assert_eq!(vec!["A"], found.iter().map(|n| &n.info.id).collect::<Vec<_>>());
+    assert!(remote.take_in("root", "A").await.unwrap().is_some());
+}
+
 /// Where an item is, asked by its id: an item in the bin and one that isn't there are answers, and
 /// Drive not answering is an error, never "gone".
 #[tokio::test]

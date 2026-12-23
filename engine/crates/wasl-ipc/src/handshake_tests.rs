@@ -77,7 +77,7 @@ async fn a_client_that_only_speaks_older_versions_is_told_it_is_behind() {
 /// A service from before these requests stops reading the connection at one it can't read. So they
 /// are never sent to it, and the connection stays usable.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_older_service_is_not_sent_the_preview_requests_it_cannot_read() {
+async fn an_older_service_is_not_sent_the_requests_it_cannot_read() {
     let dir = tempfile::tempdir().unwrap();
     let paths = daemon(dir.path(), r(1, 1));
     let c = Client::connect(&paths).await.unwrap();
@@ -89,6 +89,14 @@ async fn an_older_service_is_not_sent_the_preview_requests_it_cannot_read() {
     };
     behind(c.preview_progress("p").await.unwrap_err());
     behind(c.cancel_preview("p").await.unwrap_err());
+    let added = c.add_drive(
+        "p",
+        "me@example.com",
+        "My Drive/Photos",
+        false,
+        wasl_proto::Lang::En,
+    );
+    behind(added.await.unwrap_err());
     c.call::<()>(crate::Request::Preview { id: "p".into() })
         .await
         .unwrap();

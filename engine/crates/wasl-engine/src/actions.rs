@@ -129,6 +129,7 @@ impl Engine {
             hashes: prepared.hashes,
             apply,
             concurrency: self.config.concurrency,
+            first_beside_devices: false,
             device_name: self.config.device_name.clone(),
             clock: self.clock.clone(),
             tracker: Arc::new(Tracker::new(&pair.id, &run_id, None)),

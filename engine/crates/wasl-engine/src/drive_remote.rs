@@ -1,7 +1,7 @@
 //! [`Remote`] over Google Drive: the Drive client for transfers, the account's node cache for
 //! listings (one crawl, then Changes deltas), and the store for resumable sessions.
 
-use crate::remote::{Listing, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec, Whereabouts};
+use crate::remote::{Listing, Named, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec, Whereabouts};
 use async_trait::async_trait;
 use std::path::Path;
 use std::sync::Arc;
@@ -32,6 +32,13 @@ fn info(f: &DriveFile) -> RemoteInfo {
         mtime: parse_rfc3339(f.modified_time.as_deref()).unwrap_or(0),
         version: f.version_u64().map(to_i64),
     }
+}
+
+/// Not in the bin, and directly in the folder `parent_id`. Drive leaves the parents out when this
+/// account can't see them: then the item is not known to be there.
+fn is_in(f: &DriveFile, parent_id: &str) -> bool {
+    let here = |p: &Vec<String>| p.iter().any(|p| p == parent_id);
+    !f.trashed && f.parents.as_ref().is_some_and(here)
 }
 
 fn listing(l: wasl_drive::SubtreeListing) -> Listing {
@@ -140,6 +147,75 @@ impl Remote for DriveRemote {
             )));
         }
         Ok(Some(info(&f)))
+    }
+
+    async fn folders_above(&self, id: &str) -> Result<Vec<String>> {
+        let mut above: Vec<String> = Vec::new();
+        let mut next = Some(id.to_owned());
+        while let Some(id) = next {
+            let f = match self.client.get_file(&self.account, &id).await {
+                // A folder shared with this account: what is above it can't be read, but its ID
+                // is known, and it is a folder above all the same.
+                Err(wasl_drive::DriveError::NotFound(_)) if !above.is_empty() => {
+                    if !above.contains(&id) {
+                        above.push(id);
+                    }
+                    break;
+                }
+                other => other?,
+            };
+            if above.is_empty() && (f.trashed || !f.is_folder()) {
+                return Err(wasl_drive::DriveError::NotFound(format!("the folder {}", f.name)));
+            }
+            if above.contains(&f.id) {
+                break;
+            }
+            above.push(f.id);
+            next = f.parents.and_then(|p| p.into_iter().next());
+        }
+        Ok(above)
+    }
+
+    async fn named(&self, parent_id: &str, name: &str, drive_id: Option<&str>) -> Result<Vec<Named>> {
+        let found = self
+            .client
+            .list_named(&self.account, parent_id, name, drive_id)
+            .await?;
+        let parent = self.real_id(parent_id).await?;
+        Ok(found
+            .iter()
+            // A search can lag behind too.
+            .filter(|f| is_in(f, &parent))
+            .map(|f| Named {
+                info: info(f),
+                is_dir: f.is_folder(),
+                created: f.created_ms(),
+            })
+            .collect())
+    }
+
+    async fn take_in(&self, parent_id: &str, id: &str) -> Result<Option<RemoteInfo>> {
+        let parent = self.real_id(parent_id).await?;
+        match self.client.get_file(&self.account, id).await {
+            Ok(f) if is_in(&f, &parent) => {
+                self.cache.remember(&self.account, &f).await?;
+                Ok(Some(info(&f)))
+            }
+            Ok(_) | Err(wasl_drive::DriveError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn is_empty_folder(&self, id: &str, drive_id: Option<&str>) -> Result<bool> {
+        // Without "trashed = false": all that is in a folder in the bin counts as in the bin too.
+        let q = format!("'{id}' in parents");
+        let page = wasl_drive::ListPage {
+            q: Some(&q),
+            drive_id,
+            ..wasl_drive::ListPage::default()
+        };
+        let found = self.client.list_page(&self.account, &page).await?;
+        Ok(found.files.is_empty() && found.next_page_token.is_none())
     }
 
     async fn real_id(&self, folder_id: &str) -> Result<String> {

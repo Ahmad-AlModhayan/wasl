@@ -3,6 +3,7 @@
 //! [`Environment`]; every decision is made here (FR-E3).
 
 use crate::apply::{Apply, count_setting};
+use crate::beside_devices;
 use crate::error::{EngineError, Result};
 use crate::executor::Executor;
 use crate::missing::Missing;
@@ -10,7 +11,7 @@ use crate::remote::Remote;
 use crate::support::{CancelToken, Clock, HashCache, Phase, Progress, ProgressListener, Tracker, new_id};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use wasl_core::conditions::{Blocker, DeviceState, blocker};
 use wasl_core::guards::GuardConfig;
@@ -248,6 +249,9 @@ pub struct Engine {
     /// Previews in progress, apart from runs: a preview is not a sync, but its screen shows which
     /// step it is on and leaving the screen stops it.
     previews: Mutex<HashMap<String, Arc<Active>>>,
+    /// Starts whose Drive run hasn't begun yet, and runs that may go to Drive again
+    /// ([`Engine::unless_stopped`], [`Engine::stop_pressed`]).
+    waiting: Mutex<Vec<(String, Weak<CancelToken>)>>,
     /// Each pair's file hashes, kept between runs: the sync started from a preview reuses the
     /// preview's hashes instead of reading every file again.
     hash_memos: Mutex<HashMap<String, Arc<HashCache>>>,
@@ -319,6 +323,7 @@ impl Engine {
             pair_locks: crate::PairLocks::default(),
             saving: Mutex::new(HashMap::new()),
             previews: Mutex::new(HashMap::new()),
+            waiting: Mutex::new(Vec::new()),
             hash_memos: Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "test-support"))]
             fault: None,
@@ -434,14 +439,47 @@ impl Engine {
             .map(|a| a.tracker.snapshot())
     }
 
-    /// Stops a pair's run. Files done so far stay synced.
+    /// What a start of the pair does before its Drive run begins (waits for another run, or lets the
+    /// devices go first). `None` when the person stopped the pair meanwhile: `work` is dropped, and
+    /// the start ends there.
+    pub async fn unless_stopped<T>(&self, pair_id: &str, work: impl Future<Output = T>) -> Option<T> {
+        let stop = self.stop_pressed(pair_id);
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => None,
+            done = work => Some(done),
+        }
+    }
+
+    /// Hears a stop of the pair for as long as it is kept, also while no Drive run of it is on: what
+    /// would start one after other work asks here first.
+    pub fn stop_pressed(&self, pair_id: &str) -> Arc<CancelToken> {
+        let stop = Arc::new(CancelToken::default());
+        let mut waiting = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
+        waiting.retain(|(_, w)| w.strong_count() > 0);
+        waiting.push((pair_id.to_owned(), Arc::downgrade(&stop)));
+        stop
+    }
+
+    fn stop_waiting(&self, stops: impl Fn(&str) -> bool) {
+        for (id, w) in self.waiting.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+            if let Some(w) = w.upgrade().filter(|_| stops(id)) {
+                w.cancel();
+            }
+        }
+    }
+
+    /// Stops a pair's run, and a start of it that waits. Files done so far stay synced.
     pub fn cancel(&self, pair_id: &str) {
+        self.stop_waiting(|id| id == pair_id);
+        let _ = self.store.lock().drop_waiting_start(pair_id);
         if let Some(a) = self.active.lock().unwrap_or_else(|p| p.into_inner()).get(pair_id) {
             a.cancel.cancel();
         }
     }
 
     pub fn cancel_all(&self) {
+        self.stop_waiting(|_| true);
         for a in self.active.lock().unwrap_or_else(|p| p.into_inner()).values() {
             a.cancel.cancel();
         }
@@ -519,6 +557,18 @@ impl Engine {
             self.cancel_preview(&pair.id);
         }
         Ok(s.update_pair(pair).map_err(EngineError::from)?)
+    }
+
+    /// The pair's Drive folder and the folders above it, nearest first, as Drive has them now
+    /// ([`Remote::folders_above`]).
+    pub async fn drive_folders_above(&self, pair: &Pair) -> Result<Vec<String>> {
+        let folder = pair.drive_folder_id.as_deref().unwrap_or("root");
+        // The folder's place, not what is in it: a vault that is locked here has one too.
+        let plain = Pair {
+            vault_id: None,
+            ..pair.clone()
+        };
+        Ok(self.env.remote(&plain)?.folders_above(folder).await?)
     }
 
     /// Stops a pair's preview; it ends with [`EngineError::Cancelled`].
@@ -940,6 +990,7 @@ impl Engine {
             remote_ids: Mutex::new(prepared.remote_ids),
             hashes: prepared.hashes,
             concurrency,
+            first_beside_devices: self.store.lock().first_drive_sync(&pair.id)?,
             device_name,
             clock: self.clock.clone(),
             tracker: active.tracker.clone(),
@@ -1007,6 +1058,7 @@ impl Engine {
             // Drive answered, so an earlier "sign in again" was a passing problem.
             self.store.lock().set_account_auth_error(a, None)?;
         }
+        self.store.lock().end_first_drive_sync(&pair.id)?;
         Ok((RunStatus::Success, None, Some(summary), None, stats))
     }
 
@@ -1133,7 +1185,7 @@ impl Engine {
             Err(wasl_drive::DriveError::NotFound(m)) => return Err(gone(m)),
             other => other?,
         }
-        let listing = match remote.list_subtree(&root_id, pair.drive_id.as_deref()).await {
+        let mut listing = match remote.list_subtree(&root_id, pair.drive_id.as_deref()).await {
             Err(wasl_drive::DriveError::NotFound(_)) => {
                 return Err(EngineError::NotFound(format!(
                     "The Drive folder for this pair no longer exists ({}). Edit the pair and choose a folder.",
@@ -1142,6 +1194,18 @@ impl Engine {
             }
             other => other?,
         };
+        let with_devices = pair.route == wasl_core::Route::DriveAndDevices;
+        if with_devices && !listing.duplicates.is_empty() && remote.plaintext_hashes() {
+            let synced = self.store.lock().load_baseline(&pair.id)?;
+            beside_devices::list_the_folder_that_counts(
+                remote.as_ref(),
+                &root_id,
+                pair.drive_id.as_deref(),
+                &synced,
+                &mut listing,
+            )
+            .await?;
+        }
         // Same-named items (exactly) in one Drive folder: the newest syncs, the rest are reported.
         // Names that differ only in case or accents are clashes instead (docs/adr/0004).
         let listed_keys: std::collections::HashSet<&str> =
@@ -1268,6 +1332,32 @@ impl Engine {
             notes.push(Note::about("note.folders_unreadable", &scan.unreadable, text));
         }
 
+        let mut baseline = baseline;
+        // Exports another device brought: their key by their name here.
+        let mut brought: HashMap<String, String> = HashMap::new();
+        if with_devices && remote_by_key.values().any(|r| r.google_mime.is_some()) {
+            let trees = PlanInput {
+                remote: remote_by_key.clone(),
+                ..base_input.clone()
+            };
+            let rows = beside_devices::exports_brought(
+                remote.as_ref(),
+                &trees,
+                &scan.entries,
+                &key_of,
+                pair.docs_format == wasl_core::DocsFormat::Pdf,
+                name_rules,
+            )
+            .await;
+            for row in rows {
+                if follow_renames {
+                    self.store.lock().put_baseline(&pair.id, &row)?;
+                }
+                local_rel_by_key.insert(row.key.clone(), row.local_rel.clone());
+                brought.insert(row.local_rel.clone(), row.key.clone());
+                baseline.insert(row.key.clone(), row);
+            }
+        }
         let mut local_by_key: BTreeMap<String, LocalEntry> = BTreeMap::new();
         let mut taken: std::collections::BTreeSet<String> = Default::default();
         let mut same_titles: Vec<String> = Vec::new();
@@ -1291,7 +1381,6 @@ impl Engine {
             let own = e.is_dir || key_by_local_rel.contains_key(&e.rel);
             (!own && e.rel != b.local_rel).then(|| b.clone())
         };
-        let mut baseline = baseline;
         let mut set_aside: Vec<(String, wasl_core::BaselineEntry)> = Vec::new();
         if !(pair.docs_export && pair.method.downloads()) {
             // No run removes an old export here once its Google file is gone. Its row then moves to the
@@ -1317,7 +1406,11 @@ impl Engine {
         }
         for e in scan.entries {
             let aside = set_aside.iter().find(|(_, row)| row.local_rel == e.rel);
-            let key = aside.map_or_else(|| key_of(&e.rel), |(_, row)| row.key.clone());
+            let key = match (aside, brought.get(&e.rel)) {
+                (Some((_, row)), _) => row.key.clone(),
+                (None, Some(key)) => key.clone(),
+                (None, None) => key_of(&e.rel),
+            };
             // An export stands under its Google file's key; a device file with that title is the same
             // name. The export keeps the key, or it would be left behind as a file of its own.
             if let Some(b) = named_like(&e, &exports_here) {

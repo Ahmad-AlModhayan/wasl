@@ -57,7 +57,8 @@ impl Store {
             .execute("DELETE FROM pair_shares WHERE pair_id = ?1", [pair_id])?;
         self.conn
             .execute("DELETE FROM pair_share_devices WHERE pair_id = ?1", [pair_id])?;
-        Ok(())
+        // Without devices beside it, a Drive side that waits is the whole folder waiting.
+        crate::pairs::forget_drive_marks(&self.conn, pair_id)
     }
 
     /// The pair shared under `share_id`.

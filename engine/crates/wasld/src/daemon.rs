@@ -323,6 +323,9 @@ impl Daemon {
 
     /// Runs one pair across its route (`Pairs::run`) and tells the clients.
     pub async fn run(&self, pair_id: &str, trigger: Trigger) -> wasl_engine::RunOutcome {
+        if trigger == Trigger::Preview && self.pairs.start_waits(&self.engine, pair_id) {
+            self.emit(Event::Changed);
+        }
         let outcome = self
             .pairs
             .run(&self.engine, self.devices.as_deref(), pair_id, trigger)
@@ -372,7 +375,7 @@ impl Daemon {
             .pairs()?
             .into_iter()
             .filter(|p| p.vault_id.as_deref() == Some(vault_id))
-            .filter(|p| p.enabled && !p.paused && !p.status.hold_for_preview)
+            .filter(|p| p.enabled && !p.paused && !p.status.waits_for_preview())
             .map(|p| p.id)
             .collect();
         let (me, id) = (self.clone(), vault_id.to_owned());
@@ -767,6 +770,50 @@ impl Daemon {
         Ok(out)
     }
 
+    /// The deepest folder of the path that exists, and the names below it that don't yet.
+    async fn walk_drive_path(
+        &self,
+        account: &str,
+        path: &str,
+    ) -> Result<(DriveFolder, Vec<String>), RemoteError> {
+        let trimmed = path.trim().trim_matches('/');
+        let rest = trimmed
+            .strip_prefix("My Drive")
+            .unwrap_or(trimmed)
+            .trim_matches('/');
+        let parts: Vec<&str> = rest.split('/').filter(|p: &&str| !p.is_empty()).collect();
+        let mut found = 0;
+        let mut current = DriveFolder {
+            id: wasl_drive::MY_DRIVE.into(),
+            name: "My Drive".into(),
+            drive_id: None,
+        };
+        for part in &parts {
+            let children = self.drive_folders(account, &current.id).await?;
+            let mut named = children.into_iter().filter(|f| f.name == *part);
+            let Some(mut child) = named.next() else {
+                break;
+            };
+            if named.next().is_some() {
+                // Of several with one name, the one made first, as in a sync
+                // (`wasl_engine::Named::made`): every device finds the same one.
+                let found = self.client.list_named(account, &current.id, part, None).await;
+                let found = found.map_err(drive_err)?;
+                let first = found.into_iter().filter(|f| f.is_folder());
+                if let Some(f) = first.min_by_key(|f| (f.created_ms(), f.id.clone())) {
+                    child = DriveFolder {
+                        id: f.id,
+                        name: f.name,
+                        drive_id: f.drive_id,
+                    };
+                }
+            }
+            current = child;
+            found += 1;
+        }
+        Ok((current, parts[found..].iter().map(|p| (*p).to_owned()).collect()))
+    }
+
     /// "My Drive/Photos/2026" (or "/Photos/2026") to the folder, made on the way when `create`.
     async fn resolve_drive_path(
         &self,
@@ -774,44 +821,25 @@ impl Daemon {
         path: &str,
         create: bool,
     ) -> Result<DriveFolder, RemoteError> {
-        let trimmed = path.trim().trim_matches('/');
-        let rest = trimmed
-            .strip_prefix("My Drive")
-            .unwrap_or(trimmed)
-            .trim_matches('/');
-        let mut current = DriveFolder {
-            id: wasl_drive::MY_DRIVE.into(),
-            name: "My Drive".into(),
-            drive_id: None,
-        };
-        for part in rest.split('/').filter(|p| !p.is_empty()) {
-            let found = self
-                .drive_folders(account, &current.id)
-                .await?
-                .into_iter()
-                .find(|f| f.name == part);
-            current = match found {
-                Some(f) => f,
-                None if create => {
-                    let f = self
-                        .client
-                        .create_folder(account, &current.id, part)
-                        .await
-                        .map_err(drive_err)?;
-                    DriveFolder {
-                        id: f.id,
-                        name: f.name,
-                        drive_id: f.drive_id,
-                    }
-                }
-                None => {
-                    return Err(RemoteError::refused(
-                        ErrorKind::NotFound,
-                        "refused.no_drive_folder_named",
-                        Values::default().file(part).folder(&current.name),
-                        format!("There is no folder \"{part}\" in {} on Drive", current.name),
-                    ));
-                }
+        let (mut current, missing) = self.walk_drive_path(account, path).await?;
+        for part in missing {
+            if !create {
+                return Err(RemoteError::refused(
+                    ErrorKind::NotFound,
+                    "refused.no_drive_folder_named",
+                    Values::default().file(&part).folder(&current.name),
+                    format!("There is no folder \"{part}\" in {} on Drive", current.name),
+                ));
+            }
+            let f = self
+                .client
+                .create_folder(account, &current.id, &part)
+                .await
+                .map_err(drive_err)?;
+            current = DriveFolder {
+                id: f.id,
+                name: f.name,
+                drive_id: f.drive_id,
             };
         }
         Ok(current)
@@ -871,6 +899,70 @@ impl Daemon {
                 }
                 self.emit(Event::Changed);
                 ok(())
+            }
+            Request::AddDrive {
+                id,
+                account,
+                folder_id,
+                drive_id,
+                remote_path,
+                create,
+                lang,
+            } => {
+                let lang = lang.unwrap_or(Lang::En);
+                let _edit = self.editing(&id).await;
+                let to = match folder_id.filter(|f| !f.trim().is_empty()) {
+                    Some(folder_id) => wasl_pairs::DriveSide {
+                        account_id: account,
+                        folder_id,
+                        drive_id,
+                        remote_path,
+                        vault_id: None,
+                    },
+                    None => {
+                        // Asked first, so a refusal leaves no new folder on Drive.
+                        let pair = self
+                            .pairs
+                            .can_add_drive(e, &id)
+                            .map_err(|err| pair_err(err, lang))?;
+                        let signed_in = |err: RemoteError| match err.kind {
+                            ErrorKind::Auth => {
+                                let pair = pair.name.clone();
+                                pair_err(wasl_pairs::Problem::DriveSignedOut { pair }.into(), lang)
+                            }
+                            _ => err,
+                        };
+                        let side = |found: DriveFolder| wasl_pairs::DriveSide {
+                            account_id: account.clone(),
+                            folder_id: found.id,
+                            drive_id: found.drive_id,
+                            remote_path: remote_path.clone(),
+                            vault_id: None,
+                        };
+                        let (there, missing) = self
+                            .walk_drive_path(&account, &remote_path)
+                            .await
+                            .map_err(signed_in)?;
+                        if create && !missing.is_empty() {
+                            self.pairs
+                                .can_add_drive_in(e, &id, &side(there))
+                                .await
+                                .map_err(|err| pair_err(err, lang))?;
+                        }
+                        let found = self
+                            .resolve_drive_path(&account, &remote_path, create)
+                            .await
+                            .map_err(signed_in)?;
+                        side(found)
+                    }
+                };
+                let pair = self
+                    .pairs
+                    .add_drive(e, &id, to)
+                    .await
+                    .map_err(|err| pair_err(err, lang))?;
+                self.emit(Event::Changed);
+                ok(pair)
             }
             Request::DeletePair { id, lang } => {
                 // Refused while an agent's changes on the pair wait (#134); a running sync is
