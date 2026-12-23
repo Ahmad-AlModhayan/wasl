@@ -16,12 +16,14 @@
 //!   30 min ([`BACKOFF_SECS`]). A folder therefore keeps trying for about 42 minutes before it asks
 //!   the person for anything.
 //! - **Counted** by `PairStatus::consecutive_failures`, which a successful run, or a run that finished
-//!   in part (Drive answered), resets to 0. The apps keep no count of their own: they read
+//!   in part with Drive (Drive answered), resets to 0. A sync between devices that finishes in part
+//!   carries the kind of its cause, so a passing one (a device that stopped answering) counts here. The apps keep no count of their own: they read
 //!   [`RetryInfo`] from the folder's status (`wasl status --json`: `retry.attempt`, `retry.max_tries`,
 //!   `retry.next_at`).
 //! - **While waiting**, nothing else starts the folder (neither its interval nor a change in the
 //!   folder), so a run's pause is not cut short and tries are not used up faster than the policy says.
-//!   "Sync now" always runs at once, and counts as a try.
+//!   "Sync now" always runs at once, and counts as a try. A folder that synced in part with devices
+//!   goes on for the others: a change still starts it, and before the pause is over that is no try.
 //! - **After giving up**, the folder goes back to its own interval and its changes, less and less often
 //!   while it keeps failing, and "Try again" runs it at once.
 //!
@@ -72,9 +74,7 @@ impl RetryPolicy {
     /// Where a folder with this last-run status stands: waiting to be tried again, or `None` when it
     /// is not in a retry (its last run didn't fail for a passing reason, or the policy has given up).
     pub fn plan(&self, status: &PairStatus) -> Option<RetryInfo> {
-        if status.last_status != Some(RunStatus::Failed)
-            || !status.last_error_kind.is_some_and(ErrorKind::transient)
-        {
+        if !passing(status) {
             return None;
         }
         let delay = self.delay_after_ms(status.consecutive_failures)?;
@@ -89,10 +89,28 @@ impl RetryPolicy {
 
     /// Whether `status` is a passing failure the policy has given up on: the folder needs the person.
     pub fn gave_up(&self, status: &PairStatus) -> bool {
-        status.last_status == Some(RunStatus::Failed)
-            && status.last_error_kind.is_some_and(ErrorKind::transient)
-            && status.consecutive_failures >= self.tries
+        passing(status) && status.consecutive_failures >= self.tries
     }
+
+    /// Until when a run in part that names its cause waits, by the same pauses. Only a sync between
+    /// devices does. Its interval doesn't start the folder before that. A run something else starts
+    /// is no try, and doesn't move the pause: so the tries take as long as the policy says.
+    pub fn in_part_until(&self, status: &PairStatus) -> Option<i64> {
+        let named = status.last_status == Some(RunStatus::Partial)
+            && status.last_error_kind.is_some_and(|k| k != ErrorKind::Other);
+        let delay = self
+            .delay_after_ms(status.consecutive_failures)
+            .filter(|_| named)?;
+        let delay = i64::try_from(delay).unwrap_or(i64::MAX);
+        status.last_run_at.map(|at| at.saturating_add(delay))
+    }
+}
+
+/// Whether the last run failed, in full or in part, for a passing reason. A Drive run that finished
+/// in part never says so: Drive answered.
+fn passing(status: &PairStatus) -> bool {
+    matches!(status.last_status, Some(RunStatus::Failed | RunStatus::Partial))
+        && status.last_error_kind.is_some_and(ErrorKind::transient)
 }
 
 /// [`RetryPolicy::plan`] under the policy every device runs.
@@ -198,9 +216,36 @@ mod tests {
         let mut s = failed(ErrorKind::Network, 1);
         s.last_status = Some(RunStatus::Success);
         assert_eq!(None, plan(&s));
-        s.last_status = Some(RunStatus::Partial);
-        assert_eq!(None, plan(&s));
         s.last_status = None;
         assert_eq!(None, plan(&s));
+    }
+
+    #[test]
+    fn a_run_in_part_is_retried_only_for_a_passing_cause() {
+        let p = RetryPolicy::DEFAULT;
+        let part = |kind, n| PairStatus {
+            last_status: Some(RunStatus::Partial),
+            ..failed(kind, n)
+        };
+        assert!(plan(&part(ErrorKind::Network, 1)).is_some());
+        assert!(p.gave_up(&part(ErrorKind::Network, MAX_TRIES)));
+        // What a Drive run in part says.
+        assert_eq!(None, plan(&part(ErrorKind::Other, 1)));
+        assert!(!p.gave_up(&part(ErrorKind::Other, MAX_TRIES)));
+    }
+
+    #[test]
+    fn a_run_in_part_that_names_its_cause_has_the_policys_pauses() {
+        let p = RetryPolicy::DEFAULT;
+        let part = |kind, n| PairStatus {
+            last_status: Some(RunStatus::Partial),
+            ..failed(kind, n)
+        };
+        for kind in [ErrorKind::Network, ErrorKind::Io] {
+            assert_eq!(Some(1_000_000 + 1_800_000), p.in_part_until(&part(kind, 4)));
+            assert_eq!(None, p.in_part_until(&part(kind, MAX_TRIES)));
+        }
+        assert_eq!(None, p.in_part_until(&part(ErrorKind::Other, 1)), "a Drive run");
+        assert_eq!(None, p.in_part_until(&failed(ErrorKind::Io, 1)));
     }
 }

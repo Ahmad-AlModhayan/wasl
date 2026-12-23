@@ -833,6 +833,44 @@ pub const ENTRIES: &[Entry] = &[
         &[Folder],
         "Shown after a run that finished with some items failing when the message doesn't say how many (one failing item, or an older engine). Details has the first cause.",
     ),
+    e(
+        "run.file_open",
+        Forms::one_other(
+            "{count} file in {folder} is open in another program on this device, so it can't sync yet. Wasl keeps trying. Close it to let it sync.",
+            "{count} files in {folder} are open in another program on this device, so they can't sync yet. Wasl keeps trying. Close them to let them sync.",
+        ),
+        Forms::six(
+            "لا ملفات في {folder} مفتوحة في برنامج آخر على هذا الجهاز.",
+            "ملف واحد في {folder} مفتوح في برنامج آخر على هذا الجهاز، لذلك لا تمكن مزامنته بعد. يواصل وصل المحاولة. أغلقه لتتم مزامنته.",
+            "ملفان في {folder} مفتوحان في برنامج آخر على هذا الجهاز، لذلك لا تمكن مزامنتهما بعد. يواصل وصل المحاولة. أغلقهما لتتم مزامنتهما.",
+            "{count} ملفات في {folder} مفتوحة في برنامج آخر على هذا الجهاز، لذلك لا تمكن مزامنتها بعد. يواصل وصل المحاولة. أغلقها لتتم مزامنتها.",
+            "{count} ملفًا في {folder} مفتوحة في برنامج آخر على هذا الجهاز، لذلك لا تمكن مزامنتها بعد. يواصل وصل المحاولة. أغلقها لتتم مزامنتها.",
+            "{count} ملف في {folder} مفتوحة في برنامج آخر على هذا الجهاز، لذلك لا تمكن مزامنتها بعد. يواصل وصل المحاولة. أغلقها لتتم مزامنتها.",
+        ),
+        Some(Retry),
+        &[Folder, Count],
+        "Shown after a sync between devices that left files a program on this device has open. {count} is how many; Details names them. The rest of the folder synced.",
+    ),
+    e(
+        "folder.device_retry",
+        Forms::single("Wasl couldn't finish syncing {folder} with another device. It will try again soon."),
+        Forms::single("لم يتمكن وصل من إكمال مزامنة {folder} مع جهاز آخر. سيحاول مجددًا قريبًا."),
+        Some(Retry),
+        &[Folder],
+        "A sync between devices was broken off by the connection or by the other device, and Wasl tries again by itself. Details names the device.",
+    ),
+    e(
+        "folder.device_gave_up",
+        Forms::single(
+            "Wasl still can't finish syncing {folder} with another device. Check that Wasl is open and connected on both, then try again.",
+        ),
+        Forms::single(
+            "ما زال وصل لا يستطيع إكمال مزامنة {folder} مع جهاز آخر. تأكد من أن وصل مفتوح ومتصل على الجهازين، ثم حاول مجددًا.",
+        ),
+        Some(Retry),
+        &[Folder],
+        "Several syncs in a row between devices were broken off, so the folder needs the person. Details names the device.",
+    ),
     // ---- errors a run can end with (one per coarse error kind)
     e(
         "error.auth",
@@ -3303,6 +3341,28 @@ pub fn partial_count(message: &str) -> Option<u64> {
         .and_then(|(n, _)| n.parse().ok())
 }
 
+/// What a sync between devices says about files a program here has open. [`files_open_count`] reads
+/// the count back.
+pub fn files_open_message(names: &[String]) -> String {
+    format!("{}{FILES_OPEN}{}", names.len(), names.join(", "))
+}
+
+const FILES_OPEN: &str = " file(s) here are open in another program: ";
+
+/// How many files a run's message says are open in another program ([`files_open_message`]); None
+/// when it says what failed with Drive too: that comes first.
+pub fn files_open_count(message: &str) -> Option<u64> {
+    let (before, _) = message.split_once(FILES_OPEN)?;
+    // A folder that syncs with both: Drive's part comes before the devices'.
+    if before
+        .split_once("Devices: ")
+        .is_some_and(|(drive, _)| !drive.is_empty())
+    {
+        return None;
+    }
+    before.rsplit(' ').next()?.parse().ok()
+}
+
 /// The number in a trailing `(os error N)`, as `std::io::Error` prints it.
 pub fn os_error_code(raw: &str) -> Option<i32> {
     let i = raw.rfind("(os error ")?;
@@ -4638,6 +4698,18 @@ mod tests {
         );
         assert_eq!(Some(Fix::Review), r.fix);
         assert!(!r.text.contains('{'), "{}", r.text);
+    }
+
+    #[test]
+    fn open_files_are_counted_unless_drive_has_failures_of_its_own() {
+        let open = files_open_message(&["a.txt".into(), "b, c.txt".into()]);
+        let run = format!("1 change(s) here, 0 received from 2 device(s). {open}");
+        assert_eq!(Some(2), files_open_count(&run));
+        assert_eq!(Some(2), files_open_count(&format!("Devices: {run}")));
+        for drive in ["The file is too large.", "3 items couldn't sync. First: no room."] {
+            assert_eq!(None, files_open_count(&format!("{drive} Devices: {run}")));
+        }
+        assert_eq!(None, files_open_count("0 change(s) here"));
     }
 
     #[test]

@@ -4749,3 +4749,300 @@ async fn a_join_stopped_half_way_leaves_the_other_device_not_known() {
     let own = db.id().to_string();
     assert_eq!(Some(true), again.store.lock().device_known(&own).unwrap());
 }
+
+/// How the folder stands on `n`, as its screens show it.
+fn folder_now(n: &Node) -> wasl_proto::FolderStatus {
+    n.daemon.folder_statuses(Lang::En).unwrap().remove(0)
+}
+
+/// Lets `secs` seconds go by since the folder's last try on `n`.
+fn pass(n: &Node, secs: u64) {
+    let s = n.daemon.store.lock();
+    let mut st = s.get_pair("p").unwrap().unwrap().status;
+    st.last_run_at = st.last_run_at.map(|at| at - secs as i64 * 1000);
+    s.set_pair_status("p", &st).unwrap();
+}
+
+/// Three devices, and a program on one of them has a file open that another one edits.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_held_open_is_named_until_it_is_let_go() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use wasl_proto::FolderState;
+    let (a, b, c) = (node("Laptop"), node("Desktop"), node("Tablet"));
+    join(&a, &b).await;
+    let (da, db, dc) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+        c.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(dc.public_key(), "Tablet", 1).unwrap();
+    dc.join(&da.group_ops(), &da.public_key()).unwrap();
+    da.connect(dc.local_addr().unwrap()).await.unwrap();
+    eventually("B knows C", || db.members().len() == 3).await;
+    db.connect(dc.local_addr().unwrap()).await.unwrap();
+    dc.connect(da.local_addr().unwrap()).await.unwrap();
+    dc.connect(db.local_addr().unwrap()).await.unwrap();
+    std::fs::write(a.root.join("plan.txt"), b"one").unwrap();
+    for n in [&a, &b, &c] {
+        n.daemon.run("p", Trigger::Manual).await;
+    }
+    assert_eq!(FolderState::Synced, folder_now(&b).state);
+
+    let mut how = std::fs::OpenOptions::new();
+    let open = how
+        .read(true)
+        .share_mode(1)
+        .open(b.root.join("plan.txt"))
+        .unwrap();
+    std::fs::write(a.root.join("plan.txt"), b"edited").unwrap();
+    std::fs::write(a.root.join("other.txt"), b"other").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    c.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(FolderState::Synced, folder_now(&c).state, "only B is held up");
+    let mut asked = b.daemon.take_notifications().unwrap();
+    while asked.try_recv().is_ok() {}
+    let run = b.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(RunStatus::Partial, run.status, "{:?}", run.message);
+    assert!(b.root.join("other.txt").exists(), "the rest goes on");
+    let now = folder_now(&b);
+    assert_eq!(
+        (FolderState::PartlySynced, "run.file_open", 1),
+        (now.state, now.words.key.as_str(), now.counts.not_moved),
+    );
+    let said = &now.words.text;
+    assert!(said.contains("open in another program"), "{said}");
+    assert!(
+        now.words.details.as_ref().unwrap().contains("plan.txt"),
+        "{now:?}"
+    );
+
+    // Tried often, but not for long.
+    for _ in 0..wasl_proto::retry::MAX_TRIES {
+        b.daemon.run("p", Trigger::Manual).await;
+    }
+    assert_eq!(FolderState::PartlySynced, folder_now(&b).state);
+    // For a long time: in the end it asks for a hand.
+    for pause in wasl_proto::retry::BACKOFF_SECS {
+        assert_eq!(FolderState::PartlySynced, folder_now(&b).state);
+        pass(&b, pause);
+        b.daemon.run("p", Trigger::Schedule).await;
+    }
+    let now = folder_now(&b);
+    assert_eq!(
+        (FolderState::NeedsYou, vec!["run.file_open"]),
+        (now.state, now.needs_you.iter().map(|w| w.key.as_str()).collect()),
+    );
+
+    drop(open);
+    while asked.try_recv().is_ok() {}
+    // Its interval or its own retry starts the next run: that is asked for here.
+    b.daemon.run("p", Trigger::Schedule).await;
+    assert_eq!(
+        b"edited".to_vec(),
+        std::fs::read(b.root.join("plan.txt")).unwrap()
+    );
+    let now = folder_now(&b);
+    assert_eq!((FolderState::Synced, 0), (now.state, now.needs_you.len()));
+}
+
+/// A device whose file list `answers` one after the other: `true` is an empty one, `false` an error.
+struct Lists {
+    asked: Arc<tokio::sync::Notify>,
+    answers: std::sync::Mutex<Vec<bool>>,
+}
+
+#[async_trait::async_trait]
+impl wasl_net::PeerService for Lists {
+    async fn shared(&self, _: wasl_net::DeviceId) -> Vec<ShareId> {
+        vec![SHARE]
+    }
+    async fn changes_since(
+        &self,
+        _: wasl_net::DeviceId,
+        _: ShareId,
+        since: u64,
+        _: usize,
+    ) -> wasl_net::PeerResult<wasl_net::IndexPage> {
+        self.asked.notify_one();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut left = self.answers.lock().unwrap();
+        if left.len() > 1 { left.remove(0) } else { left[0] }
+            .then(|| wasl_net::IndexPage {
+                entries: Vec::new(),
+                next_since: since,
+                more: false,
+                waits_for_preview: false,
+            })
+            .ok_or(wasl_net::PeerError::Remote("busy".into()))
+    }
+    async fn chunk_list(
+        &self,
+        _: wasl_net::DeviceId,
+        _: ShareId,
+        _: &str,
+        _: wasl_chunk::Hash,
+    ) -> wasl_net::PeerResult<wasl_chunk::ChunkList> {
+        Err(wasl_net::PeerError::NotShared)
+    }
+    async fn chunk(
+        &self,
+        _: wasl_net::DeviceId,
+        _: ShareId,
+        _: wasl_chunk::Hash,
+    ) -> wasl_net::PeerResult<Vec<u8>> {
+        Err(wasl_net::PeerError::NotShared)
+    }
+    async fn notify(&self, _: wasl_net::DeviceId, _: ShareId, _: u64) {}
+}
+
+/// Adds to `n` a device that gives these `answers`.
+async fn with_lists(n: &Node, answers: &[bool]) -> (wasl_net::Endpoint, Arc<tokio::sync::Notify>) {
+    let d = n.daemon.devices.clone().unwrap();
+    let key = wasl_net::DeviceKey::generate().unwrap();
+    d.add_member(key.public(), "Tablet", 1).unwrap();
+    let e = wasl_net::Endpoint::bind("127.0.0.1:0".parse().unwrap(), &key, Arc::new(|_| true)).unwrap();
+    let asked = Arc::new(tokio::sync::Notify::new());
+    e.serve(Arc::new(Lists {
+        asked: asked.clone(),
+        answers: std::sync::Mutex::new(answers.to_vec()),
+    }));
+    d.connect(e.local_addr().unwrap()).await.unwrap();
+    (e, asked)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_another_device_breaks_off_is_tried_again_and_then_needs_the_person() {
+    use wasl_proto::{FolderState, WaitReason};
+    let b = node("Desktop");
+    let (_c, _) = with_lists(&b, &[false]).await;
+    let run = b.daemon.run("p", Trigger::Schedule).await;
+    assert_eq!(RunStatus::Partial, run.status, "{:?}", run.message);
+    let now = folder_now(&b);
+    assert_eq!(
+        (FolderState::Waiting, Some(WaitReason::Retrying)),
+        (now.state, now.wait),
+        "{now:?}"
+    );
+    assert!(!now.words.text.contains("Google"), "{}", now.words.text);
+    assert_eq!(1, now.retry.unwrap().attempt);
+    // A run something else starts before the pause is over is not one of the tries.
+    // It doesn't put the next one off either.
+    let next = folder_now(&b).retry;
+    b.daemon.run("p", Trigger::Instant).await;
+    assert_eq!(next, folder_now(&b).retry);
+    for pause in wasl_proto::retry::BACKOFF_SECS {
+        assert_eq!(FolderState::Waiting, folder_now(&b).state);
+        pass(&b, pause);
+        b.daemon.run("p", Trigger::Schedule).await;
+    }
+    let now = folder_now(&b);
+    assert_eq!((FolderState::NeedsYou, None), (now.state, now.retry), "{now:?}");
+    assert!(!now.words.text.contains("Google"), "{}", now.words.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_broke_off_and_left_is_waited_for() {
+    use wasl_proto::{FolderState, WaitReason};
+    let b = node("Desktop");
+    {
+        // Synced before.
+        let s = b.daemon.store.lock();
+        let mut st = s.get_pair("p").unwrap().unwrap().status;
+        st.last_success_at = Some(1);
+        s.set_pair_status("p", &st).unwrap();
+    }
+    let (c, _) = with_lists(&b, &[false]).await;
+    b.daemon.run("p", Trigger::Schedule).await;
+    assert!(folder_now(&b).retry.is_some());
+    c.close();
+    let d = b.daemon.devices.clone().unwrap();
+    eventually("C is gone", || d.connected().is_empty()).await;
+    pass(&b, 30);
+    assert_eq!(
+        RunStatus::Skipped,
+        b.daemon.run("p", Trigger::Schedule).await.status
+    );
+    let now = folder_now(&b);
+    assert_eq!(
+        (FolderState::Waiting, Some(WaitReason::Device), None),
+        (now.state, now.wait, now.retry),
+        "{now:?}"
+    );
+    let pair = b.daemon.store.lock().get_pair("p").unwrap().unwrap();
+    let due = wasld::schedule::due(&pair, None, pair.status.last_success_at.unwrap());
+    assert!(due, "it doesn't wait for its interval once C is back");
+}
+
+/// The one device with the new version is gone: closing the file is not what the folder waits for.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_held_open_is_not_named_once_nobody_has_another_version() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use wasl_proto::{FolderState, WaitReason};
+    let (a, b) = pair_up().await;
+    std::fs::write(a.root.join("f.txt"), b"one").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    b.daemon.run("p", Trigger::Manual).await;
+    let mut how = std::fs::OpenOptions::new();
+    let _open = how.read(true).share_mode(1).open(b.root.join("f.txt")).unwrap();
+    std::fs::write(a.root.join("f.txt"), b"edited").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    b.daemon.run("p", Trigger::Manual).await;
+    assert_eq!("run.file_open", folder_now(&b).words.key);
+    a.daemon.devices.as_ref().unwrap().close();
+    let d = b.daemon.devices.clone().unwrap();
+    eventually("A is gone", || d.connected().is_empty()).await;
+    b.daemon.run("p", Trigger::Schedule).await;
+    let now = folder_now(&b);
+    assert_eq!(
+        (FolderState::Waiting, Some(WaitReason::Device)),
+        (now.state, now.wait),
+        "{now:?}"
+    );
+}
+
+/// Runs B, which gets a 3,000 byte file from A, and asks for another round while the third device
+/// answers. Returns the one row this leaves in B's history.
+async fn two_rounds(answers: &[bool], gone_after: bool) -> wasl_store::RunRecord {
+    let (a, b) = pair_up().await;
+    let (c, asked) = with_lists(&b, answers).await;
+    std::fs::write(a.root.join("f.bin"), music(3000, 1)).unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    let d = b.daemon.clone();
+    let run = tokio::spawn(async move { d.run("p", Trigger::Manual).await });
+    asked.notified().await;
+    let second = b.daemon.run("p", Trigger::Instant).await;
+    assert_eq!(RunStatus::Skipped, second.status, "the first run does it");
+    if gone_after {
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        c.close();
+    }
+    let out = run.await.unwrap();
+    assert!(b.root.join("f.bin").exists(), "{out:?}");
+    let rows = b.daemon.store.lock().runs(Some("p"), 10).unwrap();
+    assert_eq!(1, rows.len(), "{rows:?}");
+    rows.into_iter().next().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_history_has_what_every_round_of_a_run_received() {
+    let row = two_rounds(&[true], false).await;
+    assert_eq!(RunStatus::Success, row.status, "{:?}", row.message);
+    assert_eq!((1, 3000), (row.stats.downloaded, row.stats.bytes_down));
+    // What failed in the first round and went through in the second is not a failure.
+    let row = two_rounds(&[false, true], false).await;
+    assert_eq!(RunStatus::Success, row.status, "{:?}", row.message);
+    assert_eq!((1, 3000), (row.stats.downloaded, row.stats.bytes_down));
+    // Nor does a failure in the second hide what the first one received.
+    let row = two_rounds(&[true, false], false).await;
+    assert_eq!(RunStatus::Partial, row.status, "{:?}", row.message);
+    assert_eq!((1, 3000), (row.stats.downloaded, row.stats.bytes_down));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_failed_and_left_is_not_forgotten_by_the_next_round() {
+    let row = two_rounds(&[false], true).await;
+    assert_eq!(RunStatus::Partial, row.status, "{:?}", row.message);
+    assert_eq!((1, 3000), (row.stats.downloaded, row.stats.bytes_down));
+}
