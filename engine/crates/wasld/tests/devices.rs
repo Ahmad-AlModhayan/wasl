@@ -3815,8 +3815,8 @@ async fn a_folder_syncs_only_the_way_it_asks_for_on_both_ends() {
             false,
             Some("folder.none_on_tailscale"),
         ),
-        // The one that answers keeps to its choice too.
-        (home, "automatic", "tailscale", false, None),
+        // The one that answers keeps to its choice too, and the one that asks says so.
+        (home, "automatic", "tailscale", false, Some("folder.refused_way")),
         (tailscale, "tailscale", "tailscale", true, None),
         (
             tailscale,
@@ -3825,7 +3825,13 @@ async fn a_folder_syncs_only_the_way_it_asks_for_on_both_ends() {
             false,
             Some("folder.none_at_home"),
         ),
-        (tailscale, "automatic", "home_network", false, None),
+        (
+            tailscale,
+            "automatic",
+            "home_network",
+            false,
+            Some("folder.refused_way"),
+        ),
     ] {
         let (came, said) = comes(ip, on_a, on_b).await;
         assert_eq!((reaches, says), (came, said.as_deref()), "{ip}: {on_a}, {on_b}");
