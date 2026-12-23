@@ -93,7 +93,8 @@ A vault pair uses the same pipeline. Its remote encrypts names and contents with
 
 Devices find each other in these ways:
 
-- mDNS and a UDP broadcast on the local network.
+- mDNS on the local network.
+- The addresses each device saved of the others: home network and Tailscale, IPv4 and IPv6.
 - Signed records in the Drive app-data folder, with STUN, gateway port mapping (PCP, NAT-PMP) and hole punching to reach across the internet.
 
 Each synced folder has a reach: the home network only, or the home network and the internet. A home-only folder also syncs over the person's own Tailscale network.

@@ -161,7 +161,9 @@ impl AddressBook {
 
     /// Notes that `id` was reached at `addr`, when that is an address on a network of its own.
     pub(crate) fn note_worked(&self, id: DeviceId, addr: SocketAddr) {
-        if self.nets.kind(addr.ip()) != NetKind::Public {
+        // A link-local IPv6 address means nothing without its interface, which is not kept.
+        let link_local = matches!(addr.ip(), IpAddr::V6(v6) if v6.is_unicast_link_local());
+        if !link_local && self.nets.kind(addr.ip()) != NetKind::Public {
             self.update(id, |s| s.worked = Some(plain(addr)));
         }
     }
@@ -252,7 +254,7 @@ impl AddressBook {
     /// Tells [`Nets`] where `members` may send from, so their packets are let in whatever else
     /// comes in.
     pub(crate) fn expect(&self, members: &[wasl_net::GroupDevice]) {
-        // Locked to the end, so that nothing saved meanwhile is dropped again.
+        // Locked to the end, so that nothing saved for them meanwhile is dropped again.
         let store = self.store.lock();
         let saved = members.iter().map(|m| {
             let row = store.device_addresses(&m.id.to_string());

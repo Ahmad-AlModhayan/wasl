@@ -242,7 +242,8 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   ("Can't reach <device> from this network") and accepts a typed address (Tailscale/WireGuard IP, a
   self-hosted `AGPL-3.0-only` relay, or an optional Kahf Managed Relay / Blind-Cache endpoint).
 - Reach `lan` never contacts STUN, Drive rendezvous or any internet address (FR-N11).
-- **The port**: a device listens on UDP port 29275, or the one its person chose
+- **The port**: a device listens on UDP port 29275, for IPv4 and IPv6 (IPv4 alone on a system without
+  IPv6), or the one its person chose
   (`wasl device port`), so saved addresses and firewall rules outlive a restart. When another
   program holds that port, the device takes a free one until its next start and says so
   (`device.port_taken`).

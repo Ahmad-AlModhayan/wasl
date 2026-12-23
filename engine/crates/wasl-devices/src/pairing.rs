@@ -267,7 +267,7 @@ impl Pairing {
 
     /// An endpoint that only dials: it hears the devices it dials and nobody else.
     fn dialing_endpoint(&self, trust: Trust) -> Result<Endpoint, Stop> {
-        let any = SocketAddr::from(([0, 0, 0, 0], 0));
+        let any = wasl_net::every_address(0);
         Endpoint::bind_admitting(any, self.devices.key(), trust, Some(Arc::new(|_| false)))
             .map_err(|_| Stop::Failed("pair.other"))
     }

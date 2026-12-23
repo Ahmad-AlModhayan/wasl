@@ -365,12 +365,20 @@ pub async fn gather(
     let local = endpoint.local_addr().ok();
     let port = local.map(|a| a.port()).unwrap_or(0);
     let mut addrs = local_addrs(port, reach);
+    let v4_only = local.is_some_and(|a| a.is_ipv4());
+    if v4_only {
+        // Nobody listens at the others.
+        addrs.lan.retain(SocketAddr::is_ipv4);
+        addrs.ipv6.clear();
+    }
     if reach == Reach::Lan {
         return addrs;
     }
-    let v4_only = local.is_some_and(|a| a.is_ipv4());
+    // Listening on every address, only the public IPv4 address is left to ask for: the public IPv6
+    // ones are on the interfaces themselves.
+    let ask_v4 = local.is_some_and(|a| a.is_ipv4() || a.ip().is_unspecified());
     for server in stun_servers.iter().take(MAX_CANDIDATES) {
-        if v4_only && server.is_ipv6() {
+        if ask_v4 && server.is_ipv6() {
             continue;
         }
         match endpoint.stun(*server, cfg).await {

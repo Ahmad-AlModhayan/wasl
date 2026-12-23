@@ -203,10 +203,10 @@ async fn a_pair_kept_to_the_lan_syncs_over_tailscale_while_its_adapter_is_up() {
 
 /// Whether `n` answers a QUIC packet of a version nobody speaks, as a scan for open ports sends.
 async fn answers_a_scan(n: &Node) -> bool {
-    let scan = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let to = n.daemon.devices.as_ref().unwrap().local_addr().unwrap();
+    let scan = tokio::net::UdpSocket::bind((to.ip(), 0)).await.unwrap();
     let mut packet = [0u8; 1200];
     packet[..7].copy_from_slice(&[0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8, 9]);
-    let to = n.daemon.devices.as_ref().unwrap().local_addr().unwrap();
     scan.send_to(&packet, to).await.unwrap();
     let mut answer = [0u8; 1500];
     let got = scan.recv_from(&mut answer);
@@ -221,6 +221,76 @@ fn set_reach(n: &Node, reach: wasl_core::Reach, paused: bool) {
     pair.reach = reach;
     pair.paused = paused;
     n.daemon.store.lock().update_pair(&pair).unwrap();
+}
+
+/// A device that listens on IPv6 and sees the others at `ip`.
+fn on_ipv6(name: &str, ip: &str, tailscale: bool) -> Node {
+    node_with(name, |c| {
+        c.nets = at(ip, tailscale);
+        c.listen = "[::1]:0".parse().unwrap();
+    })
+}
+
+/// A home router gives every device a public IPv6 address, so its port is reachable from outside
+/// where the router lets IPv6 through. The rule is the same as for IPv4.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_public_ipv6_address_is_answered_only_while_a_pair_uses_the_internet() {
+    use wasl_core::Reach;
+    let a = on_ipv6("Desktop", "2001:db8::9", false);
+    let b = on_ipv6("Phone", "fd12:3456::9", false);
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Phone", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    assert!(!answers_a_scan(&a).await, "home only: silent");
+    assert!(!dials(&b, &a).await, "home only: a member is not let in either");
+    assert!(
+        answers_a_scan(&b).await,
+        "a unique local address is the home network's"
+    );
+
+    set_reach(&a, Reach::LanAndInternet, false);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(answers_a_scan(&a).await);
+    assert!(dials(&b, &a).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ipv6_addresses_of_the_home_and_tailscale_networks_are_answered() {
+    let tailscale = "fd7a:115c:a1e0::9";
+    for (ip, up, expected) in [
+        ("fe80::9", false, true),
+        ("fd12:3456::9", false, true),
+        (tailscale, true, true),
+        (tailscale, false, false),
+        ("64:ff9b::a00:9", false, false),
+    ] {
+        let n = on_ipv6("Desktop", ip, up);
+        // An address in Tailscale's range is looked up at the first packet.
+        let answers = answers_a_scan(&n).await || answers_a_scan(&n).await;
+        assert_eq!(expected, answers, "{ip}, Tailscale up: {up}");
+    }
+}
+
+/// Two devices with only Tailscale's IPv6 between them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_crosses_tailscales_ipv6() {
+    let ip = "fd7a:115c:a1e0::9";
+    let (a, b) = (on_ipv6("Phone", ip, true), on_ipv6("Desktop", ip, true));
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    assert!(dials(&a, &b).await && dials(&b, &a).await);
+    assert_eq!(Some(wasl_devices::LinkPath::Private), da.path_of(&db.id()));
+    std::fs::write(b.root.join("song.txt"), b"x").unwrap();
+    b.daemon.run("p", Trigger::Manual).await;
+    a.daemon.run("p", Trigger::Manual).await;
+    assert!(a.root.join("song.txt").exists());
 }
 
 /// A sees B at a public address, B sees A at home; both in one group, not connected.

@@ -38,5 +38,5 @@ pub use pairing::{
 pub use peer::{
     IndexPage, LocalLink, Offer, PairReply, PairRound, PeerError, PeerLink, PeerResult, PeerService, ShareId,
 };
-pub use quic::{Endpoint, QuicError, QuicLink, Trust};
+pub use quic::{Endpoint, QuicError, QuicLink, Trust, every_address};
 pub use stun::Admit;

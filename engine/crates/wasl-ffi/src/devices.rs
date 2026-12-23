@@ -90,7 +90,7 @@ pub struct DevicesInit {
     /// The UDP port to listen on. 0: the usual one (`WaslDevices.port`), or with `bind_address` a
     /// free one. A port saved with `WaslDevices.set_port` goes first.
     pub port: u16,
-    /// The address to listen on; `None` is every interface (tests use 127.0.0.1).
+    /// The address to listen on; `None` is every interface, IPv4 and IPv6 (tests use 127.0.0.1).
     pub bind_address: Option<String>,
     /// Announce and look for devices on the LAN (needs a multicast lock held by the app).
     pub discover: bool,
@@ -127,10 +127,7 @@ impl WaslDevices {
         let cfg = DeviceConfig {
             listen: match &init.bind_address {
                 Some(ip) => SocketAddr::new(ip.parse().map_err(other)?, init.port),
-                None => SocketAddr::from((
-                    [0, 0, 0, 0],
-                    if init.port == 0 { DEFAULT_PORT } else { init.port },
-                )),
+                None => wasl_net::every_address(if init.port == 0 { DEFAULT_PORT } else { init.port }),
             },
             discover: init.discover,
             nets: wasl_net::Nets::system(),

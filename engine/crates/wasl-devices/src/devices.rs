@@ -221,7 +221,7 @@ pub struct DeviceConfig {
 impl Default for DeviceConfig {
     fn default() -> Self {
         Self {
-            listen: SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)),
+            listen: wasl_net::every_address(DEFAULT_PORT),
             discover: true,
             nets: Nets::system(),
         }

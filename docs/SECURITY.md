@@ -35,7 +35,10 @@ Android app) plus dependency audits; each finding was checked against the code b
 - Device links: TLS 1.3 only, Ed25519 only, the handshake signature is verified against the pinned key, no session
   resumption, trust re-checked on every request; pairing secret 160 bits, single use, 10 minutes, HMAC proofs with
   constant-time checks, four confirmation words.
-- Device port: one UDP port, open on every network interface of the device. It answers only addresses on the home network
+- Device port: one UDP port, open on every network interface of the device, for IPv4 and IPv6. The same rule holds for
+  both: with IPv6 the home network is its link-local (`fe80::/10`) and unique local (`fc00::/7`) addresses, and
+  Tailscale's is `fd7a:115c:a1e0::/48`. A home router gives every device a public IPv6 address as well; whoever sends
+  from a public address is outside, a device in the same home included. It answers only addresses on the home network
   (any private address: a café's Wi-Fi and a mobile carrier that hands out private addresses look the same) and on this
   device's own Tailscale network, plus addresses this device itself is dialing or still connected to. While a pair set to
   "LAN and internet" is on (a paused one counts), it answers any address. Packets from anywhere else are dropped: no

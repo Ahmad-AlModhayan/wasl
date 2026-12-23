@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -145,11 +145,30 @@ impl From<QuicError> for PeerError {
     }
 }
 
-/// Opens the UDP socket at `addr`.
+/// Every address of this device, IPv4 and IPv6, at `port`: where a device listens unless told
+/// otherwise. Without IPv6 on the system it is every IPv4 address.
+pub fn every_address(port: u16) -> SocketAddr {
+    SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port)
+}
+
+/// `a`, with an IPv4 address in its own form: a socket for both kinds names it `::ffff:a.b.c.d`.
+fn plain(a: SocketAddr) -> SocketAddr {
+    match a {
+        // Keeps the scope, which a link-local address needs.
+        SocketAddr::V6(v6) if v6.ip().to_ipv4_mapped().is_none() => a,
+        _ => SocketAddr::new(a.ip().to_canonical(), a.port()),
+    }
+}
+
+fn in_use(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied)
+}
+
+/// Opens the UDP socket at `addr`. At [`every_address`] it takes IPv4 too.
 ///
-/// Windows opens a port on every address (`0.0.0.0`) also while another program holds it on one of
-/// them, and that program then gets all that is sent there. Other systems refuse. So on Windows the
-/// port is opened on each address first, and those are let go once the real socket is open.
+/// Windows opens a port on every address also while another program holds it on one of them, and
+/// that program then gets all that is sent there. Other systems refuse. So on Windows the port is
+/// opened on each address first, and those are let go once the real socket is open.
 /// (`SO_EXCLUSIVEADDRUSE` would do it in one step, but needs unsafe code here.)
 fn open_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     let _held = if cfg!(windows) && addr.ip().is_unspecified() && addr.port() != 0 {
@@ -157,28 +176,61 @@ fn open_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     } else {
         Vec::new()
     };
-    UdpSocket::bind(addr)
+    if addr.is_ipv4() {
+        return UdpSocket::bind(addr);
+    }
+    let both = open_both(addr);
+    if addr.ip().is_unspecified() {
+        or_ipv4(both, SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), addr.port()))
+    } else {
+        both
+    }
 }
 
-/// The port of `every` opened on each address of this computer; an error if one is in use.
+/// A socket at the IPv6 address `addr`, whatever the system's default: for IPv4 as well at `[::]`
+/// or an IPv4 address in its IPv6 form. IPv4 never reaches any other one, and Windows refuses the
+/// IPv4 options QUIC then sets.
+fn open_both(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_only_v6(!addr.ip().is_unspecified() && addr.ip().to_canonical().is_ipv6())?;
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
+}
+
+/// `both`, or a socket at the IPv4 address `v4` on a system without IPv6. A port in use stays an
+/// error: the caller has its own way out of that.
+fn or_ipv4(both: std::io::Result<UdpSocket>, v4: SocketAddr) -> std::io::Result<UdpSocket> {
+    match both {
+        Err(e) if !in_use(&e) => UdpSocket::bind(v4),
+        other => other,
+    }
+}
+
+/// The port of `every` opened on each address of this computer that it covers; an error if one is
+/// in use.
 fn hold_each(every: SocketAddr) -> std::io::Result<Vec<UdpSocket>> {
-    let loopback: IpAddr = match every {
-        SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
-        SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
-    };
-    let mut ips = vec![loopback];
+    let mut each: Vec<SocketAddr> = vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(), every.port())];
+    if every.is_ipv6() {
+        each.push(SocketAddr::new(Ipv6Addr::LOCALHOST.into(), every.port()));
+    }
     for i in if_addrs::get_if_addrs().unwrap_or_default() {
-        if i.ip().is_ipv4() == every.is_ipv4() && !ips.contains(&i.ip()) {
-            ips.push(i.ip());
+        let a = match i.ip() {
+            // A link-local address is one only together with its interface.
+            IpAddr::V6(ip) if ip.is_unicast_link_local() => {
+                SocketAddr::V6(SocketAddrV6::new(ip, every.port(), 0, i.index.unwrap_or(0)))
+            }
+            ip => SocketAddr::new(ip, every.port()),
+        };
+        if (a.is_ipv4() || every.is_ipv6()) && !each.contains(&a) {
+            each.push(a);
         }
     }
     let mut held = Vec::new();
-    for ip in ips {
-        match UdpSocket::bind(SocketAddr::new(ip, every.port())) {
+    for a in each {
+        match UdpSocket::bind(a) {
             Ok(s) => held.push(s),
-            Err(e) if matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) => {
-                return Err(e);
-            }
+            Err(e) if in_use(&e) => return Err(e),
             // An address that is gone or not ready: nothing can be sent there either.
             Err(_) => {}
         }
@@ -346,6 +398,7 @@ impl Endpoint {
                 Arc::new(move |pk: &[u8; 32]| DeviceId::from_public_key(pk) == id && trust(pk)) as Trust
             }
         };
+        let addr = plain(addr);
         // Its answers are let in, wherever it is: the person here, or a pair on the internet, asked
         // for it.
         let dialing = self.socket.dialing(addr);
@@ -504,7 +557,7 @@ impl QuicLink {
 
     /// The peer's address.
     pub fn remote_addr(&self) -> SocketAddr {
-        self.conn.remote_address()
+        plain(self.conn.remote_address())
     }
 
     /// Closes the connection.
@@ -766,7 +819,7 @@ async fn serve_connection(
         };
         // Where the request comes from now (QUIC lets an address change mid-connection).
         let answering = service
-            .for_remote(conn.remote_address())
+            .for_remote(plain(conn.remote_address()))
             .unwrap_or_else(|| service.clone());
         tokio::spawn(serve_stream(peer, answering, send, recv, squeeze));
     }
@@ -1123,6 +1176,25 @@ impl ClientCertVerifier for Verifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_system_without_ipv6_listens_on_ipv4() {
+        let v4: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let none = || Err(std::io::Error::from(ErrorKind::Unsupported));
+        assert!(or_ipv4(none(), v4).unwrap().local_addr().unwrap().is_ipv4());
+        // A port in use is not a missing IPv6: the caller takes another port then.
+        let taken = or_ipv4(Err(ErrorKind::AddrInUse.into()), v4);
+        assert_eq!(ErrorKind::AddrInUse, taken.unwrap_err().kind());
+    }
+
+    #[test]
+    fn the_port_check_covers_ipv4_and_ipv6() {
+        for own in ["127.0.0.1:0", "[::1]:0"] {
+            let other = UdpSocket::bind(own).unwrap();
+            let port = other.local_addr().unwrap().port();
+            assert!(hold_each(every_address(port)).is_err(), "{own}");
+        }
+    }
 
     struct Echo;
 
