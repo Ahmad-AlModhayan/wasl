@@ -50,6 +50,44 @@ pub trait LocalFs: Send + Sync {
     /// installed entry.
     fn install(&self, staged: &Path, rel: &str, mtime_ms: Option<i64>) -> io::Result<FsEntry>;
 
+    /// [`LocalFs::install`] where nothing was found: never over a file somebody made in the
+    /// meantime. An error of kind `AlreadyExists` means the name is taken and nothing has changed.
+    /// The entry returned is the installed file's, not that of a file saved over it since.
+    ///
+    /// This default looks right before it installs, and a file made between the two is still
+    /// replaced. A file system that can do both in one step overrides it.
+    fn install_new(&self, staged: &Path, rel: &str, mtime_ms: Option<i64>) -> io::Result<FsEntry> {
+        if self.stat(rel)?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{rel} exists"),
+            ));
+        }
+        self.install(staged, rel, mtime_ms)
+    }
+
+    /// [`LocalFs::install`] over the file the caller saw as `seen`, whose bin copy
+    /// ([`LocalFs::bin_copy`]) is at `copy`. `None`: somebody saved it since, their file is at
+    /// `rel`, and nothing was installed.
+    ///
+    /// This default looks right before it installs, and a file saved between the two is still
+    /// replaced.
+    fn install_over(
+        &self,
+        staged: &Path,
+        rel: &str,
+        mtime_ms: Option<i64>,
+        seen: &FsEntry,
+        _copy: Option<&str>,
+    ) -> io::Result<Option<FsEntry>> {
+        match self.stat(rel)? {
+            Some(now) if (now.is_dir, now.size, now.mtime_ms) == (seen.is_dir, seen.size, seen.mtime_ms) => {
+                self.install(staged, rel, mtime_ms).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Creates folder `rel` and any missing parents.
     fn mkdir(&self, rel: &str) -> io::Result<()>;
 

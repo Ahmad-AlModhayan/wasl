@@ -20,7 +20,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use wasl_chunk::{ChunkList, ChunkLocation, ChunkParams, ChunkSource, Hash, plan_fetch};
 use wasl_core::names::{NameRules, to_local_name_with};
-use wasl_core::nway::{ConflictMode, Index, Scanned, Step, Version, conflict_key, plan_with};
+use wasl_core::nway::{
+    ConflictMode, Index, IndexEntry, Scanned, Step, Version, conflict_key, is_racy, plan_with,
+};
 use wasl_core::vv::{Causality, ShortId, VersionVector};
 use wasl_core::{Action, LocalEntry, PlanSummary, RemoteEntry, SyncPlan};
 use wasl_fs::LocalFs;
@@ -33,7 +35,7 @@ use wasl_store::{OLD_INDEX_LIMIT, OVERWRITTEN, Pair, SharedStore, Store};
 use crate::apply::Apply;
 use crate::engine::{Preview, PreviewWatch};
 use crate::error::{EngineError, Result};
-use crate::support::{CancelToken, Clock, Phase, new_id};
+use crate::support::{CancelToken, Clock, Phase, SystemClock, new_id};
 use futures_util::StreamExt;
 
 /// The chunking scheme a pair's stored chunk lists follow (`wasl_chunk::ChunkParams::for_size`);
@@ -1051,7 +1053,7 @@ impl DeviceSync {
                         v.vv = vv;
                         v.mtime = mtime;
                         v.author = author;
-                        record(&mut index, &key, v, e.local_size, e.local_mtime);
+                        record_as(&mut index, &key, v, &e);
                     }
                     report.adopted += 1;
                     Ok(())
@@ -1232,7 +1234,7 @@ impl DeviceSync {
         {
             return false;
         }
-        record(index, new, entry.version, entry.local_size, entry.local_mtime);
+        record_as(index, new, entry.version.clone(), &entry);
         record(index, old, gone.clone(), 0, 0);
         self.move_chunks(old, new);
         true
@@ -1287,7 +1289,7 @@ impl DeviceSync {
         for from in moving {
             let to = format!("{new}{}", &from[old.len()..]);
             if let Some(e) = index.entries.get(&from).cloned() {
-                record(index, &to, e.version, e.local_size, e.local_mtime);
+                record_as(index, &to, e.version.clone(), &e);
                 record(index, &from, gone[from.as_str()].clone(), 0, 0);
                 self.move_chunks(&from, &to);
             }
@@ -1682,7 +1684,7 @@ impl DeviceSync {
                     .unwrap_or_default()
                     .ticked(index.me);
                 v.author = index.me;
-                record(index, copy, v, local.local_size, local.local_mtime);
+                record_as(index, copy, v, &local);
                 let old_list = {
                     let s = self.store.lock();
                     s.chunked_blake3(&self.pair.id, key)
@@ -1924,11 +1926,28 @@ fn entry_bytes(key: &str, v: &Version) -> usize {
     key.len() + 128 + v.vv.entries().count() * 16
 }
 
+/// Records `v`, and what this disk shows for it: a file just read or put in place. One saved again
+/// with the same size and, on a coarse clock, the same time would look untouched, so a file this
+/// new is read again by the next scan.
 fn record(index: &mut Index, key: &str, v: Version, local_size: u64, local_mtime: i64) {
+    let marked = index
+        .entries
+        .get(key)
+        .is_some_and(|e| e.read_again && (e.local_size, e.local_mtime) == (local_size, local_mtime));
+    let new = !v.is_dir && !v.deleted && is_racy(local_mtime, SystemClock.now_ms());
     index.record(key, v);
     if let Some(e) = index.entries.get_mut(key) {
         e.local_size = local_size;
         e.local_mtime = local_mtime;
+        e.read_again = marked || new;
+    }
+}
+
+/// [`record`] for the file `was` describes, which is not read now.
+fn record_as(index: &mut Index, key: &str, v: Version, was: &IndexEntry) {
+    record(index, key, v, was.local_size, was.local_mtime);
+    if let Some(e) = index.entries.get_mut(key) {
+        e.read_again |= was.read_again;
     }
 }
 

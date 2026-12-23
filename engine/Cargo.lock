@@ -4181,6 +4181,7 @@ dependencies = [
  "filetime",
  "md-5",
  "proptest",
+ "rustix",
  "same-file",
  "tempfile",
  "wasl-core",

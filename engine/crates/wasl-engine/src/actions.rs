@@ -555,7 +555,7 @@ impl Engine {
                 self.bin_local_file(&pair, &fs, key, &rel, "RESTORED_VERSION")
                     .await?;
                 let r = rel.clone();
-                blocking(&fs, move |fs| fs.install(&staging, &r, None)).await?;
+                blocking(&fs, move |fs| fs.install_new(&staging, &r, None)).await?;
             }
             VersionRef::Local { bin_entry_id } => {
                 let b = self.store.lock().bin_entry(bin_entry_id)?.ok_or_else(|| {
@@ -614,7 +614,7 @@ impl Engine {
                     .download_revision(&id, revision_id, &staging)
                     .await?;
                 let c = copy.clone();
-                blocking(&fs, move |fs| fs.install(&staging, &c, Some(at))).await?;
+                blocking(&fs, move |fs| fs.install_new(&staging, &c, Some(at))).await?;
             }
             VersionRef::Local { bin_entry_id } => {
                 let b = self.store.lock().bin_entry(bin_entry_id)?.ok_or_else(|| {

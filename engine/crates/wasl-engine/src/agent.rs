@@ -676,7 +676,7 @@ impl Engine {
                 if let Some((parent, _)) = rel.rsplit_once('/') {
                     fs.mkdir(parent)?;
                 }
-                fs.install(&staging, &rel, mtime)
+                fs.install_new(&staging, &rel, mtime)
             })
             .await
             .map_err(|e| EngineError::Other(e.to_string()))??;

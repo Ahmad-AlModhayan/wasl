@@ -65,6 +65,20 @@ pub struct IndexEntry {
     /// (same content, new mtime) updates these, never the version.
     pub local_size: u64,
     pub local_mtime: i64,
+    /// The file was read or written so soon after its own time ([`RACY_MS`]) that a later save can
+    /// carry the same time: the next scan reads it again (git's racy-clean rule).
+    #[serde(default)]
+    pub read_again: bool,
+}
+
+/// How near a file's modification time may be to the moment it was read before that time stops
+/// telling a later save apart: the coarsest file clock Wasl meets (FAT's 2 s).
+pub const RACY_MS: i64 = 2_000;
+
+/// Whether a file with this modification time, read at `now`, has to be read again: a later save
+/// could carry the same time. A time far ahead is a wrong date, which no later save has.
+pub fn is_racy(mtime: i64, now: i64) -> bool {
+    (now - RACY_MS + 1..now + 3_600_000).contains(&mtime)
 }
 
 /// What one participant knows about a pair: every key it has, had (tombstones) or received.
@@ -121,7 +135,7 @@ impl Index {
     pub fn needs_hash(&self, key: &str, size: u64, mtime: i64) -> bool {
         match self.entries.get(key) {
             Some(e) if !e.version.deleted && !e.version.is_dir => {
-                e.local_size != size || e.local_mtime != mtime || e.version.size != size
+                e.read_again || e.local_size != size || e.local_mtime != mtime || e.version.size != size
             }
             _ => true,
         }
@@ -137,6 +151,7 @@ impl Index {
                 seq: self.seq,
                 local_size,
                 local_mtime,
+                read_again: false,
             },
         );
     }
@@ -217,6 +232,8 @@ impl Index {
         for s in scan {
             seen.insert(&s.key, ());
             let old = self.entries.get(&s.key).cloned();
+            // `now` is when the scan began, so before the file was read.
+            let read_again = s.hash.is_some() && is_racy(s.mtime, now);
             let content_same = match &old {
                 Some(e) if !e.version.deleted && e.version.is_dir == s.is_dir => {
                     s.is_dir
@@ -234,6 +251,9 @@ impl Index {
                     // Touched, not changed: the version stays as it was; only what this disk shows moves.
                     e.local_size = s.size;
                     e.local_mtime = s.mtime;
+                    if s.hash.is_some() {
+                        e.read_again = read_again;
+                    }
                 }
                 continue;
             }
@@ -253,6 +273,9 @@ impl Index {
                 appeared.push((s.key.clone(), h.clone()));
             }
             self.put(&s.key, version);
+            if let Some(e) = self.entries.get_mut(&s.key) {
+                e.read_again = read_again;
+            }
             changes.changed.push(s.key.clone());
         }
         // What was in a folder before the folder itself: whoever reads only the first part of these

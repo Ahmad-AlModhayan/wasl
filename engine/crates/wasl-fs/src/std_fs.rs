@@ -60,6 +60,26 @@ impl StdFs {
         Ok(p)
     }
 
+    /// Makes the staged file ready to take the name `rel`: its time is set and it is on disk before
+    /// it does, so after a power cut the file is the old one or the whole new one, never a name
+    /// with nothing behind it. Returns the place and what will be there.
+    fn ready(&self, staged: &Path, rel: &str, mtime_ms: Option<i64>) -> io::Result<(PathBuf, FsEntry)> {
+        let target = self.path(rel)?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Some(ms) = mtime_ms.filter(|ms| *ms > 0) {
+            filetime::set_file_mtime(
+                staged,
+                FileTime::from_unix_time(ms.div_euclid(1000), (ms.rem_euclid(1000) * 1_000_000) as u32),
+            )?;
+        }
+        flush_file(staged)?;
+        let name = rel.rsplit('/').next().unwrap_or(rel).to_owned();
+        let new = entry(name, &fs::metadata(staged)?);
+        Ok((target, new))
+    }
+
     fn bin_path(&self, location: &str) -> io::Result<PathBuf> {
         // A bin location is one file name we made; anything else is refused.
         if location.is_empty() || location.contains(['/', '\\', '\0']) || location == "." || location == ".."
@@ -102,15 +122,152 @@ fn listed_exactly(p: &Path) -> bool {
     fs::read_dir(dir).is_ok_and(|rd| rd.filter_map(|e| e.ok()).any(|e| e.file_name() == name))
 }
 
-/// Moves `from` to `to`, copying when they are on different volumes.
+/// Runs what a test wants to happen at a named point (see `tests`); nothing in a real build.
+#[cfg(test)]
+macro_rules! moment {
+    ($point:literal) => {
+        tests::reached($point)
+    };
+}
+#[cfg(not(test))]
+macro_rules! moment {
+    ($point:literal) => {};
+}
+
+/// Moves `from` to `to`, copying when they are on different volumes. A file saved while it is
+/// copied stays, and the copy goes: the caller tries again.
 fn move_file(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            fs::copy(from, to)?;
-            fs::remove_file(from)
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    let before = stamp(from)?;
+    fs::copy(from, to)?;
+    if stamp(from)? != before {
+        let _ = fs::remove_file(to);
+        return Err(io::Error::other("the file was saved while it was moved"));
+    }
+    fs::remove_file(from)
+}
+
+/// Gives the file `from` the name `to`, which must be free: an error of kind `AlreadyExists` when
+/// it is not, in whatever spelling the disk takes for the same name. The disk decides in one step.
+/// Some can't (Android's shared storage, some network drives): there the name is looked at right
+/// before the move, and a file made between the two is still replaced.
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    match offered().and_then(|()| rename_new(from, to)) {
+        Err(e) if not_offered(&e) => {}
+        done => return done,
+    }
+    match fs::symlink_metadata(to) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} exists", to.display()),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
+        Err(e) => Err(e),
+    }
+}
+
+/// The disk's own rename that never replaces.
+#[cfg(unix)]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+}
+#[cfg(windows)]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    // `MoveFileExW` without its "replace" flag. The value would delete the file when dropped.
+    let mut file = tempfile::TempPath::try_from_path(long_path(from))?;
+    file.disable_cleanup(true);
+    file.persist_noclobber(long_path(to)).map_err(|e| e.error)
+}
+#[cfg(not(any(unix, windows)))]
+fn rename_new(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// `p` in the form Windows takes at any length. The standard library does this for its own calls.
+#[cfg(windows)]
+fn long_path(p: &Path) -> PathBuf {
+    if p.as_os_str().len() < 240 {
+        return p.to_owned();
+    }
+    match (p.parent().map(fs::canonicalize), p.file_name()) {
+        (Some(Ok(dir)), Some(name)) => dir.join(name),
+        _ => p.to_owned(),
+    }
+}
+
+/// Lets two files change places in one step. Windows has no such step.
+#[cfg(unix)]
+fn exchange(a: &Path, b: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE)?)
+}
+#[cfg(not(unix))]
+fn exchange(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// A test can take away the steps that not every disk has.
+fn offered() -> io::Result<()> {
+    #[cfg(test)]
+    if tests::PLAIN_DISK.get() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(())
+}
+
+/// Whether `e` says that this disk or system doesn't know the step, not that the step failed. Linux
+/// says "invalid argument" for a disk that doesn't.
+fn not_offered(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput)
+}
+
+/// What tells one saved state of a file from another.
+type Stamp = (u64, FileTime);
+
+fn stamp(p: &Path) -> io::Result<Stamp> {
+    let m = fs::symlink_metadata(p)?;
+    Ok((m.len(), FileTime::from_last_modification_time(&m)))
+}
+
+/// `held` is a file somebody saved in the moment it was exchanged for ours (`ours`, now at
+/// `target`): they change places again and ours goes. If what comes out isn't ours, somebody saved
+/// once more, and that newer file gets the name back in the same way.
+fn put_back(held: &Path, target: &Path, ours: Stamp) -> io::Result<()> {
+    let mut expected = ours;
+    loop {
+        let putting = stamp(held)?;
+        match exchange(held, target) {
+            Ok(()) if stamp(held)? == expected => return fs::remove_file(held),
+            Ok(()) => expected = putting,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match move_new(held, target) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                done => return done,
+            },
+            Err(e) => return Err(e),
         }
     }
+}
+
+/// A name next to `target` for a file that can't have its own back.
+fn beside(target: &Path) -> PathBuf {
+    let part = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
+    let ext = match part(target.extension()) {
+        e if e.is_empty() => e,
+        e => format!(".{e}"),
+    };
+    target.with_file_name(format!("{} (saved {}){ext}", part(target.file_stem()), now_ms()))
+}
+
+/// The end of an install: the new name is on disk. The entry is the staged file's own, read before
+/// it took the name, so a file somebody saves over it right after is not taken for ours.
+fn settled(target: &Path, new: FsEntry) -> FsEntry {
+    if let Some(parent) = target.parent() {
+        flush_dir(parent);
+    }
+    new
 }
 
 /// Writes `p`'s content to disk. Opened for writing, because Windows refuses to flush a handle
@@ -186,30 +343,83 @@ impl LocalFs for StdFs {
     }
 
     fn install(&self, staged: &Path, rel: &str, mtime_ms: Option<i64>) -> io::Result<FsEntry> {
-        let target = self.path(rel)?;
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if let Some(ms) = mtime_ms.filter(|ms| *ms > 0) {
-            filetime::set_file_mtime(
-                staged,
-                FileTime::from_unix_time(ms.div_euclid(1000), (ms.rem_euclid(1000) * 1_000_000) as u32),
-            )?;
-        }
-        // The new content is on disk before it takes the name: after a power cut the file is the
-        // old one or the whole new one, never a name with nothing behind it.
-        flush_file(staged)?;
+        let (target, new) = self.ready(staged, rel, mtime_ms)?;
         // Same folder: an atomic rename, so a crash leaves either the old state or the new file.
         // A rename only, never the copy fallback of `move_file`: the old file may share its bytes
         // with the bin copy (a hard link), and a copy would write through to both. The staged file
         // sits in the target's folder, so there is no other volume to cross. If the rename fails
         // (a program holds the target open) the error goes up and the next run tries again.
         fs::rename(staged, &target)?;
-        if let Some(parent) = target.parent() {
-            flush_dir(parent);
+        Ok(settled(&target, new))
+    }
+
+    fn install_new(&self, staged: &Path, rel: &str, mtime_ms: Option<i64>) -> io::Result<FsEntry> {
+        let (target, new) = self.ready(staged, rel, mtime_ms)?;
+        moment!("before the swap");
+        move_new(staged, &target)?;
+        moment!("after the swap");
+        Ok(settled(&target, new))
+    }
+
+    fn install_over(
+        &self,
+        staged: &Path,
+        rel: &str,
+        mtime_ms: Option<i64>,
+        seen: &FsEntry,
+        copy: Option<&str>,
+    ) -> io::Result<Option<FsEntry>> {
+        let (target, new) = self.ready(staged, rel, mtime_ms)?;
+        let copy = copy.map(|c| self.bin_path(c)).transpose()?;
+        let as_seen = |p: &Path| match fs::symlink_metadata(p) {
+            Ok(m) => Ok(m.is_file() && m.len() == seen.size && self::mtime_ms(&m) == seen.mtime_ms),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        };
+        moment!("before the last look");
+        if !as_seen(&target)? {
+            return Ok(None);
         }
-        let meta = fs::metadata(&target)?;
-        Ok(entry(rel.rsplit('/').next().unwrap_or(rel).to_owned(), &meta))
+        let ours = stamp(staged)?;
+        // The copy is a second name of the file being replaced: what is written into that file up
+        // to the swap can be read there after it.
+        let linked = copy
+            .as_deref()
+            .filter(|c| same_file::is_same_file(c, &target).unwrap_or(false));
+        moment!("before the swap");
+        match offered().and_then(|()| exchange(staged, &target)) {
+            // The two files changed places in one step, so what was replaced is there to look at.
+            Ok(()) => {
+                moment!("after the swap");
+                if as_seen(staged).unwrap_or(false) {
+                    let _ = fs::remove_file(staged);
+                    return Ok(Some(settled(&target, new)));
+                }
+                if let Err(e) = put_back(staged, &target, ours) {
+                    // It must not go with the staged file: it stays in the folder under a name of
+                    // its own.
+                    let _ = move_new(staged, &beside(&target));
+                    return Err(e);
+                }
+                return Ok(None);
+            }
+            Err(e) if not_offered(&e) => {}
+            Err(e) => return Err(e),
+        }
+        // Here the swap can't hand back what it replaced. A save that wrote into the old file is
+        // found through its copy. One that put another file in its place since the look above is
+        // not: that is the gap left on Windows and on disks that can't exchange two files.
+        fs::rename(staged, &target)?;
+        moment!("after the swap");
+        if let Some(copy) = linked
+            && !as_seen(copy).unwrap_or(true)
+            && stamp(&target).is_ok_and(|now| now == ours)
+            && fs::hard_link(copy, staged).is_ok()
+            && fs::rename(staged, &target).is_ok()
+        {
+            return Ok(None);
+        }
+        Ok(Some(settled(&target, new)))
     }
 
     fn mkdir(&self, rel: &str) -> io::Result<()> {
@@ -262,13 +472,10 @@ impl LocalFs for StdFs {
         let in_place =
             from != to && wasl_core::identity::same_name(from, to) && self.is_same_file(from, to)?;
         let (from, to) = (self.path(from)?, self.path(to)?);
-        if to.exists() && !in_place {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("{} exists", to.display()),
-            ));
+        match in_place {
+            true => fs::rename(from, to),
+            false => move_new(&from, &to),
         }
-        fs::rename(from, to)
     }
 
     fn is_same_file(&self, a: &str, b: &str) -> io::Result<bool> {
@@ -350,16 +557,22 @@ impl LocalFs for StdFs {
 
     fn restore_from_bin(&self, location: &str, rel: &str) -> io::Result<()> {
         let target = self.path(rel)?;
-        if target.exists() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("{rel} exists"),
-            ));
-        }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        move_file(&self.bin_path(location)?, &target)
+        let binned = self.bin_path(location)?;
+        match move_new(&binned, &target) {
+            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
+            done => return done,
+        }
+        // The bin is on another volume: a copy next to the place first, then the name.
+        let part = self.staging_path(rel)?;
+        let done = fs::copy(&binned, &part).and_then(|_| move_new(&part, &target));
+        if done.is_err() {
+            let _ = fs::remove_file(&part);
+            return done;
+        }
+        fs::remove_file(binned)
     }
 
     fn purge_from_bin(&self, location: &str) -> io::Result<()> {
@@ -367,5 +580,211 @@ impl LocalFs for StdFs {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             other => other,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+
+    type Saves = HashMap<&'static str, Box<dyn FnOnce()>>;
+    thread_local! {
+        static SAVES: RefCell<Saves> = RefCell::default();
+        pub(super) static PLAIN_DISK: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Called by the code under test at each named point.
+    pub(super) fn reached(point: &'static str) {
+        let save = SAVES.with_borrow_mut(|s| s.remove(point));
+        if let Some(save) = save {
+            save();
+        }
+    }
+    fn at(point: &'static str, save: impl FnOnce() + 'static) {
+        SAVES.with_borrow_mut(|s| s.insert(point, Box::new(save)));
+    }
+
+    struct Folder {
+        fs: StdFs,
+        root: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+    impl Folder {
+        fn new() -> Folder {
+            let dir = tempfile::tempdir().unwrap();
+            let (root, bin) = (dir.path().join("folder"), dir.path().join("bin"));
+            fs::create_dir_all(&root).unwrap();
+            Folder {
+                fs: StdFs::new(&root, &bin),
+                root,
+                _dir: dir,
+            }
+        }
+        fn staged(&self, rel: &str) -> PathBuf {
+            let staged = self.fs.staging_path(rel).unwrap();
+            fs::write(&staged, "arrived").unwrap();
+            staged
+        }
+        fn read(&self, rel: &str) -> String {
+            fs::read_to_string(self.root.join(rel)).unwrap()
+        }
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<_> = fs::read_dir(&self.root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+        /// Replaces `a.txt`, which holds "earlier" and is years old, with "arrived".
+        fn replace(&self) -> io::Result<Option<FsEntry>> {
+            let a = self.root.join("a.txt");
+            fs::write(&a, "earlier").unwrap();
+            filetime::set_file_mtime(&a, FileTime::from_unix_time(1_700_000_000, 0)).unwrap();
+            let seen = self.fs.stat("a.txt").unwrap().unwrap();
+            let copy = self.fs.bin_copy("a.txt").unwrap();
+            let staged = self.staged("a.txt");
+            self.fs
+                .install_over(&staged, "a.txt", Some(1_700_000_500_000), &seen, copy.as_deref())
+        }
+    }
+
+    /// A program that writes into the file that is there.
+    fn write_into(p: &Path, text: &'static str) -> impl FnOnce() + 'static {
+        let p = p.to_owned();
+        move || fs::write(p, text).unwrap()
+    }
+    /// A program that writes a new file and renames it over the one that is there.
+    fn save_over(p: &Path, text: &'static str) -> impl FnOnce() + 'static {
+        let p = p.to_owned();
+        move || {
+            let new = p.with_extension("new");
+            fs::write(&new, text).unwrap();
+            fs::rename(new, p).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_made_right_before_a_new_one_takes_its_name_stays() {
+        let f = Folder::new();
+        let staged = f.staged("a.txt");
+        // Where the disk has no such step, the look before the move is all there is.
+        for plain in [false, true] {
+            PLAIN_DISK.set(plain);
+            at("before the swap", write_into(&f.root.join("a.txt"), "by hand"));
+            let err = f.fs.install_new(&staged, "a.txt", None).unwrap_err();
+            assert_eq!(io::ErrorKind::AlreadyExists, err.kind(), "{err}");
+            assert_eq!("by hand", f.read("a.txt"));
+            assert_eq!("arrived", fs::read_to_string(&staged).unwrap());
+            fs::remove_file(f.root.join("a.txt")).unwrap();
+        }
+        f.fs.install_new(&staged, "a.txt", None).unwrap();
+        assert_eq!("arrived", f.read("a.txt"));
+    }
+
+    /// The disk says what one name is: `A.txt` and `a.txt` are where it folds case.
+    #[test]
+    fn another_spelling_of_the_name_is_the_same_place_where_the_disk_says_so() {
+        for plain in [false, true] {
+            PLAIN_DISK.set(plain);
+            for (theirs, arriving) in [("A.txt", "a.txt"), ("CAF\u{c9}.txt", "caf\u{e9}.txt")] {
+                let f = Folder::new();
+                let staged = f.staged(arriving);
+                at("before the swap", write_into(&f.root.join(theirs), "by hand"));
+                let done = f.fs.install_new(&staged, arriving, None);
+                assert_eq!("by hand", f.read(theirs));
+                if cfg!(any(windows, target_os = "macos")) {
+                    assert_eq!(io::ErrorKind::AlreadyExists, done.unwrap_err().kind());
+                } else {
+                    assert_eq!("arrived", f.read(&done.unwrap().name));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_save_right_after_the_swap_is_not_taken_for_the_file_that_was_put_there() {
+        let f = Folder::new();
+        let a = f.root.join("a.txt");
+        let staged = f.staged("a.txt");
+        at("after the swap", save_over(&a, "by hand"));
+        let new =
+            f.fs.install_new(&staged, "a.txt", Some(1_700_000_500_000))
+                .unwrap();
+        assert_eq!((7, 1_700_000_500_000), (new.size, new.mtime_ms));
+        assert_eq!("by hand", f.read("a.txt"));
+        at("after the swap", save_over(&a, "by hand"));
+        let new = f.replace().unwrap().unwrap();
+        assert_eq!((7, 1_700_000_500_000), (new.size, new.mtime_ms));
+        assert_eq!("by hand", f.read("a.txt"));
+    }
+
+    #[test]
+    fn a_file_nobody_touched_is_replaced_and_kept_in_the_bin() {
+        for plain in [false, true] {
+            PLAIN_DISK.set(plain);
+            let f = Folder::new();
+            assert_eq!(7, f.replace().unwrap().unwrap().size);
+            assert_eq!("arrived", f.read("a.txt"));
+            assert_eq!(vec!["a.txt"], f.names());
+            let kept = fs::read_dir(&f.fs.bin_dir).unwrap().next().unwrap().unwrap();
+            assert_eq!("earlier", fs::read_to_string(kept.path()).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_file_saved_after_its_bin_copy_is_not_replaced() {
+        for plain in [false, true] {
+            PLAIN_DISK.set(plain);
+            for point in ["before the last look", "before the swap"] {
+                let f = Folder::new();
+                let a = f.root.join("a.txt");
+                at(point, write_into(&a, "by hand!"));
+                assert_eq!(None, f.replace().unwrap(), "{plain} {point}");
+                assert_eq!("by hand!", f.read("a.txt"), "{plain} {point}");
+
+                // Another file put over it in the very last moment: only a disk that lets two
+                // files change places can tell.
+                if point == "before the swap" && (plain || cfg!(windows)) {
+                    continue;
+                }
+                let f = Folder::new();
+                let a = f.root.join("a.txt");
+                at(point, save_over(&a, "by hand!"));
+                assert_eq!(None, f.replace().unwrap(), "{plain} {point}");
+                assert_eq!("by hand!", f.read("a.txt"), "{plain} {point}");
+            }
+        }
+    }
+
+    /// Saved right before the swap and once more right after it: the later one is there.
+    #[test]
+    fn the_last_of_two_saves_around_the_swap_stays() {
+        for plain in [false, true] {
+            PLAIN_DISK.set(plain);
+            let f = Folder::new();
+            let a = f.root.join("a.txt");
+            at("before the swap", write_into(&a, "first save"));
+            at("after the swap", save_over(&a, "second save"));
+            f.replace().unwrap();
+            assert_eq!("second save", f.read("a.txt"));
+            assert_eq!(vec!["a.txt"], f.names());
+        }
+    }
+
+    #[test]
+    fn a_long_path_is_no_obstacle() {
+        let f = Folder::new();
+        let dir = ["a long folder name of about fifty letters, or so"; 6].join("/");
+        f.fs.mkdir(&dir).unwrap();
+        let rel = format!("{dir}/a.txt");
+        let staged = f.staged(&rel);
+        f.fs.install_new(&staged, &rel, None).unwrap();
+        assert_eq!("arrived", f.read(&rel));
+        let staged = f.staged(&rel);
+        let err = f.fs.install_new(&staged, &rel, None).unwrap_err();
+        assert_eq!(io::ErrorKind::AlreadyExists, err.kind(), "{err}");
     }
 }

@@ -123,18 +123,24 @@ impl Apply {
     /// is nothing to lose); a file where the plan saw none, a folder where it saw a file, or a file
     /// edited since is not.
     pub(crate) async fn as_planned(&self, rel: &str) -> Result<bool> {
-        let Some(expected) = &self.expected else {
-            return Ok(true);
-        };
+        Ok(self.expected.is_none() || self.look(rel).await?.0)
+    }
+
+    /// [`Apply::as_planned`], and what is there now.
+    async fn look(&self, rel: &str) -> Result<(bool, Option<FsEntry>)> {
         let r = rel.to_owned();
         let now = self.fs(move |fs| fs.stat(&r)).await?;
-        Ok(match (expected.get(&name_key(rel)), now) {
+        let Some(expected) = &self.expected else {
+            return Ok((true, now));
+        };
+        let as_planned = match (expected.get(&name_key(rel)), &now) {
             (_, None) => true,
             (None, Some(_)) => false,
             (Some(w), Some(n)) => {
                 w.is_dir == n.is_dir && (w.is_dir || (w.size == n.size && w.mtime == n.mtime_ms))
             }
-        })
+        };
+        Ok((as_planned, now))
     }
 
     /// Creates folder `rel` (and missing parents).
@@ -303,6 +309,8 @@ impl Apply {
 
     /// Puts the staged file at `rel`: flushes it, copies the file it replaces to the bin (when
     /// there is one), swaps the new file in with one atomic rename, then indexes the bin copy.
+    /// `None`: left alone, because what is there isn't what the plan saw, up to the swap itself as
+    /// far as the disk can tell ([`LocalFs::install_new`], [`LocalFs::install_over`]).
     pub(crate) async fn install(
         &self,
         staged: PathBuf,
@@ -339,12 +347,15 @@ impl Apply {
         .map_err(|e| EngineError::Other(e.to_string()))??;
         kill_point!(self, AfterFlush);
 
-        if !self.as_planned(rel).await? {
+        let (as_planned, old) = self.look(rel).await?;
+        if !as_planned {
             let _ = std::fs::remove_file(&staged);
             return Ok(None);
         }
-        let old_rel = rel.to_owned();
-        let old = self.fs(move |fs| fs.stat(&old_rel)).await?;
+        let Some(old) = old else {
+            kill_point!(self, AfterBin);
+            return self.install_new(staged, rel, mtime).await;
+        };
         let old_rel = rel.to_owned();
         // The copy is indexed right after it is made and before the swap, so a stop at any of the
         // points around the swap leaves no bin file the index does not know (it would never
@@ -353,7 +364,7 @@ impl Apply {
         // retention time clear the extra. If the index write itself fails, the copy is removed.
         let copy = match self.fs_raw(move |fs| fs.bin_copy(&old_rel)).await? {
             Ok(Some(location)) => {
-                let size = old.map_or(0, |o| o.size);
+                let size = old.size;
                 let id = match self.index_binned(key, rel, reason, location.clone(), size).await {
                     Ok(id) => id,
                     Err(e) => {
@@ -362,36 +373,64 @@ impl Apply {
                         return Err(e);
                     }
                 };
-                Some((location, id))
+                (location, id)
             }
-            Ok(None) => None,
+            // Deleted here since the look.
+            Ok(None) => {
+                kill_point!(self, AfterBin);
+                return self.install_new(staged, rel, mtime).await;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
                 // This file system (or this kind of item) can't copy to the bin: the old way, the
                 // bin first, then the install.
                 self.bin_untrimmed(key, rel, reason).await?;
-                None
+                kill_point!(self, AfterBin);
+                let installed = self.install_new(staged, rel, mtime).await?;
+                if installed.is_some() {
+                    let _ = self.trim_versions(key).await;
+                }
+                return Ok(installed);
             }
             Err(e) => return Err(EngineError::from_name_io(e)),
         };
         kill_point!(self, AfterBin);
-        let rel_owned = rel.to_owned();
-        let installed = match self.fs(move |fs| fs.install(&staged, &rel_owned, mtime)).await {
-            Ok(i) => i,
-            Err(e) => {
-                // Nothing was replaced: the copy is not a version anyone lost.
-                if let Some((loc, id)) = copy
-                    && self.fs(move |fs| fs.purge_from_bin(&loc)).await.is_ok()
-                {
-                    let _ = self.store.lock().remove_from_bin(&id);
-                }
-                return Err(e);
+        let (location, id) = copy;
+        let (rel_owned, to_swap, kept) = (rel.to_owned(), staged.clone(), location.clone());
+        let swapped = self
+            .fs(move |fs| fs.install_over(&to_swap, &rel_owned, mtime, &old, Some(&kept)))
+            .await;
+        if !matches!(swapped, Ok(Some(_))) {
+            // Nothing was replaced: the copy is not a version anyone lost.
+            if self.fs(move |fs| fs.purge_from_bin(&location)).await.is_ok() {
+                let _ = self.store.lock().remove_from_bin(&id);
             }
+        }
+        let Some(installed) = swapped? else {
+            let _ = std::fs::remove_file(&staged);
+            return Ok(None);
         };
         kill_point!(self, AfterRename);
         // Only now that the new file is in place: a swap that failed must not have cost an earlier
         // version. The file is installed, so a version that can't be removed waits for the next one.
         let _ = self.trim_versions(key).await;
         Ok(Some(installed))
+    }
+
+    /// Puts the staged file where nothing was. `None`: somebody made a file with that name in the
+    /// meantime, and it stays.
+    async fn install_new(&self, staged: PathBuf, rel: &str, mtime: Option<i64>) -> Result<Option<FsEntry>> {
+        let (r, to_move) = (rel.to_owned(), staged.clone());
+        match self.fs_raw(move |fs| fs.install_new(&to_move, &r, mtime)).await? {
+            Ok(installed) => {
+                kill_point!(self, AfterRename);
+                Ok(Some(installed))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&staged);
+                Ok(None)
+            }
+            Err(e) => Err(EngineError::from_name_io(e)),
+        }
     }
 
     /// Removes the file that was just uploaded in "upload then delete" mode, only while it is still
