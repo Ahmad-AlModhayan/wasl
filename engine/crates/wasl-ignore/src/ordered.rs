@@ -9,6 +9,8 @@
 //! - a leading `/` anchors the rule to the pair's root; without it the rule applies at any depth
 //! - a rule also covers everything below what it matches; one that ends in `/` covers only that
 //! - `(?i)` before the rule ignores case
+//! - in a rule that is plain text around one `**`, the two texts may share characters, as in
+//!   Syncthing: `a/**/b` also covers `a/b`. Without a leading `/` that holds in the root only.
 //!
 //! A folder that a rule leaves out is still walked, and kept, when an earlier `!` rule could keep
 //! something inside it.
@@ -99,13 +101,16 @@ impl Rule {
         let flags = if m.fold { "(?is)" } else { "(?s)" };
         let compile = |re: String| Regex::new(&re).map_err(|e| BadRule(e.to_string()));
         let rooted = pattern.strip_prefix('/');
-        let regex = match rooted {
-            Some(p) => compile(format!("{flags}^{}{below}$", translate(p)?))?,
-            None => {
-                let p = pattern.strip_prefix("**/").unwrap_or(&pattern);
-                compile(format!("{flags}^(?:.*/)?{}{below}$", translate(p)?))?
-            }
+        let (above, p) = match rooted {
+            Some(p) => ("", p),
+            None => ("(?:.*/)?", pattern.strip_prefix("**/").unwrap_or(&pattern)),
         };
+        let mut all = format!("{above}{}", translate(p)?);
+        for shared in overlaps(p, m.fold) {
+            all.push('|');
+            all.push_str(&regex::escape(&shared));
+        }
+        let regex = compile(format!("{flags}^(?:{all}){below}$"))?;
         let inside = match rooted.filter(|_| m.keep) {
             Some(p) => inside(p, flags),
             None => Inside::Anything,
@@ -156,6 +161,29 @@ fn inside(pattern: &str, flags: &str) -> Inside {
         re = format!("{p}(?:/{re})?");
     }
     Regex::new(&format!("{flags}^{re}$")).map_or(Inside::Anything, Inside::Matching)
+}
+
+/// For plain text around one `**`, the names that start with the first text and end with the second
+/// but are too short to hold both: `a/**/b` gives `a/b`, and `foo**oo` gives `foo`.
+fn overlaps(pattern: &str, fold: bool) -> Vec<String> {
+    let mut texts = vec![Vec::new()];
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' if chars.next_if_eq(&'*').is_some() => texts.push(Vec::new()),
+            '*' | '?' | '[' | '{' => return Vec::new(),
+            '\\' => texts.last_mut().expect("never empty").extend(chars.next()),
+            _ => texts.last_mut().expect("never empty").push(ch),
+        }
+    }
+    let [start, end] = &texts[..] else {
+        return Vec::new();
+    };
+    let same = |a: &char, b: &char| a == b || (fold && a.to_lowercase().eq(b.to_lowercase()));
+    (1..=start.len().min(end.len()))
+        .filter(|&n| start[start.len() - n..].iter().zip(end).all(|(a, b)| same(a, b)))
+        .map(|n| start.iter().chain(&end[n..]).collect())
+        .collect()
 }
 
 /// One pattern as a regular expression.

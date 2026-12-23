@@ -335,12 +335,21 @@ Syncthing's mark (`.stfolder`) or rules (`.stignore`), and what the rules become
 - `(?d)` lets Syncthing delete an ignored file that is in the way of deleting its folder. Wasl never
   deletes ignored files, so the rule is carried over without it and the folder stays.
 - Syncthing syncs hidden files; a pair that takes its folder over sets `sync_hidden`.
-- `.stfolder`, `.stversions`, `.stignore` and unfinished downloads (`.syncthing.*`, `~syncthing~*`)
-  never sync, in any pair.
-- Adding a rule deletes nothing anywhere: what it covers keeps its last version in the index at
-  sequence 0, which no device is told of, and goes on from there once the rule goes.
-  Removing one deletes nothing either: what is no longer here then comes back from the others, whose
-  indexes are read from the start again whenever the rules change.
+- `.stfolder`, `.stversions` and `.stignore` in the folder's root, and unfinished downloads
+  (`.syncthing.*`, `~syncthing~*`) anywhere, never sync, in any pair. Below the root the first three
+  sync like any other file, as in Syncthing.
+- Files named `*.sync-conflict-*`, which Syncthing makes when both sides changed a file, go on syncing
+  like any other file, as they do there.
+- Adding, changing or removing a rule never deletes a file on any device, and never replaces one
+  without a conflict copy.
+  - What a rule covers stays in the index at sequence 0, which no device is told of.
+  - When a file stops being left out, this device starts over with it: it gets a first version, with
+    no history, under a participant id this device didn't use before. So nothing that happened to it
+    on either side meanwhile counts as seen by the other. A file still here comes back to a device
+    that deleted it. The same content everywhere merges without a copy. A file that differs is a
+    conflict, and both texts are kept, also when only one side changed it.
+  - What is no longer here comes back from the others, whose indexes are read from the start again
+    whenever the rules change.
 - The rules belong to the pair on this device, as `.stignore` does: they aren't sent to the others.
 
 The first preview of a pair that syncs only with devices compares the folder with what each connected

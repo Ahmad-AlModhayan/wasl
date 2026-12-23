@@ -26,7 +26,7 @@ use wasl_core::{Action, LocalEntry, PlanSummary, RemoteEntry, SyncPlan};
 use wasl_fs::LocalFs;
 use wasl_ignore::{FileKind, IgnoreRules};
 use wasl_net::{DeviceId, IndexPage, Offer, PeerError, PeerLink, PeerResult, PeerService, ShareId};
-use wasl_store::{OLD_INDEX_LIMIT, OVERWRITTEN, Pair, SharedStore};
+use wasl_store::{OLD_INDEX_LIMIT, OVERWRITTEN, Pair, SharedStore, Store};
 
 use crate::apply::Apply;
 use crate::engine::Preview;
@@ -228,13 +228,7 @@ impl DeviceSync {
         if let Some(index) = s.load_index(&self.pair.id)? {
             return Ok(index);
         }
-        // No other index of this device starts where this one does, so the two name it alone.
-        let start = s.next_index_start(self.clock.now_ms())?;
-        let mut h = blake3::Hasher::new();
-        h.update(self.me.to_string().as_bytes());
-        h.update(&start.to_be_bytes());
-        let id = *h.finalize().as_bytes();
-        let me = ShortId::from_be_bytes(std::array::from_fn(|i| id[i]));
+        let (me, start) = new_participant(&s, self.me, self.clock.now_ms())?;
         Ok(Index::starting_after(me, start))
     }
 
@@ -283,7 +277,7 @@ impl DeviceSync {
             self.clock.now_ms(),
         );
         let mut index = self.load_index()?;
-        let pair = self.pair.clone();
+        let (pair, device) = (self.pair.clone(), self.me);
         let builder = crate::engine::rules_builder(&self.pair);
         // A name this disk maps (`a:b` on Windows) is found on disk under its local name and goes
         // back to the key the index holds it under.
@@ -365,6 +359,15 @@ impl DeviceSync {
                     hash,
                 });
             }
+            // Not left out any more, and still here: it starts over below as a new file. Its content
+            // is known, unless it was hashed again just now.
+            let mut fresh: Vec<String> = Vec::new();
+            for s in &mut scanned {
+                if let Some(e) = index.entries.get(&s.key).filter(|_| index.is_aside(&s.key)) {
+                    s.hash = s.hash.take().or_else(|| e.version.hash.clone());
+                    fresh.push(s.key.clone());
+                }
+            }
             scanned.append(&mut held_seen);
             // What a rule leaves out isn't in the scan, and must not read as deleted: the others
             // would delete their copies (SRS FR-G5). Its entry stays as it is, told to no one.
@@ -379,8 +382,7 @@ impl DeviceSync {
                     .collect()
             };
             // Gone here while a rule left it out, and the rule is gone too: that was no deletion for
-            // the others. It is marked gone without a new version, told to no one: it comes back
-            // from whoever has it, and a new file here goes on from its history.
+            // the others, and it comes back from whoever has it.
             let forgotten: Vec<String> = {
                 let kept: HashSet<&str> = scanned.iter().chain(&aside).map(|s| s.key.as_str()).collect();
                 index
@@ -391,14 +393,13 @@ impl DeviceSync {
                     .collect()
             };
             for k in &forgotten {
-                index.forget_quietly(k, now);
                 store.lock().forget_chunks(&pair_id, k)?;
             }
-            let back: Vec<String> = scanned
-                .iter()
-                .filter(|s| index.is_aside(&s.key))
-                .map(|s| s.key.clone())
-                .collect();
+            fresh.extend(forgotten.iter().cloned());
+            if !fresh.is_empty() {
+                let (me, _) = new_participant(&store.lock(), device, now)?;
+                index.start_over(&fresh, me);
+            }
             for s in &aside {
                 if index.set_aside(&s.key) {
                     touched.push(s.key.clone());
@@ -408,28 +409,20 @@ impl DeviceSync {
             let changes = index.apply_scan(&scanned, now);
             report.changed = changes.changed.len();
             report.moves = changes.moves.len();
-            for k in back {
-                // One that also changed is reported as its new version already.
-                if index.is_aside(&k) {
-                    index.report_again(&k);
-                    report.changed += 1;
-                }
-                touched.push(k);
-            }
             for k in &changes.changed {
                 if index.get(k).is_some_and(|v| v.deleted) {
                     store.lock().forget_chunks(&pair_id, k)?;
                 }
             }
             let before = now - TOMBSTONE_RETENTION_MS;
-            let pruned: Vec<String> = index
+            let mut pruned: Vec<String> = index
                 .entries
                 .iter()
                 .filter(|(_, e)| e.version.deleted && e.version.mtime < before)
                 .map(|(k, _)| k.clone())
                 .collect();
             index.prune_tombstones(before);
-            touched.extend(forgotten);
+            pruned.extend(forgotten);
             touched.extend(changes.changed);
             store
                 .lock()
@@ -587,9 +580,6 @@ impl DeviceSync {
             let (remote, _, truncated) = self.collect(*link, 0).await?;
             let mut report = PullReport::default();
             let remote = self.allowed(remote, &mut report)?;
-            if truncated {
-                notes.push(format!("Only the first {} items were compared.", remote.len()));
-            }
             if !report.refused.is_empty() {
                 notes.push(format!(
                     "This device can't hold these names, so they are left out: {}",
@@ -617,8 +607,23 @@ impl DeviceSync {
                     same.insert(k.clone());
                 }
             }
+            let mut not_read = 0;
             for (k, e) in &index.entries {
-                if e.version.deleted || e.seq == 0 || self.held(&clashing, k) {
+                if e.seq == 0 || self.held(&clashing, k) {
+                    continue;
+                }
+                if e.version.deleted {
+                    // Deleted here after the last change there: its next pull deletes it too.
+                    if let Some(v) = live.get(k.as_str()).filter(|v| !v.deleted)
+                        && e.version.vv.compare(&v.vv) == Causality::Dominates
+                    {
+                        out.entry(k.clone()).or_insert_with(|| Action::DeleteRemote {
+                            key: k.clone(),
+                            remote_id: String::new(),
+                            is_dir: v.is_dir,
+                            reason: "deleted here".into(),
+                        });
+                    }
                     continue;
                 }
                 let here = local_entry(&self.lp(k), &e.version, e.local_size, e.local_mtime);
@@ -641,10 +646,18 @@ impl DeviceSync {
                         }
                     }
                     Some(v) if e.version.vv.compare(&v.vv) == Causality::DominatedBy => {}
+                    // It may well have this one: its list wasn't read to the end.
+                    None if truncated => not_read += 1,
                     _ => {
                         out.entry(k.clone()).or_insert_with(|| sent(k, here, "new here"));
                     }
                 }
+            }
+            if truncated {
+                notes.push(format!(
+                    "Only the first {} items on the other device were compared. {not_read} more items here aren't counted.",
+                    remote.len()
+                ));
             }
             for step in steps {
                 let key = step_key(&step).to_owned();
@@ -652,8 +665,14 @@ impl DeviceSync {
                     continue;
                 }
                 let version = match step {
+                    // The same content: only its history is taken over.
+                    Step::Take { version, .. }
+                        if mine(&key).is_some_and(|e| e.version.same_content(&version)) =>
+                    {
+                        continue;
+                    }
                     Step::Take { version, .. } => version,
-                    // Gone here without anyone told (a rule left it out): it comes back.
+                    // Deleted here and changed there: it comes back.
                     Step::Conflict { winner, .. } if mine(&key).is_none() => winner,
                     _ => continue,
                 };
@@ -667,9 +686,6 @@ impl DeviceSync {
                         reason: "deleted on the other device".into(),
                     }
                 } else if version.is_dir {
-                    if mine(&key).is_some_and(|e| e.version.is_dir) {
-                        continue;
-                    }
                     Action::MkdirLocal {
                         key: key.clone(),
                         local_rel,
@@ -733,6 +749,7 @@ impl DeviceSync {
                     s.delete_local += 1;
                     sizes.insert(key.clone(), mine(key).map_or(0, |e| e.local_size));
                 }
+                Action::DeleteRemote { .. } => s.delete_remote += 1,
                 Action::Skip { key, .. } => {
                     s.skips += 1;
                     if let Some(e) = mine(key) {
@@ -1467,6 +1484,17 @@ fn sent(key: &str, local: LocalEntry, reason: &str) -> Action {
         name,
         reason: reason.to_owned(),
     }
+}
+
+/// An id no index of this device counted its changes under before, and the number an index that is
+/// new altogether starts after: no other start is the same, so it and the device name the id alone.
+fn new_participant(s: &Store, device: DeviceId, now_ms: i64) -> Result<(ShortId, u64)> {
+    let start = s.next_index_start(now_ms)?;
+    let mut h = blake3::Hasher::new();
+    h.update(device.to_string().as_bytes());
+    h.update(&start.to_be_bytes());
+    let id = *h.finalize().as_bytes();
+    Ok((ShortId::from_be_bytes(std::array::from_fn(|i| id[i])), start))
 }
 
 /// Changes whenever the rules of the pair do: its own settings, or a rule file in its folder.
