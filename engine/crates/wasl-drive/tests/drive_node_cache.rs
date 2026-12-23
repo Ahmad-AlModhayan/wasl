@@ -538,6 +538,25 @@ async fn list_subtree_of_my_drive_and_of_a_folder_lists() {
     );
 }
 
+/// My Drive can be named by its alias, while every item in it names it by its ID. Listed as empty,
+/// it would read as "every file deleted on Drive".
+#[tokio::test(start_paused = true)]
+async fn my_drive_named_by_its_alias_lists_the_same() {
+    let t = env().await;
+    t.seed_crawled();
+    for _ in 0..4 {
+        t.enqueue_changes(r#"{"newStartPageToken":"100","changes":[]}"#);
+    }
+
+    let by_id = t.cache.list_subtree(ACCOUNT, "ROOT", None).await.unwrap();
+    assert_eq!(3, by_id.entries.len());
+    let by_alias = t.cache.list_subtree(ACCOUNT, "root", None).await.unwrap();
+    assert_eq!(by_id, by_alias);
+    let by_id = t.cache.list_top_level(ACCOUNT, "ROOT", None).await.unwrap();
+    let by_alias = t.cache.list_top_level(ACCOUNT, "root", None).await.unwrap();
+    assert_eq!(by_id, by_alias);
+}
+
 // ================================================================ snapshot
 
 #[tokio::test(start_paused = true)]
