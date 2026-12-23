@@ -165,7 +165,8 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
   made for what had not. Otherwise both would look new here, and undo a deletion made elsewhere since.
   A folder like that which a program has open can't be removed yet. It stays noted (`unused:<pair>`),
   and every scan leaves it out and tries again. It is given up, and counts like any other folder, once
-  something is in it, once a folder is there again for the other devices, or after a day.
+  something is in it, once a folder is there again for the other devices and no step for it waits here,
+  or after a day. When another device has that folder again, it arrives in the empty one's place.
 - **What a pull leaves.** A step that waits for something the same pull deals with later is tried once
   more at its end. What is left then (a file open in a program, say) makes the folder run again by
   itself after 15 seconds, then after twice as long each time while nothing arrives, six times at most.
@@ -180,6 +181,28 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
 - The comparison is pure (no I/O) and property-tested: any interleaving of edits on 3 devices and
   Drive, delivered in any order, converges to one state; no change is lost except as a conflict
   copy; a delete is never undone by a stale peer.
+- **A file saved while a sync writes the same name** stays, and the step waits for the next run
+  (Drive downloads too). Where nothing was, the new file is put in place without replacing: the
+  disk refuses a name that is taken, in whatever spelling it takes for the same name. Where a file
+  was, Linux, Android and macOS let the two files change places, and what comes out is looked at:
+  if somebody saved it since, they change places again. What is recorded is the arriving file's own
+  size and time. A file that is to be deleted and was saved in the moment it went to the bin comes
+  back from there, and waits as well. A file read within two seconds of its own time is read once
+  more by the next scan, because a coarse clock can give a later save the same time.
+- **What is left of that gap** is the time between the last look at a place and the swap, well under
+  a millisecond on a disk in this computer:
+  - A program that puts a new file over the old one is not noticed on Windows, or on a disk where
+    two files can't change places (Android's shared storage, FAT, some network drives).
+  - One that writes into the old file is found after the swap there too, and its text put back, if
+    the bin could take a link to that file. It can't on Android's shared storage, on FAT, or when
+    the bin is on another disk. If another program holds the new file open by then, the text stays
+    in the bin.
+  - A new file is only looked for, not refused by the disk, on Android's shared storage, on some
+    network drives and on FAT disks in a Mac.
+  - Folders reached through Android's folder picker have the gap in all these cases, and a file
+    saved there in the moment it is deleted is in the bin. With "upload then delete" it is lost.
+  - If Wasl is stopped in the same moment, the file can be left in its folder under a name of digits
+    that ends in `.wasl-part`. No scan sees it there, and it goes when that folder is deleted.
 
 **Drive as a participant** (route `drive_and_devices`): each file Wasl uploads carries its vv in
 `appProperties["wasl.vv"]` (compact: per entry a varint short-ID index into the group's device
