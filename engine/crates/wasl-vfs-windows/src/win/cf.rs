@@ -14,7 +14,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use windows::Win32::Foundation::{
-    HANDLE, HLOCAL, LocalFree, NTSTATUS, STATUS_CLOUD_FILE_UNSUCCESSFUL, STATUS_SUCCESS,
+    ERROR_CLOUD_FILE_IN_USE, HANDLE, HLOCAL, LocalFree, NTSTATUS, STATUS_CLOUD_FILE_UNSUCCESSFUL,
+    STATUS_SUCCESS,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
@@ -331,8 +332,13 @@ pub fn hydrate(f: &File) -> io::Result<()> {
 
 /// Drops the file's content from the disk (it stays a placeholder at full size).
 pub fn dehydrate(f: &File) -> io::Result<()> {
-    // SAFETY: the handle is open with write access for the call; the whole file; synchronous.
-    unsafe { CfDehydratePlaceholder(handle(f), 0, -1, CF_DEHYDRATE_FLAG_NONE, None) }.map_err(os)
+    // Another program with the file open, if only for a moment (a scanner, an indexer), makes
+    // Windows refuse.
+    super::again_on(ERROR_CLOUD_FILE_IN_USE, || {
+        // SAFETY: the handle is open with write access for the call; the whole file; synchronous.
+        unsafe { CfDehydratePlaceholder(handle(f), 0, -1, CF_DEHYDRATE_FLAG_NONE, None) }
+    })
+    .map_err(os)
 }
 
 /// Makes a fully hydrated placeholder a regular file again.
