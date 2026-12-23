@@ -1,11 +1,16 @@
 //! The per-file sync baseline, one row per side.
 
 use crate::{Result, SIDE_DRIVE, SIDE_LOCAL, Store, StoreError, to_i64, to_u64};
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use std::collections::BTreeMap;
 use wasl_core::BaselineEntry;
 
 const NS_PER_MS: i64 = 1_000_000;
+
+/// How near a file's modification time may be to the moment it was recorded (or to the pair's last
+/// run) before that time stops telling a later edit apart: the coarsest file clock Wasl meets
+/// (FAT's 2 s).
+pub const RACY_MS: i64 = 2_000;
 
 impl Store {
     /// The baseline of a pair, by key.
@@ -84,6 +89,21 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the local row of `key` was written so soon after the file was modified that a
+    /// later edit could carry the same time (git's racy-clean rule).
+    pub fn baseline_was_racy(&self, pair_id: &str, key: &str) -> Result<bool> {
+        let racy = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(mtime_ns % ?4 != 0, 0) FROM file_state
+                 WHERE pair_id = ?1 AND key = ?2 AND side = ?3",
+                params![pair_id, key, SIDE_LOCAL, NS_PER_MS],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(racy.unwrap_or(false))
+    }
+
     /// Records several keys in one transaction (for bookkeeping-only plans).
     pub fn put_baselines<'a>(
         &mut self,
@@ -129,7 +149,7 @@ fn put(tx: &Transaction<'_>, pair_id: &str, e: &BaselineEntry) -> Result<()> {
             SIDE_LOCAL,
             e.is_dir,
             to_i64(e.local_size),
-            to_ns(e.local_mtime)?,
+            local_ns(e.local_mtime)?,
             e.local_hash,
             e.local_rel,
             e.export_mime,
@@ -185,4 +205,19 @@ fn empty_entry(key: &str, is_dir: bool) -> BaselineEntry {
 
 fn to_ns(ms: i64) -> Result<i64> {
     ms.checked_mul(NS_PER_MS).ok_or(StoreError::TimeOutOfRange(ms))
+}
+
+/// The time a local row holds: the file's, with one spare nanosecond when the row is written
+/// within [`RACY_MS`] of it ([`Store::baseline_was_racy`]). Every reader divides back to
+/// milliseconds, so only that question sees the mark.
+fn local_ns(mtime: i64) -> Result<i64> {
+    let ns = to_ns(mtime)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    Ok(if ns > 0 && mtime > now - RACY_MS {
+        ns.saturating_add(1)
+    } else {
+        ns
+    })
 }
