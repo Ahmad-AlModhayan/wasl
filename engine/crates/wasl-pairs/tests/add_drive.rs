@@ -1022,3 +1022,199 @@ async fn a_version_from_a_device_reaches_drive_in_the_same_run() {
     assert_eq!("second one", a.files()["notes.txt"]);
     assert_eq!("second one", on_drive(&drive)["notes.txt"]);
 }
+
+/// As `a_deletion_after_the_first_start_settles`, while a program on the first device holds another
+/// file open: Wasl can't read that one, so each of its runs with Drive is partly done.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_settles_while_a_program_holds_another_file_open() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (a, b, drive) = two().await;
+    a.write("keep.txt", "keep");
+    a.write("gone.txt", "gone");
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    a.write("open.txt", "open in a program");
+    let mut open = std::fs::OpenOptions::new();
+    let open = open
+        .read(true)
+        .share_mode(0)
+        .open(a.root.join("open.txt"))
+        .unwrap();
+    deletion_settles_while_partial(&a, &b, &drive).await;
+    drop(open);
+    settle(&a, &b).await;
+    assert_eq!("open in a program", b.files()["open.txt"]);
+    assert_eq!(a.files(), on_drive(&drive));
+}
+
+/// The same with a file that Drive refuses each time, on any system.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_settles_while_drive_refuses_another_file() {
+    let (a, b, drive) = two().await;
+    a.write("keep.txt", "keep");
+    a.write("gone.txt", "gone");
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    drive.poison("open.txt");
+    a.write("open.txt", "refused");
+    deletion_settles_while_partial(&a, &b, &drive).await;
+}
+
+async fn deletion_settles_while_partial(a: &Node, b: &Node, drive: &MemoryRemote) {
+    std::fs::remove_file(b.root.join("gone.txt")).unwrap();
+    b.ok(Trigger::Instant).await;
+    assert_eq!(RunStatus::Partial, a.run(Trigger::Schedule).await.status);
+    let there = on_drive(drive).contains_key("gone.txt");
+    assert!(!there, "it leaves Drive in the run that heard of it");
+    b.add_drive(drive).await.unwrap();
+    b.run(Trigger::Preview).await;
+    let mut seen = Vec::new();
+    for _ in 0..12 {
+        assert_eq!(RunStatus::Partial, a.run(Trigger::Schedule).await.status);
+        b.run(Trigger::Schedule).await;
+        let has = |m: BTreeMap<String, String>| m.contains_key("gone.txt");
+        seen.push([has(a.files()), has(b.files()), has(on_drive(drive))]);
+    }
+    assert!(
+        seen.iter().all(|s| s == &[false; 3]),
+        "it comes and goes: {seen:?}"
+    );
+}
+
+/// Everything asked of Drive so far.
+fn asked(drive: &MemoryRemote) -> u32 {
+    let calls = ["List", "ListTopLevel", "Download", "Export", "Upload"];
+    let more = ["CreateFolder", "Trash", "Whereabouts"];
+    calls.iter().chain(&more).map(|op| drive.calls(op)).sum()
+}
+
+/// A file that Drive refuses, or that a program holds open, can stay that way for hours. The runs
+/// meanwhile look at Drive once each, also when it differs from Drive's and other files come from the
+/// devices; only one in which the devices deleted or replaced something here looks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_that_stay_partial_do_not_ask_drive_twice() {
+    let (a, b, drive) = two().await;
+    a.write("stuck.txt", "as on Drive");
+    a.write("notes.txt", "0");
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    drive.poison("stuck.txt");
+    a.write("stuck.txt", "changed here, and refused by Drive");
+    a.run(Trigger::Schedule).await;
+    // Each run: the listing, and the one try to send the refused file.
+    let mut ten = Vec::new();
+    for what in ["nothing", "a new file", "a new version", "a deletion"] {
+        let (lists, all) = (drive.calls("List"), asked(&drive));
+        for n in 0..10 {
+            match what {
+                "a new file" => b.write(&format!("new {n}.txt"), "new"),
+                "a new version" => b.write("notes.txt", &"x".repeat(n + 2)),
+                "a deletion" => std::fs::remove_file(b.root.join(format!("new {n}.txt"))).unwrap(),
+                _ => {}
+            }
+            b.devices.sync_pair(&b.pair(), Trigger::Manual).await;
+            assert_eq!(RunStatus::Partial, a.run(Trigger::Schedule).await.status);
+        }
+        ten.push((what, drive.calls("List") - lists, asked(&drive) - all));
+    }
+    println!("ten runs each, listings and all requests: {ten:?}");
+    let lists: Vec<u32> = ten.iter().map(|t| t.1).collect();
+    assert_eq!([10, 10, 20, 20], lists[..], "{ten:?}");
+    assert_eq!(20, ten[0].2, "{ten:?}");
+}
+
+/// A run that Drive failed, that stopped to ask, or that wasn't to run at all doesn't look at Drive a
+/// second time, whatever the devices deleted; the first later one that goes through sends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_run_that_went_through_looks_at_drive_again() {
+    for why in [
+        "failed",
+        "signed out",
+        "asks first",
+        "paused",
+        "waits for its preview",
+    ] {
+        let (a, b, drive) = two().await;
+        a.write("gone.txt", "gone");
+        for n in 0..30 {
+            a.write(&format!("{n}.txt"), "one of many");
+        }
+        settle(&a, &b).await;
+        a.add_drive(&drive).await.unwrap();
+        if why != "waits for its preview" {
+            a.ok(Trigger::Preview).await;
+        }
+        std::fs::remove_file(b.root.join("gone.txt")).unwrap();
+        b.devices.sync_pair(&b.pair(), Trigger::Manual).await;
+        match why {
+            "failed" => drive.fail_next(
+                wasl_engine::Op::List,
+                DriveError::Http {
+                    code: 400,
+                    reason: None,
+                    message: "no".into(),
+                },
+            ),
+            "signed out" => *a.env.signed_out.lock().unwrap() = true,
+            "asks first" => {
+                for n in 0..30 {
+                    std::fs::remove_file(a.root.join(format!("{n}.txt"))).unwrap();
+                }
+            }
+            "paused" => a.change(|p| p.paused = true),
+            _ => {}
+        }
+        let (before, lists) = (on_drive(&drive), drive.calls("List"));
+        let r = a.run(Trigger::Schedule).await;
+        let (status, looks) = match why {
+            "failed" => (RunStatus::Failed, 1),
+            "signed out" => (RunStatus::Failed, 0),
+            "asks first" => (RunStatus::Blocked, 1),
+            "paused" => (RunStatus::Skipped, 0),
+            _ => (RunStatus::Success, 0),
+        };
+        assert_eq!(
+            (status, looks),
+            (r.status, drive.calls("List") - lists),
+            "{why}: {r:?}"
+        );
+        assert_eq!(before, on_drive(&drive), "{why}");
+        assert_eq!(why == "paused", a.files().contains_key("gone.txt"), "{why}");
+        if why == "failed" {
+            a.ok(Trigger::Schedule).await;
+            assert!(!on_drive(&drive).contains_key("gone.txt"));
+        }
+        if why == "asks first" {
+            assert!(a.pair().status.pending_approval, "still the person's to answer");
+        }
+    }
+}
+
+/// What failed in the first look at Drive can go through in the second: the run then ends well, as
+/// the folder's status says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_look_that_went_through_is_the_result() {
+    let (a, b, drive) = two().await;
+    a.write("gone.txt", "gone");
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    std::fs::remove_file(b.root.join("gone.txt")).unwrap();
+    b.devices.sync_pair(&b.pair(), Trigger::Manual).await;
+    a.write("late.txt", "late");
+    drive.fail_next(
+        wasl_engine::Op::Upload,
+        DriveError::Http {
+            code: 400,
+            reason: None,
+            message: "once".into(),
+        },
+    );
+    a.ok(Trigger::Schedule).await;
+    assert_eq!(Some(RunStatus::Success), a.pair().status.last_status);
+    assert_eq!(a.files(), on_drive(&drive));
+}

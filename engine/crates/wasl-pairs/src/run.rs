@@ -1,6 +1,7 @@
 //! Running a pair across its route: Drive, this person's devices, or both, as one result.
 
 use crate::Pairs;
+use std::collections::HashMap;
 use wasl_core::{Route, RunStatus, SyncMode};
 use wasl_devices::Devices;
 use wasl_engine::{Engine, EngineError, HOLD_MESSAGE, Preview, RunOutcome, STOPPED, Trigger};
@@ -138,10 +139,21 @@ impl Pairs {
         else {
             return PairRun::drive(drive);
         };
+        // A run that went through but for some items (a file a program holds open, one Drive refuses)
+        // leaves those as they are, run after run: only what the devices change now counts below.
+        let left = if drive.status == RunStatus::Partial {
+            self.apart_from_drive(&pair).await
+        } else {
+            HashMap::new()
+        };
         let with_devices = devices.sync_pair(&pair, trigger).await;
         // What the devices deleted or replaced here reaches Drive in this same run. Left for the next
         // one, it would be undone by a device that starts with this Drive folder meanwhile, and the two
         // could go on deleting and sending the file, or exchanging its two versions, by turns.
+        // Only after a run that Drive went through with. One that failed would fail again (signed out,
+        // no network, Drive full), and the next one that works sends it. One that stopped to ask waits
+        // for the person's answer, and one that was skipped wasn't to run: nothing starts Drive here
+        // that the person's own choices hold back.
         let (deleted, received) = with_devices
             .summary
             .as_ref()
@@ -149,14 +161,18 @@ impl Pairs {
         let deleted = deleted
             && pair.propagate_deletions
             && matches!(pair.method, SyncMode::TwoWay | SyncMode::UploadMirror);
-        if drive.status == RunStatus::Success && (deleted || (received && self.replaced_here(&pair).await)) {
+        let went = matches!(drive.status, RunStatus::Success | RunStatus::Partial);
+        if went && (deleted || (received && self.replaced_here(&pair, &left).await)) {
             // Not as a start from the preview: that would approve deletions nobody has seen.
             let again = match trigger {
                 Trigger::Preview => Trigger::Manual,
                 other => other,
             };
             let then = engine.sync(pair_id, again).await;
-            if !matches!(then.status, RunStatus::Success | RunStatus::Skipped) {
+            // The second pass tells how things stand now, also when what failed in the first went
+            // through. After two that went through, the first says what was done.
+            let news = then.status != RunStatus::Success || drive.status != RunStatus::Success;
+            if then.status != RunStatus::Skipped && news {
                 drive = then;
             }
         }
@@ -168,30 +184,42 @@ impl Pairs {
         }
     }
 
-    /// Whether a file here is another one than was last synced with Drive. Files that only came new
-    /// don't count: the device they come from sends them, and sent from here in the same moment they
-    /// could end up on Drive twice.
-    async fn replaced_here(&self, pair: &Pair) -> bool {
+    /// Whether a file here is another one than was last synced with Drive, and wasn't so already in
+    /// `left`. Files that only came new don't count: the device they come from sends them, and sent
+    /// from here in the same moment they could end up on Drive twice.
+    async fn replaced_here(&self, pair: &Pair, left: &HashMap<String, (u64, i64)>) -> bool {
         let uploads = !matches!(
             pair.method,
             SyncMode::DownloadOnly | SyncMode::DownloadThenDelete | SyncMode::DownloadMirror
         );
+        uploads
+            && self
+                .apart_from_drive(pair)
+                .await
+                .iter()
+                .any(|(rel, now)| left.get(rel) != Some(now))
+    }
+
+    /// The files here that are other ones than were last synced with Drive, with their size and time.
+    async fn apart_from_drive(&self, pair: &Pair) -> HashMap<String, (u64, i64)> {
         let Ok(rows) = self.store.lock().load_baseline(&pair.id) else {
-            return false;
+            return HashMap::new();
         };
         let root = std::path::PathBuf::from(&pair.local_root);
         let looked = tokio::task::spawn_blocking(move || {
-            rows.values().filter(|b| !b.is_dir).any(|b| {
-                std::fs::metadata(root.join(&b.local_rel)).is_ok_and(|m| {
-                    let changed = m
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-                    m.len() != b.local_size || changed.is_some_and(|t| t.as_millis() as i64 != b.local_mtime)
+            let files = rows.into_values().filter(|b| !b.is_dir);
+            files
+                .filter_map(|b| {
+                    let m = std::fs::metadata(root.join(&b.local_rel)).ok()?;
+                    let since = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).ok();
+                    let changed = m.modified().ok().and_then(since);
+                    let changed = changed.map_or(b.local_mtime, |t| t.as_millis() as i64);
+                    let now = (m.len(), changed);
+                    (now != (b.local_size, b.local_mtime)).then_some((b.local_rel, now))
                 })
-            })
+                .collect()
         });
-        uploads && looked.await.unwrap_or(false)
+        looked.await.unwrap_or_default()
     }
 
     /// The dry run of a pair by its route. One that syncs only with devices is compared with the

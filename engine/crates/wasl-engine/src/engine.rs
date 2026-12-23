@@ -1329,7 +1329,7 @@ impl Engine {
         let mut baseline = baseline;
         // Exports another device brought: their key by their name here.
         let mut brought: HashMap<String, String> = HashMap::new();
-        if with_devices {
+        if with_devices && remote_by_key.values().any(|r| r.google_mime.is_some()) {
             let trees = PlanInput {
                 remote: remote_by_key.clone(),
                 ..base_input.clone()
