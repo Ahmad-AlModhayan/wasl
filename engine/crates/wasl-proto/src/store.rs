@@ -1,7 +1,7 @@
 //! Persistence DTOs shared across the store, daemon IPC, FFI, and CLI.
 
 use crate::conditions::Conditions;
-use crate::model::{ConflictPolicy, DocsFormat, Reach, Route, SyncMode};
+use crate::model::{ConflictPolicy, DocsFormat, FindBy, Reach, Route, SyncMode};
 use crate::oplog::rules::OplogStatus;
 use crate::run::{ErrorKind, RunStatus};
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,9 @@ pub struct Pair {
     pub drive_id: Option<String>,
     pub route: Route,
     pub reach: Reach,
+    /// How the devices that share the folder find each other. Absent from an older app: automatic.
+    #[serde(default)]
+    pub find_by: FindBy,
     pub method: SyncMode,
     pub conflict_policy: ConflictPolicy,
     pub enabled: bool,
@@ -110,6 +113,7 @@ impl Pair {
             drive_id: None,
             route: Route::Drive,
             reach: Reach::Lan,
+            find_by: FindBy::Automatic,
             method: SyncMode::TwoWay,
             conflict_policy: ConflictPolicy::KeepBoth,
             enabled: true,

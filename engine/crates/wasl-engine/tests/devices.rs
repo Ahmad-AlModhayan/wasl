@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use wasl_core::{Action, Route};
 use wasl_engine::fault::{FaultPlan, Point};
@@ -1203,8 +1204,13 @@ async fn offers_are_the_pairs_that_list_the_asker() {
         )
     );
     assert!(a.service.offers(c).await.is_empty());
-    // A pair that would not be served is not offered either.
+    // Kept to Tailscale, it is still offered to a device that asks from the home network.
     let mut pair = a.store.lock().get_pair("p").unwrap().unwrap();
+    pair.find_by = wasl_proto::FindBy::Tailscale;
+    a.store.lock().update_pair(&pair).unwrap();
+    let near = a.service.from_remote("192.168.1.9:4000".parse().unwrap());
+    assert_eq!(1, near.offers(b).await.len());
+    // A pair that would not be served is not offered either.
     pair.enabled = false;
     a.store.lock().update_pair(&pair).unwrap();
     assert!(a.service.offers(b).await.is_empty());
@@ -3106,6 +3112,22 @@ async fn a_stop_anywhere_while_a_folder_is_made_again_changes_nothing() {
     );
 }
 
+/// An answer on its way ends once the folder is no longer served, not while the store can't be read.
+#[tokio::test]
+async fn an_answer_goes_on_while_the_store_is_busy_and_ends_with_a_no() {
+    let (a, b) = (Device::build(1, None, Disk::Stored), Device::new(2));
+    let db = rusqlite::Connection::open(a.root.parent().unwrap().join("wasl.db")).unwrap();
+    db.execute_batch("ALTER TABLE pairs RENAME TO away").unwrap();
+    assert!(a.service.chunk(b.key.id(), SHARE, [0; 32]).await.is_err());
+    let mut left = a.service.way_left(b.key.id(), SHARE);
+    let ended = tokio::time::timeout(Duration::from_millis(500), &mut left).await;
+    assert!(ended.is_err(), "a store that can't be read is no answer");
+    db.execute_batch("ALTER TABLE away RENAME TO pairs; UPDATE pairs SET enabled = 0")
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), left).await;
+    assert!(ended.is_ok(), "it is asked again");
+}
+
 /// B deleted the file and A took that. Then a new file of that name is made on B.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_file_there_is_not_called_deleted_here() {
@@ -3321,7 +3343,7 @@ async fn a_dropped_preview_scan_holds_the_pair_until_it_stops_reading() {
     assert!(scan.await.unwrap_err().is_cancelled());
     assert_eq!(2, Arc::strong_count(&lock), "freed while still reading");
     go_on.send(()).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while Arc::strong_count(&lock) > 1 {
             tokio::task::yield_now().await;
         }

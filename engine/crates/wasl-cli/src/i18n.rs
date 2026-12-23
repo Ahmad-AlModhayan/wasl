@@ -465,6 +465,10 @@ messages! {
     ListeningOn => "Other devices reach this computer on port {0}.", "تصل الأجهزة الأخرى إلى هذا الحاسوب على المنفذ {0}.";
     OnlyThisDevice => "No other device yet. Add one with: wasl device add",
         "لا يوجد جهاز آخر بعد. أضف جهازًا بالأمر: wasl device add";
+    NoDeviceKept => "No other device is kept on this computer yet. Waiting: {0}. Keep one with: wasl device keep <device>",
+        "لم يُعتمد أي جهاز آخر على هذا الحاسوب بعد. في انتظار الاعتماد: {0}. اعتمد جهازًا بالأمر: wasl device keep <الجهاز>";
+    PairNotForNew => "Not offered to devices this computer hasn't kept yet: {0}. Keep one with: wasl device keep <device>",
+        "لم يُعرض على أجهزة لم يعتمدها هذا الحاسوب بعد: {0}. اعتمد جهازًا بالأمر: wasl device keep <الجهاز>";
     PairShowCode => "On the new device, open Wasl and type this code (or run: wasl device join <code>):",
         "على الجهاز الجديد، افتح وصل واكتب هذا الرمز (أو نفّذ: wasl device join <الرمز>):";
     PairShowQr => "Or scan this code as a QR:", "أو امسح هذا الرمز على هيئة QR:";
@@ -492,6 +496,8 @@ messages! {
         "يُزامَن {0} مع المجلد نفسه على أجهزتك الأخرى.";
     PairUnshared => "{0} no longer syncs with your devices.", "لم يعد {0} يُزامَن مع أجهزتك.";
     DeviceNew => "New: not kept here yet", "جديد: لم يُعتمد هنا بعد";
+    DeviceWaiting => "{0} is one of your devices, and this computer hasn't kept it yet. Until you keep it, it gets no folder from this computer. Keep it: wasl device keep <device>. If it isn't yours, remove it: wasl device remove <device>",
+        "{0} من أجهزتك ولم يعتمده هذا الحاسوب بعد. لن يصله أي مجلد من هذا الحاسوب حتى تعتمده. اعتمده: wasl device keep <الجهاز>. وإن لم يكن لك فأزله: wasl device remove <الجهاز>";
     DeviceArrived => "{0} added {1} to your devices. Until you keep it, it gets no folder from this computer. Keep it: wasl device keep <device>. If it isn't yours, remove it: wasl device remove <device>",
         "أضاف {0} الجهاز {1} إلى أجهزتك. لن يصله أي مجلد من هذا الحاسوب حتى تعتمده. اعتمده: wasl device keep <الجهاز>. وإن لم يكن لك فأزله: wasl device remove <الجهاز>";
     DeviceKept => "{0} now gets the folders you share with all your devices.",
@@ -618,7 +624,7 @@ messages! {
     VaultUpgrading => "Copying {0} into a new vault. Every file passes through this computer, so this takes a while; if it stops, run the same command again.", "يُنسخ {0} إلى خزنة جديدة. يمر كل ملف بهذا الحاسوب فيستغرق ذلك وقتًا؛ إن توقف فشغّل الأمر نفسه مرة أخرى.";
     VaultUpgraded => "Copied {0} into {1}: {2} files ({3}); {4} were already there.", "نُسخت {0} إلى {1}: {2} ملف ({3})؛ {4} كانت موجودة من قبل.";
     VaultNotCopied => "Not copied: {0}", "لم يُنسخ: {0}";
-    VaultUpgradeNext => "The old vault and its pairs are unchanged. Next: add a pair or view on the new vault's folder, check it, then remove the old pair (docs/ENCRYPTION.md §11.12).", "لم تتغير الخزنة القديمة ولا روابطها. التالي: أضف ربطًا أو عرضًا على مجلد الخزنة الجديدة، وتحقق منه، ثم احذف الربط القديم (docs/ENCRYPTION.md §11.12).";
+    VaultUpgradeNext => "The old vault and its pairs are unchanged. Next: add a pair or view on the new vault's folder, check it, then remove the old pair.", "لم تتغير الخزنة القديمة ولا روابطها. التالي: أضف ربطًا أو عرضًا على مجلد الخزنة الجديدة، وتحقق منه، ثم احذف الربط القديم.";
 }
 
 #[cfg(test)]
@@ -663,6 +669,15 @@ mod tests {
                 !ar.contains("جوجل") && !ar.contains("درايف"),
                 "{m:?}: Drive stays untranslated"
             );
+        }
+    }
+
+    #[test]
+    fn no_message_names_a_file_of_the_source() {
+        for m in M::ALL {
+            for lang in [Lang::En, Lang::Ar] {
+                assert!(!m.text(lang).contains("docs/"), "{m:?}");
+            }
         }
     }
 
