@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 const MAX_AGE: Duration = Duration::from_secs(30);
 /// How long a question may take before the last answer is no longer shown.
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the very first status of a folder waits, so a healthy drive shows at once.
-const FIRST_WAIT: Duration = Duration::from_millis(200);
+/// How long status waits for a question it has just put, so a healthy drive's answer is never an
+/// old one. A drive slower than this is waited for once per question.
+const WAIT: Duration = Duration::from_millis(200);
 
 /// What a question to the system found: which volume holds the folder, and its free bytes.
 type Answer = Option<(String, u64)>;
@@ -27,7 +28,7 @@ pub struct FreeSpace {
     probe: Mutex<Probe>,
     max_age: Duration,
     timeout: Duration,
-    first_wait: Duration,
+    wait: Duration,
     state: Arc<(Mutex<State>, Condvar)>,
 }
 
@@ -54,17 +55,17 @@ fn locked(state: &Mutex<State>) -> MutexGuard<'_, State> {
 
 impl Default for FreeSpace {
     fn default() -> FreeSpace {
-        FreeSpace::with(Arc::new(ask), MAX_AGE, TIMEOUT, FIRST_WAIT)
+        FreeSpace::with(Arc::new(ask), MAX_AGE, TIMEOUT, WAIT)
     }
 }
 
 impl FreeSpace {
-    fn with(probe: Probe, max_age: Duration, timeout: Duration, first_wait: Duration) -> FreeSpace {
+    fn with(probe: Probe, max_age: Duration, timeout: Duration, wait: Duration) -> FreeSpace {
         FreeSpace {
             probe: Mutex::new(probe),
             max_age,
             timeout,
-            first_wait,
+            wait,
             state: Arc::default(),
         }
     }
@@ -87,16 +88,13 @@ impl FreeSpace {
         let volume = state.volumes.entry(key.clone()).or_default();
         if volume.asking.is_none() && volume.answered.is_none_or(|at| at.elapsed() >= self.max_age) {
             volume.asking = Some(Instant::now());
-            let first = volume.answered.is_none();
             self.ask_apart(key.clone(), folder.to_owned());
-            if first {
-                state = answered
-                    .wait_timeout_while(state, self.first_wait, |s| {
-                        s.volumes.get(&key).is_some_and(|v| v.asking.is_some())
-                    })
-                    .unwrap_or_else(|p| p.into_inner())
-                    .0;
-            }
+            state = answered
+                .wait_timeout_while(state, self.wait, |s| {
+                    s.volumes.get(&key).is_some_and(|v| v.asking.is_some())
+                })
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
         }
         let key = state.volume_of.get(folder).map_or(folder, String::as_str);
         let volume = state.volumes.get(key)?;
@@ -245,8 +243,8 @@ mod tests {
         let (probe, go, asked) = held("v", 7);
         go.send(()).unwrap();
         // Every answer is old at once, and a question is overdue after 100 ms.
-        let free = FreeSpace::with(probe, Duration::ZERO, Duration::from_millis(100), LONG);
-        assert_eq!(Some(7), free.get("/sync"));
+        let free = FreeSpace::with(probe, Duration::ZERO, Duration::from_millis(100), SHORT);
+        until(|| free.get("/sync") == Some(7));
         assert_eq!(
             Some(7),
             free.get("/sync"),
@@ -259,6 +257,19 @@ mod tests {
         assert_eq!(2, asked.load(Ordering::SeqCst));
         go.send(()).unwrap();
         until(|| free.get("/sync") == Some(7));
+    }
+
+    #[test]
+    fn an_old_answer_is_asked_again_before_it_is_shown() {
+        let free_now = Arc::new(AtomicUsize::new(0));
+        let read = free_now.clone();
+        let probe: Probe =
+            Arc::new(move |_: &str| Some(("v".to_owned(), read.load(Ordering::SeqCst) as u64)));
+        let free = FreeSpace::with(probe, Duration::ZERO, LONG, LONG);
+        assert_eq!(Some(0), free.get("/sync"));
+        // The drive has room again: a healthy one says so at once, not at the call after.
+        free_now.store(7, Ordering::SeqCst);
+        assert_eq!(Some(7), free.get("/sync"));
     }
 
     #[test]

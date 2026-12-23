@@ -593,16 +593,23 @@ fn a_folders_size_is_stored_at_the_end_of_a_run_and_read_from_there() {
     );
     assert_eq!(Some(2), s.store_folder_bytes("p").unwrap());
     assert_eq!(Some(2), s.folder_bytes("p").unwrap());
-    // Nothing stored while a first run is going: added up each time, not kept half done.
+    // Nothing stored (a pair synced by an older build): added up, and reading it writes nothing,
+    // so a size read in the middle of a run is never the one kept.
     s.remove_setting("folder_bytes:p").unwrap();
     assert_eq!(Some(2), s.folder_bytes("p").unwrap());
     assert_eq!(None, s.setting("folder_bytes:p").unwrap());
-    // Nothing stored after a run (a pair synced by an older build): worked out once.
-    let mut ran = s.get_pair("p").unwrap().unwrap().status;
-    ran.last_run_at = Some(1);
-    s.set_pair_status("p", &ran).unwrap();
-    assert_eq!(Some(2), s.folder_bytes("p").unwrap());
+    // Whatever ends a run stores the size: a restore as much as a sync.
+    s.start_run("r1", "p", "manual", 1).unwrap();
+    s.finish_run("r1", RunStatus::Success, &Default::default(), None, 2)
+        .unwrap();
     assert_eq!(Some("2".into()), s.setting("folder_bytes:p").unwrap());
+    // A run cut off by a crash leaves no size to trust.
+    s.start_run("r2", "p", "manual", 3).unwrap();
+    s.put_baseline("p", &entry("c.txt")).unwrap();
+    s.close_stale_runs("interrupted", 4).unwrap();
+    assert_eq!(None, s.setting("folder_bytes:p").unwrap());
+    assert_eq!(Some(3), s.folder_bytes("p").unwrap());
+    s.store_folder_bytes("p").unwrap();
     s.delete_pair("p").unwrap();
     assert_eq!(None, s.setting("folder_bytes:p").unwrap(), "gone with the pair");
 }

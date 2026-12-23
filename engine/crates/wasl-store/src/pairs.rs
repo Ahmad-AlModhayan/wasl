@@ -130,7 +130,7 @@ pub fn repointed(before: &Pair, after: &Pair) -> bool {
 
 /// The settings row holding a pair's folder size. A row of `settings`, not a column, so a build
 /// without it opens the database unchanged.
-fn folder_bytes_key(pair_id: &str) -> String {
+pub(crate) fn folder_bytes_key(pair_id: &str) -> String {
     format!("folder_bytes:{pair_id}")
 }
 
@@ -226,35 +226,23 @@ impl Store {
 
     /// Bytes in the pair's folder at its last sync, as stored when that run ended
     /// ([`Store::store_folder_bytes`]), so every status answer can carry it without adding up
-    /// every file. A pair with nothing stored yet has it added up here: one synced by an older
-    /// build has it stored too, one whose first run is still going does not, so its size keeps
-    /// growing with the run. None before the first sync.
+    /// every file. With nothing stored (before the first run ends, or a pair synced by an older
+    /// build) it is added up here, and not kept: only the end of a run stores it. None before
+    /// the first sync.
     pub fn folder_bytes(&self, pair_id: &str) -> Result<Option<u64>> {
         match self
             .setting(&folder_bytes_key(pair_id))?
             .and_then(|v| v.parse().ok())
         {
             Some(bytes) => Ok(Some(bytes)),
-            None if self.has_run(pair_id)? => self.store_folder_bytes(pair_id),
             None => self.sum_folder_bytes(pair_id),
         }
     }
 
-    fn has_run(&self, pair_id: &str) -> Result<bool> {
-        let ran = self
-            .conn
-            .query_row(
-                "SELECT last_run_at IS NOT NULL FROM pairs WHERE id = ?1",
-                [pair_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(ran.unwrap_or(false))
-    }
-
     /// Works the folder's size out and stores it for [`Store::folder_bytes`]: the sizes the
     /// pair's baseline records for this device's side, or the devices index for a pair that only
-    /// syncs with devices. Called when a run ends.
+    /// syncs with devices. Called when a run ends, and by device sync, which records no run of its
+    /// own for a pair that also syncs with Drive.
     pub fn store_folder_bytes(&self, pair_id: &str) -> Result<Option<u64>> {
         let bytes = self.sum_folder_bytes(pair_id)?;
         match bytes {
