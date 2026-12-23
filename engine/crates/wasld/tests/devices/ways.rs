@@ -406,23 +406,78 @@ async fn a_choice_taken_back_at_once_goes_on_over_the_connection_that_fits() {
 
 /// A previews B's many files over a slow connection, and B chooses another way in the middle.
 async fn preview_cut_by_the_other(a: &Node, b: &Node) -> Result<wasl_engine::Preview, wasl_ipc::RemoteError> {
-    let way = Way::new(TAILSCALE, b).await;
+    let way = many_files_over(a, b, TAILSCALE, 100_000).await;
+    let choose = choose_after(&way, b, json!({ "find_by": "home_network" }));
+    let (preview, ()) = tokio::join!(preview_of(a), choose);
+    assert_eq!(Some("folder.refused_way"), note(a).as_deref());
+    preview
+}
+
+/// B has many files, and A reaches it over `net`, which carries `rate` bytes a second.
+async fn many_files_over(a: &Node, b: &Node, net: &str, rate: u64) -> Way {
+    let way = Way::new(net, b).await;
     devices(a).connect(way.addr).await.unwrap();
     for i in 0..2000 {
         std::fs::write(b.root.join(format!("of B {i:0>64}")), b"b").unwrap();
     }
     b.daemon.run("p", Trigger::Manual).await;
-    way.meter.rate.store(100_000, SeqCst);
+    way.meter.rate.store(rate, SeqCst);
+    way
+}
+
+/// `change` is saved on `n` once `way` has carried some of the list of files.
+async fn choose_after(way: &Way, n: &Node, change: Value) {
     let start = way.carried();
-    let choose = async {
-        while way.carried() < start + 50_000 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    while way.carried() < start + 50_000 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    save(n, change).await.unwrap();
+}
+
+/// No other folder keeps the connection open, and it is so slow that it is closed before the other
+/// device can be asked why: the reason comes with its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_closed_with_the_choice_still_says_why() {
+    let home_only = json!({ "find_by": "home_network", "reach": "lan" });
+    for preview in [true, false] {
+        let (a, b) = two();
+        let way = many_files_over(&a, &b, INTERNET, 60_000).await;
+        let choose = choose_after(&way, &b, home_only.clone());
+        if preview {
+            tokio::join!(refused_as(&a, "folder.refused_way", Some("Desktop")), choose);
+        } else {
+            let (run, ()) = tokio::join!(a.daemon.run("p", Trigger::Manual), choose);
+            assert!(
+                !matches!(run.status, RunStatus::Partial | RunStatus::Failed),
+                "{run:?}"
+            );
         }
-        find_by(b, "home_network").await.unwrap();
-    };
-    let (preview, ()) = tokio::join!(preview_of(a), choose);
-    assert_eq!(Some("folder.refused_way"), note(a).as_deref());
-    preview
+        eventually("the connection is closed", || devices(&a).connected().is_empty()).await;
+        assert_eq!(Some("folder.refused_way"), note(&a).as_deref());
+        if !preview {
+            // Synced before, so nothing else holds the folder.
+            let s = a.daemon.store.lock();
+            let mut st = s.get_pair("p").unwrap().unwrap().status;
+            st.last_success_at = Some(1);
+            s.set_pair_status("p", &st).unwrap();
+        }
+        if !preview {
+            assert_eq!("folder.refused_way", folder_now(&a).words.key);
+        }
+    }
+}
+
+/// The connection ends the same way when the folder is switched off there: then nothing is said
+/// about a way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_switched_off_there_is_not_said_to_go_another_way() {
+    let (a, b) = two();
+    let way = many_files_over(&a, &b, INTERNET, 60_000).await;
+    let choose = choose_after(&way, &b, json!({ "enabled": false }));
+    let (refused, ()) = tokio::join!(preview_of(&a), choose);
+    let key = refused.unwrap_err().entry.expect("words of the catalogue").key;
+    assert!(key.starts_with("wait."), "{key}");
+    assert_ne!(Some("folder.refused_way"), note(&a).as_deref());
 }
 
 #[tokio::test(flavor = "multi_thread")]

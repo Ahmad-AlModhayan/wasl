@@ -4941,6 +4941,20 @@ async fn a_sync_another_device_breaks_off_is_tried_again_and_then_needs_the_pers
     assert!(!now.words.text.contains("Google"), "{}", now.words.text);
 }
 
+/// Never a raw error: the words name the device, whether its connection broke or it couldn't answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_another_device_breaks_off_says_what_happened() {
+    let b = node("Desktop");
+    let (c, asked) = with_lists(&b, &[false]).await;
+    refused_as(&b, "wait.device_no_answer", Some("Tablet")).await;
+    asked.notified().await;
+    let cut = async {
+        asked.notified().await;
+        c.close();
+    };
+    tokio::join!(refused_as(&b, "wait.device_not_connected", Some("Tablet")), cut);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_that_broke_off_and_left_is_waited_for() {
     use wasl_proto::{FolderState, WaitReason};

@@ -255,6 +255,8 @@ pub type OpenFolder = Arc<dyn Fn(&Pair) -> wasl_engine::Result<Arc<dyn LocalFs>>
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 /// How long a run waits for a connection the way that was chosen in the middle of it.
 const NEW_WAY_WAIT: Duration = Duration::from_secs(10);
+/// How often a preview starts over because a connection broke, before it says so.
+const PREVIEW_CUTS: u32 = 3;
 
 /// A pair's place in `Devices::running`, freed when dropped.
 struct RunningPlace<'a> {
@@ -1106,9 +1108,12 @@ impl Devices {
         peers.iter().find_map(|p| {
             let id = DeviceId::parse(&p.device_id)
                 .ok()
-                .filter(|id| there.contains(id))?;
+                .filter(|id| *id != self.key.id())?;
+            // Also once it is gone: refusing the way can be what ended the connection.
             let which = if refused_by.get(&(pair.id.clone(), id)) == Some(&pair.find_by) {
                 OtherWay::RefusedThere
+            } else if !there.contains(&id) {
+                return None;
             } else if self.service.refused_way(pair, id) {
                 OtherWay::RefusedHere
             } else {
@@ -2257,9 +2262,22 @@ impl Devices {
         };
         let links: Vec<QuicLink> = self.links().values().cloned().collect();
         for link in links.iter().filter(|l| beyond(l.peer(), l.remote_addr())) {
-            link.close();
+            link.close_for_other_way(&self.shared_with(link.peer()));
         }
-        self.endpoint.close_accepted_from(beyond);
+        self.endpoint
+            .close_accepted_from(beyond, |peer| self.shared_with(peer));
+    }
+
+    /// The folders that sync with `peer`, by the rule that decides whom each is served to.
+    fn shared_with(&self, peer: DeviceId) -> Vec<ShareId> {
+        let s = self.store.lock();
+        let pairs = s.list_pairs().unwrap_or_default();
+        let served = pairs
+            .iter()
+            .filter(|p| syncs(p) && s.share_allows(&p.id, &peer.to_string()).unwrap_or(false));
+        served
+            .filter_map(|p| ShareId::from_hex(&s.share_id(&p.id).ok()??))
+            .collect()
     }
 
     /// Devices connected now.
@@ -2611,10 +2629,11 @@ impl Devices {
     }
 
     /// The member at the other end of `link` leaves the folder out of what it shares: asks whether
-    /// that is only for the way this device asked, keeps the answer for the folder's status and
+    /// that is only for the way this device asked (a connection it closed can say so too), keeps the answer for the folder's status and
     /// returns it. A member on an earlier version doesn't know the question, and nothing is said.
     async fn ask_other_way(&self, link: &RunLink<'_>, share: ShareId, pair: &Pair) -> bool {
-        let refused = link.link.other_way(share).await.unwrap_or(false);
+        let asked = link.link.other_way(share).await;
+        let refused = asked.unwrap_or_else(|_| link.link.closed_for_other_way(share));
         let key = (pair.id.clone(), link.peer());
         let new = if refused {
             self.refused_by().insert(key, pair.find_by.clone()).is_none()
@@ -2685,7 +2704,7 @@ impl Devices {
         // The scan keeps the lock too: a caller that drops this preview doesn't free the pair while
         // its files are still being read.
         let pair_lock = Arc::new(pair_lock);
-        let mut scanned = false;
+        let (mut scanned, mut cut) = (false, 0);
         let mut unread = Vec::new();
         let (mut preview, silent, waiting) = loop {
             // As in a run: the way chosen by now, and the devices that share the pair for it.
@@ -2707,16 +2726,27 @@ impl Devices {
                 };
                 // Cut short by a choice on either side: once more, with those that share it now.
                 for link in &links {
-                    if link.left() || link.shared().await.is_ok_and(|s| !s.contains(&share)) {
+                    if link.left() {
+                        return Ok(None);
+                    }
+                    if link.leaves_out(share).await {
+                        self.ask_other_way(link, share, &now).await;
                         return Ok(None);
                     }
                 }
                 // Left, and the choice taken back since.
                 if left.load(Ordering::Relaxed) {
-                    Ok(None)
-                } else {
-                    Err(e)
+                    return Ok(None);
                 }
+                let Some(link) = links.iter().find(|l| l.failed.load(Ordering::Relaxed)) else {
+                    return Err(e);
+                };
+                // Its connection broke: once more over another, or with the other devices.
+                if !link.link.is_open() && cut < PREVIEW_CUTS {
+                    return Ok(None);
+                }
+                let values = self.names_of(&[link.peer()]).folder(&pair.name);
+                Err(EngineError::said("wait.device_no_answer", values))
             };
             let heard = tokio::select! {
                 h = heard => h?,
@@ -2725,6 +2755,7 @@ impl Devices {
             if let Some(done) = heard {
                 break done;
             }
+            cut += 1;
         };
         for note in unread {
             preview.plan.summary.warn(note.clone());
@@ -2776,6 +2807,13 @@ impl Devices {
         Ok(preview)
     }
 
+    /// The names of these devices, for a sentence.
+    fn names_of(&self, of: &[DeviceId]) -> Values {
+        let members = self.members();
+        let named = members.iter().filter(|m| of.contains(&m.id));
+        Values::default().device(named.map(|m| m.name.as_str()).collect::<Vec<_>>().join(", "))
+    }
+
     /// The connected devices that have the pair's folder, or why there are none.
     async fn links_sharing<'a>(
         &'a self,
@@ -2783,11 +2821,7 @@ impl Devices {
         share: ShareId,
         left: &'a AtomicBool,
     ) -> wasl_engine::Result<Vec<RunLink<'a>>> {
-        let names = |of: &[DeviceId]| {
-            let members = self.members();
-            let named = members.iter().filter(|m| of.contains(&m.id));
-            Values::default().device(named.map(|m| m.name.as_str()).collect::<Vec<_>>().join(", "))
-        };
+        let names = |of: &[DeviceId]| self.names_of(of);
         // The devices the pair is shared with here, connected or not.
         let offered: Vec<DeviceId> = {
             let members = self.members();
@@ -2818,6 +2852,12 @@ impl Devices {
         }
         if !links.is_empty() {
             return Ok(links);
+        }
+        if another_way.is_empty() && without.is_empty() {
+            // Gone, and the way is what its folder waits for as far as this device knows.
+            let refused = self.refused_by().clone();
+            another_way = offered.clone();
+            another_way.retain(|id| refused.get(&(pair.id.clone(), *id)) == Some(&pair.find_by));
         }
         Err(if !another_way.is_empty() {
             EngineError::said("folder.refused_way", names(&another_way).folder(&pair.name))
@@ -2905,6 +2945,9 @@ impl Devices {
                     continue;
                 }
                 Err(_) => {
+                    if link.link.closed_for_other_way(share) {
+                        self.ask_other_way(link, share, pair).await;
+                    }
                     // Only this one: a newer connection may have taken its place meanwhile.
                     self.links().retain(|_, l| !l.is_same(&link.link));
                     self.routed().retain(|(l, _)| {
@@ -2927,7 +2970,7 @@ impl Devices {
             // What was cut short by a choice on either side is no mistake: files that came stay, and
             // the rest comes the way that was chosen.
             let short = !matches!(&pulled, Ok(r) if r.deferred == 0);
-            if short && !link.left() && link.shared().await.is_ok_and(|s| !s.contains(&share)) {
+            if short && !link.left() && link.leaves_out(share).await {
                 self.ask_other_way(link, share, pair).await;
             }
             let cut =
@@ -3110,6 +3153,8 @@ struct RunLink<'a> {
     pair: &'a Pair,
     /// Set for the round once one of its connections was left.
     any_left: &'a AtomicBool,
+    /// Whether its list of changes didn't come.
+    failed: AtomicBool,
 }
 
 impl<'a> RunLink<'a> {
@@ -3128,6 +3173,15 @@ impl<'a> RunLink<'a> {
             path,
             pair,
             any_left,
+            failed: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the other device leaves the folder out by now, or closed the connection saying so.
+    async fn leaves_out(&self, share: ShareId) -> bool {
+        match self.shared().await {
+            Ok(shared) => !shared.contains(&share),
+            Err(_) => self.link.closed_for_other_way(share),
         }
     }
 
@@ -3170,8 +3224,11 @@ impl PeerLink for RunLink<'_> {
         self.unless_left(self.link.shared()).await
     }
     async fn changes_since(&self, pair: ShareId, since: u64, limit: usize) -> PeerResult<IndexPage> {
-        self.unless_left(self.link.changes_since(pair, since, limit))
-            .await
+        let page = self
+            .unless_left(self.link.changes_since(pair, since, limit))
+            .await;
+        self.failed.fetch_or(page.is_err(), Ordering::Relaxed);
+        page
     }
     async fn chunk_list(&self, pair: ShareId, key: &str, blake3: Hash) -> PeerResult<ChunkList> {
         self.unless_left(self.link.chunk_list(pair, key, blake3)).await
