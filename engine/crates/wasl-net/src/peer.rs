@@ -69,6 +69,10 @@ pub struct IndexPage {
     pub next_since: u64,
     /// More entries follow.
     pub more: bool,
+    /// The answering device's folder waits for its first preview, so it gives no file list. False is
+    /// "not said": a device from before this field neither sends nor reads it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_for_preview: bool,
 }
 
 /// Most group heads one device sends when asking for the operations it lacks (security review

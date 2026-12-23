@@ -2440,7 +2440,7 @@ impl Devices {
         // its files are still being read.
         let pair_lock = Arc::new(pair_lock);
         let mut scanned = false;
-        let (mut preview, silent) = loop {
+        let (mut preview, silent, waiting) = loop {
             // As in a run: the way chosen by now, and the devices that share the pair for it.
             let (now, left) = (self.as_saved(pair), AtomicBool::new(false));
             let links = tokio::select! {
@@ -2479,16 +2479,42 @@ impl Devices {
                 break done;
             }
         };
-        if preview.plan.summary.local_files > 0 {
-            for m in self.members().iter().filter(|m| silent.contains(&m.id)) {
-                let note = Note::new(
-                    "wait.start_there_first",
-                    Values::default().device(&m.name),
-                    format!(
-                        "{} reports no files in this folder yet. If the folder waits for its preview there, start it there first, then look here again.",
-                        m.name
-                    ),
-                );
+        let files = preview.plan.summary.local_files;
+        // Read now: this folder may have been started while it was compared.
+        let status = self.store.lock().get_pair(&pair.id)?.map(|p| p.status);
+        let held_here = status.is_some_and(|s| s.hold_for_preview && !s.approve_once);
+        if files > 0 {
+            for m in self.members().iter() {
+                let note = if waiting.contains(&m.id) {
+                    let here = match files {
+                        1 => "the one file here isn't compared with it".to_owned(),
+                        n => format!("the {n} files here aren't compared with it"),
+                    };
+                    let (key, start) = if held_here {
+                        ("wait.not_compared_yet", "either device first".to_owned())
+                    } else {
+                        ("wait.start_on_that_device", m.name.clone())
+                    };
+                    Note::new(
+                        key,
+                        Values::default().device(&m.name).count(files.into()),
+                        format!(
+                            "{} still waits for its preview of this folder, so {here} yet. Files that are the same on both aren't copied again. Start the folder on {start}.",
+                            m.name
+                        ),
+                    )
+                } else if silent.contains(&m.id) {
+                    Note::new(
+                        "wait.start_there_first",
+                        Values::default().device(&m.name),
+                        format!(
+                            "{} reports no files in this folder yet. If the folder waits for its preview there, start it there first, then look here again.",
+                            m.name
+                        ),
+                    )
+                } else {
+                    continue;
+                };
                 preview.plan.summary.warnings.push(note.text.clone());
                 preview.plan.summary.warning_words.push(note.words.clone());
                 preview.notes.push(note.text);

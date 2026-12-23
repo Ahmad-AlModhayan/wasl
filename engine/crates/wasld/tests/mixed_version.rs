@@ -22,6 +22,7 @@ use std::process::Command;
 use std::time::Duration;
 use support::{CURRENT, Device, PAIR_ID, eventually, expect_file, id_of, pair, share_folder};
 use wasl_core::{Reach, Route};
+use wasl_ipc::{Behind, ClientError};
 use wasl_store::Pair;
 
 const PREVIOUS_WASLD: &str = "WASL_PREVIOUS_WASLD";
@@ -202,6 +203,41 @@ async fn the_previous_release_added_later_is_offered_a_folder_for_all_devices() 
 async fn this_release_is_offered_a_folder_the_previous_one_names_it_on() {
     let (_root, old, new) = mixed().await;
     assert_eq!(1, offers_of_a_folder_for_all_devices(&old, &new, true).await);
+}
+
+/// A previous release's daemon that can't read the requests that watch and stop a preview isn't
+/// sent them, and the preview asked on the same connection is answered. From the release that has
+/// them on, it answers them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_previous_releases_daemon_is_not_asked_to_watch_a_preview() {
+    let wasld = previous(PREVIOUS_WASLD);
+    let root = tempfile::tempdir().unwrap();
+    let old = Device::start(&wasld, root.path(), "Old").await;
+    let mut p = Pair::new("watched", "Watched", &old.folder.display().to_string());
+    p.route = Route::Devices;
+    p.reach = Reach::Lan;
+    let client = old.client().await;
+    client.create_pair(p).await.unwrap();
+
+    let asked = [
+        client.preview_progress("watched").await.map(|_| ()),
+        client.cancel_preview("watched").await,
+    ];
+    for answer in asked {
+        match answer {
+            Ok(()) => assert!(client.protocol >= 2, "protocol {}", client.protocol),
+            Err(ClientError::NeedsUpdate { behind: Behind::Peer }) => assert!(client.protocol < 2),
+            Err(e) => panic!("{e:?}\n{}", old.logs()),
+        }
+    }
+    // Whatever it answers, it is the daemon's answer, not a lost connection.
+    let preview = client.preview("watched").await;
+    assert!(
+        matches!(preview, Ok(_) | Err(ClientError::Remote(_))),
+        "{preview:?}\n{}",
+        old.logs()
+    );
+    client.pairs().await.unwrap();
 }
 
 /// The previous release's command line connects to this tree's daemon and lists its pairs.
