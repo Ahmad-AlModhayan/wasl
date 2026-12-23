@@ -4909,6 +4909,15 @@ impl wasl_net::PeerService for Lists {
         self.asked.notify_one();
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let mut left = self.answers.lock().unwrap();
+        if left.is_empty() {
+            // Says that there is more, and never gets there.
+            return Ok(wasl_net::IndexPage {
+                entries: Vec::new(),
+                next_since: since,
+                more: true,
+                waits_for_preview: false,
+            });
+        }
         if left.len() > 1 { left.remove(0) } else { left[0] }
             .then(|| wasl_net::IndexPage {
                 entries: Vec::new(),
@@ -4981,6 +4990,23 @@ async fn a_sync_another_device_breaks_off_is_tried_again_and_then_needs_the_pers
     let now = folder_now(&b);
     assert_eq!((FolderState::NeedsYou, None), (now.state, now.retry), "{now:?}");
     assert!(!now.words.text.contains("Google"), "{}", now.words.text);
+}
+
+/// Never a raw error: the words name the device, whether its connection broke or it couldn't answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_another_device_breaks_off_says_what_happened() {
+    let b = node("Desktop");
+    let (c, asked) = with_lists(&b, &[false]).await;
+    refused_as(&b, "wait.device_no_answer", Some("Tablet")).await;
+    asked.notified().await;
+    let cut = async {
+        asked.notified().await;
+        c.close();
+    };
+    tokio::join!(refused_as(&b, "wait.device_not_connected", Some("Tablet")), cut);
+    let b = node("Desktop");
+    let _c = with_lists(&b, &[]).await;
+    refused_as(&b, "wait.device_no_answer", Some("Tablet")).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

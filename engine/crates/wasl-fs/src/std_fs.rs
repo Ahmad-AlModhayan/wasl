@@ -3,9 +3,11 @@
 use crate::PART_SUFFIX;
 use crate::local::{FsEntry, LocalFs, ReadablePath, check_rel, is_internal_name};
 use filetime::FileTime;
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,6 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct StdFs {
     root: PathBuf,
     bin_dir: PathBuf,
+    /// Folders on a disk that can't let two files change places. Asking takes two renames.
+    no_exchange: Mutex<HashSet<PathBuf>>,
 }
 
 /// Bin locations are unique in the process, not per [`StdFs`]: the engine opens a new one for each
@@ -26,6 +30,7 @@ impl StdFs {
         StdFs {
             root: root.into(),
             bin_dir: bin_dir.into(),
+            no_exchange: Mutex::default(),
         }
     }
 
@@ -84,6 +89,20 @@ impl StdFs {
                 return Ok((location, moved));
             }
         }
+    }
+
+    /// [`exchange`], asked for once in a folder whose disk doesn't offer it.
+    fn exchange(&self, staged: &Path, target: &Path) -> io::Result<PathBuf> {
+        let refused = || self.no_exchange.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = target.parent().unwrap_or(&self.root);
+        if refused().contains(dir) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let done = offered().and_then(|()| exchange(staged, target));
+        if done.as_ref().is_err_and(not_offered) {
+            refused().insert(dir.to_owned());
+        }
+        done
     }
 
     /// Makes the staged file ready to take the name `rel`: its time is set and it is on disk before
@@ -270,9 +289,14 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(windows)]
 fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     // `MoveFileExW` without its "replace" flag. The value would delete the file when dropped.
+    let before = fs::metadata(from)?.permissions();
     let mut file = tempfile::TempPath::try_from_path(long_path(from))?;
     file.disable_cleanup(true);
-    file.persist_noclobber(long_path(to)).map_err(|e| e.error)
+    file.persist_noclobber(long_path(to)).map_err(|e| {
+        // A refusal leaves the file marked "temporary"; this gives it its own attributes back.
+        let _ = fs::set_permissions(from, before);
+        e.error
+    })
 }
 #[cfg(not(any(unix, windows)))]
 fn rename_new(_: &Path, _: &Path) -> io::Result<()> {
@@ -343,6 +367,8 @@ fn keep_beside(held: &Path, target: &Path, e: io::Error) -> io::Error {
 
 /// A test can take away the steps that not every disk has.
 fn offered() -> io::Result<()> {
+    #[cfg(test)]
+    tests::ASKED.set(tests::ASKED.get() + 1);
     #[cfg(test)]
     if tests::PLAIN_DISK.get() {
         return Err(io::ErrorKind::Unsupported.into());
@@ -537,7 +563,7 @@ impl LocalFs for StdFs {
             .as_deref()
             .filter(|c| same_file::is_same_file(c, &target).unwrap_or(false));
         moment!("before the swap");
-        match offered().and_then(|()| exchange(staged, &target)) {
+        match self.exchange(staged, &target) {
             // The two files changed places in one step, so what was replaced is there to look at.
             Ok(held) => {
                 moment!("after the swap");
@@ -761,6 +787,8 @@ mod tests {
     thread_local! {
         static SAVES: RefCell<Saves> = RefCell::default();
         pub(super) static PLAIN_DISK: Cell<bool> = const { Cell::new(false) };
+        /// How often the disk was asked for such a step.
+        pub(super) static ASKED: Cell<u32> = const { Cell::new(0) };
         /// The bin is on another disk than the folder.
         pub(super) static OTHER_DISK: Cell<bool> = const { Cell::new(false) };
     }
@@ -1129,5 +1157,34 @@ mod tests {
         let staged = f.staged(&rel);
         let err = f.fs.install_new(&staged, &rel, None).unwrap_err();
         assert_eq!(io::ErrorKind::AlreadyExists, err.kind(), "{err}");
+    }
+
+    /// Asking takes two renames where the answer is no.
+    #[test]
+    fn a_folder_is_asked_once_whether_two_files_can_change_places() {
+        PLAIN_DISK.set(true);
+        let f = Folder::new();
+        ASKED.set(0);
+        f.replace().unwrap().unwrap();
+        f.replace().unwrap().unwrap();
+        PLAIN_DISK.set(false);
+        assert_eq!((1, "arrived"), (ASKED.get(), &*f.read("a.txt")));
+    }
+
+    /// Some backup programs skip files with that mark.
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_new_file_is_not_left_marked_temporary() {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        let f = Folder::new();
+        let staged = f.staged("a.txt");
+        let mut how = fs::OpenOptions::new();
+        // Another program has it open and lets nobody move it.
+        let open = how.read(true).share_mode(3).open(&staged).unwrap();
+        assert!(f.fs.install_new(&staged, "a.txt", None).is_err());
+        drop(open);
+        assert_eq!(0, fs::metadata(&staged).unwrap().file_attributes() & 0x100);
+        f.fs.install(&staged, "a.txt", None).unwrap();
+        assert_eq!("arrived", f.read("a.txt"));
     }
 }
