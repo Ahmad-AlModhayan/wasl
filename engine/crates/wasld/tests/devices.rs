@@ -4969,6 +4969,37 @@ async fn a_device_that_broke_off_and_left_is_waited_for() {
         (now.state, now.wait, now.retry),
         "{now:?}"
     );
+    let pair = b.daemon.store.lock().get_pair("p").unwrap().unwrap();
+    let due = wasld::schedule::due(&pair, None, pair.status.last_success_at.unwrap());
+    assert!(due, "it doesn't wait for its interval once C is back");
+}
+
+/// The one device with the new version is gone: closing the file is not what the folder waits for.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_held_open_is_not_named_once_nobody_has_another_version() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use wasl_proto::{FolderState, WaitReason};
+    let (a, b) = pair_up().await;
+    std::fs::write(a.root.join("f.txt"), b"one").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    b.daemon.run("p", Trigger::Manual).await;
+    let mut how = std::fs::OpenOptions::new();
+    let _open = how.read(true).share_mode(1).open(b.root.join("f.txt")).unwrap();
+    std::fs::write(a.root.join("f.txt"), b"edited").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    b.daemon.run("p", Trigger::Manual).await;
+    assert_eq!("run.file_open", folder_now(&b).words.key);
+    a.daemon.devices.as_ref().unwrap().close();
+    let d = b.daemon.devices.clone().unwrap();
+    eventually("A is gone", || d.connected().is_empty()).await;
+    b.daemon.run("p", Trigger::Schedule).await;
+    let now = folder_now(&b);
+    assert_eq!(
+        (FolderState::Waiting, Some(WaitReason::Device)),
+        (now.state, now.wait),
+        "{now:?}"
+    );
 }
 
 /// Runs B, which gets a 3,000 byte file from A, and asks for another round while the third device

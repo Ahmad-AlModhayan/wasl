@@ -387,6 +387,14 @@ fn chosen_port(store: &SharedStore) -> Option<u16> {
 /// How long a folder waits before it runs again for what a run left, in seconds.
 const RETRY_PAUSES: [u64; 6] = [15, 30, 60, 120, 240, 480];
 
+/// How long a folder waits for its next run of its own, after `tries` that brought nothing; None
+/// once only its interval is left. A file a program has open is asked for on and on: closing it
+/// tells nobody.
+fn own_pause(tries: usize, open_here: bool) -> Option<Duration> {
+    let last = RETRY_PAUSES.last().filter(|_| open_here);
+    RETRY_PAUSES.get(tries).or(last).map(|s| Duration::from_secs(*s))
+}
+
 struct Retry {
     /// Runs in a row that left something and brought nothing.
     tries: usize,
@@ -409,6 +417,8 @@ struct Rest {
     untold: bool,
     /// Something was brought here, in any round.
     moved: bool,
+    /// The last round left a file that a program here has open.
+    held: bool,
     /// The last round left something that a later run may take, or read.
     waits: bool,
     /// A device has more than its last pull read.
@@ -2376,6 +2386,8 @@ impl Devices {
             let cut = rest.failed.values().any(|(kind, _)| kind.transient());
             rest.waits = !planned && (rest.waits || cut);
         }
+        // Drive isn't asked on and on for a file a device has.
+        rest.held &= whole;
         self.run_again_for(&pair.id, &rest);
         // Also when no device answered: the scan alone may have changed what the folder holds.
         let _ = self.store.lock().store_folder_bytes(&pair.id);
@@ -2396,7 +2408,8 @@ impl Devices {
 
     /// What a run left goes on by itself: at once when a device had more than one pull reads, else
     /// after a pause that doubles for as long as nothing arrives. After [`RETRY_PAUSES`] only the
-    /// folder's interval is left, so something that can't go on doesn't keep the device busy.
+    /// folder's interval is left, so something that can't go on doesn't keep the device busy
+    /// ([`own_pause`]).
     fn run_again_for(&self, pair_id: &str, rest: &Rest) {
         let at = {
             let mut retries = self.retries.lock().unwrap_or_else(|p| p.into_inner());
@@ -2408,9 +2421,9 @@ impl Devices {
                 .get(pair_id)
                 .filter(|_| !rest.moved)
                 .map_or(0, |r| r.tries);
-            let pause = match (rest.more, RETRY_PAUSES.get(tries)) {
+            let pause = match (rest.more, own_pause(tries, rest.held)) {
                 (true, _) => Duration::ZERO,
-                (false, Some(s)) => Duration::from_secs(*s),
+                (false, Some(pause)) => pause,
                 (false, None) => return,
             };
             let at = tokio::time::Instant::now() + pause;
@@ -2577,17 +2590,18 @@ impl Devices {
         let _ = s.set_pair_status(&pair.id, &st);
     }
 
-    /// The device that broke the last run off is gone, and so is every other: there is nothing to try
-    /// again. The folder waits for the device, as its status says, and runs when one is back.
+    /// The last run left something, and now every device is gone: there is nobody to try again with,
+    /// and nobody who has the version a held file waits for. The folder waits for the device, as its
+    /// status says, and is due again at once, so it runs soon after one is back.
     fn nobody_to_retry_with(&self, pair: &Pair) {
         let s = self.store.lock();
         let Ok(Some(current)) = s.get_pair(&pair.id) else {
             return;
         };
         let mut st = current.status;
-        let broken_off = st.last_status == Some(RunStatus::Partial)
-            && st.last_error_kind.is_some_and(ErrorKind::transient);
-        if broken_off {
+        let named = st.last_error_kind.is_some_and(|k| k != ErrorKind::Other);
+        if named && st.last_status == Some(RunStatus::Partial) {
+            st.last_run_at = None;
             st.last_status = Some(RunStatus::Skipped);
             st.last_error = None;
             st.last_error_kind = None;
@@ -2817,7 +2831,7 @@ impl Devices {
     /// Also returns whether a connection was left because the person chose another way meanwhile.
     async fn sync_once(&self, pair: &Pair, rest: &mut Rest) -> (RunOutcome, u32, bool) {
         let left = AtomicBool::new(false);
-        (rest.waits, rest.more) = (false, false);
+        (rest.waits, rest.more, rest.held) = (false, false, false);
         let (outcome, ignored) = self.sync_over_links(pair, &left, rest).await;
         (outcome, ignored, left.into_inner())
     }
@@ -2991,7 +3005,8 @@ impl Devices {
         // Asked again: another device may have brought it since, in a later round.
         let still = rest.open_here.values().flatten();
         open_here.extend(still.filter(|rel| sync.held_open(rel)).cloned());
-        rest.waits |= !open_here.is_empty();
+        rest.held = !open_here.is_empty();
+        rest.waits |= rest.held;
         if !open_here.is_empty() {
             let names: Vec<String> = open_here.iter().cloned().collect();
             message = format!("{message}. {}", wasl_proto::words::files_open_message(&names));
@@ -3446,6 +3461,15 @@ async fn follow_internet(devices: Weak<Devices>) {
             before = dials;
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_file_that_stays_open_is_asked_for_on_and_on() {
+    let secs = |tries, open| own_pause(tries, open).map(|p| p.as_secs());
+    assert_eq!((Some(15), Some(15)), (secs(0, false), secs(0, true)));
+    assert_eq!((None, Some(480)), (secs(6, false), secs(6, true)));
+    assert_eq!(Some(480), secs(90, true));
 }
 
 fn outcome(status: RunStatus, message: Option<String>) -> RunOutcome {

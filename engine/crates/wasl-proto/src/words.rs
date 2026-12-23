@@ -3350,12 +3350,16 @@ pub fn files_open_message(names: &[String]) -> String {
 const FILES_OPEN: &str = " file(s) here are open in another program: ";
 
 /// How many files a run's message says are open in another program ([`files_open_message`]); None
-/// when it counts what failed with Drive too ([`partial_count`]): that comes first.
+/// when it says what failed with Drive too: that comes first.
 pub fn files_open_count(message: &str) -> Option<u64> {
-    if partial_count(message).is_some() {
+    let (before, _) = message.split_once(FILES_OPEN)?;
+    // A folder that syncs with both: Drive's part comes before the devices'.
+    if before
+        .split_once("Devices: ")
+        .is_some_and(|(drive, _)| !drive.is_empty())
+    {
         return None;
     }
-    let (before, _) = message.split_once(FILES_OPEN)?;
     before.rsplit(' ').next()?.parse().ok()
 }
 
@@ -4694,6 +4698,18 @@ mod tests {
         );
         assert_eq!(Some(Fix::Review), r.fix);
         assert!(!r.text.contains('{'), "{}", r.text);
+    }
+
+    #[test]
+    fn open_files_are_counted_unless_drive_has_failures_of_its_own() {
+        let open = files_open_message(&["a.txt".into(), "b, c.txt".into()]);
+        let run = format!("1 change(s) here, 0 received from 2 device(s). {open}");
+        assert_eq!(Some(2), files_open_count(&run));
+        assert_eq!(Some(2), files_open_count(&format!("Devices: {run}")));
+        for drive in ["The file is too large.", "3 items couldn't sync. First: no room."] {
+            assert_eq!(None, files_open_count(&format!("{drive} Devices: {run}")));
+        }
+        assert_eq!(None, files_open_count("0 change(s) here"));
     }
 
     #[test]
