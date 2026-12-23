@@ -271,8 +271,9 @@ pub(crate) struct Prepared {
     pub(crate) local: Arc<dyn LocalFs>,
     pub(crate) remote: Arc<dyn Remote>,
     pub(crate) remote_ids: HashMap<String, String>,
-    /// Ids of everything Drive listed, what the rules leave out too, and of the folders it is in.
-    pub(crate) listed: HashSet<String>,
+    /// Ids of everything Drive listed, what the rules leave out too, with in how many places, and of
+    /// the folders it is in.
+    pub(crate) listed: HashMap<String, usize>,
     pub(crate) hashes: Arc<HashCache>,
     /// The trees the plan was made from (ignored and unreadable keys already removed).
     pub(crate) input: PlanInput,
@@ -966,7 +967,7 @@ impl Engine {
             if let Some(b) = prepared.input.baseline.get(key)
                 && b.is_dir
                 // Still listed elsewhere, the old one tells where the files of this folder went.
-                && b.remote_id.as_ref().is_some_and(|id| *id != r.id && !prepared.listed.contains(id))
+                && b.remote_id.as_ref().is_some_and(|id| *id != r.id && !prepared.listed.contains_key(id))
             {
                 let b = wasl_core::BaselineEntry {
                     remote_id: Some(r.id.clone()),
@@ -980,6 +981,7 @@ impl Engine {
             &prepared.input.baseline,
             &prepared.input.remote,
             prepared.listed,
+            prepared.remote_ids.get("").map_or("", String::as_str),
         );
         let exec = Arc::new(Executor {
             pair: pair.clone(),
@@ -1001,6 +1003,7 @@ impl Engine {
             first_error: Mutex::new(None),
             incoming: Mutex::new(HashSet::new()),
             missing,
+            several: Default::default(),
             apply,
         });
         exec.execute(&prepared.plan).await;
@@ -1291,12 +1294,13 @@ impl Engine {
             }
         };
 
-        let listed_ids = listing
-            .entries
-            .iter()
-            .flat_map(|e| [Some(e.id.clone()), e.parent_id.clone()])
-            .flatten()
-            .collect();
+        let mut listed_ids: HashMap<String, usize> = HashMap::new();
+        for e in &listing.entries {
+            *listed_ids.entry(e.id.clone()).or_default() += 1;
+            if let Some(folder) = &e.parent_id {
+                listed_ids.entry(folder.clone()).or_default();
+            }
+        }
         let listed = started.elapsed();
         tracker.update(|p| p.phase = Phase::ScanningLocal);
         let builder = rules_builder(pair);
@@ -1749,11 +1753,20 @@ impl Engine {
             b.local_rel == b.key || b.local_rel == mapped_local_rel_with(&b.key, &base_input, name_rules)
         };
         let listed: std::collections::HashSet<&str> = remote.iter().map(|e| e.key.as_str()).collect();
-        let by_id: HashMap<&str, &wasl_core::BaselineEntry> = baseline
-            .values()
-            .filter(|b| !b.is_dir && own_name(b))
-            .filter_map(|b| b.remote_id.as_deref().map(|id| (id, b)))
-            .collect();
+        // An item in several folders on Drive is synced in each of them.
+        let mut by_id: HashMap<&str, Vec<&wasl_core::BaselineEntry>> = HashMap::new();
+        for b in baseline.values().filter(|b| !b.is_dir && own_name(b)) {
+            if let Some(id) = b.remote_id.as_deref() {
+                by_id.entry(id).or_default().push(b);
+            }
+        }
+        // Whether the row is for the folder `e` is in now, whatever that folder is called.
+        let same_folder = |b: &wasl_core::BaselineEntry, e: &RemoteEntry| {
+            let dir = |k: &str| k.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
+            let was = dir(&b.key);
+            let id = baseline.get(&was).and_then(|d| d.remote_id.as_ref());
+            was == dir(&e.key) || (id.is_some() && id == e.parent_id.as_ref())
+        };
         // A synced name Drive now spells differently (case, accents) is the same file even under a
         // new id: a device that renamed it uploaded it again (#137).
         let by_name: HashMap<String, &wasl_core::BaselineEntry> = baseline
@@ -1764,10 +1777,13 @@ impl Engine {
         // (the row as it was, the new local name, the new Drive key)
         let mut moves: Vec<(wasl_core::BaselineEntry, String, String)> = Vec::new();
         for e in remote.iter().filter(|e| !e.is_dir) {
-            let Some(b) = by_id
-                .get(e.id.as_str())
-                .or_else(|| by_name.get(&name_key(&e.key)))
-            else {
+            // The copy in the same folder is the one that has the new name; without one, any whose
+            // old place is gone.
+            let same = by_id.get(e.id.as_str()).and_then(|rows| {
+                rows.iter()
+                    .min_by_key(|b| (!same_folder(b, e), listed.contains(b.key.as_str())))
+            });
+            let Some(b) = same.or_else(|| by_name.get(&name_key(&e.key))) else {
                 continue;
             };
             if b.key == e.key

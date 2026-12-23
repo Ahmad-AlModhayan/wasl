@@ -69,13 +69,14 @@ fn runs_stored_before_the_migration_read_with_no_kind_and_the_store_opens() {
             "ALTER TABLE runs DROP COLUMN error_kind; ALTER TABLE device_notes DROP COLUMN kind;
              ALTER TABLE pairs DROP COLUMN ordered_rules;
              ALTER TABLE pairs DROP COLUMN find_by;
-             DROP TABLE device_news;",
+             DROP TABLE device_news;
+             ALTER TABLE drive_nodes DROP COLUMN other_parents_json;",
         )
         .unwrap();
         conn.pragma_update(None, "user_version", 13).unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(18, s.schema_version().unwrap());
+    assert_eq!(19, s.schema_version().unwrap());
     let old = s.run("old").unwrap().unwrap();
     assert_eq!(RunStatus::Failed, old.status);
     assert_eq!(Some("The network dropped"), old.message.as_deref());

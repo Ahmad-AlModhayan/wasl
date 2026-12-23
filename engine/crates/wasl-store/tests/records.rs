@@ -423,6 +423,8 @@ fn node(id: &str, parent: Option<&str>, trashed: bool) -> DriveNode {
         name: format!("n-{id}"),
         mime_type: "text/plain".into(),
         parent_id: parent.map(Into::into),
+        // Round-trip through a JSON column too.
+        other_parents: vec!["b".into(), "c \"d\"".into()],
         drive_id: None,
         size: Some(12),
         md5: Some("m".into()),
@@ -526,7 +528,7 @@ fn a_v1_database_upgrades_without_losing_its_baseline() {
         .unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(18, s.schema_version().unwrap());
+    assert_eq!(19, s.schema_version().unwrap());
     let p = s.get_pair("p").unwrap().unwrap();
     assert_eq!(
         ("P", true, StorageMode::Files),

@@ -257,7 +257,7 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
     };
     let (before, changesets_before) = before;
     let s = Store::open(&path).unwrap();
-    assert_eq!(18, s.schema_version().unwrap());
+    assert_eq!(19, s.schema_version().unwrap());
     assert_eq!(changesets_before, changeset_rows(s.connection()));
     let mut after = dump(s.connection());
     let changesets = after.remove("oplog_changesets").unwrap();
@@ -281,8 +281,13 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
     assert!(after.remove("device_seen").unwrap().1.is_empty());
     // Schema v18 adds the news that has not got through to a device yet.
     assert!(after.remove("device_news").unwrap().1.is_empty());
-    // agent_changesets gained a column; its rows are compared above.
     let mut before = before;
+    // Schema v19 adds the other folders of a Drive item to drive_nodes, so the table's SQL differs.
+    assert_eq!(
+        before.remove("drive_nodes").unwrap().1,
+        after.remove("drive_nodes").unwrap().1
+    );
+    // agent_changesets gained a column; its rows are compared above.
     before.remove("agent_changesets");
     after.remove("agent_changesets");
     // Schema v14 adds runs.error_kind (NULL for runs stored before it), so the table's SQL differs.

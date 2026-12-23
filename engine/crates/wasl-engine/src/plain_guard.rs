@@ -236,6 +236,10 @@ impl Remote for PlainGuard {
         self.inner.housekeeping(root_id, drive_id).await
     }
 
+    async fn leave_folder(&self, id: &str, folder: &str) -> DriveResult<bool> {
+        self.inner.leave_folder(id, folder).await
+    }
+
     async fn trash(&self, id: &str) -> DriveResult<()> {
         self.inner.trash(id).await
     }
