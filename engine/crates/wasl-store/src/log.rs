@@ -171,7 +171,12 @@ fn rotate(dir: &Path) -> bool {
     for n in (1..OLD).rev() {
         let _ = fs::rename(dir.join(file_name(n)), dir.join(file_name(n + 1)));
     }
-    fs::rename(aside, dir.join(file_name(1))).is_ok()
+    if fs::rename(&aside, dir.join(file_name(1))).is_ok() {
+        return true;
+    }
+    // Back where it is read from, rather than left aside and written over next time.
+    let _ = fs::rename(&aside, dir.join(CURRENT));
+    false
 }
 
 fn now_ms() -> u64 {

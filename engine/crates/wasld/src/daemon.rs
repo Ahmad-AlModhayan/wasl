@@ -90,6 +90,17 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// [`wasl_ipc::transport::MAX_LINE`] less room for the frame around it.
 const OPLOG_ANSWER_MAX: usize = wasl_ipc::transport::MAX_LINE - 1024;
 
+/// Notes a start that stops part way. Why goes to stderr only: it can name a path.
+struct StartFailed(Option<wasl_store::Log>);
+
+impl Drop for StartFailed {
+    fn drop(&mut self) {
+        if let Some(log) = &self.0 {
+            log.event("error.start", &[]);
+        }
+    }
+}
+
 impl Daemon {
     /// A line in the log ([`wasl_store::Log`] takes only fixed words and numbers).
     pub(crate) fn note(&self, what: &'static str) {
@@ -100,11 +111,18 @@ impl Daemon {
 
     pub fn open(cfg: DaemonConfig) -> Result<Arc<Daemon>, String> {
         std::fs::create_dir_all(&cfg.data_dir).map_err(|e| e.to_string())?;
-        let store = SharedStore::new(Store::open(cfg.data_dir.join("wasl.db")).map_err(|e| e.to_string())?);
         // Opening the store first: only the daemon that holds the data folder writes its log.
         let log = wasl_store::Log::in_dir(cfg.data_dir.join(crate::LOG_DIR));
+        let store = Store::open(cfg.data_dir.join("wasl.db")).map_err(|e| {
+            if !matches!(e, wasl_store::StoreError::AlreadyOpen { .. }) {
+                log.event("error.open_database", &[]);
+            }
+            e.to_string()
+        })?;
+        let store = SharedStore::new(store);
         log.started("wasld");
-        store.lock().set_log(log);
+        store.lock().set_log(log.clone());
+        let mut failed = StartFailed(Some(log));
         let tokens = Arc::new(DesktopTokens::new(cfg.oauth, cfg.secrets.clone(), store.clone()));
         let client = Arc::new(match cfg.drive_endpoints {
             Some(endpoints) => DriveClient::with_http(
@@ -243,6 +261,7 @@ impl Daemon {
                 own_dirs: own_dirs.clone(),
             }),
         );
+        failed.0 = None;
         Ok(Arc::new(Daemon {
             engine,
             store,
