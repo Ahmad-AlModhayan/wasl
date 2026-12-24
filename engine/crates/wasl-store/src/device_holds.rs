@@ -102,6 +102,23 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets what is held of the devices `of` picks: there is nothing to ask about them any more.
+    /// What was held is read again if they are read again.
+    pub fn drop_device_stops(&self, pair_id: &str, of: impl Fn(&str) -> bool) -> Result<()> {
+        let mut holds = self.device_holds(pair_id)?;
+        let tx = self.conn.unchecked_transaction()?;
+        for (peer, reading) in holds.from.iter().filter(|(p, r)| r.stop.is_some() && of(p)) {
+            tx.execute(
+                "UPDATE peer_progress SET since = ?3 WHERE pair_id = ?1 AND peer = ?2 AND since > ?3",
+                params![pair_id, peer, crate::to_i64(reading.begun)],
+            )?;
+        }
+        holds.from.retain(|p, r| r.stop.is_none() || !of(p));
+        save(&tx, pair_id, &holds)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The deletions a person said yes to that `pair_id`'s index got after `since`, up to `to`.
     pub fn asked_deletions(&self, pair_id: &str, since: u64, to: u64) -> Result<HashSet<String>> {
         let mut stmt = self.conn.prepare_cached(
