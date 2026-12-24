@@ -25,7 +25,7 @@ use wasl_core::nway::{
 };
 use wasl_core::vv::{Causality, ShortId, VersionVector};
 use wasl_core::{Action, LocalEntry, PlanSummary, RemoteEntry, SyncPlan};
-use wasl_fs::{FsEntry, LocalFs};
+use wasl_fs::{FsEntry, LocalFs, ReadablePath};
 use wasl_ignore::{FileKind, IgnoreRules};
 use wasl_net::{DeviceId, IndexPage, Offer, PeerError, PeerLink, PeerResult, PeerService, ShareId};
 use wasl_proto::words::{Lang, Values};
@@ -2398,7 +2398,7 @@ impl DeviceSync {
                 let mut out = io::BufWriter::new(File::create(&staged2)?);
                 let stats = wasl_chunk::assemble(
                     &plan2,
-                    |at| read_at(fs.as_ref(), at),
+                    chunks_of(fs.as_ref()),
                     |h| std::fs::read(spool2.join(wasl_chunk::to_hex(h))),
                     &mut out,
                 );
@@ -3073,7 +3073,30 @@ fn local_path(fs: &dyn LocalFs, key: &str) -> String {
 
 /// Reads one chunk from a local file.
 fn read_at(fs: &dyn LocalFs, at: &ChunkLocation) -> io::Result<Vec<u8>> {
-    let readable = fs.readable_path(&local_path(fs, &at.file))?;
+    read_chunk(&fs.readable_path(&local_path(fs, &at.file))?, at)
+}
+
+/// [`read_at`] for the many chunks of one file put together: a file that can only be read through a
+/// copy is copied once, not once for each chunk. Whoever puts the file together checks each chunk's
+/// hash, so a file that changes meanwhile is noticed as before.
+fn chunks_of(fs: &dyn LocalFs) -> impl FnMut(&ChunkLocation) -> io::Result<Vec<u8>> + '_ {
+    let mut copy: Option<(String, ReadablePath)> = None;
+    move |at| {
+        if let Some((_, copy)) = copy.as_ref().filter(|(file, _)| *file == at.file) {
+            return read_chunk(copy, at);
+        }
+        // Dropped before the next one is made: a phone may not have room for both.
+        copy = None;
+        let readable = fs.readable_path(&local_path(fs, &at.file))?;
+        let bytes = read_chunk(&readable, at)?;
+        if readable.copied {
+            copy = Some((at.file.clone(), readable));
+        }
+        Ok(bytes)
+    }
+}
+
+fn read_chunk(readable: &ReadablePath, at: &ChunkLocation) -> io::Result<Vec<u8>> {
     let mut f = File::open(&readable.path)?;
     f.seek(SeekFrom::Start(at.offset))?;
     let mut buf = vec![0u8; at.len as usize];

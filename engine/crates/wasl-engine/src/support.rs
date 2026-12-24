@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use wasl_core::LocalEntry;
-use wasl_fs::{ContentHash, LocalFs};
+use wasl_fs::{ContentHash, LocalFs, ReadablePath};
 
 /// Time for runs, bin expiry and conflict-copy names. Tests use a fixed clock.
 pub trait Clock: Send + Sync {
@@ -170,6 +170,81 @@ pub(crate) fn read_hash(fs: &dyn LocalFs, rel: &str) -> std::io::Result<ContentH
         .map_err(|e| unreadable(rel, e))
 }
 
+/// Most bytes of copies kept from the planning of a run for its uploads: a phone's storage must not
+/// fill up with them. A file beyond that is copied once more when it is uploaded.
+const COPIES_KEPT: u64 = 64 * 1024 * 1024;
+
+/// The copies made while a run was planned, each with the hash of its bytes, for the files the same
+/// run uploads. Only of files that can't be read otherwise; dropping them deletes them.
+#[derive(Default)]
+pub(crate) struct Copies {
+    kept: Mutex<HashMap<String, (LocalEntry, ContentHash, ReadablePath)>>,
+}
+
+impl Copies {
+    fn kept(&self) -> std::sync::MutexGuard<'_, HashMap<String, (LocalEntry, ContentHash, ReadablePath)>> {
+        self.kept.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn keep(&self, e: &LocalEntry, hash: &ContentHash, source: ReadablePath) {
+        if !source.copied {
+            return;
+        }
+        let mut kept = self.kept();
+        let held: u64 = kept.values().map(|(e, ..)| e.size).sum();
+        if held.saturating_add(e.size) <= COPIES_KEPT {
+            kept.insert(e.rel.clone(), (e.clone(), hash.clone(), source));
+        }
+    }
+
+    /// Deletes the copies of files that aren't `wanted`.
+    pub(crate) fn only(&self, wanted: &std::collections::HashSet<&str>) {
+        self.kept().retain(|rel, _| wanted.contains(rel.as_str()));
+    }
+
+    /// The copy of `e` and its hash, if one was kept of the file as `e` says it is.
+    pub(crate) fn take(&self, e: &LocalEntry) -> Option<(ContentHash, ReadablePath)> {
+        let (of, hash, source) = self.kept().remove(&e.rel)?;
+        (of.size == e.size && of.mtime == e.mtime).then_some((hash, source))
+    }
+}
+
+/// The device file at `rel` as an upload reads it, and the hash of those bytes.
+fn read_to_send(fs: &dyn LocalFs, rel: &str) -> std::io::Result<(ReadablePath, ContentHash)> {
+    let source = fs.readable_path(rel).map_err(|e| unreadable(rel, e))?;
+    let hash = hash_at(&source, rel)?;
+    Ok((source, hash))
+}
+
+fn hash_at(source: &ReadablePath, rel: &str) -> std::io::Result<ContentHash> {
+    std::fs::File::open(&source.path)
+        .and_then(wasl_fs::hash_reader)
+        .map_err(|e| unreadable(rel, e))
+}
+
+/// What to upload for `e`: `hashed`, the copy its hash was taken from, while the file is still as
+/// `e` says, else the file read anew. A new copy comes with its own hash, because the file may have
+/// been saved since the last one: what goes up is always what was hashed.
+pub(crate) fn source_to_send(
+    fs: &dyn LocalFs,
+    e: &LocalEntry,
+    hashed: Option<ReadablePath>,
+) -> std::io::Result<(ReadablePath, Option<ContentHash>)> {
+    if let Some(copy) = hashed {
+        let now = fs.stat(&e.rel).ok().flatten();
+        if now.is_some_and(|n| !n.is_dir && n.size == e.size && n.mtime_ms == e.mtime) {
+            return Ok((copy, None));
+        }
+        // Dropped before the next one is made: a phone may not have room for both.
+    }
+    let source = fs.readable_path(&e.rel).map_err(|why| unreadable(&e.rel, why))?;
+    if !source.copied {
+        return Ok((source, None));
+    }
+    let hash = hash_at(&source, &e.rel)?;
+    Ok((source, Some(hash)))
+}
+
 /// `e` from reading the device file at `rel`, naming it and keeping the error's kind.
 pub(crate) fn unreadable(rel: &str, e: std::io::Error) -> std::io::Error {
     if e.kind() == std::io::ErrorKind::NotFound {
@@ -227,6 +302,7 @@ impl HashCache {
         &self,
         fs: &Arc<dyn LocalFs>,
         entries: &[&LocalEntry],
+        copies: &Copies,
         done: &(dyn Fn() + Sync),
         stop: &(dyn Fn() -> bool + Sync),
     ) -> std::io::Result<Hashed> {
@@ -249,7 +325,7 @@ impl HashCache {
                             );
                             break;
                         }
-                        match self.hash_blocking(fs, e) {
+                        match self.hash_blocking(fs, e, copies) {
                             Ok(h) => {
                                 out.lock()
                                     .unwrap_or_else(|p| p.into_inner())
@@ -289,11 +365,13 @@ impl HashCache {
         &self,
         fs: &Arc<dyn LocalFs>,
         e: &LocalEntry,
+        copies: &Copies,
     ) -> std::io::Result<ContentHash> {
         if let Some(h) = self.cached(e) {
             return Ok(h);
         }
-        let h = read_hash(fs.as_ref(), &e.rel)?;
+        let (source, h) = read_to_send(fs.as_ref(), &e.rel)?;
+        copies.keep(e, &h, source);
         self.map
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -322,6 +400,28 @@ impl HashCache {
             .unwrap_or_else(|p| p.into_inner())
             .insert(e.rel.clone(), (e.size, e.mtime, h.clone()));
         Ok(h)
+    }
+
+    /// [`HashCache::hash`] for a file about to be uploaded. Where the file could only be read
+    /// through a copy, the copy comes with the hash, for [`source_to_send`].
+    pub(crate) async fn hash_to_send(
+        &self,
+        fs: &Arc<dyn LocalFs>,
+        e: &LocalEntry,
+    ) -> std::io::Result<(ContentHash, Option<ReadablePath>)> {
+        if let Some(h) = self.cached(e) {
+            return Ok((h, None));
+        }
+        let fs = fs.clone();
+        let rel = e.rel.clone();
+        let (source, h) = tokio::task::spawn_blocking(move || read_to_send(fs.as_ref(), &rel))
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))??;
+        self.map
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(e.rel.clone(), (e.size, e.mtime, h.clone()));
+        Ok((h, source.copied.then_some(source)))
     }
 }
 
@@ -356,7 +456,7 @@ mod tests {
             hashed.fetch_add(1, Ordering::SeqCst);
         };
         let stop = || hashed.load(Ordering::SeqCst) >= 1;
-        let r = HashCache::default().md5_all_blocking(&fs, &wanted, &done, &stop);
+        let r = HashCache::default().md5_all_blocking(&fs, &wanted, &Copies::default(), &done, &stop);
         assert_eq!(std::io::ErrorKind::Interrupted, r.unwrap_err().kind());
         // At most the files already being read when it was asked finish.
         assert!(hashed.load(Ordering::SeqCst) <= 1 + HASH_THREADS, "{hashed:?}");

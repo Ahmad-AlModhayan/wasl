@@ -1081,20 +1081,16 @@ impl Daemon {
                 self.emit(Event::Changed);
                 ok(())
             }
-            Request::Runs { pair_id, limit } => ok(self
-                .store
-                .lock()
-                .runs(pair_id.as_deref(), limit.min(1000))
-                .map_err(store_err)?),
-            Request::RunEvents { run_id } => {
-                let mut events = self.store.lock().run_events(&run_id).map_err(store_err)?;
-                if let Some(lang) = wasl_ipc::server::request_lang() {
-                    for e in &mut events {
-                        e.words = e.words.take().map(|w| w.in_lang(lang));
-                    }
-                }
-                ok(events)
-            }
+            Request::Runs { pair_id, limit } => ok(e
+                .run_history(
+                    pair_id.as_deref(),
+                    limit.min(1000),
+                    wasl_ipc::server::request_lang().unwrap_or(Lang::En),
+                )
+                .map_err(engine_err)?),
+            Request::RunEvents { run_id } => ok(e
+                .run_log(&run_id, wasl_ipc::server::request_lang().unwrap_or(Lang::En))
+                .map_err(engine_err)?),
             Request::RunItems { run_id, lang } => ok(e
                 .run_items(&run_id, lang.unwrap_or(Lang::En))
                 .map_err(engine_err)?),
@@ -1928,7 +1924,7 @@ fn drive_err_ref(d: &DriveError, message: String) -> RemoteError {
     }
     let kind = match d {
         DriveError::Auth { .. } => ErrorKind::Auth,
-        DriveError::Network(_) => ErrorKind::Network,
+        DriveError::Network(_) | DriveError::KeychainUnavailable(_) => ErrorKind::Network,
         DriveError::NotFound(_) => ErrorKind::NotFound,
         _ => ErrorKind::Other,
     };

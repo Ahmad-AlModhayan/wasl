@@ -280,6 +280,30 @@ async fn an_edit_in_a_large_file_sends_only_the_changed_chunks() {
     assert_eq!(1, b.bin_count(), "the old version is in the bin");
 }
 
+/// A device that can read its files only through copies (a folder chosen in Android's picker) made
+/// one copy of the whole old file for each part it took from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_read_through_a_copy_is_copied_once_to_take_its_parts() {
+    let copies = tempfile::tempdir().unwrap();
+    let opens = common::SlowOpens::copying(copies.path());
+    let (a, b) = (Device::new(1), Device::build(2, None, Disk::Saved(opens.clone())));
+    let mut big = noise(24 * MB, 5);
+    a.write("video.mov", &big);
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    big[12 * MB] ^= 0xff;
+    a.write("video.mov", &big);
+    a.sync.scan().await.unwrap();
+
+    let before = opens.copies.load(Ordering::SeqCst);
+    let edit = b.pull_from(&a).await;
+    assert_eq!(a.files(), b.files());
+    assert!(edit.bytes_local > 0, "parts came from the old file");
+    // One to look whether the old file is still what the last sync left, one for all its parts.
+    assert_eq!(2, opens.copies.load(Ordering::SeqCst) - before);
+    assert_eq!(0, std::fs::read_dir(copies.path()).unwrap().count());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_moved_file_costs_no_transfer_and_a_deletion_goes_to_the_bin() {
     let (a, b) = (Device::new(1), Device::new(2));

@@ -858,6 +858,22 @@ impl WaslEngine {
             .map_err(|e| pair_rule_err(e, lang))
     }
 
+    /// As [`WaslEngine::can_add_drive`], for a new Drive folder to be made in the folder `parent`
+    /// names: also refused when that is another pair's Drive folder or inside one. Asks Drive where
+    /// the folders are; makes and saves nothing.
+    #[allow(clippy::result_large_err)]
+    pub async fn can_add_drive_in(
+        &self,
+        id: String,
+        parent: DriveSide,
+        lang: wasl_proto::Lang,
+    ) -> Result<(), PairRuleError> {
+        self.pairs
+            .can_add_drive_in(&self.engine, &id, &parent.into())
+            .await
+            .map_err(|e| pair_rule_err(e, lang))
+    }
+
     /// [`WaslEngine::preview`] in `lang`, saying why there is no preview as a catalogue entry.
     #[allow(clippy::result_large_err)]
     pub async fn preview_typed(&self, id: String, lang: wasl_proto::Lang) -> Result<Preview, PreviewError> {
@@ -967,12 +983,17 @@ impl WaslEngine {
 
     // ---------------------------------------------------------------- history, bin, conflicts
 
+    /// The latest runs, newest first. A partial or failed one says how it ended in
+    /// [`RunRecord::words`], in English; `words_in` gives them in another language.
     pub fn runs(&self, pair_id: Option<String>, limit: u32) -> Result<Vec<RunRecord>, WaslError> {
-        Ok(self.engine.store().lock().runs(pair_id.as_deref(), limit)?)
+        Ok(self
+            .engine
+            .run_history(pair_id.as_deref(), limit, wasl_proto::Lang::En)?)
     }
 
+    /// A run's log; the lines Wasl has words for carry them as [`WaslEngine::runs`] does.
     pub fn run_events(&self, run_id: String) -> Result<Vec<RunEvent>, WaslError> {
-        Ok(self.engine.store().lock().run_events(&run_id)?)
+        Ok(self.engine.run_log(&run_id, wasl_proto::Lang::En)?)
     }
 
     /// Deletes history older than `before` (epoch ms; FR-B6 keeps 90 days).
@@ -1142,7 +1163,7 @@ impl WaslEngine {
     }
 
     pub fn run(&self, run_id: String) -> Result<Option<RunRecord>, WaslError> {
-        Ok(self.engine.store().lock().run(&run_id)?)
+        Ok(self.engine.run_record(&run_id, wasl_proto::Lang::En)?)
     }
 
     pub fn bin_entry(&self, id: String) -> Result<Option<BinEntry>, WaslError> {

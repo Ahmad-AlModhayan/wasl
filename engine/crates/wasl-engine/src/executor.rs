@@ -6,7 +6,7 @@ use crate::apply::{Apply, BIN_RETENTION_MS, CHANGED_SINCE_PLANNED, CHANGED_SINCE
 use crate::error::{EngineError, FILE_GONE, NAME_REFUSED, Result};
 use crate::missing::{Answer, Missing};
 use crate::remote::{Named, Remote, RemoteInfo, UploadSpec};
-use crate::support::{CancelToken, Clock, HashCache, Phase, Tracker, new_id};
+use crate::support::{CancelToken, Clock, Copies, HashCache, Phase, Tracker, new_id};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
@@ -84,6 +84,7 @@ pub(crate) struct Executor {
     /// Canonical key → Drive id; `""` is the pair's Drive folder.
     pub remote_ids: Mutex<HashMap<String, String>>,
     pub hashes: Arc<HashCache>,
+    pub copies: Arc<Copies>,
     pub concurrency: usize,
     pub device_name: String,
     /// The first sync with Drive of a folder that syncs with devices already
@@ -565,11 +566,15 @@ impl Executor {
         let parent = self
             .remote_id(parent_key)
             .ok_or_else(|| EngineError::NotFound(format!("parent folder for {key} is missing on Drive")))?;
-        let hash = self
-            .hashes
-            .hash(&self.local, local)
-            .await
-            .map_err(EngineError::file_read)?;
+        // `copy`: what was hashed, where the file could only be read through a copy (#127).
+        let (hash, mut copy) = match self.copies.take(local) {
+            Some((hash, copy)) => (hash, Some(copy)),
+            None => self
+                .hashes
+                .hash_to_send(&self.local, local)
+                .await
+                .map_err(EngineError::file_read)?,
+        };
         let _one_at_a_time = match existing {
             Some(id) if self.missing.in_several(id) => Some(self.several.lock().await),
             _ => None,
@@ -611,7 +616,6 @@ impl Executor {
                 return Ok(());
             }
         }
-        let session_key = format!("{}|{}|{}", self.pair.id, key, hash.md5);
         self.tracker.update(|p| p.current_file = Some(local.rel.clone()));
         let mut hash = hash;
         let mut fresh = None;
@@ -619,15 +623,15 @@ impl Executor {
         let mut attempt = 0;
         let info = loop {
             attempt += 1;
-            let rel = local.rel.clone();
-            let readable = self
-                .fs(move |fs| {
-                    Ok(fs
-                        .readable_path(&rel)
-                        .map_err(|e| crate::support::unreadable(&rel, e)))
-                })
+            let (entry, hashed) = (local.clone(), copy.take());
+            let (readable, copied) = self
+                .fs(move |fs| Ok(crate::support::source_to_send(fs, &entry, hashed)))
                 .await?
                 .map_err(EngineError::file_read)?;
+            if let Some(h) = copied {
+                hash = h;
+            }
+            let session_key = format!("{}|{}|{}", self.pair.id, key, hash.md5);
             let progress = self.progress_fn(local.size);
             let info = self
                 .remote
@@ -644,19 +648,24 @@ impl Executor {
                     &progress,
                 )
                 .await?;
-            drop(readable);
+            copy = readable.copied.then_some(readable);
             let Some(md5) = info.md5.clone().filter(|_| self.remote.plaintext_hashes()) else {
                 break info;
             };
             if md5.eq_ignore_ascii_case(&hash.md5) {
                 break info;
             }
+            // The bytes of a copy are known: they are the ones hashed.
+            let sent = copy.is_some().then(|| hash.clone());
             // Drive has other bytes than the ones hashed. Read the file again to tell why
             // (seen on a phone, 2026-10-29: two .xlsx files stopped the run with nothing the user could do).
             let rel = local.rel.clone();
             let (now, h) = self
                 .fs(move |fs| match fs.stat(&rel)? {
-                    Some(now) => Ok((Some(now), Some(crate::support::read_hash(fs, &rel)?))),
+                    Some(now) => {
+                        let hash = sent.map_or_else(|| crate::support::read_hash(fs, &rel), Ok)?;
+                        Ok((Some(now), Some(hash)))
+                    }
                     None => Ok((None, None)),
                 })
                 .await?;
@@ -715,6 +724,7 @@ impl Executor {
                 }
             }
         };
+        drop(copy);
         let local = fresh.as_ref().unwrap_or(local);
         let info = match existing {
             None => self.keep_one_of(&parent, name, &hash.md5, info).await?,

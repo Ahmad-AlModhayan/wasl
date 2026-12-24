@@ -8,7 +8,9 @@ use crate::error::{EngineError, Result};
 use crate::executor::Executor;
 use crate::missing::Missing;
 use crate::remote::Remote;
-use crate::support::{CancelToken, Clock, HashCache, Phase, Progress, ProgressListener, Tracker, new_id};
+use crate::support::{
+    CancelToken, Clock, Copies, HashCache, Phase, Progress, ProgressListener, Tracker, new_id,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -277,6 +279,8 @@ pub(crate) struct Prepared {
     /// the folders it is in.
     pub(crate) listed: HashMap<String, usize>,
     pub(crate) hashes: Arc<HashCache>,
+    /// Copies of the files to upload, where hashing them needed one.
+    pub(crate) copies: Arc<Copies>,
     /// The trees the plan was made from (ignored and unreadable keys already removed).
     pub(crate) input: PlanInput,
     /// Device files left out of the plan because they couldn't be read, each with why: the run
@@ -993,6 +997,7 @@ impl Engine {
             remote: prepared.remote,
             remote_ids: Mutex::new(prepared.remote_ids),
             hashes: prepared.hashes,
+            copies: prepared.copies,
             concurrency,
             first_beside_devices: self.store.lock().first_drive_sync(&pair.id)?,
             device_name,
@@ -1586,9 +1591,11 @@ impl Engine {
         tracker.update(|p| p.phase = Phase::Planning);
         let cfg = self.planner_config(pair, approve, name_rules)?;
         let hashes = self.hash_memo(&pair.id);
+        let copies = Arc::new(Copies::default());
         let plan = {
             let fs = local.clone();
             let hashes = hashes.clone();
+            let copies = copies.clone();
             let tracker = tracker.clone();
             let input = input.clone();
             let cancel = cancel.clone();
@@ -1627,7 +1634,7 @@ impl Engine {
                                 .collect();
                             let done = || tracker.update(|p| p.checked += 1);
                             let stop = || cancel.is_cancelled();
-                            let hashed = hashes.md5_all_blocking(&fs, &wanted, &done, &stop)?;
+                            let hashed = hashes.md5_all_blocking(&fs, &wanted, &copies, &done, &stop)?;
                             known.extend(hashed.md5s);
                             if hashed.unreadable.is_empty() {
                                 continue;
@@ -1664,6 +1671,16 @@ impl Engine {
             .map_err(|e| EngineError::Other(e.to_string()))??
         };
         let (plan, compared, unreadable, vanished, input) = plan;
+        copies.only(
+            &plan
+                .actions
+                .iter()
+                .filter_map(|a| match a {
+                    wasl_core::Action::Upload { local, .. } => Some(local.rel.as_str()),
+                    _ => None,
+                })
+                .collect(),
+        );
         let (unreadable_names, unreadable): (Vec<String>, Vec<String>) = unreadable.into_iter().unzip();
         // Each by name in the log, as a typed `FILE_GONE` skip: nothing failed (#154), and the
         // words for it come from the catalogue with the file's name (#33).
@@ -1710,6 +1727,7 @@ impl Engine {
             remote_ids,
             listed: listed_ids,
             hashes,
+            copies,
             input,
             unreadable,
             ignored,

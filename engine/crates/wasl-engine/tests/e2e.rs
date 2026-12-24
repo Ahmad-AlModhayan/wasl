@@ -2220,6 +2220,129 @@ async fn a_file_modified_near_the_last_run_is_never_as_last_synced() {
 
 // ---------------------------------------------------------------- a file Android won't open (#127)
 
+/// `w` with every file refused by its path, and the folder the copies are made in.
+fn read_by_copies(w: &World) -> (Arc<SlowOpens>, std::path::PathBuf) {
+    let dir = w.dir.path().join("copies");
+    let opens = SlowOpens::copying(&dir);
+    *w.env.slow_opens.lock().unwrap() = Some(opens.clone());
+    (opens, dir)
+}
+
+fn left_in(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).unwrap().count()
+}
+
+/// A file that can only be read through a copy was copied once to hash it and again to send it.
+#[tokio::test]
+async fn files_read_through_a_copy_are_copied_once_each() {
+    let w = World::new();
+    let (opens, dir) = read_by_copies(&w);
+    for i in 0..9 {
+        w.write(&format!("f{i}.txt"), &format!("text {i}"));
+    }
+    let r = w.sync().await;
+    assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    assert_eq!(w.local_files(), w.drive_files());
+    assert_eq!(9, opens.copies.load(Ordering::SeqCst), "one copy for each file");
+
+    w.write("f3.txt", "text 3, edited");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert_eq!(w.local_files(), w.drive_files());
+    assert_eq!(10, opens.copies.load(Ordering::SeqCst), "one more for the edit");
+    assert_eq!(0, left_in(&dir), "every copy is deleted");
+}
+
+/// Saved again between the hash and the upload: the copy that was hashed is out of date, so a new
+/// one is made and hashed, and Drive has the text of the last save.
+#[tokio::test]
+async fn a_file_saved_after_its_copy_was_hashed_is_copied_and_hashed_again() {
+    let w = World::new();
+    let (opens, dir) = read_by_copies(&w);
+    w.write("todo.txt", "first");
+    let path = w.path("todo.txt");
+    *opens.after_copy.lock().unwrap() = Some(Box::new(move || {
+        std::fs::write(path, "saved again").unwrap();
+    }));
+    let r = w.sync().await;
+    assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    assert_eq!(map(&[("todo.txt", "saved again")]), w.drive_files());
+    assert_eq!(2, opens.copies.load(Ordering::SeqCst));
+    assert_eq!(0, left_in(&dir));
+    let next = w.sync().await;
+    assert_eq!(RunStatus::Success, next.status);
+    let s = next.summary.unwrap();
+    assert_eq!((0, 0), (s.uploads, s.conflicts), "Drive has it already");
+
+    // The same for the copy an edited file is compared by, while the sync is planned.
+    w.write("todo.txt", "edited");
+    let before = opens.copies.load(Ordering::SeqCst);
+    let path = w.path("todo.txt");
+    *opens.after_copy.lock().unwrap() = Some(Box::new(move || {
+        std::fs::write(path, "edited once more").unwrap();
+    }));
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert_eq!(map(&[("todo.txt", "edited once more")]), w.drive_files());
+    assert_eq!(2, opens.copies.load(Ordering::SeqCst) - before);
+    assert_eq!(0, left_in(&dir));
+}
+
+/// Drive received it damaged: the same copy goes up again, and an upload that fails for good
+/// leaves no copy behind.
+#[tokio::test]
+async fn an_upload_sent_again_uses_the_copy_it_has() {
+    for (damaged, status) in [(1, RunStatus::Success), (2, RunStatus::Partial)] {
+        let w = World::with(|_| {}, Some(Damaging::wrap("book.xlsx", damaged, false)));
+        let (opens, dir) = read_by_copies(&w);
+        w.write("book.xlsx", "first");
+        let r = w.sync().await;
+        assert_eq!(status, r.status, "{:?}", r.message);
+        assert_eq!(1, opens.copies.load(Ordering::SeqCst), "damaged {damaged} times");
+        assert_eq!(0, left_in(&dir));
+    }
+}
+
+/// A cancel in the middle of the uploads deletes the copies they were reading.
+#[tokio::test]
+async fn a_cancelled_upload_leaves_no_copy_behind() {
+    let w = Arc::new(World::with(
+        |_| {},
+        Some(Box::new(|m| {
+            Arc::new(Slow {
+                inner: m,
+                delay: Duration::from_secs(600),
+                hang_downloads: false,
+                hang_listing: false,
+            })
+        })),
+    ));
+    let (opens, dir) = read_by_copies(&w);
+    for i in 0..4 {
+        w.write(&format!("f{i}.txt"), &format!("{i}"));
+    }
+    let runner = {
+        let w = w.clone();
+        tokio::spawn(async move { w.sync().await })
+    };
+    let wait = |what: &'static str, there: Box<dyn Fn() -> bool>| async move {
+        for _ in 0..1000 {
+            if there() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{what}");
+    };
+    let (o, d) = (opens.clone(), dir.clone());
+    let uploading = move || o.copies.load(Ordering::SeqCst) > 0 && left_in(&d) > 0;
+    wait("no upload has started", Box::new(uploading)).await;
+    // Past the hashing: the uploads themselves are under way.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(left_in(&dir) > 0, "the uploads hold their copies");
+    w.engine.cancel(&w.pair_id);
+    assert_eq!(RunStatus::Cancelled, runner.await.unwrap().status);
+    wait("a copy is left", Box::new(move || left_in(&dir) == 0)).await;
+}
+
 /// A folder-picker pair without All files access: Android refused to open the changed files by
 /// their path, and the whole run failed as "Android removed access" with no file named.
 #[tokio::test]

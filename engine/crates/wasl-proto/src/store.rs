@@ -276,6 +276,12 @@ pub struct RunRecord {
     pub error_kind: Option<crate::run::ErrorKind>,
     pub started_at: i64,
     pub ended_at: Option<i64>,
+    /// What a partial or failed run says, from the catalogue, with its fix and Details; `message` is
+    /// the older English. Worked out when the run is read, never stored. None for a run that went
+    /// well, and from an older service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub words: Option<crate::words::Rendered>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
