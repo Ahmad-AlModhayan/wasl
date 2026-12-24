@@ -665,6 +665,9 @@ impl LocalFs for SlowOpenFs {
     fn remove_dir_if_empty(&self, rel: &str) -> std::io::Result<bool> {
         self.inner.remove_dir_if_empty(rel)
     }
+    fn held_files(&self, rel: &str) -> std::io::Result<Vec<wasl_fs::FsEntry>> {
+        self.inner.held_files(rel)
+    }
     fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
         self.inner.rename(from, to)
     }
@@ -772,6 +775,9 @@ impl LocalFs for FoldedFs {
     }
     fn remove_dir_if_empty(&self, rel: &str) -> std::io::Result<bool> {
         self.inner.remove_dir_if_empty(&self.resolve(rel))
+    }
+    fn held_files(&self, rel: &str) -> std::io::Result<Vec<wasl_fs::FsEntry>> {
+        self.inner.held_files(&self.resolve(rel))
     }
     fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
         let from = self.resolve(from);
@@ -926,6 +932,9 @@ impl LocalFs for WindowsNamesFs {
     }
     fn remove_dir_if_empty(&self, rel: &str) -> std::io::Result<bool> {
         self.inner.remove_dir_if_empty(win(rel)?)
+    }
+    fn held_files(&self, rel: &str) -> std::io::Result<Vec<wasl_fs::FsEntry>> {
+        self.inner.held_files(win(rel)?)
     }
     fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
         self.inner.rename(win(from)?, win(to)?)

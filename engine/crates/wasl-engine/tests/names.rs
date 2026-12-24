@@ -218,6 +218,31 @@ async fn respelled_folder_takes_new_files(w: World) {
     assert!(!notes.iter().any(|n| n.contains("same name twice")), "{notes:?}");
 }
 
+/// The old folder may hold a file somebody saved, left under a private name by a stop: that one goes
+/// to the bin.
+#[tokio::test]
+async fn a_respelled_folder_does_not_take_a_saved_file_along() {
+    let w = World::new();
+    // Windows keeps these two apart too.
+    let (old, new) = ("Caf\u{e9}", "Cafe\u{301}");
+    w.put_drive(&format!("{old}/a.txt"), "a");
+    w.put_drive("other.txt", "o");
+    w.sync_from_preview().await;
+    w.write(&format!("{old}/1766000000000_4321_7.wasl-part"), "saved");
+    assert!(w.drive.move_path(&format!("Sync/{old}"), &format!("Sync/{new}")));
+    w.sync().await;
+    let bin = w.engine.store().lock().bin_entries(Some(&w.pair_id)).unwrap();
+    let binned = bin
+        .iter()
+        .any(|b| b.entry.key == format!("{old}/1766000000000_4321_7"));
+    // Where both spellings are one folder it stays, and the file in it too.
+    let there = w
+        .read(&format!("{new}/1766000000000_4321_7.wasl-part"))
+        .as_deref()
+        == Some("saved");
+    assert!(binned != there, "in the bin: {binned}, in the folder: {there}");
+}
+
 #[tokio::test]
 async fn folder_respelled_on_drive_takes_new_files() {
     respelled_folder_takes_new_files(World::new()).await;

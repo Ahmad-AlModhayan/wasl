@@ -145,6 +145,28 @@ async fn revert_puts_every_file_back_and_sync_has_nothing_to_do() {
     );
 }
 
+/// A file somebody saved, left under a private name by a stop, isn't lost when a revert removes the
+/// folder it is in.
+#[tokio::test]
+async fn a_revert_keeps_a_saved_file_under_a_private_name_in_the_bin() {
+    let (w, _a) = synced().await;
+    let begin = w.engine.agent_begin(PAIR, "", "gemini", None, None);
+    let cs = begin.await.unwrap();
+    w.write("new/by-agent.md", "new");
+    w.write("new/1766000000000_4321_7.wasl-part", "saved");
+    w.engine.agent_end(&cs.id).await.unwrap();
+    let report = w.engine.agent_revert(&cs.id).await.unwrap();
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert!(!w.path("new").exists());
+    let bin = w.engine.store().lock().bin_entries(Some(PAIR)).unwrap();
+    let held = bin
+        .iter()
+        .find(|b| b.entry.key == "new/1766000000000_4321_7")
+        .unwrap();
+    w.engine.restore_from_bin(&held.entry.id).await.unwrap();
+    assert_eq!(Some("saved"), w.read("new/1766000000000_4321_7").as_deref());
+}
+
 #[tokio::test]
 async fn an_unsynced_edit_is_copied_at_begin_and_comes_back() {
     let (w, _a) = synced().await;

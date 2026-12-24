@@ -1,7 +1,7 @@
 //! Agent changes (docs/AGENT_CHANGES.md): an agent's session in a folder of a pair becomes a
 //! changeset whose files stay out of sync until the user accepts it or reverts it.
 
-use crate::apply::BIN_RETENTION_MS;
+use crate::apply::{BIN_RETENTION_MS, remove_folder};
 use crate::engine::{Engine, rules_builder};
 use crate::error::{EngineError, Result};
 use crate::support::new_id;
@@ -618,10 +618,13 @@ impl Engine {
             let (fs, rel) = (fs.clone(), rel.clone());
             return match e.kind {
                 EntryKind::Added => {
-                    tokio::task::spawn_blocking(move || fs.remove_dir_if_empty(&rel).map(|_| true))
-                        .await
-                        .map_err(|e| EngineError::Other(e.to_string()))?
-                        .map_err(Into::into)
+                    let (store, clock) = (self.store.clone(), self.clock.clone());
+                    let (id, name) = (pair.id.clone(), pair.name.clone());
+                    tokio::task::spawn_blocking(move || {
+                        remove_folder(&store, fs.as_ref(), clock.as_ref(), (&id, &name), &rel).map(|_| true)
+                    })
+                    .await
+                    .map_err(|e| EngineError::Other(e.to_string()))?
                 }
                 _ => tokio::task::spawn_blocking(move || fs.mkdir(&rel).map(|_| true))
                     .await

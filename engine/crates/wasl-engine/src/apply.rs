@@ -67,6 +67,61 @@ struct Scanned {
     mtime: i64,
 }
 
+/// The bin's record of a local file of `pair` (id, name) that is at `location` now.
+fn binned(
+    clock: &dyn Clock,
+    pair: (&str, &str),
+    key: &str,
+    rel: &str,
+    reason: &str,
+    location: String,
+    size: u64,
+) -> NewBinEntry {
+    let now = clock.now_ms();
+    NewBinEntry {
+        id: new_id(clock),
+        pair_id: pair.0.to_owned(),
+        side: BinSide::Local,
+        key: key.to_owned(),
+        reason: reason.to_owned(),
+        location,
+        deleted_at: now,
+        expires_at: now + BIN_RETENTION_MS,
+        size,
+        account_id: None,
+        remote_file_id: None,
+        display_name: Some(name_of(rel).to_owned()),
+        pair_name: Some(pair.1.to_owned()),
+    }
+}
+
+/// Removes folder `rel` of `pair` (id, name) when it is empty; every folder a sync or a revert
+/// removes goes through here. A file somebody saved that a stop left in it under a private name
+/// ([`LocalFs::held_files`]) goes to the bin first. `false`: the folder still holds something.
+pub(crate) fn remove_folder(
+    store: &SharedStore,
+    fs: &dyn LocalFs,
+    clock: &dyn Clock,
+    pair: (&str, &str),
+    rel: &str,
+) -> Result<bool> {
+    if rel.is_empty() {
+        return Ok(false); // never the pair root
+    }
+    let held = fs.held_files(rel).map_err(EngineError::from_name_io)?;
+    if !held.is_empty() && fs.list(rel).map_err(EngineError::from_name_io)?.is_empty() {
+        for file in held {
+            let at = format!("{rel}/{}", file.name);
+            let location = fs.move_to_bin(&at).map_err(EngineError::from_name_io)?;
+            // Restored under its private name, it would be hidden again.
+            let seen = at.strip_suffix(wasl_fs::PART_SUFFIX).unwrap_or(&at);
+            let entry = binned(clock, pair, seen, seen, "DELETED", location, file.size);
+            store.lock().add_to_bin(&entry)?;
+        }
+    }
+    fs.remove_dir_if_empty(rel).map_err(EngineError::from_name_io)
+}
+
 pub(crate) struct Apply {
     /// The local entries the plan was made from, by name key. `None` turns the re-check off.
     expected: Option<HashMap<String, Scanned>>,
@@ -156,8 +211,13 @@ impl Apply {
         if !self.as_planned(rel).await? {
             return Ok(false);
         }
-        let r = rel.to_owned();
-        let gone = self.fs(move |fs| fs.remove_dir_if_empty(&r)).await?;
+        let (store, fs, clock) = (self.store.clone(), self.local.clone(), self.clock.clone());
+        let (id, name, r) = (self.pair_id.clone(), self.pair_name.clone(), rel.to_owned());
+        let gone = tokio::task::spawn_blocking(move || {
+            remove_folder(&store, fs.as_ref(), clock.as_ref(), (&id, &name), &r)
+        })
+        .await
+        .map_err(|e| EngineError::Other(e.to_string()))??;
         kill_point!(self, AfterRename);
         Ok(gone)
     }
@@ -282,25 +342,10 @@ impl Apply {
         location: String,
         size: u64,
     ) -> Result<String> {
-        let now = self.clock.now_ms();
-        let id = new_id(self.clock.as_ref());
-        let entry = NewBinEntry {
-            id: id.clone(),
-            pair_id: self.pair_id.clone(),
-            side: BinSide::Local,
-            key: key.to_owned(),
-            reason: reason.to_owned(),
-            location,
-            deleted_at: now,
-            expires_at: now + BIN_RETENTION_MS,
-            size,
-            account_id: None,
-            remote_file_id: None,
-            display_name: Some(name_of(rel).to_owned()),
-            pair_name: Some(self.pair_name.clone()),
-        };
+        let pair = (self.pair_id.as_str(), self.pair_name.as_str());
+        let entry = binned(self.clock.as_ref(), pair, key, rel, reason, location, size);
         self.store.lock().add_to_bin(&entry)?;
-        Ok(id)
+        Ok(entry.id)
     }
 
     /// Removes the earlier versions of `key` beyond the number kept.

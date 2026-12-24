@@ -2974,6 +2974,28 @@ async fn a_folder_with_what_a_stopped_transfer_left_can_be_deleted() {
     assert!(!b.root.join("d").exists());
 }
 
+/// A file somebody saved, left under a private name by a stop, goes to the bin when a peer's
+/// deletion takes its folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_file_under_a_private_name_is_in_the_bin_after_a_peer_deleted_its_folder() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("d/one.txt", b"one");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    b.write("d/1766000000000_4321_7.wasl-part", b"saved");
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    assert!(!b.root.join("d").exists());
+    let bin = b.store.lock().bin_entries(Some("p")).unwrap();
+    let held = bin
+        .iter()
+        .find(|e| e.entry.key == "d/1766000000000_4321_7")
+        .unwrap();
+    b.fs.restore_from_bin(&held.entry.location, "back").unwrap();
+    assert_eq!("saved", std::fs::read_to_string(b.root.join("back")).unwrap());
+}
+
 /// A conflict that only waits (the file that is to take a folder's place can't be read on B now) is
 /// not counted as one that was resolved: it would be news for the others at every pull.
 #[tokio::test(flavor = "multi_thread")]
@@ -3442,6 +3464,27 @@ async fn a_folder_open_elsewhere_after_a_stop_stays_deleted() {
         (false, false),
         (a.root.join("d").exists(), b.root.join("d").exists())
     );
+}
+
+/// The same stop, and the folder it left holds a file somebody saved, under a private name: the
+/// folder goes, that file goes to the bin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_a_stopped_pull_left_goes_without_the_saved_file_in_it() {
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    a.write("d/x.txt", b"one");
+    settle(&[&a, &b]).await;
+    std::fs::remove_dir_all(a.root.join("d")).unwrap();
+    b.write("d/x.txt", b"edited on B");
+    b.sync.scan().await.unwrap();
+    a.restart(Some(FaultPlan::stop_at(0)));
+    a.sync.scan().await.unwrap();
+    assert!(a.sync.pull(&a.link_to(&b)).await.is_err());
+    a.restart(None);
+    a.write("d/1766000000000_4321_7.wasl-part", b"saved");
+    a.sync.scan().await.unwrap();
+    assert!(!a.root.join("d").exists());
+    let bin = a.store.lock().bin_entries(Some("p")).unwrap();
+    assert!(bin.iter().any(|e| e.entry.key == "d/1766000000000_4321_7"));
 }
 
 /// The same stop, then the person puts a file where the folder was. Linux and macOS answer "not a directory"

@@ -1178,11 +1178,9 @@ impl Executor {
             if !self.apply.as_planned(local_rel).await? {
                 return self.changed_since_planned(key);
             }
+            let removed = self.apply.remove_empty_dir(local_rel).await?;
             let rel = local_rel.to_owned();
-            let (removed, exists) = self
-                .fs(move |fs| Ok((fs.remove_dir_if_empty(&rel)?, fs.stat(&rel)?.is_some())))
-                .await?;
-            if !removed && exists {
+            if !removed && self.fs(move |fs| fs.stat(&rel)).await?.is_some() {
                 self.event(
                     EventLevel::Warn,
                     "SKIP",

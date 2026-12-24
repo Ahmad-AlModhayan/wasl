@@ -847,6 +847,52 @@ async fn a_folder_deleted_on_drive_is_deleted_here_with_one_question() {
     assert_eq!(1, w.drive.calls("Whereabouts"));
 }
 
+/// A file somebody saved, left under a private name by a stop, isn't lost with its folder: it is in
+/// the bin, and comes back under a name that can be seen.
+#[tokio::test]
+async fn a_saved_file_under_a_private_name_goes_to_the_bin_with_its_folder() {
+    let w = World::new();
+    w.write("keep.txt", "keep");
+    w.write("gone/in/f.txt", "x");
+    w.sync().await;
+    w.write("gone/in/1766000000000_4321_7.wasl-part", "saved");
+    w.write("gone/in/f.txt.wasl-part", "a staged file");
+    assert!(w.drive.trash_path("Sync/gone"));
+
+    let run = w.sync_from_preview().await;
+    assert_eq!(RunStatus::Success, run.status, "{:?}", run.message);
+    assert!(!w.path("gone").exists());
+    let bin = w.engine.store().lock().bin_entries(Some(&w.pair_id)).unwrap();
+    let mut keys: Vec<_> = bin.iter().map(|b| b.entry.key.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(vec!["gone/in/1766000000000_4321_7", "gone/in/f.txt"], keys);
+    let held = &bin
+        .iter()
+        .find(|b| b.entry.key.ends_with("1766000000000_4321_7"))
+        .unwrap()
+        .entry;
+    assert_eq!((5, held.deleted_at + 30 * DAY), (held.size, held.expires_at));
+    w.engine.restore_from_bin(&held.id).await.unwrap();
+    assert_eq!(Some("saved"), w.read("gone/in/1766000000000_4321_7").as_deref());
+}
+
+/// A folder that keeps another file stays, and so does the one under a private name in it.
+#[tokio::test]
+async fn a_saved_file_under_a_private_name_stays_while_its_folder_does() {
+    let w = World::new();
+    w.write("keep.txt", "keep");
+    w.write("d/f.txt", "x");
+    w.sync().await;
+    w.write("d/1766000000000_4321_7.wasl-part", "saved");
+    w.write("d/new.txt", "new");
+    assert!(w.drive.trash_path("Sync/d"));
+    w.sync_from_preview().await;
+    assert_eq!(
+        Some("saved"),
+        w.read("d/1766000000000_4321_7.wasl-part").as_deref()
+    );
+}
+
 /// Moved out of the synced folder, or into a part of it the rules leave out: deleted here as before.
 #[tokio::test]
 async fn a_file_moved_out_of_the_synced_folder_on_drive_is_deleted_here() {

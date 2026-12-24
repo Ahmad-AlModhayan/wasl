@@ -32,7 +32,7 @@ use wasl_proto::words::{Lang, Values};
 use wasl_proto::{Note, PlanReason, ReasonWords};
 use wasl_store::{OLD_INDEX_LIMIT, OVERWRITTEN, Pair, ScanNotes, SharedStore, Store};
 
-use crate::apply::Apply;
+use crate::apply::{Apply, remove_folder};
 use crate::engine::{Preview, PreviewWatch};
 use crate::error::{EngineError, Result};
 use crate::support::{CancelToken, Clock, Phase, SystemClock, new_id};
@@ -1619,7 +1619,8 @@ impl DeviceSync {
         // Backwards, so what is in a folder comes before the folder.
         for key in folders.into_iter().rev() {
             let rel = self.lp(&key);
-            if self.fs.remove_dir_if_empty(&rel).unwrap_or(false)
+            let pair = (self.pair.id.as_str(), self.pair.name.as_str());
+            if remove_folder(&self.store, self.fs.as_ref(), self.clock.as_ref(), pair, &rel).unwrap_or(false)
                 || !self.fs.stat(&rel).is_ok_and(|d| d.is_some_and(|d| d.is_dir))
             {
                 continue;

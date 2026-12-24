@@ -882,11 +882,19 @@ mod tests {
             }
             n.kind_known(saved);
             let took = start.elapsed();
-            std::thread::sleep(Duration::from_millis(500));
+            // `saved` isn't asked about again, so its answer comes from that one question. A busy
+            // machine may take a while to get to the lookups.
+            let done =
+                |known: &Known| known.is_idle() && known.at.is_none() && known.kinds.contains_key(&saved);
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while !done(&n.known()) {
+                assert!(std::time::Instant::now() < end, "outside the limit");
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let most = LOOKUPS_PER_SECOND * (1 + usize::try_from(took.as_secs()).unwrap());
             let lookups = lookups.load(std::sync::atomic::Ordering::SeqCst);
             assert!(lookups <= most + 1, "{lookups} lookups in {took:?}");
-            assert_eq!(Some(NetKind::Private), n.kind_known(saved), "outside the limit");
+            assert_eq!(Some(NetKind::Private), n.kind_known(saved));
         }
     }
 

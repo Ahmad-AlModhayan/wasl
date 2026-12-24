@@ -351,6 +351,14 @@ fn held_name(target: &Path) -> PathBuf {
     target.with_file_name(format!("{}_{}_{n}{PART_SUFFIX}", now_ms(), std::process::id()))
 }
 
+/// Whether `name` is one [`held_name`] makes. A staged file is called after its target, and a stopped
+/// transfer's chunks are in a folder: those are Wasl's own.
+fn is_held_name(name: &str) -> bool {
+    let number = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    name.strip_suffix(PART_SUFFIX)
+        .is_some_and(|n| n.split('_').count() == 3 && n.split('_').all(number))
+}
+
 /// `held` is a person's file that can't have its name back because of `e`: it gets a name that can
 /// be seen, or stays where it is.
 fn keep_beside(held: &Path, target: &Path, e: io::Error) -> io::Error {
@@ -631,7 +639,7 @@ impl LocalFs for StdFs {
             .iter()
             .filter(|e| !is_internal_name(&e.file_name().to_string_lossy()))
             .collect();
-        if !leftovers.is_empty() {
+        if !leftovers.is_empty() || !self.held_files(rel)?.is_empty() {
             return Ok(false);
         }
         for e in &entries {
@@ -645,6 +653,24 @@ impl LocalFs for StdFs {
         }
         fs::remove_dir(&p)?;
         Ok(true)
+    }
+
+    fn held_files(&self, rel: &str) -> io::Result<Vec<FsEntry>> {
+        let entries = match fs::read_dir(self.path(rel)?) {
+            Ok(it) => it.collect::<io::Result<Vec<_>>>()?,
+            Err(e) if nothing_there(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut held = Vec::new();
+        for e in entries {
+            let Ok(name) = e.file_name().into_string() else {
+                continue;
+            };
+            if is_held_name(&name) && e.file_type()?.is_file() {
+                held.push(entry(name, &e.metadata()?));
+            }
+        }
+        Ok(held)
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {

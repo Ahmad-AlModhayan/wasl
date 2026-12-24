@@ -2,7 +2,7 @@
 //! `SyncEngine.kt`. Platforms provide file access, the remote, the device state and a clock through
 //! [`Environment`]; every decision is made here (FR-E3).
 
-use crate::apply::{Apply, count_setting};
+use crate::apply::{Apply, count_setting, remove_folder};
 use crate::beside_devices;
 use crate::error::{EngineError, Result};
 use crate::executor::Executor;
@@ -1883,7 +1883,8 @@ impl Engine {
         // A folder Drive respelled (`Docs` → `docs`) is a new folder on a device that keeps both
         // spellings apart: remove the old one once the renames emptied it.
         {
-            let fs = local.clone();
+            let (store, fs, clock) = (self.store.clone(), local.clone(), self.clock.clone());
+            let (id, name) = (pair.id.clone(), pair.name.clone());
             let pairs: Vec<(String, String)> = done
                 .iter()
                 .map(|(b, to, _)| (b.local_rel.clone(), to.clone()))
@@ -1895,7 +1896,8 @@ impl Engine {
                     {
                         if old == new
                             || !same_name(old, new)
-                            || !matches!(fs.remove_dir_if_empty(old), Ok(true))
+                            || !remove_folder(&store, fs.as_ref(), clock.as_ref(), (&id, &name), old)
+                                .unwrap_or(false)
                         {
                             break;
                         }
