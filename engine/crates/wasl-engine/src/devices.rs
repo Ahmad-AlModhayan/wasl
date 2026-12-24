@@ -1673,7 +1673,8 @@ impl DeviceSync {
     /// first, so that the scan after a stop doesn't take it for something made here: the peer may
     /// have deleted the folder by then. [`Follow::Later`]: something is not as indexed, or
     /// the disk refused; deletions made until then are recorded, and renames made inside are found
-    /// by the next scan.
+    /// by the next scan. [`Follow::CannotTell`]: the disk can't say whether the two names are one item, or
+    /// something was changed here and the rules pick other items under the new names.
     async fn follow_rename(
         &self,
         index: &mut Index,
