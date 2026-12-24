@@ -3,8 +3,9 @@
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use wasl_core::conditions::DeviceState;
+use wasl_core::conditions::{Blocker, DeviceState};
 use wasl_core::{Route, RunStatus};
+use wasl_engine::Trigger;
 use wasl_mobile::{
     DeviceEvents, DeviceKeyStore, DevicesInit, EngineInit, Platform, SafBridge, TokenSource, WaslDevices,
     WaslEngine, WaslError,
@@ -19,10 +20,19 @@ impl TokenSource for Tokens {
     fn invalidate(&self, _account: String) {}
 }
 
-struct Device;
+/// A phone on Wi-Fi, or on mobile data.
+#[derive(Default)]
+struct Device {
+    mobile_data: std::sync::atomic::AtomicBool,
+}
 impl Platform for Device {
     fn device_state(&self) -> DeviceState {
-        DeviceState::unrestricted()
+        let mobile = self.mobile_data.load(std::sync::atomic::Ordering::SeqCst);
+        DeviceState {
+            wifi: !mobile,
+            metered: mobile,
+            ..DeviceState::unrestricted()
+        }
     }
     fn saf(&self) -> Option<Arc<dyn SafBridge>> {
         None
@@ -57,6 +67,7 @@ struct Phone {
     devices: Arc<WaslDevices>,
     engine: Arc<WaslEngine>,
     keys: Arc<Keys>,
+    platform: Arc<Device>,
     root: std::path::PathBuf,
     events: Arc<Events>,
     _dir: tempfile::TempDir,
@@ -66,6 +77,7 @@ async fn phone(name: &str) -> Phone {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("Shared");
     std::fs::create_dir_all(&root).unwrap();
+    let platform = Arc::new(Device::default());
     let engine = WaslEngine::new(
         EngineInit {
             db_path: dir.path().join("wasl.db").to_string_lossy().into_owned(),
@@ -76,7 +88,7 @@ async fn phone(name: &str) -> Phone {
             drive_upload_url: Some("http://127.0.0.1:9/upload/drive/v3".into()),
         },
         Arc::new(Tokens),
-        Arc::new(Device),
+        platform.clone(),
         None,
     )
     .unwrap();
@@ -107,6 +119,7 @@ async fn phone(name: &str) -> Phone {
         devices,
         engine,
         keys,
+        platform,
         root,
         events,
         _dir: dir,
@@ -183,6 +196,36 @@ async fn two_phones_pair_share_and_sync_through_the_binding() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(vec!["p".to_string()], *b.events.0.lock().unwrap(), "B was told");
+    // On mobile data only the person's own Sync now goes on; the folder keeps to Wi-Fi by default.
+    b.platform
+        .mobile_data
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let held = b
+        .devices
+        .sync_pair_as("p".into(), Trigger::Instant)
+        .await
+        .unwrap();
+    assert_eq!(RunStatus::Skipped, held.status, "{held:?}");
+    assert_eq!(Some(Blocker::WaitingForWifi), held.blocker);
+    b.engine
+        .set_pair_flags("p".into(), None, Some(true), None)
+        .unwrap();
+    let paused = b
+        .devices
+        .sync_pair_as("p".into(), Trigger::Instant)
+        .await
+        .unwrap();
+    assert_eq!(None, paused.blocker, "paused by the person: {paused:?}");
+    assert_eq!(RunStatus::Skipped, paused.status);
+    b.engine
+        .set_pair_flags("p".into(), None, Some(false), None)
+        .unwrap();
+    let run = b.engine.run_pair("p".into(), Trigger::Instant).await;
+    assert_eq!(Some(Blocker::WaitingForWifi), run.devices.unwrap().blocker);
+    assert!(!b.root.join("photo.jpg").exists());
+    let status = b.engine.folder_statuses(wasl_proto::Lang::En).unwrap().remove(0);
+    assert_eq!(wasl_proto::FolderState::Waiting, status.state, "{status:?}");
+    assert_eq!(Some(Blocker::WaitingForWifi), status.blocker);
     b.devices.sync_pair("p".into()).await.unwrap();
     assert_eq!(
         b"pixels".to_vec(),

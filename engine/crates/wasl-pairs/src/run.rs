@@ -26,6 +26,11 @@ pub struct PairRun {
     /// What each part said, apart, for an app that words the engine's messages itself.
     pub drive_message: Option<String>,
     pub devices_message: Option<String>,
+    /// How the Drive part ended; `None` when this run had none.
+    pub drive: Option<RunOutcome>,
+    /// How the devices part ended; `None` when this run had none that ended (it was
+    /// stopped before that, say, or the pair syncs only with Drive).
+    pub devices: Option<RunOutcome>,
     /// The pair syncs only with devices and this device takes no part in device sync now: it waits.
     pub waits_for_devices: bool,
 }
@@ -35,6 +40,8 @@ impl PairRun {
         PairRun {
             drive_message: outcome.message.clone(),
             devices_message: None,
+            drive: Some(outcome.clone()),
+            devices: None,
             waits_for_devices: false,
             outcome,
         }
@@ -44,13 +51,32 @@ impl PairRun {
         PairRun {
             drive_message: None,
             devices_message: outcome.message.clone(),
+            drive: None,
+            devices: Some(outcome.clone()),
             waits_for_devices: false,
             outcome,
+        }
+    }
+
+    /// The same, when the devices had their turn `before` the Drive part and none after it.
+    fn after(self, before: Option<RunOutcome>) -> PairRun {
+        PairRun {
+            devices: before,
+            ..self
         }
     }
 }
 
 impl Pairs {
+    /// Runs the devices part of a pair alone, for an app that runs Drive's itself. Turned off, or
+    /// paused and not started by the person, it doesn't run.
+    pub async fn run_devices_part(&self, devices: &Devices, pair: &Pair, trigger: Trigger) -> RunOutcome {
+        match stopped(pair, trigger) {
+            Some(why) => skipped(why),
+            None => devices.sync_pair(pair, trigger).await,
+        }
+    }
+
     /// Whether a start of the pair's Drive side has to wait for a run with devices that is on now. It
     /// is saved as started then ([`wasl_store::PairStatus::drive_start_waits`]), so the folder's
     /// status says so at once and the start isn't lost. [`Pairs::run`] asks this itself; a service
@@ -75,6 +101,7 @@ impl Pairs {
         trigger: Trigger,
     ) -> PairRun {
         let pair = self.store.lock().get_pair(pair_id).ok().flatten();
+        let mut before = None;
         if let Some(pair) = pair {
             let starts =
                 trigger == Trigger::Preview && pair.status.hold_for_preview && pair.status.drive_waits;
@@ -94,7 +121,7 @@ impl Pairs {
                     return false;
                 }
                 if let (true, Some(devices)) = (first, devices) {
-                    devices.sync_pair(&pair, trigger).await;
+                    before = Some(devices.sync_pair(&pair, trigger).await);
                 }
                 true
             });
@@ -102,7 +129,7 @@ impl Pairs {
                 None => {
                     let mut stopped = skipped(STOPPED);
                     stopped.status = RunStatus::Cancelled;
-                    return PairRun::drive(stopped);
+                    return PairRun::drive(stopped).after(before);
                 }
                 Some(false) => return PairRun::drive(skipped(DRIVE_STARTS_NEXT)),
                 Some(true) => {}
@@ -120,7 +147,7 @@ impl Pairs {
                 });
                 if !same {
                     let _ = s.drop_waiting_start(pair_id);
-                    return PairRun::drive(skipped(HOLD_MESSAGE));
+                    return PairRun::drive(skipped(HOLD_MESSAGE)).after(before);
                 }
             }
         }
@@ -130,14 +157,14 @@ impl Pairs {
         };
         // Stop, or a pause during the Drive part, stops the whole run.
         if drive.status == RunStatus::Cancelled {
-            return PairRun::drive(drive);
+            return PairRun::drive(drive).after(before);
         }
         // Read again: Drive may have run for hours, and the pair may have been turned off, moved
         // or unshared since.
         let pair = self.store.lock().get_pair(pair_id).ok().flatten();
         let Some(pair) = pair.filter(|p| p.route == Route::DriveAndDevices && stopped(p, trigger).is_none())
         else {
-            return PairRun::drive(drive);
+            return PairRun::drive(drive).after(before);
         };
         let stop = engine.stop_pressed(pair_id);
         // A run that went through but for some items (a file a program holds open, one Drive refuses)
@@ -185,6 +212,11 @@ impl Pairs {
         PairRun {
             drive_message: drive.message.clone(),
             devices_message: with_devices.message.clone(),
+            drive: Some(drive.clone()),
+            // They may have had their turn before Drive, and none after it.
+            devices: before
+                .filter(|_| with_devices.status == RunStatus::Skipped)
+                .or_else(|| Some(with_devices.clone())),
             waits_for_devices: false,
             outcome: merge(drive, with_devices),
         }

@@ -15,7 +15,7 @@ use wasl_drive::{DriveClient, DriveClientConfig, DriveEndpoints, DriveError};
 use wasl_engine::{Engine, EngineConfig, EngineError, Progress, ProgressListener, SystemClock, Trigger};
 use wasl_ipc::{
     AcceptConfirmation, Account, DaemonStatus, DriveFolder, ErrorKind, Event, IgnoreExplanation,
-    PROTOCOL_VERSION, PairState, PeerState, RemoteError, Request, SuggestedKind, ok,
+    PROTOCOL_VERSION, PairOutcome, PairState, PeerState, RemoteError, Request, SuggestedKind, ok,
 };
 use wasl_proto::devices::{DeviceName, NameRefused, typed_name};
 use wasl_proto::words::Values;
@@ -322,21 +322,27 @@ impl Daemon {
     }
 
     /// Runs one pair across its route (`Pairs::run`) and tells the clients.
-    pub async fn run(&self, pair_id: &str, trigger: Trigger) -> wasl_engine::RunOutcome {
+    pub async fn run(&self, pair_id: &str, trigger: Trigger) -> PairOutcome {
         if trigger == Trigger::Preview && self.pairs.start_waits(&self.engine, pair_id) {
             self.emit(Event::Changed);
         }
-        let outcome = self
+        let run = self
             .pairs
             .run(&self.engine, self.devices.as_deref(), pair_id, trigger)
-            .await
-            .outcome;
+            .await;
+        let done = PairOutcome {
+            outcome: run.outcome,
+            drive: run.drive,
+            devices: run.devices,
+        };
         self.emit(Event::RunFinished {
             pair_id: pair_id.to_owned(),
-            outcome: outcome.clone(),
+            outcome: done.outcome.clone(),
+            drive: done.drive.clone(),
+            devices: done.devices.clone(),
         });
         self.emit(Event::Changed);
-        outcome
+        done
     }
 
     /// The pair whose folder holds `path` (the innermost, if pairs nest) and `path` relative to it.

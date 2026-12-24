@@ -1297,6 +1297,12 @@ pub struct PairRun {
     /// What each part said, apart, so the app can word them in the person's language.
     pub drive_message: Option<String>,
     pub devices_message: Option<String>,
+    /// How the Drive part ended; `None` when this run had none.
+    #[uniffi(default = None)]
+    pub drive: Option<RunOutcome>,
+    /// How the devices part ended, whatever the Drive part did; `None` when this run had none.
+    #[uniffi(default = None)]
+    pub devices: Option<RunOutcome>,
     /// The pair syncs only with devices and this phone takes no part in device sync now: it waits.
     pub waits_for_devices: bool,
 }
@@ -1307,6 +1313,8 @@ impl From<wasl_pairs::PairRun> for PairRun {
             outcome: r.outcome,
             drive_message: r.drive_message,
             devices_message: r.devices_message,
+            drive: r.drive,
+            devices: r.devices,
             waits_for_devices: r.waits_for_devices,
         }
     }

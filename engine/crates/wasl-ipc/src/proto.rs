@@ -1343,6 +1343,32 @@ pub enum LocalChangeKind {
     Restored,
 }
 
+/// The answer to [`Request::Sync`], and each entry of [`Request::SyncAll`]'s: the run's one result, and
+/// beside it how each part of the folder's route ended. A client that reads a [`RunOutcome`] reads the
+/// one result, and an older service's answer reads as one without the parts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairOutcome {
+    #[serde(flatten)]
+    pub outcome: RunOutcome,
+    /// How the Drive part ended; `None` when the run had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<RunOutcome>,
+    /// How the devices part ended; `None` when the run had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<RunOutcome>,
+}
+
+impl PairOutcome {
+    /// The same with every summary's catalogue entries in `lang`.
+    pub fn in_lang(self, lang: Lang) -> PairOutcome {
+        PairOutcome {
+            outcome: self.outcome.in_lang(lang),
+            drive: self.drive.map(|o| o.in_lang(lang)),
+            devices: self.devices.map(|o| o.in_lang(lang)),
+        }
+    }
+}
+
 /// Something happened that a subscribed client may want to show.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -1354,6 +1380,12 @@ pub enum Event {
     RunFinished {
         pair_id: String,
         outcome: RunOutcome,
+        /// How the Drive part ended; `None` when the run had none, and from an older service.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drive: Option<RunOutcome>,
+        /// How the devices part ended; `None` when the run had none, and from an older service.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        devices: Option<RunOutcome>,
     },
     /// Pairs, settings, history or the bin changed: re-read what is on screen.
     Changed,
@@ -1400,10 +1432,11 @@ pub enum Frame {
 
 #[cfg(test)]
 mod tests {
-    use super::{DaemonStatus, ErrorKind, OPLOG_LIST_MAX, Overall, RemoteError, Request};
+    use super::{DaemonStatus, ErrorKind, Event, OPLOG_LIST_MAX, Overall, PairOutcome, RemoteError, Request};
     use std::collections::BTreeSet;
     use wasl_proto::FindBy;
     use wasl_proto::OverallState;
+    use wasl_proto::{RunOutcome, RunStatus};
 
     /// Every request by the protocol version it came with. Version 1 is release 0.5.0's.
     const BY_VERSION: [(u32, &str); 2] = [
@@ -1780,5 +1813,51 @@ mod tests {
                 "{wire}"
             );
         }
+    }
+
+    /// The parts of a run are beside the fields an older app or service knows, not in their place.
+    #[test]
+    fn a_runs_parts_are_read_by_old_and_new() {
+        let ended = |status, message: &str| RunOutcome {
+            run_id: "r1".into(),
+            status,
+            message: Some(message.into()),
+            summary: None,
+            error_kind: None,
+            blocker: None,
+        };
+        let done = PairOutcome {
+            outcome: ended(RunStatus::Partial, "Devices: no answer"),
+            drive: Some(ended(RunStatus::Success, "")),
+            devices: Some(ended(RunStatus::Failed, "no answer")),
+        };
+        let wire = serde_json::to_string(&done).unwrap();
+        assert_eq!(
+            done.outcome,
+            serde_json::from_str::<RunOutcome>(&wire).unwrap(),
+            "{wire}"
+        );
+        assert_eq!(
+            done,
+            serde_json::from_str::<PairOutcome>(&wire).unwrap(),
+            "{wire}"
+        );
+        // An older service answers without them.
+        let old = serde_json::to_string(&done.outcome).unwrap();
+        let read: PairOutcome = serde_json::from_str(&old).unwrap();
+        assert_eq!(
+            (&done.outcome, None, None),
+            (&read.outcome, read.drive, read.devices)
+        );
+        let event = format!(r#"{{"event":"run_finished","pair_id":"p","outcome":{old}}}"#);
+        let event: Event = serde_json::from_str(&event).unwrap();
+        assert!(matches!(
+            event,
+            Event::RunFinished {
+                drive: None,
+                devices: None,
+                ..
+            }
+        ));
     }
 }

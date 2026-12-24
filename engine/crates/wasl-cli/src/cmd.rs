@@ -733,11 +733,11 @@ async fn run_pairs(pair: Option<String>, wait: bool, trigger: Trigger) -> R<u8> 
                         }
                     }
                 }
-                Some(Event::RunFinished { pair_id, outcome }) if following && relevant(&pair_id) => {
+                Some(Event::RunFinished { pair_id, outcome, .. }) if following && relevant(&pair_id) => {
                     out::finish_progress_line();
                     return Ok(report_outcomes(target.as_ref(), &[outcome]));
                 }
-                Some(Event::RunFinished { pair_id, outcome }) if wait && target.is_none() => {
+                Some(Event::RunFinished { pair_id, outcome, .. }) if wait && target.is_none() => {
                     out::finish_progress_line();
                     print_outcome(&name_of(&pair_id), &outcome);
                 }

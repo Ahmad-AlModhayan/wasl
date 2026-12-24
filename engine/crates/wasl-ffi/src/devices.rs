@@ -92,7 +92,7 @@ impl KeyStore for KeyStoreBridge {
 pub trait DeviceEvents: Send + Sync {
     /// Pairing or the device list changed: read [`WaslDevices::pairing_status`] / `info` again.
     fn changed(&self);
-    /// A device says `pair_id` changed there: sync it.
+    /// A device says `pair_id` changed there: sync it, as [`wasl_engine::Trigger::Instant`].
     fn pair_changed(&self, pair_id: String);
 }
 
@@ -169,6 +169,11 @@ impl WaslDevices {
         .map_err(other)?;
         // The phone's Drive call and device call take one lock per pair (wasl#20).
         devices.set_pair_locks(engine.engine.pair_locks());
+        let env = engine.env.clone();
+        devices.set_device_state(move || {
+            use wasl_engine::Environment as _;
+            env.device_state()
+        });
         // Arrivals and offers change on their own (docs/INTRODUCTIONS.md).
         // A device coming or going moves the statuses of the folders shared with it (issue #32).
         engine.set_devices(Some(devices.clone()));
@@ -542,9 +547,22 @@ impl WaslDevices {
     }
 
     /// Syncs a pair with the connected devices only, because the person asked, and looks for the
-    /// devices that are away; `WaslEngine::run_pair` runs its whole route and takes what started
-    /// the run.
+    /// devices that are away. Only for the person's own "Sync now": it goes on whatever the folder's
+    /// conditions say. Anything else calls [`WaslDevices::sync_pair_as`].
     pub async fn sync_pair(&self, pair_id: String) -> Result<RunOutcome, WaslError> {
+        self.sync_pair_as(pair_id, wasl_engine::Trigger::Manual).await
+    }
+
+    /// Syncs a pair with the connected devices only, and says what started it: after
+    /// [`DeviceEvents::pair_changed`], a change here or a device that appeared it is
+    /// `Trigger::Instant`, and by the folder's interval `Trigger::Schedule`. Those wait for the
+    /// folder's conditions (only on Wi-Fi, charging): the outcome is then skipped, with its
+    /// `blocker`. So does one of a paused folder. `WaslEngine::run_pair` runs the pair's whole route.
+    pub async fn sync_pair_as(
+        &self,
+        pair_id: String,
+        trigger: wasl_engine::Trigger,
+    ) -> Result<RunOutcome, WaslError> {
         let pair = self
             .engine
             .engine
@@ -554,7 +572,11 @@ impl WaslDevices {
             .ok_or_else(|| WaslError::NotFound {
                 detail: format!("No pair {pair_id}"),
             })?;
-        Ok(self.devices.sync_pair(&pair, wasl_engine::Trigger::Manual).await)
+        Ok(self
+            .engine
+            .pairs
+            .run_devices_part(&self.devices, &pair, trigger)
+            .await)
     }
 
     /// Stops taking part (named apart from Kotlin's `close`, which frees the object): closes the endpoint, discovery and the background work.

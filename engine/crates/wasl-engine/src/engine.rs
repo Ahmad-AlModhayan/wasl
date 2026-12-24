@@ -79,7 +79,9 @@ impl Default for EngineConfig {
         }
     }
 }
-pub use wasl_proto::engine::{ALREADY_RUNNING, HOLD_MESSAGE, INTERRUPTED, SAVING_MESSAGE, STALLED, STOPPED};
+pub use wasl_proto::engine::{
+    ALREADY_RUNNING, CONDITIONS_MESSAGE, HOLD_MESSAGE, INTERRUPTED, SAVING_MESSAGE, STALLED, STOPPED,
+};
 pub use wasl_store::RACY_MS;
 
 struct Active {
@@ -740,7 +742,7 @@ impl Engine {
             return skipped(pair.pause_reason.as_deref().unwrap_or("Paused"), None);
         }
         if let Some(b) = blocker(&pair.conditions, &self.env.device_state(), trigger.manual()) {
-            return skipped("Waiting for the pair's conditions", Some(b));
+            return skipped(CONDITIONS_MESSAGE, Some(b));
         }
         if trigger == Trigger::Preview && !pair.status.approve_once {
             // Starting from the preview is the approval the first sync waits for.

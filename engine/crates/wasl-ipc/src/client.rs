@@ -2,6 +2,7 @@
 
 use crate::auth::{self, ClientProof, DaemonProof, Hello, Opening, Token, Welcome};
 use crate::paths::Paths;
+use crate::proto::PairOutcome;
 use crate::proto::{
     AcceptConfirmation, Account, Behind, DaemonStatus, DevicePort, DevicesInfo, DriveFolder, ErrorKind,
     Event, Frame, IgnoreExplanation, NewVault, NewView, OfferInfo, PairSharing, PairingStatus, Passphrase,
@@ -339,6 +340,14 @@ impl Client {
         self.call(Request::CancelPreview { id: id.into() }).await
     }
     pub async fn sync(&self, id: &str, trigger: Trigger) -> Result<RunOutcome, ClientError> {
+        self.call(Request::Sync {
+            id: id.into(),
+            trigger,
+        })
+        .await
+    }
+    /// [`Client::sync`], with how the Drive part and the devices part ended beside the one result.
+    pub async fn sync_parts(&self, id: &str, trigger: Trigger) -> Result<PairOutcome, ClientError> {
         self.call(Request::Sync {
             id: id.into(),
             trigger,

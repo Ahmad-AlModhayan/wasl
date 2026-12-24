@@ -87,7 +87,7 @@ Priority: **M** must, **S** should, **C** could. Milestones refer to PRD §8.
 | FR-P1 | Create, edit, pause, resume and remove pairs; a pair binds a local folder, optionally a Drive folder (My Drive or shared drive), and optionally the same pair on other devices in the group | M | |
 | FR-P2 | Seven methods: two-way, upload only, upload then delete, upload mirror, download only, download then delete, download mirror. On device routes, "upload" means from this device, "download" means to this device | M | Planner tests per method and route |
 | FR-P3 | Route per pair: `drive`, `drive_and_devices`, `devices`. Reach per pair: `lan`, `lan_and_internet` | M | |
-| FR-P4 | Conditions per pair: Wi-Fi only, Wi-Fi name allow/deny, metered, roaming, VPN, charging, battery floor; manual **Sync now** overrides them, automation does not | M | |
+| FR-P4 | Conditions per pair: Wi-Fi only, Wi-Fi name allow/deny, metered, roaming, VPN, charging, battery floor; manual **Sync now** overrides them, automation does not. They hold a run with Drive and a run with the devices alike; having no internet holds only Drive | M | |
 | FR-P5 | Conflict policy per pair: keep both (default), newer wins, this device wins, other side wins, skip and report | M | |
 | FR-P6 | Size limit per pair (default 2 GB on Android, none on desktop); selective sync of subfolders | M | |
 | FR-P7 | Schedule: instant (watchers plus remote polling) with a periodic fallback; global default 60 min on Android | M | |
