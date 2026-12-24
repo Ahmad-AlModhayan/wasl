@@ -743,10 +743,10 @@ impl DeviceSync {
                 .any(|(k, _)| new.contains_key(&self.name(k)))
     }
 
-    /// Whether `remote` has a name live that was given up here for another spelling, and says nothing of
-    /// that one. If the peer gave it up too, an earlier pull may have read that: without it, each of the
-    /// two devices would wait for the other to follow.
-    fn both_renamed(&self, index: &Index, remote: &BTreeMap<String, Version>) -> bool {
+    /// The names that `remote` has live, that were given up here for another spelling, and of whose other
+    /// spelling it says nothing. If the peer gave that one up too, an earlier pull may have read it:
+    /// without it, each of the two devices would wait for the other to follow.
+    fn both_renamed(&self, index: &Index, remote: &BTreeMap<String, Version>) -> HashSet<String> {
         let back: HashSet<String> = remote
             .iter()
             .filter(|(k, v)| {
@@ -755,12 +755,42 @@ impl DeviceSync {
             })
             .map(|(k, _)| self.name(k))
             .collect();
-        !back.is_empty()
-            && index
-                .entries
-                .iter()
-                .filter(|(k, e)| !e.version.deleted && e.seq > 0 && !remote.contains_key(*k))
-                .any(|(k, _)| back.contains(&self.name(k)))
+        if back.is_empty() {
+            return back;
+        }
+        let mine = index.entries.iter();
+        mine.filter(|(k, e)| !e.version.deleted && e.seq > 0 && !remote.contains_key(*k))
+            .map(|(k, _)| self.name(k))
+            .filter(|name| back.contains(name))
+            .collect()
+    }
+
+    /// What `link` reports up to `start` of the items with one of `names`, and of everything in them.
+    async fn read_before(
+        &self,
+        link: &dyn PeerLink,
+        start: u64,
+        names: &HashSet<String>,
+    ) -> Result<BTreeMap<String, Version>> {
+        let mut found = BTreeMap::new();
+        let mut at = 0;
+        while at < start {
+            let page = link
+                .changes_since(self.share, at, PAGE)
+                .await
+                .map_err(peer_error)?;
+            for (k, v) in page.entries {
+                let name = self.name(&k);
+                if may_be_sent(&k) && above(&name).chain([name.as_str()]).any(|n| names.contains(n)) {
+                    found.insert(k, v);
+                }
+            }
+            if !page.more || page.next_since <= at {
+                break;
+            }
+            at = page.next_since;
+        }
+        Ok(found)
     }
 
     /// Of what a peer sent, the entries this device acts on; the rest are counted in `report`.
@@ -1159,8 +1189,11 @@ impl DeviceSync {
         let start = self.read_so_far(link).await?;
         let (mut remote, mut since, mut truncated, _) = self.collect(link, start).await?;
         let mut index = self.load_index()?;
-        if start > 0 && self.both_renamed(&index, &remote) {
-            (remote, since, truncated, _) = self.collect(link, 0).await?;
+        let both = self.both_renamed(&index, &remote);
+        if start > 0 && !both.is_empty() {
+            for (k, v) in self.read_before(link, start, &both).await? {
+                remote.entry(k).or_insert(v);
+            }
         }
         // The old names of a big renamed folder come after all its new ones.
         let mut in_parts = false;

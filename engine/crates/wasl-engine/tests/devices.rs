@@ -4917,8 +4917,9 @@ async fn rules_are_compared_by_the_names_of_this_disk() {
 /// still agree on one name, and don't both wait for the other.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_devices_that_each_gave_up_the_others_name_agree_on_one() {
-    for (one, other) in [("D", "d"), ("d", "D")] {
-        let (a, b) = (Device::new(1), Device::new(2));
+    // With `many`, the other device's list takes more than one pull to read.
+    for (one, other, many) in [("D", "d", false), ("d", "D", false), ("D", "d", true)] {
+        let (a, mut b) = (Device::new(1), Device::new(2));
         a.write(&format!("{one}/old.txt"), b"old");
         a.sync.scan().await.unwrap();
         std::fs::remove_dir_all(a.root.join(one)).unwrap();
@@ -4927,11 +4928,18 @@ async fn two_devices_that_each_gave_up_the_others_name_agree_on_one() {
         std::fs::rename(b.root.join(other), b.root.join(one)).unwrap();
         // B reads to the end that A gave the name up.
         a.sync.scan().await.unwrap();
-        assert_eq!(0, b.pull_from(&a).await.deferred);
+        if many {
+            for i in 0..1100 {
+                a.write(&format!("n/{i}.txt"), b"n");
+            }
+            a.sync.scan().await.unwrap();
+            b.sync = b.sync.with_pull_limit(1, usize::MAX);
+        }
+        while b.pull_from(&a).await.truncated {}
         a.write(&format!("{other}/a.txt"), b"written on A");
         until_quiet(&[&a, &b]).await;
         assert_eq!(a.files(), b.files());
         assert!(a.holds(b"written on A") && a.holds(b"written on B"));
-        assert_eq!(2, a.files().len());
+        assert_eq!(2, a.files().keys().filter(|k| !k.starts_with("n/")).count());
     }
 }
