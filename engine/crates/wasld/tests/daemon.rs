@@ -2714,7 +2714,7 @@ async fn a_speed_limit_holds_an_upload_to_drive() {
     assert_eq!(limits, other.set_speed_limits(limits).await.unwrap());
 }
 
-/// Five failed runs of one folder, the newest first in the list, and what is left in their causes.
+/// Five failed runs of one folder a moment ago (the history lets old ones go), the newest first in the list, and what is left in their causes.
 fn failed_runs(store: &wasl_store::Store, pair: &str) {
     use wasl_proto::ErrorKind as K;
     let cause = "refused at C:\\Users\\sam\\Private\\tax.pdf for me@example.com, \
@@ -2729,7 +2729,7 @@ fn failed_runs(store: &wasl_store::Store, pair: &str) {
     .into_iter()
     .enumerate()
     {
-        let (id, at) = (format!("r{n}"), 1_000 * (n as i64 + 1));
+        let (id, at) = (format!("r{n}"), now_ms() - 60_000 + 1_000 * n as i64);
         store.start_run(&id, pair, "manual", at).unwrap();
         let stats = wasl_store::RunStats::default();
         store
