@@ -19,6 +19,8 @@ const REAL_ROOT_ID: &str = "0AROOT";
 struct Node {
     name: String,
     parent: Option<String>,
+    /// The other folders it is in, as some old items on Drive are.
+    also_in: Vec<String>,
     is_dir: bool,
     content: Vec<u8>,
     version: i64,
@@ -72,6 +74,25 @@ struct State {
     bytes_down: u64,
     /// A listing that lags behind Drive, as Drive's change list does for a few seconds.
     lagging: Option<HashMap<String, Node>>,
+    /// The listing knows the first folder of each item only.
+    first_folder_only: bool,
+}
+
+impl Node {
+    fn is_in(&self, folder: &str) -> bool {
+        self.parents().any(|p| p == folder)
+    }
+
+    fn parents(&self) -> impl Iterator<Item = &String> {
+        self.parent.iter().chain(&self.also_in)
+    }
+
+    fn leave(&mut self, folder: &str) {
+        let left: Vec<String> = self.parents().filter(|p| *p != folder).cloned().collect();
+        let mut left = left.into_iter();
+        (self.parent, self.also_in) = (left.next(), left.collect());
+        self.version += 1;
+    }
 }
 
 pub struct MemoryRemote {
@@ -100,6 +121,7 @@ impl MemoryRemote {
             Node {
                 name: "My Drive".into(),
                 parent: None,
+                also_in: Vec::new(),
                 is_dir: true,
                 content: Vec::new(),
                 version: 1,
@@ -186,6 +208,38 @@ impl MemoryRemote {
         n.name = name_of(to).to_owned();
         n.version += 1;
         true
+    }
+
+    /// Puts the item at `path` in `folder` too: it is then in both.
+    pub fn also_in(&self, path: &str, folder: &str) -> bool {
+        let mut s = self.st();
+        let folder = ensure_dirs(&mut s, folder);
+        let Some(id) = resolve(&s, path) else { return false };
+        let Some(n) = s.nodes.get_mut(&id) else {
+            return false;
+        };
+        n.also_in.push(folder);
+        n.version += 1;
+        true
+    }
+
+    /// Takes the item at `path` out of the folder that path names; it stays in its others.
+    pub fn leave_folder(&self, path: &str) -> bool {
+        let mut s = self.st();
+        let (Some(id), Some(folder)) = (resolve(&s, path), resolve(&s, parent_path(path))) else {
+            return false;
+        };
+        let Some(n) = s.nodes.get_mut(&id) else {
+            return false;
+        };
+        n.leave(&folder);
+        true
+    }
+
+    /// While on, a listing knows the first folder of each item only, like a cache written before
+    /// the others were kept.
+    pub fn list_first_folder_only(&self, on: bool) {
+        self.st().first_folder_only = on;
     }
 
     /// Moves the item at `path` to the bin, as a user would on the web.
@@ -325,6 +379,15 @@ impl MemoryRemote {
                 };
                 walk(&seen, root_id, "", &mut out, deep);
             }
+            None if s.first_folder_only => {
+                let mut nodes = s.nodes.clone();
+                nodes.values_mut().for_each(|n| n.also_in.clear());
+                let seen = State {
+                    nodes,
+                    ..State::default()
+                };
+                walk(&seen, root_id, "", &mut out, deep);
+            }
             None => walk(&s, root_id, "", &mut out, deep),
         }
         Ok(out)
@@ -370,7 +433,7 @@ fn child(s: &State, parent: &str, name: &str) -> Option<String> {
     let mut found: Vec<(&String, &Node)> = s
         .nodes
         .iter()
-        .filter(|(_, n)| !n.trashed && n.parent.as_deref() == Some(parent) && n.name == name)
+        .filter(|(_, n)| !n.trashed && n.is_in(parent) && n.name == name)
         .collect();
     found.sort_by_key(|(id, n)| (std::cmp::Reverse(n.mtime), (*id).clone()));
     found.first().map(|(id, _)| (*id).clone())
@@ -393,6 +456,7 @@ fn insert(
         Node {
             name: name.into(),
             parent: Some(parent.into()),
+            also_in: Vec::new(),
             is_dir,
             content,
             version: 1,
@@ -418,6 +482,13 @@ fn ensure_dirs(s: &mut State, path: &str) -> String {
     cur
 }
 
+/// Not in the bin. As on Drive, what is in a folder in the bin is in the bin too, unless it is in
+/// another folder that isn't.
+fn there(s: &State, id: &str) -> bool {
+    let above = |n: &Node| n.parent.is_none() || n.parents().any(|p| there(s, p));
+    s.nodes.get(id).is_some_and(|n| !n.trashed && above(n))
+}
+
 fn resolve(s: &State, path: &str) -> Option<String> {
     let mut cur = ROOT_ID.to_owned();
     for part in path.split('/').filter(|p| !p.is_empty()) {
@@ -427,11 +498,7 @@ fn resolve(s: &State, path: &str) -> Option<String> {
 }
 
 fn collect(s: &State, dir: &str, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>) {
-    for (id, n) in s
-        .nodes
-        .iter()
-        .filter(|(_, n)| !n.trashed && n.parent.as_deref() == Some(dir))
-    {
+    for (id, n) in s.nodes.iter().filter(|(_, n)| !n.trashed && n.is_in(dir)) {
         let path = if prefix.is_empty() {
             n.name.clone()
         } else {
@@ -546,18 +613,17 @@ impl Remote for MemoryRemote {
         self.enter(Op::Whereabouts, None)?;
         let s = self.st();
         let id = if id == REAL_ROOT_ID { ROOT_ID } else { id };
-        // As on Drive, what is in a folder in the bin is in the bin too.
-        let mut at = Some(id);
-        while let Some(i) = at {
-            match s.nodes.get(i) {
-                Some(n) if !n.trashed => at = n.parent.as_deref(),
-                _ => return Ok(Whereabouts::Gone),
-            }
+        if !there(&s, id) {
+            return Ok(Whereabouts::Gone);
         }
-        let parent = s.nodes.get(id).and_then(|n| n.parent.clone());
-        Ok(Whereabouts::In(
-            parent.map(|p| if p == ROOT_ID { REAL_ROOT_ID.to_owned() } else { p }),
-        ))
+        let real = |p: &String| {
+            if p == ROOT_ID {
+                REAL_ROOT_ID.to_owned()
+            } else {
+                p.clone()
+            }
+        };
+        Ok(Whereabouts::In(s.nodes[id].parents().map(real).collect()))
     }
 
     async fn upload_with_properties(
@@ -628,7 +694,7 @@ impl Remote for MemoryRemote {
         let s = self.st();
         Ok(s.nodes
             .iter()
-            .filter(|(_, n)| n.parent.as_deref() == Some(parent_id) && n.name == name && !n.trashed)
+            .filter(|(_, n)| n.is_in(parent_id) && n.name == name && !n.trashed)
             .map(|(id, n)| Named {
                 info: info(id, n),
                 is_dir: n.is_dir,
@@ -645,13 +711,13 @@ impl Remote for MemoryRemote {
         let s = self.st();
         Ok(s.nodes
             .get(id)
-            .filter(|n| !n.trashed && n.parent.as_deref() == Some(parent_id))
+            .filter(|n| !n.trashed && n.is_in(parent_id))
             .map(|n| info(id, n)))
     }
 
     async fn is_empty_folder(&self, id: &str, _drive_id: Option<&str>) -> Result<bool> {
         let s = self.st();
-        Ok(!s.nodes.values().any(|n| n.parent.as_deref() == Some(id)))
+        Ok(!s.nodes.values().any(|n| n.is_in(id)))
     }
 
     async fn create_folder(&self, parent_id: &str, name: &str) -> Result<RemoteInfo> {
@@ -710,6 +776,23 @@ impl Remote for MemoryRemote {
         }
         n.version += 1;
         Ok(info(id, n))
+    }
+
+    async fn leave_folder(&self, id: &str, folder: &str) -> Result<bool> {
+        self.enter(Op::Trash, None)?;
+        let mut s = self.st();
+        let n = s
+            .nodes
+            .get_mut(id)
+            .ok_or_else(|| DriveError::NotFound(id.into()))?;
+        if n.trashed || !n.is_in(folder) {
+            return Ok(true);
+        }
+        let more = !n.also_in.is_empty();
+        if more {
+            n.leave(folder);
+        }
+        Ok(more)
     }
 
     async fn trash(&self, id: &str) -> Result<()> {
@@ -811,7 +894,7 @@ fn walk(s: &State, dir: &str, prefix: &str, out: &mut Listing, deep: bool) {
     let mut kids: Vec<(&String, &Node)> = s
         .nodes
         .iter()
-        .filter(|(_, n)| !n.trashed && n.parent.as_deref() == Some(dir))
+        .filter(|(_, n)| !n.trashed && n.is_in(dir))
         .collect();
     kids.sort_by_key(|(id, n)| (std::cmp::Reverse(n.mtime), (*id).clone()));
     let mut seen = std::collections::HashSet::new();
@@ -843,7 +926,7 @@ fn walk(s: &State, dir: &str, prefix: &str, out: &mut Listing, deep: bool) {
             mtime: n.mtime,
             version: i.version,
             google_mime: n.google_mime.clone(),
-            parent_id: n.parent.clone(),
+            parent_id: Some(dir.to_owned()),
         });
         if n.is_dir && deep {
             walk(s, id, &key, out, deep);

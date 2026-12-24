@@ -28,8 +28,11 @@ pub struct DriveNode {
     pub id: String,
     pub name: String,
     pub mime_type: String,
-    /// The first parent; Drive items have exactly one since 2020.
+    /// The first parent Drive names. Items made since 2020 have exactly one.
     pub parent_id: Option<String>,
+    /// The other folders an older item is in. Empty too in a cache from before they were kept, until
+    /// Drive says something new about the item.
+    pub other_parents: Vec<String>,
     pub drive_id: Option<String>,
     pub size: Option<u64>,
     pub md5: Option<String>,
@@ -48,6 +51,11 @@ pub struct DriveNode {
 }
 
 impl DriveNode {
+    /// Every folder it is in.
+    pub fn parents(&self) -> impl Iterator<Item = &String> {
+        self.parent_id.iter().chain(&self.other_parents)
+    }
+
     /// The Kotlin `DriveFile.toNode(accountId)`.
     pub fn from_file(f: &DriveFile, account_id: &str) -> Self {
         DriveNode {
@@ -56,6 +64,7 @@ impl DriveNode {
             name: f.name.clone(),
             mime_type: f.mime_type.clone(),
             parent_id: f.parents.as_ref().and_then(|p| p.first().cloned()),
+            other_parents: f.parents.iter().flatten().skip(1).cloned().collect(),
             drive_id: f.drive_id.clone(),
             size: f.size_u64(),
             md5: f.md5_checksum.clone(),
@@ -245,7 +254,7 @@ pub struct Snapshot {
     pub account_id: String,
     pub root_id: String,
     by_id: HashMap<String, DriveNode>,
-    children: HashMap<Option<String>, Vec<DriveNode>>,
+    children: HashMap<String, Vec<DriveNode>>,
 }
 
 impl Snapshot {
@@ -257,10 +266,7 @@ impl Snapshot {
     /// by its ID, so looked up by the alias it would seem empty.
     pub fn children_of(&self, id: &str) -> &[DriveNode] {
         let id = if id == MY_DRIVE { &self.root_id } else { id };
-        self.children
-            .get(&Some(id.to_string()))
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.children.get(id).map(Vec::as_slice).unwrap_or(&[])
     }
 
     /// Display path like "My Drive/Photos/2026". The Drive API never lists the roots themselves
@@ -622,9 +628,11 @@ impl DriveNodeCache {
             .await?
             .ok_or_else(|| DriveError::Unknown(format!("account missing: {account}")))?;
         let all = self.store.all_for_account(account).await?;
-        let mut children: HashMap<Option<String>, Vec<DriveNode>> = HashMap::new();
+        let mut children: HashMap<String, Vec<DriveNode>> = HashMap::new();
         for n in &all {
-            children.entry(n.parent_id.clone()).or_default().push(n.clone());
+            for folder in n.parents() {
+                children.entry(folder.clone()).or_default().push(n.clone());
+            }
         }
         Ok(Snapshot {
             account_id: account.to_string(),
@@ -687,7 +695,7 @@ impl DriveNodeCache {
             return self.live_read(account, root_id, drive_id, true).await;
         }
         let mut out = SubtreeListing::default();
-        walk(&snap, root_id, "", &mut out);
+        walk(&snap, root_id, "", &mut Vec::new(), &mut out);
         Ok(out)
     }
 
@@ -806,21 +814,26 @@ impl DriveNodeCache {
             }
         }
         let mut out = SubtreeListing::default();
-        let mut level: Vec<(String, String)> = vec![(root_id.to_string(), String::new())];
-        // A folder is read once: a cycle in what Drive returns can never loop the walk.
-        let mut visited: HashSet<String> = HashSet::from([root_id.to_string()]);
+        // Every folder to read, with the place in this list of the one it is in. A folder in two
+        // others is read in both; one met again inside itself is not, so a cycle in what Drive
+        // returns can never loop the walk.
+        let mut met: Vec<(String, Option<usize>)> = vec![(root_id.to_string(), None)];
+        let mut level: Vec<(usize, String)> = vec![(0, String::new())];
         while !level.is_empty() {
             let mut next = Vec::new();
             for chunk in level.chunks(LIVE_PARALLEL) {
                 let mut set = tokio::task::JoinSet::new();
-                for (i, (folder, prefix)) in chunk.iter().enumerate() {
+                for (at, prefix) in chunk {
                     let api = self.api.clone();
-                    let (account, folder, drive_id) =
-                        (account.to_string(), folder.clone(), drive_id.map(str::to_string));
-                    let prefix = prefix.clone();
+                    let (account, folder, drive_id) = (
+                        account.to_string(),
+                        met[*at].0.clone(),
+                        drive_id.map(str::to_string),
+                    );
+                    let (at, prefix) = (*at, prefix.clone());
                     set.spawn(async move {
                         let files = api.list_children(&account, &folder, drive_id.as_deref()).await;
-                        (i, folder, prefix, files)
+                        (at, folder, prefix, files)
                     });
                 }
                 let mut results = Vec::with_capacity(chunk.len());
@@ -828,8 +841,8 @@ impl DriveNodeCache {
                     results.push(r.map_err(|e| DriveError::Unknown(e.to_string()))?);
                 }
                 // Folder order does not depend on which answer came first.
-                results.sort_by_key(|(i, _, _, _)| *i);
-                for (_, folder, prefix, files) in results {
+                results.sort_by_key(|(at, _, _, _)| *at);
+                for (at, folder, prefix, files) in results {
                     self.pages_read.fetch_add(1, Ordering::Relaxed);
                     // Only what names this folder as its parent (by its ID, never by the alias).
                     let nodes: Vec<DriveNode> = files?
@@ -841,8 +854,11 @@ impl DriveNodeCache {
                         .map(|f| DriveNode::from_file(f, account))
                         .collect();
                     for (id, key) in take_children(&folder, nodes.iter().collect(), &prefix, &mut out) {
-                        if deep && visited.insert(id.clone()) {
-                            next.push((id, key));
+                        let inside_itself =
+                            std::iter::successors(Some(at), |i| met[*i].1).any(|i| met[i].0 == id);
+                        if deep && !inside_itself {
+                            met.push((id, Some(at)));
+                            next.push((met.len() - 1, key));
                         }
                     }
                 }
@@ -853,11 +869,16 @@ impl DriveNodeCache {
     }
 }
 
-fn walk(snap: &Snapshot, folder_id: &str, prefix: &str, out: &mut SubtreeListing) {
+/// `above` holds the folders on the way here: one that is met again inside itself is not read again.
+fn walk(snap: &Snapshot, folder_id: &str, prefix: &str, above: &mut Vec<String>, out: &mut SubtreeListing) {
     let kids: Vec<&DriveNode> = snap.children_of(folder_id).iter().collect();
+    above.push(folder_id.to_owned());
     for (id, key) in take_children(folder_id, kids, prefix, out) {
-        walk(snap, &id, &key, out);
+        if !above.contains(&id) {
+            walk(snap, &id, &key, above, out);
+        }
     }
+    above.pop();
 }
 
 /// Adds one folder's children to `out`; returns the child folders to descend into, as

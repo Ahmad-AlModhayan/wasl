@@ -134,6 +134,7 @@ impl Engine {
             &prepared.input.baseline,
             &prepared.input.remote,
             prepared.listed,
+            prepared.remote_ids.get("").map_or("", String::as_str),
         );
         let exec = Arc::new(Executor {
             pair: pair.clone(),
@@ -142,6 +143,7 @@ impl Engine {
             local: prepared.local.clone(),
             remote: prepared.remote,
             remote_ids: Mutex::new(prepared.remote_ids),
+            several: Default::default(),
             hashes: prepared.hashes,
             apply,
             concurrency: self.config.concurrency,

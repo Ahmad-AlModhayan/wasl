@@ -50,8 +50,9 @@ pub enum Whereabouts {
     Unknown,
     /// In the bin, or no longer there for this account.
     Gone,
-    /// There, in this folder. `None`: in no folder this account can see.
-    In(Option<String>),
+    /// There, in these folders: one, or several for some old items on Drive. None: in no folder this
+    /// account can see.
+    In(Vec<String>),
 }
 
 /// One upload.
@@ -234,6 +235,13 @@ pub trait Remote: Send + Sync {
     /// The default does nothing.
     async fn housekeeping(&self, _root_id: &str, _drive_id: Option<&str>) -> Result<()> {
         Ok(())
+    }
+
+    /// Takes an item that is in several folders out of `folder`. `false`: that is its only one, and
+    /// nothing was done. `true`: it isn't in `folder` now, also when it wasn't before. The default
+    /// knows of no item in several.
+    async fn leave_folder(&self, _id: &str, _folder: &str) -> Result<bool> {
+        Ok(false)
     }
 
     /// Moves to the remote's bin (recoverable).
