@@ -200,9 +200,19 @@ async fn connection<H: Handler>(
                                         status: Box::new(status.in_lang(lang)),
                                     }
                                 }
-                                (Event::RunFinished { pair_id, outcome }, Some(lang)) => Event::RunFinished {
+                                (
+                                    Event::RunFinished {
+                                        pair_id,
+                                        outcome,
+                                        drive,
+                                        devices,
+                                    },
+                                    Some(lang),
+                                ) => Event::RunFinished {
                                     pair_id,
                                     outcome: outcome.in_lang(lang),
+                                    drive: drive.map(|o| o.in_lang(lang)),
+                                    devices: devices.map(|o| o.in_lang(lang)),
                                 },
                                 (event, _) => event,
                             };

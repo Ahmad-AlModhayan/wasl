@@ -827,7 +827,7 @@ mod tests {
     fn a_skipped_run_takes_no_changes_and_the_pair_waits_before_trying_again() {
         let start = Instant::now();
         let mut s = seen(&[("a.txt", start - Duration::from_secs(1))], None);
-        let skipped = outcome(RunStatus::Skipped, Some("Waiting for the pair's conditions"));
+        let skipped = outcome(RunStatus::Skipped, Some(wasl_engine::CONDITIONS_MESSAGE));
         assert!(after_run(Some(&mut s), &skipped, start, false), "the pair waits");
         assert!(!s.is_empty(), "the change waits for a run that happens");
         let done = outcome(RunStatus::Success, None);

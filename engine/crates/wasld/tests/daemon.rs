@@ -347,7 +347,11 @@ async fn a_skip_says_why_in_the_callers_language() {
         .find(|r| r.reason == PlanReason::SizeLimit);
     assert_eq!(Some(&ar), said.map(|r| &r.words));
 
-    let run = c.sync("p1", Trigger::Preview).await.unwrap();
+    // The run says how each part ended: this folder syncs only with Drive.
+    let parts = c.sync_parts("p1", Trigger::Preview).await.unwrap();
+    assert_eq!(Some(&parts.outcome), parts.drive.as_ref());
+    assert_eq!(None, parts.devices);
+    let run = parts.outcome;
     let events = c.run_events(&run.run_id).await.unwrap();
     let skip = events.iter().find(|e| e.action == "SKIP").expect("the skip");
     assert_eq!("larger than the pair's size limit", skip.message);

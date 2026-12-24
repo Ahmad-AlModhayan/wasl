@@ -97,6 +97,10 @@ impl Preview {
     }
 }
 
+/// The outcome message of an automatic run that the pair's conditions hold; [`RunOutcome::blocker`]
+/// says which one.
+pub const CONDITIONS_MESSAGE: &str = "Waiting for the pair's conditions";
+
 pub const HOLD_MESSAGE: &str = "Waiting for your preview";
 /// A run asked for while the pair is already running is skipped with this message.
 pub const ALREADY_RUNNING: &str = "Already running";

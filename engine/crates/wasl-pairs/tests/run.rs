@@ -4,14 +4,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use wasl_core::conditions::{Blocker, DeviceState};
-use wasl_core::{Route, RunStatus};
+use wasl_core::{ErrorKind, Route, RunStatus};
 use wasl_devices::{DeviceConfig, Devices, NOT_SHARED};
 use wasl_engine::{
-    Engine, EngineConfig, Environment, HOLD_MESSAGE, MemoryRemote, Remote, SystemClock, Trigger,
+    CONDITIONS_MESSAGE, Engine, EngineConfig, Environment, HOLD_MESSAGE, MemoryRemote, Remote, RunOutcome,
+    SystemClock, Trigger,
 };
 use wasl_fs::{LocalFs, StdFs};
 use wasl_net::{MemoryKeyStore, ShareId};
 use wasl_pairs::{DEVICES_OFF, PairRun, Pairs, PairsEnv};
+use wasl_proto::{FolderState, Lang};
 use wasl_store::{Pair, SharedStore, Store};
 
 const SHARE: ShareId = ShareId([7; 16]);
@@ -93,6 +95,8 @@ fn node(name: &str, route: Route) -> Node {
     )
     .unwrap();
     devices.set_pair_locks(engine.pair_locks());
+    let state = env.clone();
+    devices.set_device_state(move || state.device_state());
     let mut pair = Pair::new("p", "Shared", root.to_str().unwrap());
     pair.route = route;
     if route != Route::Devices {
@@ -144,6 +148,10 @@ impl Node {
         s.set_pair_status("p", &pair.status).unwrap();
     }
 
+    fn saved(&self) -> Pair {
+        self.store.lock().get_pair("p").unwrap().unwrap()
+    }
+
     fn has(&self, name: &str) -> bool {
         Path::new(&self.root).join(name).exists()
     }
@@ -178,6 +186,13 @@ async fn a_devices_failure_makes_drives_success_partial() {
     let devices = r.devices_message.as_deref().expect("why the devices part failed");
     assert!(devices.contains("damaged"), "{devices}");
     assert_eq!(None, r.drive_message);
+    let status = |o: &Option<RunOutcome>| o.as_ref().map(|o| o.status);
+    assert_eq!(Some(RunStatus::Success), status(&r.drive), "Drive's own answer");
+    assert_eq!(
+        Some(RunStatus::Failed),
+        status(&r.devices),
+        "the devices' own answer"
+    );
     assert_eq!(
         Some(format!("Devices: {devices}")),
         r.outcome.message,
@@ -186,19 +201,179 @@ async fn a_devices_failure_makes_drives_success_partial() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_drive_part_that_waits_does_not_hold_the_devices_back() {
+async fn no_internet_holds_drive_and_not_the_devices_on_this_network() {
     let a = node("Phone", Route::DriveAndDevices);
     let _peer = with_a_peer(&a).await;
-    a.change(|p| p.conditions.require_charging = true);
-    a.env.state.lock().unwrap().charging = false;
+    a.env.state.lock().unwrap().online = false;
     let r = a.run(Trigger::Schedule).await;
     assert_eq!(RunStatus::Skipped, r.outcome.status, "Drive's answer: {r:?}");
-    assert_eq!(
-        Some(Blocker::WaitingForCharger),
-        r.outcome.blocker,
-        "and what it waits for"
-    );
+    assert_eq!(Some(Blocker::Offline), r.outcome.blocker, "and what it waits for");
     assert!(a.has("theirs.txt"), "the devices part succeeded: {r:?}");
+    let part = |o: &Option<RunOutcome>| o.as_ref().map(|o| (o.status, o.blocker.clone()));
+    assert_eq!(Some((RunStatus::Skipped, Some(Blocker::Offline))), part(&r.drive));
+    assert_eq!(Some((RunStatus::Success, None)), part(&r.devices), "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_folder_whose_last_run_broke_off_waits_for_its_conditions() {
+    let a = node("Phone", Route::Devices);
+    a.change(|p| {
+        p.status.last_run_at = Some(1);
+        p.status.last_status = Some(RunStatus::Partial);
+        p.status.last_error = Some("connection failed".into());
+        p.status.last_error_kind = Some(ErrorKind::Network);
+        p.status.consecutive_failures = 9;
+    });
+    leaves_wifi(&a);
+    a.run(Trigger::Instant).await;
+    let status = a
+        .engine
+        .folder_statuses(Lang::En, &|_| None, &mut |_| ())
+        .unwrap()
+        .remove(0);
+    assert_eq!(FolderState::Waiting, status.state, "{status:?}");
+    assert_eq!(Some(Blocker::WaitingForWifi), status.blocker);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn news_during_an_automatic_run_waits_when_the_phone_left_its_wifi() {
+    let a = node("Phone", Route::Devices);
+    let peer = with_a_peer(&a).await;
+    let locks = a.engine.pair_locks();
+    let busy = locks.try_acquire("p").expect("free");
+    let pause = std::time::Duration::from_millis(300);
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // On Wi-Fi for the two checks before the first round, and not after it.
+    let (count, was) = (asked.clone(), DeviceState::unrestricted());
+    a.devices.set_device_state(move || DeviceState {
+        wifi: count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3,
+        ..was.clone()
+    });
+    let (first, ()) = tokio::join!(a.run(Trigger::Instant), async {
+        tokio::time::sleep(pause).await;
+        a.run(Trigger::Instant).await; // leaves another round behind
+        drop(busy);
+    });
+    assert_eq!(RunStatus::Success, first.outcome.status, "{first:?}");
+    assert!(a.has("theirs.txt"));
+    let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(4, asked, "asked before the second round too");
+    let st = a.saved().status;
+    assert_eq!(None, st.last_run_at, "the round left out is still due: {st:?}");
+    drop(peer);
+}
+
+/// A phone on mobile data, a folder that says "only on Wi-Fi" (the default).
+fn leaves_wifi(a: &Node) {
+    let mut s = a.env.state.lock().unwrap();
+    (s.wifi, s.metered) = (false, true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_automatic_run_waits_for_the_folders_conditions_with_devices_too() {
+    for route in [Route::DriveAndDevices, Route::Devices] {
+        let a = node("Phone", route);
+        let _peer = with_a_peer(&a).await;
+        leaves_wifi(&a);
+        for trigger in [Trigger::Instant, Trigger::Schedule, Trigger::Automation] {
+            let r = a.run(trigger).await;
+            assert!(!a.has("theirs.txt"), "{route:?}, {trigger:?}: {r:?}");
+            assert_eq!((RunStatus::Skipped, Some(CONDITIONS_MESSAGE)), said(&r));
+            assert_eq!(Some(Blocker::WaitingForWifi), r.outcome.blocker, "{route:?}");
+            let devices = r.devices.expect("the devices part's own answer");
+            assert_eq!(Some(Blocker::WaitingForWifi), devices.blocker, "{route:?}");
+            assert_eq!(None, a.saved().status.last_run_at, "it is still due");
+        }
+        let r = a.run(Trigger::Manual).await;
+        assert!(a.has("theirs.txt"), "{route:?}: Sync now goes on: {r:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_run_keeps_the_start_a_person_gave() {
+    let a = node("Phone", Route::Devices);
+    let _peer = with_a_peer(&a).await;
+    a.change(|p| {
+        p.status.hold_for_preview = true;
+        p.status.approve_once = true;
+    });
+    leaves_wifi(&a);
+    a.run(Trigger::Instant).await;
+    let st = a.saved().status;
+    assert!(st.approve_once && st.hold_for_preview, "{st:?}");
+    a.env.state.lock().unwrap().wifi = true;
+    a.run(Trigger::Instant).await;
+    assert!(a.has("theirs.txt"), "it starts on Wi-Fi");
+}
+
+/// The devices go before the first run with a Drive side added to them. What they did then is the
+/// devices part's answer when the phone leaves its Wi-Fi during the Drive part.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_devices_part_that_went_before_drive_is_the_one_told() {
+    let a = node("Phone", Route::DriveAndDevices);
+    let _peer = with_a_peer(&a).await;
+    a.store.lock().set_setting("drive_first:p", "1").unwrap();
+    let env = a.env.clone();
+    *a.env.during_drive.lock().unwrap() = Some(Box::new(move || {
+        env.state.lock().unwrap().wifi = false;
+    }));
+    let r = a.run(Trigger::Schedule).await;
+    assert!(a.has("theirs.txt"), "{r:?}");
+    let devices = r.devices.clone().expect("they had their turn");
+    assert_eq!(
+        (RunStatus::Success, None),
+        (devices.status, devices.blocker.clone()),
+        "{r:?}"
+    );
+    assert_eq!(devices.message, r.devices_message);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_now_counts_for_the_run_that_follows_when_the_device_connects() {
+    let a = node("Phone", Route::Devices);
+    leaves_wifi(&a);
+    let r = a.run(Trigger::Manual).await;
+    assert_eq!(RunStatus::Skipped, r.outcome.status, "nobody is there yet: {r:?}");
+    let peer = with_a_peer(&a).await;
+    let r = a.run(Trigger::Instant).await;
+    assert!(a.has("theirs.txt"), "what the person asked for: {r:?}");
+    // Done: the next one is automatic again.
+    std::fs::write(peer.root.join("later.txt"), b"later").unwrap();
+    peer.run(Trigger::Manual).await;
+    let r = a.run(Trigger::Instant).await;
+    assert_eq!(Some(Blocker::WaitingForWifi), r.outcome.blocker, "{r:?}");
+    assert!(!a.has("later.txt"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_now_pressed_while_an_automatic_run_waits_its_turn_is_not_lost() {
+    let a = node("Phone", Route::Devices);
+    let _peer = with_a_peer(&a).await;
+    let locks = a.engine.pair_locks();
+    let busy = locks.try_acquire("p").expect("free");
+    let pause = std::time::Duration::from_millis(300);
+    tokio::join!(a.run(Trigger::Instant), async {
+        tokio::time::sleep(pause).await;
+        leaves_wifi(&a);
+        a.run(Trigger::Manual).await;
+        drop(busy);
+    });
+    assert!(a.has("theirs.txt"), "the person asked for it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_waited_its_turn_asks_the_conditions_again() {
+    let a = node("Phone", Route::Devices);
+    let _peer = with_a_peer(&a).await;
+    let locks = a.engine.pair_locks();
+    let busy = locks.try_acquire("p").expect("free");
+    let (held, ()) = tokio::join!(a.run(Trigger::Instant), async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        leaves_wifi(&a);
+        drop(busy);
+    });
+    assert_eq!(Some(Blocker::WaitingForWifi), held.outcome.blocker, "{held:?}");
+    assert!(!a.has("theirs.txt"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
