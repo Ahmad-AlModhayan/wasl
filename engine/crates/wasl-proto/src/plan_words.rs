@@ -150,6 +150,8 @@ pub struct Note {
 
 /// How many names a note lists.
 pub const NOTE_NAMES: usize = 5;
+/// How many names a note's details list, one per line. A run keeps them with its log.
+pub const NOTE_DETAILS: usize = 100;
 
 impl Note {
     pub fn new(key: &str, values: Values, text: impl Into<String>) -> Note {
@@ -165,6 +167,61 @@ impl Note {
         let values = Values::default().count(names.len() as u64).file(first.join(", "));
         Note::new(key, values, text)
     }
+
+    /// The same note with all of `names` in its details, one per line; past [`NOTE_DETAILS`] of them
+    /// the last line says how many more there are.
+    pub fn naming_all<S: AsRef<str>>(mut self, names: &[S]) -> Note {
+        // A name can hold a line break on Drive; here it stays on its line.
+        let mut lines: Vec<String> = names
+            .iter()
+            .take(NOTE_DETAILS)
+            .map(|n| n.as_ref().replace(char::is_control, " "))
+            .collect();
+        if names.len() > NOTE_DETAILS {
+            lines.push(and_more((names.len() - NOTE_DETAILS) as u64, Lang::En));
+        }
+        self.words.details = Some(lines.join("\n")).filter(|d| !d.is_empty());
+        self
+    }
+}
+
+fn and_more(count: u64, lang: Lang) -> String {
+    say("note.and_more", &Values::default().count(count), lang).text
+}
+
+/// The details of `r` for `lang`: they stay as they are, but for the line [`Note::naming_all`] ends a
+/// long list with. Only a list past the limit has a line more than the limit.
+pub(crate) fn details_in_lang(r: &Rendered, lang: Lang) -> Option<String> {
+    let details = r.details.as_deref()?;
+    if r.key.starts_with("note.")
+        && details.lines().count() == NOTE_DETAILS + 1
+        && let Some((names, last)) = details.rsplit_once('\n')
+    {
+        // Arabic writes one and two without a number.
+        let number = last.chars().filter(char::is_ascii_digit).collect::<String>();
+        let more = number
+            .parse()
+            .into_iter()
+            .chain([1, 2])
+            .find(|&n| [Lang::En, Lang::Ar].iter().any(|&l| and_more(n, l) == last));
+        if let Some(more) = more {
+            return Some(format!("{names}\n{}", and_more(more, lang)));
+        }
+    }
+    Some(details.to_owned())
+}
+
+/// The folder starting with a dot that `key` is, or is inside, by its name: `.git` for
+/// `code/.git/HEAD`. Programs keep such folders for themselves. A file's own name doesn't count.
+pub fn dot_folder(key: &str, is_dir: bool) -> Option<&str> {
+    let folders = if is_dir { key } else { key.rsplit_once('/')?.0 };
+    folders.split('/').find(|n| n.starts_with('.'))
+}
+
+/// Puts `names` in the order a note gives them: a person's own files first, what is in a folder
+/// starting with a dot last, each by name.
+pub fn own_files_first(names: &mut [String], is_dir: impl Fn(&str) -> bool) {
+    names.sort_by_cached_key(|n| (dot_folder(n, is_dir(n)).is_some(), n.to_lowercase(), n.clone()));
 }
 
 fn say(key: &str, values: &Values, lang: Lang) -> Rendered {
@@ -263,5 +320,66 @@ mod tests {
         let ar = n.words.in_lang(Lang::Ar);
         assert!(ar.text.contains("6 عناصر"), "{}", ar.text);
         assert!(ar.text.ends_with("a, b, c, d, e"), "{}", ar.text);
+        assert_eq!(None, n.words.details);
+    }
+
+    #[test]
+    fn a_note_names_all_in_its_details_up_to_a_limit() {
+        let names = |n: usize| (1..=n).map(|i| format!("f{i}")).collect::<Vec<_>>();
+        let note = |n: usize| {
+            let names = names(n);
+            Note::about("note.same_name_on_drive", &names, "old").naming_all(&names)
+        };
+        assert_eq!(Some("f1\nf2"), note(2).words.details.as_deref());
+        let full = note(NOTE_DETAILS).words;
+        assert_eq!(Some(names(NOTE_DETAILS).join("\n")), full.details);
+        assert_eq!(full.details, full.in_lang(Lang::Ar).details);
+
+        let long = note(NOTE_DETAILS + 12).words;
+        let listed = names(NOTE_DETAILS).join("\n");
+        assert_eq!(Some(format!("{listed}\nand 12 more")), long.details);
+        let ar = long.in_lang(Lang::Ar);
+        assert_eq!(Some(format!("{listed}\nو12 عنصرًا آخر")), ar.details);
+        assert_eq!(long, ar.in_lang(Lang::En));
+        for more in [1, 2, 3] {
+            let long = note(NOTE_DETAILS + more).words;
+            assert!(
+                long.details
+                    .as_deref()
+                    .unwrap()
+                    .ends_with(&format!("\nand {more} more"))
+            );
+            assert_eq!(long, long.in_lang(Lang::Ar).in_lang(Lang::En));
+        }
+
+        let odd = Note::about("note.same_name_on_drive", &["a\nb"], "old").naming_all(&["a\nb"]);
+        assert_eq!(Some("a b"), odd.words.details.as_deref(), "one name, one line");
+    }
+
+    #[test]
+    fn a_note_gives_a_persons_own_files_first() {
+        let mut names = [
+            ".git/HEAD",
+            "b.txt",
+            ".env",
+            "code/.idea/a.xml",
+            "A.txt",
+            "src/.git",
+        ]
+        .map(String::from);
+        own_files_first(&mut names, |n| n == "src/.git");
+        assert_eq!(
+            [
+                ".env",
+                "A.txt",
+                "b.txt",
+                ".git/HEAD",
+                "code/.idea/a.xml",
+                "src/.git"
+            ],
+            names.each_ref().map(String::as_str)
+        );
+        assert_eq!(Some(".git"), dot_folder("code/.git/refs/head", false));
+        assert_eq!(None, dot_folder("code/.gitignore", false));
     }
 }

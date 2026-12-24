@@ -615,3 +615,206 @@ async fn a_google_doc_mapped_onto_a_synced_files_name_never_deletes_it_on_drive(
         );
     }
 }
+
+/// The preview's entry about names Drive holds twice, if there is one.
+fn twice(p: &wasl_engine::Preview) -> Option<&wasl_proto::Rendered> {
+    p.note_words
+        .iter()
+        .find(|w| w.key.starts_with("note.same_name_on_drive"))
+}
+
+/// The details of the run's line about names Drive holds twice.
+fn twice_in_log(w: &World, run_id: &str) -> Option<String> {
+    let events = w.engine.store().lock().run_events(run_id).unwrap();
+    events
+        .into_iter()
+        .find(|e| {
+            e.message
+                .contains("another item in the same Drive folder has the same name")
+        })
+        .map(|e| e.detail.expect("the line names them all"))
+}
+
+fn put_twice(w: &World, rel: &str) -> String {
+    w.put_drive(rel, "listed");
+    w.drive.put_duplicate(&format!("Sync/{rel}"), b"left out")
+}
+
+#[tokio::test]
+async fn a_name_drive_holds_twice_is_not_reported_where_a_rule_leaves_it_out() {
+    let w = World::new();
+    w.write(".waslignore", "skipped/\n*.tmp\n");
+    put_twice(&w, "skipped/deep/a.txt");
+    put_twice(&w, "Docs/b.tmp");
+    put_twice(&w, ".git/index");
+    let p = w.engine.preview(&w.pair_id).await.unwrap();
+    assert_eq!(None, twice(&p), "all of them are left out");
+    assert!(
+        !p.notes.iter().any(|n| n.contains("the same name")),
+        "{:?}",
+        p.notes
+    );
+
+    put_twice(&w, "Docs/c.txt");
+    let p = w.engine.preview(&w.pair_id).await.unwrap();
+    let note = twice(&p).expect("one is not left out");
+    assert_eq!(Some(1), note.values.count);
+    assert_eq!(Some("Docs/c.txt"), note.values.file.as_deref());
+    assert_eq!(Some("Docs/c.txt"), note.details.as_deref());
+    let r = w.sync().await;
+    assert_eq!(Some("Docs/c.txt".to_owned()), twice_in_log(&w, &r.run_id));
+
+    // Three of one name: two are left out, under one name.
+    w.drive.put_duplicate("Sync/Docs/c.txt", b"a third");
+    let p = w.engine.preview(&w.pair_id).await.unwrap();
+    let note = twice(&p).expect("two are not left out");
+    assert_eq!(Some(2), note.values.count);
+    assert_eq!(Some("Docs/c.txt"), note.values.file.as_deref());
+    assert_eq!(Some("Docs/c.txt"), note.details.as_deref());
+}
+
+#[tokio::test]
+async fn names_drive_holds_twice_are_all_named_with_a_persons_own_files_first() {
+    let w = World::with(|p| p.sync_hidden = true, None);
+    for rel in [
+        ".git/refs/head",
+        "code/.idea/z.xml",
+        "Zoo.txt",
+        "apple.txt",
+        "b/Notes.txt",
+        "b/c.txt",
+        "b/.env",
+    ] {
+        put_twice(&w, rel);
+    }
+    let p = w.engine.preview(&w.pair_id).await.unwrap();
+    let note = twice(&p).expect("the note");
+    assert_eq!(
+        "note.same_name_on_drive", note.key,
+        "most are a person's own files"
+    );
+    assert_eq!(Some(7), note.values.count);
+    assert_eq!(
+        Some("apple.txt, b/.env, b/c.txt, b/Notes.txt, Zoo.txt"),
+        note.values.file.as_deref()
+    );
+    let all = "apple.txt\nb/.env\nb/c.txt\nb/Notes.txt\nZoo.txt\n.git/refs/head\ncode/.idea/z.xml";
+    assert_eq!(Some(all), note.details.as_deref());
+    let r = w.sync().await;
+    assert_eq!(Some(all.to_owned()), twice_in_log(&w, &r.run_id));
+}
+
+#[tokio::test]
+async fn names_held_twice_mostly_inside_a_dot_folder_say_a_rule_can_leave_it_out() {
+    let w = World::with(|p| p.sync_hidden = true, None);
+    for rel in [
+        "code/.git/HEAD",
+        "code/.git/index",
+        ".obsidian/app.json",
+        "Plan.txt",
+    ] {
+        put_twice(&w, rel);
+    }
+    put_twice(&w, "a.txt");
+    put_twice(&w, "b.txt");
+    let p = w.engine.preview(&w.pair_id).await.unwrap();
+    assert_eq!(
+        "note.same_name_on_drive",
+        twice(&p).unwrap().key,
+        "half is not most"
+    );
+    for rel in ["Sync/a.txt", "Sync/b.txt"] {
+        assert!(w.drive.trash_path(rel) && w.drive.trash_path(rel), "both of them");
+    }
+    let p = w.engine.preview(&w.pair_id).await.unwrap();
+    let note = twice(&p).expect("the note");
+    assert_eq!("note.same_name_on_drive_dot", note.key);
+    assert_eq!(
+        Some(".git"),
+        note.values.other.as_deref(),
+        "the one with the most"
+    );
+    assert!(note.text.contains("skip rule"), "{}", note.text);
+    assert!(note.values.file.as_deref().unwrap().starts_with("Plan.txt, "));
+    assert!(p.notes.iter().any(|n| n.contains("skip rule")), "{:?}", p.notes);
+}
+
+/// Not being named changes nothing in the plan: neither of the two is deleted or written over, here or
+/// on Drive, also where the folder that holds a synced file is the one Drive doesn't list.
+#[tokio::test]
+async fn a_name_held_twice_that_a_rule_leaves_out_is_never_deleted_or_overwritten() {
+    let w = World::new();
+    w.write("skipped/a.txt", "synced");
+    w.write("skipped/deep/b.txt", "synced too");
+    w.write("keep.txt", "k");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    w.write(".waslignore", "skipped/\n");
+    let ids: Vec<String> = ["Sync/skipped/a.txt", "Sync/skipped/deep/b.txt"]
+        .iter()
+        .map(|p| w.drive.id_of(p).unwrap())
+        .chain([w.drive.put_duplicate("Sync/skipped/a.txt", b"another")])
+        .collect();
+    // The synced file is in the folder that isn't listed: that one is back from the bin, beside a newer one.
+    let folder = w.drive.id_of("Sync/skipped/deep").unwrap();
+    assert!(w.drive.trash_path("Sync/skipped/deep"));
+    w.put_drive("skipped/deep/c.txt", "newer");
+    assert!(w.drive.restore(&folder, false));
+    assert_eq!(RunStatus::Success, w.sync().await.status, "sends the rule file");
+    let (here, sent) = (w.local_files(), w.drive.bytes_uploaded());
+    for run in 1..=3 {
+        let p = w.engine.preview(&w.pair_id).await.unwrap();
+        assert_eq!(None, twice(&p), "{run}");
+        assert!(p.plan.actions.is_empty(), "{run}: {:?}", p.plan.actions);
+        let r = w.sync().await;
+        assert_eq!(RunStatus::Success, r.status, "{run}: {:?}", r.message);
+        assert_eq!(None, twice_in_log(&w, &r.run_id), "{run}");
+        assert_eq!(here, w.local_files(), "{run}");
+        assert_eq!(Some("synced".to_owned()), w.read("skipped/a.txt"), "{run}");
+        assert_eq!(
+            Some("synced too".to_owned()),
+            w.read("skipped/deep/b.txt"),
+            "{run}"
+        );
+        assert_eq!(sent, w.drive.bytes_uploaded(), "{run}: nothing written over");
+        for id in ids.iter().chain([&folder]) {
+            assert!(w.drive.exists(id) && !w.drive.is_trashed(id), "{run}: {id}");
+        }
+    }
+}
+
+/// The two notes beside it name all of theirs in the same way.
+#[tokio::test]
+async fn files_that_wait_and_files_named_like_a_google_file_are_all_named() {
+    let w = World::with(|p| p.sync_hidden = true, None);
+    let (moved, titled) = (
+        [".app/m.txt", "a.txt", "Z.txt"],
+        [".app/P.docx", "b.docx", "Y.docx"],
+    );
+    for rel in moved {
+        w.put_drive(rel, &format!("content of {rel}"));
+    }
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    // Moved on Drive into `docs`, which clashes with `Docs`.
+    w.put_drive("Docs/one.txt", "1");
+    w.put_drive("docs/two.txt", "2");
+    for rel in moved {
+        let name = rel.rsplit('/').next().unwrap();
+        assert!(
+            w.drive
+                .move_path(&format!("Sync/{rel}"), &format!("Sync/docs/{name}"))
+        );
+    }
+    for rel in titled {
+        w.write(rel, "mine");
+        w.drive
+            .put_google_doc(&format!("Sync/{rel}"), wasl_core::docs::GOOGLE_DOC);
+    }
+    let p = w.engine.preview(&w.pair_id).await.unwrap();
+    let details = |key: &str| {
+        let note = p.note_words.iter().find(|n| n.key == key);
+        note.and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{key}: {:?}", p.note_words))
+    };
+    assert_eq!("a.txt\nZ.txt\n.app/m.txt", details("note.moved_into_waiting"));
+    assert_eq!("b.docx\nY.docx\n.app/P.docx", details("note.same_as_google_file"));
+}

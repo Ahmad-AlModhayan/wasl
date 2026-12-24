@@ -1100,14 +1100,19 @@ async fn start_after_preview(reference: &str, start: bool) -> R<u8> {
     run_pairs(Some(reference.to_owned()), true, Trigger::Preview).await
 }
 
-/// The catalogue's words for `texts`, in the caller's language; the English itself from an older daemon.
+/// The catalogue's words for `texts`, in the caller's language; the English itself from an older daemon,
+/// and for an entry only a newer daemon knows.
 fn in_words(texts: &[String], entries: &[wasl_proto::Rendered]) -> Vec<String> {
     if texts.len() != entries.len() {
         return texts.to_vec();
     }
     entries
         .iter()
-        .map(|w| i18n::clean(&words::say(&w.key, &w.values, None).text).to_string())
+        .zip(texts)
+        .map(|(w, text)| match wasl_proto::words::entry(&w.key) {
+            Some(_) => i18n::clean(&words::say(&w.key, &w.values, None).text).to_string(),
+            None => i18n::clean(text).to_string(),
+        })
         .collect()
 }
 
@@ -2869,6 +2874,16 @@ fn service_status() -> R<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_note_only_a_newer_daemon_knows_is_shown_as_it_was_sent() {
+        let known = wasl_proto::Note::about("note.same_name_on_drive", &["a"], "old").words;
+        let mut newer = known.clone();
+        newer.key = "note.from_a_newer_wasl".into();
+        let said = super::in_words(&["old".into(), "Sent as it is.".into()], &[known, newer]);
+        assert_ne!("old", said[0]);
+        assert_eq!("Sent as it is.", said[1]);
+    }
+
     #[test]
     fn a_question_nobody_can_see_is_answered_no() {
         struct Closed;
