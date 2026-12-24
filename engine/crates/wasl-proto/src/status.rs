@@ -324,11 +324,11 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
         .take(LAST_RUNS)
         .enumerate()
         .map(|(i, r)| {
-            // The newest run's cause is kept with the folder; an older partial run is worded quietly.
-            let words = match (r.status, i) {
-                (_, 0) => outcome_words(platform, pair, r, raw, Some(failed_key), lang),
-                (RunStatus::Partial, _) => outcome_words(platform, pair, r, None, None, lang),
-                _ => outcome_words(platform, pair, r, r.message.as_deref(), None, lang),
+            // The newest run's cause is kept with the folder.
+            let words = if i == 0 {
+                outcome_words(platform, pair, r, raw, Some(failed_key), lang)
+            } else {
+                outcome_words(platform, pair, r, r.message.as_deref(), None, lang)
             };
             LastRun {
                 run_id: r.id.clone(),

@@ -35,11 +35,14 @@ impl Engine {
         let s = self.store.lock();
         let mut runs = s.runs(pair_id, limit)?;
         let mut pairs: HashMap<String, Pair> = HashMap::new();
-        for run in &mut runs {
+        for run in &runs {
             if !pairs.contains_key(&run.pair_id) {
                 let pair = s.get_pair(&run.pair_id)?;
                 pairs.insert(run.pair_id.clone(), pair.unwrap_or_else(|| gone(&run.pair_id)));
             }
+        }
+        drop(s);
+        for run in &mut runs {
             run.words = wasl_proto::status::run_words(&pairs[&run.pair_id], run, lang);
         }
         Ok(runs)

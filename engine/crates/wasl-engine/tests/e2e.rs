@@ -2286,6 +2286,22 @@ async fn a_file_saved_after_its_copy_was_hashed_is_copied_and_hashed_again() {
     assert_eq!(0, left_in(&dir));
 }
 
+/// Saved again before the upload, and uploaded as it is now: a pair that removes what it uploaded
+/// removes that version. Recorded with the size and time of the earlier one, it stayed for good.
+#[tokio::test]
+async fn a_file_saved_after_its_copy_was_hashed_is_removed_once_it_is_uploaded() {
+    let w = World::with(|p| p.method = SyncMode::UploadThenDelete, None);
+    let (opens, _dir) = read_by_copies(&w);
+    w.write("photo.jpg", "first");
+    let path = w.path("photo.jpg");
+    *opens.after_copy.lock().unwrap() = Some(Box::new(move || {
+        std::fs::write(path, "saved again").unwrap();
+    }));
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert_eq!(map(&[("photo.jpg", "saved again")]), w.drive_files());
+    assert_eq!(None, w.read("photo.jpg"), "removed after its upload");
+}
+
 /// Drive received it damaged: the same copy goes up again, and an upload that fails for good
 /// leaves no copy behind.
 #[tokio::test]

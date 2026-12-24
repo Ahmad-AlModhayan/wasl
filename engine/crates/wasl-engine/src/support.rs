@@ -223,16 +223,20 @@ fn hash_at(source: &ReadablePath, rel: &str) -> std::io::Result<ContentHash> {
 }
 
 /// What to upload for `e`: `hashed`, the copy its hash was taken from, while the file is still as
-/// `e` says, else the file read anew. A new copy comes with its own hash, because the file may have
-/// been saved since the last one: what goes up is always what was hashed.
+/// `e` says, else the file read anew. A new copy comes with its own hash and the file's size and time
+/// then, because the file may have been saved since: what goes up is always what was hashed.
 pub(crate) fn source_to_send(
     fs: &dyn LocalFs,
     e: &LocalEntry,
     hashed: Option<ReadablePath>,
-) -> std::io::Result<(ReadablePath, Option<ContentHash>)> {
+) -> std::io::Result<(ReadablePath, Option<(LocalEntry, ContentHash)>)> {
+    // Looked at before a copy is made: a save during the copy is then a change to the next sync.
+    let now = fs.stat(&e.rel).ok().flatten().filter(|n| !n.is_dir);
     if let Some(copy) = hashed {
-        let now = fs.stat(&e.rel).ok().flatten();
-        if now.is_some_and(|n| !n.is_dir && n.size == e.size && n.mtime_ms == e.mtime) {
+        if now
+            .as_ref()
+            .is_some_and(|n| n.size == e.size && n.mtime_ms == e.mtime)
+        {
             return Ok((copy, None));
         }
         // Dropped before the next one is made: a phone may not have room for both.
@@ -242,7 +246,11 @@ pub(crate) fn source_to_send(
         return Ok((source, None));
     }
     let hash = hash_at(&source, &e.rel)?;
-    Ok((source, Some(hash)))
+    let mut read = e.clone();
+    if let Some(n) = now {
+        (read.size, read.mtime) = (n.size, n.mtime_ms);
+    }
+    Ok((source, Some((read, hash))))
 }
 
 /// `e` from reading the device file at `rel`, naming it and keeping the error's kind.

@@ -623,13 +623,14 @@ impl Executor {
         let mut attempt = 0;
         let info = loop {
             attempt += 1;
-            let (entry, hashed) = (local.clone(), copy.take());
+            let (entry, hashed) = (fresh.as_ref().unwrap_or(local).clone(), copy.take());
             let (readable, copied) = self
                 .fs(move |fs| Ok(crate::support::source_to_send(fs, &entry, hashed)))
                 .await?
                 .map_err(EngineError::file_read)?;
-            if let Some(h) = copied {
+            if let Some((read, h)) = copied {
                 hash = h;
+                fresh = Some(read);
             }
             let session_key = format!("{}|{}|{}", self.pair.id, key, hash.md5);
             let progress = self.progress_fn(local.size);
@@ -641,7 +642,7 @@ impl Executor {
                         name,
                         parent_id: &parent,
                         existing_id: replace.as_deref(),
-                        mtime_ms: local.mtime,
+                        mtime_ms: fresh.as_ref().unwrap_or(local).mtime,
                         // A second attempt starts over: the first one's session finished.
                         session_key: (attempt == 1).then_some(session_key.as_str()),
                     },
