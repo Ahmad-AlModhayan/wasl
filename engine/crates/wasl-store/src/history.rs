@@ -20,6 +20,7 @@ fn run_from_row(r: &Row<'_>) -> rusqlite::Result<RunRecord> {
         error_kind: r.get::<_, Option<String>>(8)?.and_then(|k| ErrorKind::parse(&k)),
         started_at: r.get(6)?,
         ended_at: r.get(7)?,
+        words: None,
     })
 }
 

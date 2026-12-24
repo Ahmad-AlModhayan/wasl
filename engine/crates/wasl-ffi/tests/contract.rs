@@ -558,12 +558,49 @@ async fn drive_is_added_to_a_folder_that_syncs_with_devices_only() {
     p.route = wasl_core::Route::Devices;
     engine.create_pair(p.clone()).unwrap();
     engine.can_add_drive(p.id.clone(), wasl_proto::Lang::En).unwrap();
+
+    // Asked before a new folder is made inside another folder's Drive folder: refused, in the
+    // language asked for, and nothing is added. My Drive itself is no such place.
+    let mut other = pair(dir.path().join("other").to_str().unwrap(), StorageMode::Files);
+    std::fs::create_dir_all(&other.local_root).unwrap();
+    other.id = "other".into();
+    other.name = "Papers".into();
+    engine.create_pair(other).unwrap();
+    let inside = engine
+        .can_add_drive_in(p.id.clone(), drive.clone(), wasl_proto::Lang::Ar)
+        .await;
+    let Err(wasl_mobile::PairRuleError::Refused { words }) = inside else {
+        panic!("{inside:?}");
+    };
+    assert_eq!("pair.drive_overlaps", words.key);
+    assert!(words.text.contains("Papers"), "{}", words.text);
+    assert!(words.text.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)));
+    let top = wasl_mobile::DriveSide {
+        folder_id: "root".into(),
+        remote_path: "My Drive".into(),
+        ..drive.clone()
+    };
+    engine
+        .can_add_drive_in(p.id.clone(), top.clone(), wasl_proto::Lang::En)
+        .await
+        .unwrap();
+    assert_eq!(None, engine.pair(p.id.clone()).unwrap().unwrap().drive_folder_id);
+    engine
+        .delete_pair_typed("other".into(), wasl_proto::Lang::En)
+        .unwrap();
     let added = engine
         .add_drive(p.id.clone(), drive.clone(), wasl_proto::Lang::En)
         .await
         .unwrap();
     assert_eq!(Some(drive.folder_id.clone()), added.drive_folder_id);
     assert!(added.status.hold_for_preview);
+    let asked = engine
+        .can_add_drive_in(p.id.clone(), top, wasl_proto::Lang::En)
+        .await;
+    assert!(
+        matches!(&asked, Err(wasl_mobile::PairRuleError::Refused { words }) if words.key == "pair.has_drive"),
+        "{asked:?}"
+    );
     let again = engine.add_drive(p.id, drive, wasl_proto::Lang::Ar).await;
     let Err(wasl_mobile::PairRuleError::Refused { words }) = again else {
         panic!("{again:?}");
@@ -854,4 +891,105 @@ mod saf {
             "staging is cleaned up"
         );
     }
+}
+
+/// Five failed runs of one folder, the newest first in the list, and what is left in their causes.
+fn failed_runs(store: &wasl_store::Store, pair: &str) {
+    use wasl_proto::ErrorKind as K;
+    let cause = "refused at C:\\Users\\sam\\Private\\tax.pdf for me@example.com, \
+                 Authorization: Bearer ya29.a0AfH6SMBsecret";
+    for (n, kind) in [
+        None,
+        Some(K::Quota),
+        Some(K::Network),
+        Some(K::Network),
+        Some(K::Network),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (id, at) = (format!("r{n}"), 1_000 * (n as i64 + 1));
+        store.start_run(&id, pair, "manual", at).unwrap();
+        let stats = wasl_store::RunStats::default();
+        store
+            .finish_run_with_kind(
+                &id,
+                wasl_core::RunStatus::Failed,
+                &stats,
+                Some(cause),
+                kind,
+                at + 1,
+            )
+            .unwrap();
+    }
+}
+
+fn clean(words: &wasl_proto::Rendered) {
+    let all = format!("{words:?}");
+    for secret in ["ya29", "me@example.com", "Private"] {
+        assert!(!all.contains(secret), "{secret} in {all}");
+    }
+    assert!(words.details.is_some(), "{all}");
+}
+
+fn arabic(text: &str) -> bool {
+    text.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c))
+}
+
+/// The run list, one run and a run's log carry the catalogue's words, for the runs the folder's
+/// status no longer lists too.
+#[tokio::test]
+async fn every_run_and_its_log_carry_their_words() {
+    let server = mock_drive("x").await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut store = wasl_store::Store::open(dir.path().join("wasl.db")).unwrap();
+        store
+            .create_pair(&pair(dir.path().to_str().unwrap(), StorageMode::Files))
+            .unwrap();
+        failed_runs(&store, "p");
+        let line = |action: &str, message: &str| wasl_store::RunEvent {
+            at: 1,
+            level: wasl_store::EventLevel::Warn,
+            action: action.into(),
+            key: Some("a/b.txt".into()),
+            message: message.into(),
+            detail: None,
+            bytes: 0,
+            words: None,
+        };
+        let gone = line("FILE_GONE", "b.txt was moved");
+        store
+            .append_events("r0", &[gone, line("UPLOAD", "Uploaded (new here)")])
+            .unwrap();
+    }
+    let engine = WaslEngine::new(
+        init(dir.path(), &server),
+        Arc::new(Tokens { asked: Mutex::new(0) }),
+        Arc::new(Device { saf: None }),
+        None,
+    )
+    .unwrap();
+    let runs = engine.runs(Some("p".into()), 10).unwrap();
+    assert_eq!(5, runs.len());
+    let quota = &runs[3];
+    let words = quota.words.clone().unwrap();
+    assert_eq!("error.quota", words.key);
+    clean(&words);
+    let ar = wasl_mobile::words_in(words.clone(), Lang::Ar);
+    assert!(
+        !arabic(&words.text) && arabic(&ar.text),
+        "{} {}",
+        words.text,
+        ar.text
+    );
+    clean(&ar);
+    assert_eq!(quota, &engine.run(quota.id.clone()).unwrap().unwrap());
+    let unknown = engine.run("r0".into()).unwrap().unwrap().words.unwrap();
+    assert_eq!(wasl_proto::words::FALLBACK, unknown.key);
+    assert_eq!(None, engine.run("none".into()).unwrap());
+
+    let log = engine.run_events("r0".into()).unwrap();
+    assert_eq!("error.file_gone", log[0].words.as_ref().unwrap().key);
+    assert_eq!(None, log[1].words, "a routine line has none");
 }

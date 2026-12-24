@@ -546,6 +546,13 @@ pub struct SlowOpens {
     /// Files the scan listed but whose opens find nothing, as a file moved or deleted between the
     /// listing and the read (#154).
     pub gone: Mutex<Vec<String>>,
+    /// Set to refuse every file by its path, as Android does with a folder chosen in its picker
+    /// (#127): each open makes a copy in this folder, deleted once it is no longer used.
+    pub copies_in: Mutex<Option<PathBuf>>,
+    /// How many copies were made.
+    pub copies: std::sync::atomic::AtomicUsize,
+    /// Somebody saving a file right after the next copy.
+    pub after_copy: Mutex<Option<Save>>,
     /// Listings of the pair's root that still work; after that the root is gone (a card taken out).
     pub root_listings_left: Mutex<Option<usize>>,
     /// Somebody saving a file right before the next one is put in place, or right after it.
@@ -562,7 +569,36 @@ fn run(save: &Mutex<Option<Save>>) {
     }
 }
 
+/// A copy made for one reader.
+struct Copy(PathBuf);
+
+impl Drop for Copy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 impl SlowOpens {
+    /// Files to be read only through copies made in `dir`.
+    pub fn copying(dir: &Path) -> Arc<SlowOpens> {
+        std::fs::create_dir_all(dir).unwrap();
+        Arc::new(SlowOpens {
+            copies_in: Mutex::new(Some(dir.to_owned())),
+            ..SlowOpens::default()
+        })
+    }
+
+    fn copy(&self, inner: &StdFs, rel: &str) -> std::io::Result<Option<wasl_fs::ReadablePath>> {
+        let Some(dir) = self.copies_in.lock().unwrap().clone() else {
+            return Ok(None);
+        };
+        let n = self.copies.fetch_add(1, Ordering::SeqCst);
+        let copy = Copy(dir.join(format!("copy-{n}")));
+        std::fs::copy(inner.readable_path(rel)?.path, &copy.0)?;
+        run(&self.after_copy);
+        Ok(Some(wasl_fs::ReadablePath::copy(copy.0.clone(), Box::new(copy))))
+    }
+
     fn check(&self, rel: &str) -> std::io::Result<()> {
         if self.denied.lock().unwrap().iter().any(|d| d == rel) {
             return Err(std::io::Error::new(
@@ -613,10 +649,18 @@ impl LocalFs for SlowOpenFs {
         std::thread::sleep(self.slow.delay);
         self.slow.opened.fetch_add(1, Ordering::SeqCst);
         self.slow.check(rel)?;
+        if let Some(copy) = self.slow.copy(&self.inner, rel)? {
+            return Ok(Box::new(std::io::Cursor::new(std::fs::read(&copy.path)?)));
+        }
         self.inner.open_read(rel)
     }
     fn readable_path(&self, rel: &str) -> std::io::Result<wasl_fs::ReadablePath> {
+        std::thread::sleep(self.slow.delay);
+        self.slow.opened.fetch_add(1, Ordering::SeqCst);
         self.slow.check(rel)?;
+        if let Some(copy) = self.slow.copy(&self.inner, rel)? {
+            return Ok(copy);
+        }
         self.inner.readable_path(rel)
     }
     fn staging_path(&self, rel: &str) -> std::io::Result<PathBuf> {

@@ -19,11 +19,27 @@ pub struct FsEntry {
 pub struct ReadablePath {
     pub path: PathBuf,
     pub guard: Option<Box<dyn Send>>,
+    /// `path` is a copy made for this reader, deleted with `guard`: it stays as it is while the
+    /// file goes on changing, and making another one costs the whole file again.
+    pub copied: bool,
 }
 
 impl ReadablePath {
     pub fn plain(path: PathBuf) -> ReadablePath {
-        ReadablePath { path, guard: None }
+        ReadablePath {
+            path,
+            guard: None,
+            copied: false,
+        }
+    }
+
+    /// A copy made for this reader; dropping `guard` deletes it.
+    pub fn copy(path: PathBuf, guard: Box<dyn Send>) -> ReadablePath {
+        ReadablePath {
+            path,
+            guard: Some(guard),
+            copied: true,
+        }
     }
 }
 
