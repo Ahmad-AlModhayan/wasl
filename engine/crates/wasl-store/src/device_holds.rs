@@ -90,7 +90,13 @@ impl Store {
         if answer == Answer::Approve || holds.here.is_some() {
             holds.here_answer = Some(answer);
         }
-        holds.next_run |= answer == Answer::Approve;
+        // With Drive too, the preview a start comes from shows nothing of what the devices will bring.
+        let devices_only: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pairs WHERE id = ?1 AND route = ?2)",
+            params![pair_id, wasl_core::Route::Devices.as_str()],
+            |r| r.get(0),
+        )?;
+        holds.next_run |= answer == Answer::Approve && devices_only;
         save(&tx, pair_id, &holds)?;
         tx.commit()?;
         Ok(())

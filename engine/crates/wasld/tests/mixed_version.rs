@@ -23,6 +23,7 @@ use std::time::Duration;
 use support::{
     CURRENT, Device, PAIR_ID, eventually, expect_file, expect_file_with, id_of, pair, share_folder,
 };
+use support::{asks, has, how_many, remove_many, share_many, some_rounds};
 use wasl_core::{Reach, Route};
 use wasl_ipc::{Behind, ClientError, Request};
 use wasl_proto::{FindBy, Lang};
@@ -82,6 +83,9 @@ async fn pair_sync_both_ways_and_remove(a: &Device, b: &Device) {
     std::fs::write(b.path("from-b.txt"), "two, edited").unwrap();
     expect_file(a, &both, "from-b.txt", Some("two, edited")).await;
 
+    // Emptying the folder is a question of its own.
+    std::fs::write(a.path("stays.txt"), "stays").unwrap();
+    expect_file(b, &both, "stays.txt", Some("stays")).await;
     std::fs::remove_file(a.path("from-a.txt")).unwrap();
     expect_file(b, &both, "from-a.txt", None).await;
     std::fs::remove_file(b.path("from-b.txt")).unwrap();
@@ -598,4 +602,38 @@ async fn what_changed_while_one_of_three_was_away_comes_and_then_all_are_quiet()
         assert!(runs - before <= 20, "{} runs for one file", runs - before);
         before = runs;
     }
+}
+
+/// The previous release tells nobody that many deletions were asked about: this one asks where they
+/// arrive. What this one's person agreed to, the previous release carries out as it always did.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_deletions_with_the_previous_release_are_asked_about_on_this_one() {
+    let (_root, old, new) = mixed().await;
+    let both = [&old, &new];
+    share_many(&old, &new, 204).await;
+    remove_many(&old, 170);
+    assert_eq!(170, asks(&new, &both).await);
+    some_rounds(&both).await;
+    assert_eq!(204, how_many(&new));
+    // Its files win again, there too.
+    let c = new.client().await;
+    assert_eq!(170, c.restore_deletions(PAIR_ID).await.unwrap());
+    has(&old, &both, 204).await;
+    assert_eq!(204, how_many(&new));
+
+    remove_many(&old, 170);
+    assert_eq!(170, asks(&new, &both).await);
+    c.approve_once(PAIR_ID).await.unwrap();
+    has(&new, &both, 34).await;
+
+    std::fs::write(new.path("stays.txt"), "stays").unwrap();
+    expect_file(&old, &both, "stays.txt", Some("stays")).await;
+    for i in 170..204 {
+        std::fs::remove_file(new.path(&format!("many-{i}.txt"))).unwrap();
+    }
+    assert_eq!(34, asks(&new, &both).await);
+    some_rounds(&both).await;
+    assert_eq!(34, how_many(&old), "it hears nothing before the answer");
+    c.approve_once(PAIR_ID).await.unwrap();
+    has(&old, &both, 0).await;
 }

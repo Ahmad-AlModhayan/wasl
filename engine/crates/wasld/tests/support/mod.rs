@@ -356,3 +356,73 @@ pub async fn expect_file_with(d: &Device, all: &[&Device], rel: &str, content: O
     })
     .await;
 }
+
+/// How many files `d` has of the ones [`share_many`] made.
+pub fn how_many(d: &Device) -> usize {
+    let names = std::fs::read_dir(&d.folder).unwrap();
+    names
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("many-")
+        })
+        .count()
+}
+
+/// Pairs the two and gives both the same `n` files.
+pub async fn share_many(a: &Device, b: &Device, n: usize) {
+    pair(a, b).await;
+    share_folder(a, b).await;
+    for i in 0..n {
+        std::fs::write(a.path(&format!("many-{i}.txt")), format!("text of {i}")).unwrap();
+    }
+    has(b, &[a, b], n).await;
+}
+
+/// Waits until `d` has `n` of them.
+pub async fn has(d: &Device, all: &[&Device], n: usize) {
+    eventually(&format!("{n} files on {}", d.name), all, || async {
+        for d in all {
+            d.sync_now().await;
+        }
+        (how_many(d) == n).then_some(())
+    })
+    .await;
+}
+
+/// Deletes the first `n` of them on `d`.
+pub fn remove_many(d: &Device, n: usize) {
+    for i in 0..n {
+        std::fs::remove_file(d.path(&format!("many-{i}.txt"))).unwrap();
+    }
+}
+
+/// Waits until `d` stops to ask, and returns how many files it is about.
+pub async fn asks(d: &Device, all: &[&Device]) -> u32 {
+    eventually(&format!("a question on {}", d.name), all, || async {
+        for d in all {
+            d.sync_now().await;
+        }
+        let c = d.client().await;
+        let held = c.pair(PAIR_ID).await.ok()??.status.pending_approval;
+        let review = c.deletion_review(PAIR_ID).await;
+        if let (true, Err(e)) = (held, &review) {
+            panic!("no review: {e}");
+        }
+        let review = review.ok().filter(|_| held)?;
+        Some(review.files_on_device + review.files_on_other_devices)
+    })
+    .await
+}
+
+/// Both sync a few times, so what should not happen has had its chance to.
+pub async fn some_rounds(all: &[&Device]) {
+    for _ in 0..3 {
+        for d in all {
+            d.sync_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}

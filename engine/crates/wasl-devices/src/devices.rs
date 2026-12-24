@@ -2738,7 +2738,7 @@ impl Devices {
             st.last_error = None;
             st.last_error_kind = None;
             st.consecutive_failures = 0;
-        } else {
+        } else if outcome.status != RunStatus::Blocked {
             st.last_error = outcome.message.clone();
             st.last_error_kind = outcome.error_kind;
             st.consecutive_failures = match (early, same_sort) {
@@ -3222,7 +3222,7 @@ impl Devices {
         // What changed here since each device was last told, in this run or an earlier one. Waited for:
         // a phone may stop this app as soon as the run is over.
         self.tell_news(Some(&pair.id)).await;
-        let stop = match self.settle(&sync, pair, rest) {
+        let stop = match self.stopped_to_ask(&sync, pair, rest) {
             Ok(stop) => stop,
             Err(e) => return (failed(e), scan.ignored),
         };
@@ -3320,7 +3320,7 @@ impl Devices {
     /// Stops discovery, the group exchange and the endpoint.
     /// After the pulls: whether the person has to be asked about deletions, or still has to answer.
     /// Returns what the run did, with the stop.
-    fn settle(
+    fn stopped_to_ask(
         &self,
         sync: &DeviceSync,
         pair: &Pair,

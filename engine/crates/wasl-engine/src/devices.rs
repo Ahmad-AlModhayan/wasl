@@ -761,7 +761,8 @@ impl DeviceSync {
                     None => unasked.push(i),
                 }
             }
-            let left = (here + a.new).saturating_sub(count(out.len()));
+            // The other devices still have what is only gone from here.
+            let left = (live_files(index) + a.new).saturating_sub(count(out.len()));
             let stop = guards::arriving(&cfg, here, left, count(unasked.len()));
             (unasked, stop)
         };
@@ -4067,7 +4068,7 @@ fn stopped_by(s: &mut PlanSummary, (block, words): Stop) {
 }
 
 /// Brings `pair`'s status and its stored stop in line with what is held between its devices, and
-/// returns the summary of a stop the person still has to answer. A stop of Drive's own stays as it is:
+/// returns `summary` (what the run did) with the stop the person still has to answer. A stop of Drive's own stays as it is:
 /// one answer is for both.
 pub fn settle_stop(s: &Store, pair: &Pair, summary: &PlanSummary, now: i64) -> Result<Option<PlanSummary>> {
     let Some(mut st) = s.get_pair(&pair.id)?.map(|p| p.status) else {
@@ -4076,11 +4077,6 @@ pub fn settle_stop(s: &Store, pair: &Pair, summary: &PlanSummary, now: i64) -> R
     let (before, holds) = (st.clone(), s.device_holds(&pair.id)?);
     let open = holds.open().cloned().map(|stop| {
         let mut summary = summary.clone();
-        let on = match stop.0.side {
-            Some(wasl_core::BlockSide::Devices) => &mut summary.delete_remote,
-            _ => &mut summary.delete_local,
-        };
-        *on = (*on).max(stop.0.count);
         stopped_by(&mut summary, stop);
         summary
     });
@@ -4088,7 +4084,13 @@ pub fn settle_stop(s: &Store, pair: &Pair, summary: &PlanSummary, now: i64) -> R
         Some(summary) => {
             if holds.shown || !st.pending_approval || s.blocked_plan(&pair.id)?.is_none() {
                 let reason = summary.blocked_reason.clone().unwrap_or_default();
-                let json = serde_json::to_string(summary).unwrap_or_default();
+                // What is stored is what would be done, as for Drive; what is returned was done.
+                let mut plan = summary.clone();
+                (plan.delete_local, plan.delete_remote) = match plan.blocked_side {
+                    Some(wasl_core::BlockSide::Devices) => (0, plan.blocked_count),
+                    _ => (plan.blocked_count, 0),
+                };
+                let json = serde_json::to_string(&plan).unwrap_or_default();
                 s.put_blocked_plan(&pair.id, &reason, &json, now)?;
                 s.change_device_holds(&pair.id, |h| h.shown = true)?;
                 st.pending_approval = true;

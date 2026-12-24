@@ -190,7 +190,13 @@ impl Pairs {
             && pair.propagate_deletions
             && matches!(pair.method, SyncMode::TwoWay | SyncMode::UploadMirror);
         let went = matches!(drive.status, RunStatus::Success | RunStatus::Partial);
-        if went && (deleted || (received && self.replaced_here(&pair, &left).await)) {
+        // It asked about deletions here, and the devices have brought deletions since: the person may
+        // have agreed to the same ones on another device. Drive judges again what is left of them.
+        let here = |s: &wasl_core::PlanSummary| s.blocked_side == Some(wasl_core::BlockSide::Device);
+        let agreed_elsewhere = drive.status == RunStatus::Blocked
+            && with_devices.summary.as_ref().is_some_and(|s| s.delete_local > 0)
+            && drive.summary.as_ref().is_some_and(here);
+        if agreed_elsewhere || went && (deleted || (received && self.replaced_here(&pair, &left).await)) {
             // Not as a start from the preview: that would approve deletions nobody has seen.
             let again = match trigger {
                 Trigger::Preview => Trigger::Manual,
@@ -395,6 +401,8 @@ fn skipped(message: &str) -> RunOutcome {
 fn then(first: RunOutcome, second: RunOutcome) -> RunOutcome {
     match second.status {
         RunStatus::Skipped => first,
+        // The first did nothing but ask.
+        _ if first.status == RunStatus::Blocked => second,
         RunStatus::Success | RunStatus::Partial => {
             // What failed in the first pass is in the second one's counts again: not added twice.
             let retried = first.status == RunStatus::Partial;
@@ -421,6 +429,10 @@ fn then(first: RunOutcome, second: RunOutcome) -> RunOutcome {
 /// Drive's, unless both say the same (a pair held for its preview).
 fn merge(drive: RunOutcome, devices: RunOutcome) -> RunOutcome {
     let mut out = drive;
+    // One question for both: said once.
+    if devices.status == RunStatus::Blocked && out.status == RunStatus::Blocked {
+        return out;
+    }
     // The devices stopped to ask: that is what the person has to see of this run.
     if devices.status == RunStatus::Blocked && !matches!(out.status, RunStatus::Blocked | RunStatus::Failed) {
         return devices;

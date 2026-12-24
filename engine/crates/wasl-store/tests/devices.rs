@@ -152,8 +152,10 @@ fn deleting_a_pair_clears_its_device_state() {
     s.put_chunk_list("p", "a.txt", &[1; 32], b"l", &[([1; 32], 0, 3)])
         .unwrap();
     s.note_news_from("p", "WASL-X").unwrap();
+    s.answer_device_holds("p", wasl_store::Answer::Approve).unwrap();
     s.delete_pair("p").unwrap();
     for table in [
+        "device_holds",
         "pair_shares",
         "device_index",
         "device_index_meta",

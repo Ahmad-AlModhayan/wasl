@@ -360,6 +360,10 @@ async fn different_content_on_both_sides_keeps_both() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_deleted_on_a_device_while_drive_waits_is_not_lost() {
     let (a, b, drive) = two().await;
+    // Emptying the folder is a question of its own (docs/DEVICE_SYNC.md §4.1).
+    for n in [&a, &b] {
+        n.change(|p| p.mass_delete_guard = false);
+    }
     a.write("gone.txt", "gone");
     a.write("both.txt", "both");
     settle(&a, &b).await;
@@ -770,6 +774,10 @@ async fn a_deletion_after_the_first_start_settles() {
 async fn a_file_changed_or_made_again_after_the_deletion_stays() {
     for made_again in [false, true] {
         let (a, b, drive) = two().await;
+        // Emptying the folder is a question of its own (docs/DEVICE_SYNC.md §4.1).
+        for n in [&a, &b] {
+            n.change(|p| p.mass_delete_guard = false);
+        }
         a.write("notes.txt", "old");
         settle(&a, &b).await;
         std::fs::remove_file(b.root.join("notes.txt")).unwrap();
@@ -805,11 +813,16 @@ async fn many_deletions_from_a_device_still_stop_and_ask() {
     for i in 0..50 {
         std::fs::remove_file(b.root.join(format!("f{i}.txt"))).unwrap();
     }
+    // Nobody was asked there.
+    b.change(|p| p.mass_delete_guard = false);
     b.ok(Trigger::Instant).await;
     let r = a.run(Trigger::Preview).await;
     assert_eq!(RunStatus::Blocked, r.status, "{r:?}");
-    assert_eq!((10, 60), (a.files().len(), on_drive(&drive).len()));
+    assert_eq!((60, 60), (a.files().len(), on_drive(&drive).len()));
     assert!(a.pair().status.pending_approval);
+    a.approve();
+    a.ok(Trigger::Manual).await;
+    assert_eq!((10, 10), (a.files().len(), on_drive(&drive).len()));
 }
 
 /// Drive holds two folders with one name: every device uses the one made first, and one that synced
@@ -1271,4 +1284,235 @@ async fn a_stop_or_a_pause_while_the_devices_sync_leaves_drive_alone() {
             "the next one the person starts sends it"
         );
     }
+}
+
+// ---- many deletions at once (docs/DEVICE_SYNC.md §4.1) ----
+
+impl Node {
+    fn fill(&self, n: usize) {
+        for i in 0..n {
+            self.write(&format!("f{i}.txt"), &format!("text of {i}"));
+        }
+    }
+    fn remove(&self, n: usize) {
+        for i in 0..n {
+            std::fs::remove_file(self.root.join(format!("f{i}.txt"))).unwrap();
+        }
+    }
+    fn approve(&self) {
+        self.engine.approve_once("p").unwrap();
+    }
+    async fn stops(&self) -> wasl_core::PlanSummary {
+        let r = self.run(Trigger::Schedule).await;
+        assert_eq!(RunStatus::Blocked, r.status, "{r:?}");
+        let s = r.summary.expect("a summary");
+        let reason = s.blocked_reason.as_deref().unwrap();
+        assert!(
+            r.message.as_deref().unwrap().starts_with(reason),
+            "{:?}",
+            r.message
+        );
+        let p = self.pair();
+        assert!(p.status.pending_approval);
+        let (reason, json, _) = self
+            .store
+            .lock()
+            .blocked_plan("p")
+            .unwrap()
+            .expect("a stored stop");
+        assert_eq!(Some(&reason), s.blocked_reason.as_ref());
+        assert!(json.contains("plan.held_"), "{json}");
+        s
+    }
+    fn asks_nothing(&self) {
+        assert!(!self.pair().status.pending_approval);
+        assert!(self.store.lock().blocked_plan("p").unwrap().is_none());
+    }
+    async fn restore(&self) -> u32 {
+        let devices = Some(self.devices.as_ref());
+        self.pairs
+            .restore_deletions(&self.engine, devices, "p")
+            .await
+            .unwrap()
+    }
+    async fn review(&self) -> wasl_engine::DeletionReview {
+        let devices = Some(self.devices.as_ref());
+        self.pairs
+            .deletion_review(&self.engine, devices, "p")
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_with_devices_only_stops_shows_and_goes_on_like_one_with_drive() {
+    let (a, b, _) = two().await;
+    a.fill(100);
+    settle(&a, &b).await;
+    b.remove(100);
+    let s = b.stops().await;
+    assert_eq!(
+        (Some(wasl_core::BlockSide::Devices), 100),
+        (s.blocked_side, s.blocked_count)
+    );
+    assert_eq!(Some(RunStatus::Blocked), b.pair().status.last_status);
+    let runs = b.store.lock().runs(Some("p"), 1).unwrap();
+    assert_eq!(RunStatus::Blocked, runs[0].status, "in the history");
+    a.ok(Trigger::Schedule).await;
+    assert_eq!(100, a.files().len());
+    let p = b.pairs.preview(&b.engine, Some(&b.devices), "p").await.unwrap();
+    assert!(p.plan.blocked);
+    let review = b.review().await;
+    assert_eq!(
+        (100, 0, 0),
+        (
+            review.files_on_other_devices,
+            review.files_on_device,
+            review.files_on_drive
+        )
+    );
+    assert_eq!(100, review.items.len());
+
+    assert_eq!(100, b.restore().await);
+    b.asks_nothing();
+    assert_eq!(a.files(), b.files());
+
+    b.remove(100);
+    b.stops().await;
+    b.approve();
+    b.ok(Trigger::Manual).await;
+    b.asks_nothing();
+    assert!(!b.pair().status.approve_once, "used up");
+    a.ok(Trigger::Schedule).await;
+    assert!(a.files().is_empty());
+    // The next ones are asked about again.
+    a.fill(100);
+    settle(&a, &b).await;
+    b.remove(100);
+    b.stops().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_where_deletions_arrive_is_answered_there() {
+    let (a, b, _) = two().await;
+    a.fill(204);
+    settle(&a, &b).await;
+    b.change(|p| p.mass_delete_guard = false);
+    b.remove(170);
+    b.ok(Trigger::Manual).await;
+    let s = a.stops().await;
+    assert_eq!(
+        (Some(wasl_core::BlockSide::Device), 170),
+        (s.blocked_side, s.blocked_count)
+    );
+    let review = a.review().await;
+    assert_eq!((0, 170), (review.files_on_other_devices, review.files_on_device));
+    assert_eq!(204, a.files().len());
+    assert_eq!(170, a.restore().await);
+    a.asks_nothing();
+    b.ok(Trigger::Manual).await;
+    assert_eq!((204, 204), (a.files().len(), b.files().len()));
+    b.remove(170);
+    b.ok(Trigger::Manual).await;
+    a.stops().await;
+    a.approve();
+    a.ok(Trigger::Manual).await;
+    a.asks_nothing();
+    assert_eq!(34, a.files().len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_drive_and_devices_one_answer_is_for_both() {
+    let (a, b, drive) = two().await;
+    a.fill(100);
+    settle(&a, &b).await;
+    for n in [&a, &b] {
+        n.add_drive(&drive).await.unwrap();
+        n.ok(Trigger::Preview).await;
+    }
+    settle(&a, &b).await;
+    assert_eq!(100, on_drive(&drive).len());
+    b.remove(100);
+    let s = b.stops().await;
+    assert_eq!(
+        Some(wasl_core::BlockSide::Drive),
+        s.blocked_side,
+        "Drive's own words"
+    );
+    a.ok(Trigger::Schedule).await;
+    assert_eq!((100, 100), (a.files().len(), on_drive(&drive).len()));
+    assert_eq!(100, b.restore().await);
+    b.ok(Trigger::Schedule).await;
+    b.asks_nothing();
+    assert_eq!(100, b.files().len());
+
+    b.remove(100);
+    b.stops().await;
+    b.approve();
+    b.ok(Trigger::Manual).await;
+    assert!(on_drive(&drive).is_empty());
+    b.ok(Trigger::Schedule).await;
+    b.asks_nothing();
+    a.ok(Trigger::Schedule).await;
+    a.asks_nothing();
+    assert!(a.files().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drive_asks_only_about_deletions_nobody_agreed_to() {
+    for guard_there in [true, false] {
+        let (a, b, drive) = two().await;
+        a.fill(100);
+        settle(&a, &b).await;
+        a.add_drive(&drive).await.unwrap();
+        a.ok(Trigger::Preview).await;
+        settle(&a, &b).await;
+        assert_eq!(100, on_drive(&drive).len());
+        b.change(|p| p.mass_delete_guard = guard_there);
+        b.remove(100);
+        if guard_there {
+            b.stops().await;
+            b.approve();
+            b.ok(Trigger::Manual).await;
+        } else {
+            b.ok(Trigger::Manual).await;
+            let s = a.stops().await;
+            assert_eq!(Some(wasl_core::BlockSide::Device), s.blocked_side);
+            assert_eq!((100, 100), (a.files().len(), on_drive(&drive).len()));
+            a.stops().await;
+            a.approve();
+        }
+        a.ok(Trigger::Manual).await;
+        a.ok(Trigger::Schedule).await;
+        a.asks_nothing();
+        assert!(a.files().is_empty());
+        assert!(on_drive(&drive).is_empty(), "{guard_there}");
+    }
+}
+
+/// Many small deletions add up on Drive too: only the marked ones are left out of its count.
+#[tokio::test(flavor = "multi_thread")]
+async fn small_deletions_from_a_device_still_add_up_for_drive() {
+    let (a, b, drive) = two().await;
+    a.fill(400);
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    *a.env.signed_out.lock().unwrap() = true;
+    for i in 0..30 {
+        std::fs::remove_file(b.root.join(format!("f{i}.txt"))).unwrap();
+        if i % 15 == 14 {
+            b.ok(Trigger::Manual).await;
+            a.run(Trigger::Manual).await;
+        }
+    }
+    assert_eq!(370, a.files().len());
+    *a.env.signed_out.lock().unwrap() = false;
+    let s = a.stops().await;
+    assert_eq!(
+        (Some(wasl_core::BlockSide::Drive), 30),
+        (s.blocked_side, s.blocked_count)
+    );
+    assert_eq!(400, on_drive(&drive).len());
 }
