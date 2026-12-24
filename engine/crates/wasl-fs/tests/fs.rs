@@ -302,6 +302,41 @@ fn remove_dir_only_when_empty_and_never_the_root() {
     assert!(root.is_dir());
 }
 
+/// A stop can leave a file somebody saved under a private name. The folder doesn't go with it in it.
+#[test]
+fn a_folder_with_a_saved_file_under_a_private_name_stays() {
+    let (d, fs) = setup();
+    let root = d.path().join("pair");
+    let held = "1766000000000_4321_7.wasl-part";
+    write(&root, &format!("d/{held}"), "saved");
+    // Wasl's own: staged files, and a stopped transfer's folder, whatever its name.
+    for own in [
+        "d/x.txt.wasl-part",
+        "d/1_2.wasl-part",
+        "d/1_2_x.wasl-part",
+        "d/1__3.wasl-part",
+        "d/1_2_3.wasl-part.1.wasl-part/00",
+    ] {
+        write(&root, own, "part");
+    }
+    let names = |dir: &str| -> Vec<String> {
+        let found = fs.held_files(dir).unwrap();
+        found.into_iter().map(|e| e.name).collect()
+    };
+    assert_eq!(vec![held], names("d"));
+    assert!(names("gone").is_empty());
+    assert!(!fs.remove_dir_if_empty("d").unwrap());
+    assert_eq!("saved", read(&fs, &format!("d/{held}")));
+    fs.move_to_bin(&format!("d/{held}")).unwrap();
+    // A folder somebody put in the file's place can be taken aside too.
+    write(&root, "d/1_2_4.wasl-part/theirs.txt", "theirs");
+    assert!(names("d").is_empty());
+    assert!(!fs.remove_dir_if_empty("d").unwrap());
+    assert_eq!("theirs", read(&fs, "d/1_2_4.wasl-part/theirs.txt"));
+    fs::remove_dir_all(root.join("d/1_2_4.wasl-part")).unwrap();
+    assert!(fs.remove_dir_if_empty("d").unwrap());
+}
+
 // ---------------------------------------------------------------- hashing
 
 #[test]
@@ -371,6 +406,9 @@ impl LocalFs for Counting<'_> {
     }
     fn remove_dir_if_empty(&self, rel: &str) -> std::io::Result<bool> {
         self.inner.remove_dir_if_empty(rel)
+    }
+    fn held_files(&self, rel: &str) -> std::io::Result<Vec<FsEntry>> {
+        self.inner.held_files(rel)
     }
     fn rename(&self, a: &str, b: &str) -> std::io::Result<()> {
         self.inner.rename(a, b)

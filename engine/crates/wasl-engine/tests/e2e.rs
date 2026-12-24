@@ -853,6 +853,84 @@ async fn a_folder_deleted_on_drive_is_deleted_here_with_one_question() {
     assert_eq!(1, w.drive.calls("Whereabouts"));
 }
 
+/// A file somebody saved, left under a private name by a stop, isn't lost with its folder: it is in
+/// the bin, and comes back under a name that can be seen.
+#[tokio::test]
+async fn a_saved_file_under_a_private_name_goes_to_the_bin_with_its_folder() {
+    let w = World::new();
+    w.write("keep.txt", "keep");
+    w.write("gone/in/f.txt", "x");
+    w.sync().await;
+    w.write("gone/in/1766000000000_4321_7.wasl-part", "saved");
+    w.write("gone/in/f.txt.wasl-part", "a staged file");
+    assert!(w.drive.trash_path("Sync/gone"));
+
+    let run = w.sync_from_preview().await;
+    assert_eq!(RunStatus::Success, run.status, "{:?}", run.message);
+    assert!(!w.path("gone").exists());
+    let bin = w.engine.store().lock().bin_entries(Some(&w.pair_id)).unwrap();
+    let mut keys: Vec<_> = bin.iter().map(|b| b.entry.key.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(vec!["gone/in/1766000000000_4321_7", "gone/in/f.txt"], keys);
+    let held = &bin
+        .iter()
+        .find(|b| b.entry.key.ends_with("1766000000000_4321_7"))
+        .unwrap()
+        .entry;
+    assert_eq!((5, held.deleted_at + 30 * DAY), (held.size, held.expires_at));
+    w.engine.restore_from_bin(&held.id).await.unwrap();
+    assert_eq!(Some("saved"), w.read("gone/in/1766000000000_4321_7").as_deref());
+}
+
+/// A program that has the file open keeps it in its folder until the next sync, and it isn't lost.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_saved_file_under_a_private_name_that_is_open_waits_for_the_next_sync() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let w = World::new();
+    w.write("keep.txt", "keep");
+    w.write("gone/f.txt", "x");
+    w.sync().await;
+    let held = "gone/1766000000000_4321_7.wasl-part";
+    w.write(held, "saved");
+    assert!(w.drive.trash_path("Sync/gone"));
+    // Others may read it, not delete it.
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(w.path(held));
+    let open = open.unwrap();
+    w.sync_from_preview().await;
+    assert_eq!(Some("saved"), w.read(held).as_deref());
+    drop(open);
+    w.sync().await;
+    assert!(!w.path("gone").exists());
+    let bin = w.engine.store().lock().bin_entries(Some(&w.pair_id)).unwrap();
+    let saved = bin
+        .iter()
+        .find(|b| b.entry.key == "gone/1766000000000_4321_7")
+        .unwrap();
+    w.engine.restore_from_bin(&saved.entry.id).await.unwrap();
+    assert_eq!(Some("saved"), w.read("gone/1766000000000_4321_7").as_deref());
+}
+
+/// A folder that keeps another file stays, and so does the one under a private name in it.
+#[tokio::test]
+async fn a_saved_file_under_a_private_name_stays_while_its_folder_does() {
+    let w = World::new();
+    w.write("keep.txt", "keep");
+    w.write("d/f.txt", "x");
+    w.sync().await;
+    w.write("d/1766000000000_4321_7.wasl-part", "saved");
+    w.write("d/new.txt", "new");
+    assert!(w.drive.trash_path("Sync/d"));
+    w.sync_from_preview().await;
+    assert_eq!(
+        Some("saved"),
+        w.read("d/1766000000000_4321_7.wasl-part").as_deref()
+    );
+}
+
 /// Moved out of the synced folder, or into a part of it the rules leave out: deleted here as before.
 #[tokio::test]
 async fn a_file_moved_out_of_the_synced_folder_on_drive_is_deleted_here() {
@@ -1218,8 +1296,9 @@ async fn a_folder_replaced_on_drive_is_asked_about_as_the_new_one() {
     assert_eq!(all, w.local_files(), "{:?}", run.message);
 }
 
-/// Many files deleted one by one on Drive are asked about side by side.
-#[tokio::test]
+/// Many files deleted one by one on Drive are asked about side by side. The clock is paused, so only
+/// the time Drive takes to answer counts, however busy the machine is.
+#[tokio::test(start_paused = true)]
 async fn a_big_deletion_on_drive_is_not_asked_about_one_file_after_another() {
     let delay = Duration::from_millis(100);
     let w = World::with(
@@ -1242,7 +1321,7 @@ async fn a_big_deletion_on_drive_is_not_asked_about_one_file_after_another() {
         assert!(w.drive.trash_path(&format!("Sync/f{i}.txt")));
     }
 
-    let at = std::time::Instant::now();
+    let at = tokio::time::Instant::now();
     let run = w.sync_from_preview().await;
     let took = at.elapsed();
     assert_eq!(160, stats(&w, &run).deleted_local, "{:?}", run.message);

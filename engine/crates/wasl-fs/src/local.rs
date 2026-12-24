@@ -96,7 +96,16 @@ pub trait LocalFs: Send + Sync {
     fn remove_file(&self, rel: &str) -> io::Result<()>;
 
     /// Removes folder `rel` if it is empty (ignoring leftover part files). Returns whether it did.
+    /// One of the [`LocalFs::held_files`] in it keeps it.
     fn remove_dir_if_empty(&self, rel: &str) -> io::Result<bool>;
+
+    /// The files directly in folder `rel` that have a private name and may be somebody's: putting a
+    /// file in place takes what was there aside for a moment, and a stop in that moment leaves it so.
+    /// They go to the bin before the folder can be removed. A file system that never takes a file
+    /// aside has none.
+    fn held_files(&self, _rel: &str) -> io::Result<Vec<FsEntry>> {
+        Ok(Vec::new())
+    }
 
     /// Renames `from` to `to` (used for conflict copies; both in the same folder).
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
