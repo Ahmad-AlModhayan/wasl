@@ -3,7 +3,7 @@
 //! and progress are answered from here for such a run, as they are from its own runs for Drive.
 
 use crate::support::{CancelToken, ProgressListener, Tracker};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use wasl_net::DeviceId;
@@ -41,6 +41,8 @@ struct Shared {
     listener: Mutex<Option<ProgressListener>>,
     changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     peers: Mutex<HashMap<(String, DeviceId), Peer>>,
+    /// Folders whose last run left something the others have.
+    lacking: Mutex<HashSet<String>>,
     quiet: Mutex<Option<Duration>>,
 }
 
@@ -178,6 +180,21 @@ impl DeviceRuns {
         if lock(&run.tracker).is_some() {
             self.changed();
         }
+    }
+
+    /// Notes whether the run of `pair_id` that ends now left something another device has.
+    pub fn note_lacking(&self, pair_id: &str, lacks: bool) {
+        let mut lacking = lock(&self.0.lacking);
+        if lacks {
+            lacking.insert(pair_id.to_owned());
+        } else {
+            lacking.remove(pair_id);
+        }
+    }
+
+    /// Whether this device lacks something of the folder that a device it reached has.
+    pub fn lacks(&self, pair_id: &str) -> bool {
+        lock(&self.0.lacking).contains(pair_id)
     }
 
     /// The device asked for what changed after `since`: it has everything up to there, unless this is

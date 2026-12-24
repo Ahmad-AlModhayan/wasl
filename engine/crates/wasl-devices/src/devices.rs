@@ -441,6 +441,8 @@ struct Rest {
     waits: bool,
     /// A device has more than its last pull read.
     more: bool,
+    /// The last round left something a device has: it couldn't be fetched, or the run was stopped.
+    lacks: bool,
 }
 
 impl Rest {
@@ -1243,7 +1245,9 @@ impl Devices {
                 Standing::Has | Standing::Unknown => {}
             }
         }
-        wasl_proto::with_what_they_have(status, &fetching, &behind, only_devices, lang)
+        let here = self.service.runs().lacks(&status.pair_id);
+        let here = here.then(|| self.name());
+        wasl_proto::with_what_they_have(status, &fetching, here.as_deref(), &behind, only_devices, lang)
     }
 
     /// The first of `peers` that is there but kept from `pair`, or keeps it from this device, only
@@ -2611,6 +2615,9 @@ impl Devices {
                 self.note_asked(&pair.id);
             }
         }
+        if rest.lacks || !rest.synced_with.is_empty() {
+            self.service.runs().note_lacking(&pair.id, rest.lacks);
+        }
         // Drive isn't asked on and on for a file a device has.
         rest.held &= whole;
         self.run_again_for(&pair.id, &rest);
@@ -3149,7 +3156,7 @@ impl Devices {
         run: &Arc<wasl_engine::DeviceRun>,
     ) -> (RunOutcome, u32, bool) {
         let left = AtomicBool::new(false);
-        (rest.waits, rest.more, rest.held) = (false, false, false);
+        (rest.waits, rest.more, rest.held, rest.lacks) = (false, false, false, false);
         let (outcome, ignored) = self.sync_over_links(pair, &left, rest, run).await;
         (outcome, ignored, left.into_inner())
     }
@@ -3261,9 +3268,13 @@ impl Devices {
             }
             let pulled = sync.pull(link).await;
             if run.is_stopped() {
-                if let Ok(r) = pulled {
-                    rest.count(&r);
-                }
+                rest.lacks |= match pulled {
+                    Ok(r) => {
+                        rest.count(&r);
+                        r.stopped || r.deferred > r.held
+                    }
+                    Err(_) => true,
+                };
                 break;
             }
             // Names that clash wait for a person, and don't run the folder at every connection.
@@ -3308,6 +3319,7 @@ impl Devices {
                     rest.open_here.insert(peer, r.open_here);
                     rest.moved |= moved;
                     rest.waits |= r.deferred > r.held;
+                    rest.lacks |= r.deferred > r.held;
                     rest.more |= r.truncated && r.deferred == 0;
                     deferred += r.deferred + usize::from(r.truncated);
                     clashes.extend(r.clashes);

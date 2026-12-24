@@ -806,10 +806,12 @@ pub fn with_peers(
 /// Adds, last of all, what the connected devices have of the folder, by their ids. While one of them is
 /// `fetching` from this device the folder is syncing, and says to which: nothing in numbers, as how
 /// much of it that device has already isn't known here. A folder that syncs only between devices and
-/// would read synced waits instead for one that is `behind`: it doesn't have everything that is here.
+/// would read synced waits instead while one lacks something another has: this device, by its name
+/// (`here`), or one that is `behind`.
 pub fn with_what_they_have(
     mut status: FolderStatus,
     fetching: &[String],
+    here: Option<&str>,
     behind: &[String],
     only_devices: bool,
     lang: Lang,
@@ -832,7 +834,11 @@ pub fn with_what_they_have(
     };
     let (key, device, state, wait) = if let Some(name) = first(fetching).filter(|_| rests) {
         ("folder.sending", name, FolderState::Syncing, None)
-    } else if let Some(name) = first(behind).filter(|_| status.state == FolderState::Synced && only_devices) {
+    } else if let Some(name) = here
+        .map(str::to_owned)
+        .or_else(|| first(behind))
+        .filter(|_| status.state == FolderState::Synced && only_devices)
+    {
         (
             "folder.device_behind",
             name,
@@ -1871,6 +1877,53 @@ mod tests {
         );
         assert_eq!("folder.waiting_device", both.words.key);
         assert_eq!(Some("Laptop"), both.words.values.device.as_deref());
+    }
+
+    #[test]
+    fn what_the_devices_have_moves_a_folder_that_would_read_up_to_date() {
+        let p = Pair {
+            route: Route::Devices,
+            ..pair()
+        };
+        let there = || {
+            vec![
+                peer("Phone", DevicePresence::Online),
+                peer("Laptop", DevicePresence::Online),
+            ]
+        };
+        let ids: Vec<String> = there().into_iter().map(|p| p.device_id).collect();
+        let (phone, laptop) = (&ids[..1], &ids[1..]);
+        let base = |p: &Pair, only| with_peers(decide(&facts(p)), there(), only, Lang::En);
+        let say = |p: &Pair, f: &[String], here: Option<&str>, b: &[String], only| {
+            let s = with_what_they_have(base(p, only), f, here, b, only, Lang::En);
+            (s.state, s.words.key.clone(), s.words.values.device.clone())
+        };
+        let of = |state, key: &str, device: &str| (state, key.to_owned(), Some(device.to_owned()));
+        let sending = of(FolderState::Syncing, "folder.sending", "Laptop");
+        assert_eq!(sending, say(&p, laptop, None, phone, true));
+        assert_eq!(sending, say(&p, laptop, None, phone, false), "with Drive too");
+        let behind = |name| of(FolderState::Waiting, "folder.device_behind", name);
+        assert_eq!(behind("Phone"), say(&p, &[], None, &ids, true));
+        assert_eq!(behind("Tablet"), say(&p, &[], Some("Tablet"), &ids, true));
+        assert_eq!(
+            base(&p, false),
+            with_what_they_have(base(&p, false), &[], None, &ids, false, Lang::En),
+            "Drive has it"
+        );
+        let s = with_what_they_have(base(&p, true), laptop, None, &[], true, Lang::Ar);
+        assert_eq!(DevicePresence::Syncing, s.peers[1].state);
+        assert_eq!(DevicePresence::Online, s.peers[0].state);
+        // The person's own stop and what needs them go first.
+        let paused = Pair {
+            paused: true,
+            ..p.clone()
+        };
+        assert_eq!(
+            base(&paused, true).words,
+            with_what_they_have(base(&paused, true), &ids, None, &ids, true, Lang::En).words
+        );
+        let off = Pair { enabled: false, ..p };
+        assert_eq!(FolderState::Off, say(&off, &ids, None, &ids, true).0);
     }
 
     #[test]

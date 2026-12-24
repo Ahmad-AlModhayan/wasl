@@ -638,3 +638,60 @@ async fn many_deletions_with_the_previous_release_are_asked_about_on_this_one() 
     c.approve_once(id).await.unwrap();
     has(&old, &both, 0).await;
 }
+
+/// The previous release says nothing at the end of a transfer, so what it has shows in its own index:
+/// this one still says "sending" and "up to date" at the right time, and shows what it gets.
+#[tokio::test(flavor = "multi_thread")]
+async fn progress_and_up_to_date_hold_with_the_previous_release() {
+    use wasl_proto::FolderState::{Synced, Syncing};
+    let (_root, old, new) = mixed().await;
+    pair(&new, &old).await;
+    share_folder(&new, &old).await;
+    let all = [&old, &new];
+    let c = new.client().await;
+    let body = |seed: u32| -> Vec<u8> {
+        let mut x = seed | 1;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        };
+        (0..2 << 20).map(|_| next()).collect()
+    };
+    for (key, from, to, name) in [
+        ("speed_limit_up", &new, &old, "to-old.bin"),
+        ("speed_limit_down", &old, &new, "to-new.bin"),
+    ] {
+        c.set_setting(key, "524288").await.unwrap();
+        std::fs::write(
+            from.path(name),
+            body(name.len() as u32 + u32::from(name == "to-old.bin")),
+        )
+        .unwrap();
+        let (mut sending, mut fetching) = (0, 0);
+        for _ in 0..300 {
+            let now = c.status().await.unwrap().pairs.remove(0);
+            let state = now.status.unwrap();
+            if state.words.key == "folder.sending" {
+                assert_eq!(Syncing, state.state);
+                sending += 1;
+            }
+            fetching += usize::from(now.progress.is_some_and(|p| p.bytes_total == 2 << 20));
+            if to.path(name).exists() {
+                break;
+            }
+            from.sync_now().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        match key {
+            "speed_limit_up" => assert!(sending > 5, "sending {sending} times"),
+            _ => assert!(fetching > 5, "fetching {fetching} times"),
+        }
+        eventually("up to date here", &all, || async {
+            let now = c.status().await.ok()?.pairs.remove(0).status?;
+            (now.state == Synced).then_some(())
+        })
+        .await;
+    }
+}

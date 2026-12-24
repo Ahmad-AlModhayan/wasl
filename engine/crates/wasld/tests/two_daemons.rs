@@ -390,18 +390,21 @@ async fn both_devices_say_syncing_until_a_file_is_there_and_a_pause_ends_it() {
     cb.set_setting("speed_limit_down", "524288").await.unwrap();
     std::fs::write(a.path("big.bin"), noise(1, 3 << 20)).unwrap();
     let (mut here, mut there, mut last) = (0, 0, 0);
+    let mut before = false;
     for _ in 0..300 {
         let from = ca.status().await.unwrap().pairs.remove(0).status.unwrap();
         let to = cb.status().await.unwrap().pairs.remove(0);
         let arrived = b.path("big.bin").exists();
         if let Some(p) = &to.progress {
-            assert!(to.running);
-            assert_eq!(Some(Syncing), to.status.as_ref().map(|s| s.state), "{to:?}");
+            // One answer is put together while the run goes on: the state may be a moment older.
+            let state = to.status.as_ref().map(|s| s.state);
+            assert!(!before || state == Some(Syncing), "{state:?}");
             assert_eq!(3 << 20, p.bytes_total);
             assert!(p.bytes_done >= last, "{} after {last}", p.bytes_done);
             last = p.bytes_done;
             here += 1;
         }
+        before = to.progress.is_some();
         if from.words.key == "folder.sending" {
             assert_eq!(Syncing, from.state);
             there += 1;
@@ -432,7 +435,9 @@ async fn both_devices_say_syncing_until_a_file_is_there_and_a_pause_ends_it() {
         now.progress.filter(|p| p.bytes_done > 0).map(|_| ())
     })
     .await;
-    cb.set_paused(PAIR_ID, true, None).await.unwrap();
+    cb.set_paused(&support::folder_id(&b).await, true, None)
+        .await
+        .unwrap();
     // At once, and it stays so: the run has really ended.
     for _ in 0..2 {
         let now = cb.status().await.unwrap().pairs.remove(0);

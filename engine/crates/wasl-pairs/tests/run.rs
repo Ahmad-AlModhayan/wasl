@@ -506,7 +506,10 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
 }
 
 fn status(n: &Node) -> wasl_proto::FolderStatus {
-    let all = n.engine.folder_statuses(Lang::En, &|_| None, &mut |_| ()).unwrap();
+    let all = n
+        .engine
+        .folder_statuses(Lang::En, &|_| None, &mut |_| ())
+        .unwrap();
     n.devices.with_peers(all, Lang::En).remove(0)
 }
 
@@ -569,12 +572,23 @@ async fn a_stop_ends_what_comes_from_a_device_at_once() {
         let r = run.await.unwrap();
         assert!(asked.elapsed() < std::time::Duration::from_secs(2), "{route:?}");
         if route == Route::Devices {
-            assert_eq!((RunStatus::Cancelled, Some(wasl_engine::STOPPED)), said(&r), "{r:?}");
+            assert_eq!(
+                (RunStatus::Cancelled, Some(wasl_engine::STOPPED)),
+                said(&r),
+                "{r:?}"
+            );
         }
         assert!(!a.has("big.bin"), "{route:?}");
         let left = std::fs::read_dir(&a.root).unwrap().count();
         assert_eq!(1, left, "{route:?}: nothing half done is left");
         assert_eq!(None, a.engine.progress("p"));
+        if route == Route::Devices {
+            let now = status(&a);
+            assert_eq!(
+                "Phone doesn't have everything in Shared yet.", now.words.text,
+                "{now:?}"
+            );
+        }
         // "Sync now" gets it after all.
         a.store.lock().set_setting("speed_limit_down", "0").unwrap();
         a.run(Trigger::Manual).await;
@@ -588,8 +602,8 @@ async fn a_device_that_goes_away_leaves_nobody_syncing() {
     let (a, peer, run) = fetching(Route::Devices).await;
     a.devices.close();
     let r = run.await.unwrap();
-    assert_ne!(RunStatus::Success, r.outcome.status, "{r:?}");
     assert_eq!(None, a.engine.progress("p"));
+    assert_ne!(FolderState::Synced, status(&a).state, "{r:?}");
     for _ in 0..200 {
         if status(&peer).state != FolderState::Syncing {
             break;
@@ -597,5 +611,8 @@ async fn a_device_that_goes_away_leaves_nobody_syncing() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     let there = status(&peer);
-    assert_eq!("folder.waiting_device", there.words.key, "today's words: {there:?}");
+    assert_eq!(
+        "folder.waiting_device", there.words.key,
+        "today's words: {there:?}"
+    );
 }
