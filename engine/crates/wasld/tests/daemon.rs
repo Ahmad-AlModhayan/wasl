@@ -2856,7 +2856,12 @@ async fn old_runs_leave_the_history_but_a_folders_latest_stay() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_patch_takes_the_ordered_rules() {
     let g = google().await;
-    let seed = |s: &wasl_store::Store, root: &std::path::Path| s.create_pair(&pair(root)).unwrap();
+    // Held, so that no run of its own is in the way of the moves below.
+    let seed = |s: &wasl_store::Store, root: &std::path::Path| {
+        let mut held = pair(root);
+        held.status.hold_for_preview = true;
+        s.create_pair(&held).unwrap();
+    };
     let d = start_timed(&g, true, None, None, Some(&seed), test_timing()).await;
     let c = Client::connect(&d.paths).await.unwrap();
     for (value, stored) in [
