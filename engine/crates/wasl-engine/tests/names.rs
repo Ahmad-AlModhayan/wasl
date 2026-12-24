@@ -663,6 +663,14 @@ async fn a_name_drive_holds_twice_is_not_reported_where_a_rule_leaves_it_out() {
     assert_eq!(Some("Docs/c.txt"), note.details.as_deref());
     let r = w.sync().await;
     assert_eq!(Some("Docs/c.txt".to_owned()), twice_in_log(&w, &r.run_id));
+
+    // Three of one name: two are left out, under one name.
+    w.drive.put_duplicate("Sync/Docs/c.txt", b"a third");
+    let p = w.engine.preview(&w.pair_id).await.unwrap();
+    let note = twice(&p).expect("two are not left out");
+    assert_eq!(Some(2), note.values.count);
+    assert_eq!(Some("Docs/c.txt"), note.values.file.as_deref());
+    assert_eq!(Some("Docs/c.txt"), note.details.as_deref());
 }
 
 #[tokio::test]
@@ -706,6 +714,17 @@ async fn names_held_twice_mostly_inside_a_dot_folder_say_a_rule_can_leave_it_out
         "Plan.txt",
     ] {
         put_twice(&w, rel);
+    }
+    put_twice(&w, "a.txt");
+    put_twice(&w, "b.txt");
+    let p = w.engine.preview(&w.pair_id).await.unwrap();
+    assert_eq!(
+        "note.same_name_on_drive",
+        twice(&p).unwrap().key,
+        "half is not most"
+    );
+    for rel in ["Sync/a.txt", "Sync/b.txt"] {
+        assert!(w.drive.trash_path(rel) && w.drive.trash_path(rel), "both of them");
     }
     let p = w.engine.preview(&w.pair_id).await.unwrap();
     let note = twice(&p).expect("the note");

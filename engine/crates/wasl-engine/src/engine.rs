@@ -2183,8 +2183,15 @@ fn same_name_on_drive(mut dups: Vec<String>, is_dir: impl Fn(&str) -> bool) -> N
     for name in dups.iter().filter_map(|k| dot_folder(k, is_dir(k))) {
         *dots.entry(name).or_default() += 1;
     }
-    let mostly = dots.values().sum::<usize>() * 2 > dups.len();
-    let dot = dots.into_iter().max_by_key(|&(_, n)| n).filter(|_| mostly);
+    let count = dups.len();
+    let mostly = dots.values().sum::<usize>() * 2 > count;
+    let dot = dots
+        .into_iter()
+        .max_by_key(|&(_, n)| n)
+        .filter(|_| mostly)
+        .map(|(name, _)| name.to_owned());
+    // Three of one name are two left out: both count, the name is given once.
+    dups.dedup();
     let first = dups
         .iter()
         .take(NOTE_NAMES)
@@ -2194,12 +2201,12 @@ fn same_name_on_drive(mut dups: Vec<String>, is_dir: impl Fn(&str) -> bool) -> N
     let text = |rule: &str| {
         format!(
             "{} Drive item(s) weren't synced: another item in the same Drive folder has the same name, which Drive allows but a device folder doesn't. {rule}Rename or remove one of each on Drive and the next sync picks it up: {first}",
-            dups.len()
+            count
         )
     };
-    let values = Values::default().count(dups.len() as u64).file(first.as_str());
+    let values = Values::default().count(count as u64).file(first.as_str());
     let note = match dot {
-        Some((dot, _)) => {
+        Some(dot) => {
             let rule = format!(
                 "Most are inside folders like {dot}: if you don't need those synced, leave them out with a skip rule. "
             );

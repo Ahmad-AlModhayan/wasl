@@ -190,18 +190,23 @@ fn and_more(count: u64, lang: Lang) -> String {
 }
 
 /// The details of `r` for `lang`: they stay as they are, but for the line [`Note::naming_all`] ends a
-/// long list with.
+/// long list with. Only a list past the limit has a line more than the limit.
 pub(crate) fn details_in_lang(r: &Rendered, lang: Lang) -> Option<String> {
     let details = r.details.as_deref()?;
-    let more = r
-        .values
-        .count
-        .and_then(|c| c.checked_sub(NOTE_DETAILS as u64))
-        .filter(|&more| more > 0 && r.key.starts_with("note."));
-    if let (Some(more), Some((names, last))) = (more, details.rsplit_once('\n'))
-        && [Lang::En, Lang::Ar].iter().any(|&l| and_more(more, l) == last)
+    if r.key.starts_with("note.")
+        && details.lines().count() == NOTE_DETAILS + 1
+        && let Some((names, last)) = details.rsplit_once('\n')
     {
-        return Some(format!("{names}\n{}", and_more(more, lang)));
+        // Arabic writes one and two without a number.
+        let number = last.chars().filter(char::is_ascii_digit).collect::<String>();
+        let more = number
+            .parse()
+            .into_iter()
+            .chain([1, 2])
+            .find(|&n| [Lang::En, Lang::Ar].iter().any(|&l| and_more(n, l) == last));
+        if let Some(more) = more {
+            return Some(format!("{names}\n{}", and_more(more, lang)));
+        }
     }
     Some(details.to_owned())
 }
@@ -336,6 +341,16 @@ mod tests {
         let ar = long.in_lang(Lang::Ar);
         assert_eq!(Some(format!("{listed}\nو12 عنصرًا آخر")), ar.details);
         assert_eq!(long, ar.in_lang(Lang::En));
+        for more in [1, 2, 3] {
+            let long = note(NOTE_DETAILS + more).words;
+            assert!(
+                long.details
+                    .as_deref()
+                    .unwrap()
+                    .ends_with(&format!("\nand {more} more"))
+            );
+            assert_eq!(long, long.in_lang(Lang::Ar).in_lang(Lang::En));
+        }
 
         let odd = Note::about("note.same_name_on_drive", &["a\nb"], "old").naming_all(&["a\nb"]);
         assert_eq!(Some("a b"), odd.words.details.as_deref(), "one name, one line");

@@ -3512,7 +3512,8 @@ pub struct Rendered {
     pub fix: Option<Fix>,
     #[serde(default, skip_serializing_if = "Values::is_empty")]
     pub values: Values,
-    /// The raw cause, made safe by [`redact`]; shown collapsed.
+    /// The raw cause, made safe by [`redact`]; shown collapsed. For a note about several items
+    /// (`note.*`), their names, whole, as in the sentence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
 }
