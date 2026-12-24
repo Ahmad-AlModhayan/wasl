@@ -3038,12 +3038,13 @@ fn peer_error(e: PeerError) -> EngineError {
     }
 }
 
-/// `<staged>.<id>.wasl-part`: next to the staging file, named so scans skip it.
+/// `<staged>.<id>.wasl-part` ([`wasl_fs::own_name`]): next to the staging file, named so scans skip it.
 fn spool_dir(staged: &Path, id: &str) -> PathBuf {
-    let mut name = staged.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{id}"));
-    name.push(wasl_fs::PART_SUFFIX);
-    staged.with_file_name(name)
+    let name = staged.file_name().unwrap_or_default().to_string_lossy();
+    staged.with_file_name(wasl_fs::own_name(
+        &name,
+        &format!(".{id}{}", wasl_fs::PART_SUFFIX),
+    ))
 }
 
 fn remember_chunks(store: &SharedStore, pair_id: &str, key: &str, list: &ChunkList) -> Result<()> {

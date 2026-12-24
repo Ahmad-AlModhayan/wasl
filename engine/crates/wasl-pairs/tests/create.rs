@@ -300,7 +300,11 @@ async fn a_typed_address_is_one_a_device_can_be_at_and_within_what_the_pair_may_
     // An address on the internet is no way around a pair kept to the home network.
     let far = rule(w.pairs.create(typed("203.0.113.5:4242")).await);
     assert_eq!("pair.address_needs_internet", far.key());
-    assert!(far.to_string().contains("Music") && far.to_string().contains("203.0.113.5:4242"));
+    // The words name only what an app has: no app lets a folder sync over the internet.
+    assert_eq!(
+        "203.0.113.5:4242 is outside your home network and Tailscale. Type an address on your home network or its Tailscale address.",
+        far.to_string()
+    );
     let mut internet = typed("203.0.113.5:4242");
     internet.reach = Reach::LanAndInternet;
     assert!(w.pairs.check(&internet).is_ok());

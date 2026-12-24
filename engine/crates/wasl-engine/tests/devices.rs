@@ -5010,3 +5010,30 @@ async fn two_devices_that_each_gave_up_the_others_name_agree_on_one() {
         assert_eq!(2, a.files().keys().filter(|k| !k.starts_with("n/")).count());
     }
 }
+
+/// #174: a file whose name has the greatest length a disk takes, or nearly, comes from another device,
+/// also when another name has the same start, and so does its next version. What a stopped transfer left
+/// is never synced and is gone once the file is here.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_with_the_longest_names_come_from_another_device() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    let name = |len: usize, end: &str| format!("{}{end}", "a".repeat(len - end.len()));
+    let names = [(225, "1.txt"), (245, "1.txt"), (255, "1.txt"), (255, "2.txt")].map(|(n, end)| name(n, end));
+    for n in &names {
+        a.write(n, n.as_bytes());
+    }
+    let fs = StdFs::new(b.root.clone(), b.root.join("../bin"));
+    let staged = wasl_fs::LocalFs::staging_path(&fs, &names[2]).unwrap();
+    std::fs::write(staged, b"half of it").unwrap();
+    for edited in [false, true] {
+        if edited {
+            a.write(&names[3], b"changed");
+        }
+        a.sync.scan().await.unwrap();
+        assert_eq!(0, b.pull_from(&a).await.deferred, "edited: {edited}");
+        assert!(a.files() == b.files(), "edited: {edited}: {:?}", b.files().keys());
+    }
+    a.pull_from(&b).await;
+    assert_eq!(4, a.files().len());
+    assert_eq!(1, b.bin_count(), "the first version of the edited file");
+}
