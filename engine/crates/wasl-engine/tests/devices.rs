@@ -4883,3 +4883,32 @@ async fn an_edited_folder_follows_a_rename_only_where_the_rules_pick_the_same_it
         assert_eq!(left, names_of(&b), "{rules:?} {file:?}");
     }
 }
+
+/// The rules read an item by its name on this disk, also in a folder that has another name on the peer.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_are_compared_by_the_names_of_this_disk() {
+    for (rule, follows) in [("/Q\u{ff1a} 1/x.log", false), ("x.log", true)] {
+        let (a, mut b) = (Device::new(1), Device::windows(2));
+        a.write("Q: 1/a.txt", b"one");
+        a.sync.scan().await.unwrap();
+        set_rules(&mut b, &[rule]);
+        b.pull_from(&a).await;
+        b.write("Q\u{ff1a} 1/x.log", b"x");
+        b.write("Q\u{ff1a} 1/a.txt", b"edited");
+        std::fs::rename(a.root.join("Q: 1"), a.root.join("q: 1")).unwrap();
+        a.sync.scan().await.unwrap();
+        let r = b.pull_from(&a).await;
+        assert_eq!(follows, r.clashes.is_empty(), "{rule}: {r:?}");
+        let left = if follows {
+            "q\u{ff1a} 1/x.log"
+        } else {
+            "Q\u{ff1a} 1/x.log"
+        };
+        assert!(
+            names_of(&b).contains(&left.to_owned()),
+            "{rule}: {:?}",
+            names_of(&b)
+        );
+    }
+}

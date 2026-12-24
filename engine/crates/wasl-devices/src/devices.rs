@@ -3078,7 +3078,7 @@ impl Devices {
                 Ok(mut r) => {
                     rest.synced_with.insert(peer);
                     rest.failed.remove(&peer);
-                    let moved = r.taken + r.conflicts > 0;
+                    let moved = r.taken + r.renamed + r.conflicts > 0;
                     if cut {
                         (r.deferred, r.held) = (0, 0);
                         r.open_here.clear();

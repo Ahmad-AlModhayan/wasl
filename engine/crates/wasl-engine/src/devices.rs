@@ -1793,7 +1793,8 @@ impl DeviceSync {
                         .get(&now)
                         .is_none_or(|v| v.vv.compare(&theirs[now.as_str()].vv) == Causality::DominatedBy)
             });
-        if !as_it_is && !self.rules_pick_the_same(old, &to) {
+        let is_dir = moving.first().is_some_and(|(_, e)| e.version.is_dir);
+        if is_dir && !as_it_is && !self.rules_pick_the_same(old, &to) {
             return Follow::CannotTell;
         }
         // Deletions first, deepest first. A folder that still holds something moves along.
@@ -1927,33 +1928,39 @@ impl DeviceSync {
         Follow::Done(moved, left)
     }
 
-    /// Whether the rules pick the same items of the folder `old` on the disk when each has its new name.
-    /// `to`: the new key of what the index knows; the rest goes along with its folder.
+    /// Whether a scan would pick the same items of the folder `old` when each has its new name. `to`: the
+    /// new key of what the index knows. What it doesn't know goes along with its folder, and has its path
+    /// on this disk as its key, as in a scan.
     fn rules_pick_the_same(&self, old: &str, to: &HashMap<&str, String>) -> bool {
+        let keys: HashMap<String, &str> = to.keys().map(|k| (self.lp(k), *k)).collect();
         let new_key = |key: &str| {
-            let known = above(key).chain([key]).filter(|k| to.contains_key(k)).last();
-            known.map_or_else(|| key.to_owned(), |k| format!("{}{}", to[k], &key[k.len()..]))
+            to.get(key).cloned().unwrap_or_else(|| {
+                let known = above(key).filter_map(|p| Some((p, *keys.get(p)?))).last();
+                known.map_or_else(
+                    || key.to_owned(),
+                    |(p, k)| format!("{}{}", self.lp(&to[k]), &key[p.len()..]),
+                )
+            })
         };
         let Ok(rules) = self.rules() else {
             return false;
         };
         let after = rules.renamed(new_key);
-        let keys: HashMap<String, &str> = to.keys().map(|k| (self.lp(k), *k)).collect();
-        let mut todo = vec![old.to_owned()];
+        let mut todo = vec![self.lp(old)];
         while let Some(dir) = todo.pop() {
-            let rel = self.lp(&dir);
-            // A file holds nothing, and what can't be listed is not renamed either.
-            for c in self.fs.list(&rel).unwrap_or_default() {
-                if wasl_fs::is_internal_name(&c.name) {
-                    continue;
-                }
-                let known = keys.get(&format!("{rel}/{}", c.name));
-                let key = known.map_or_else(|| format!("{dir}/{}", c.name), |k| (*k).to_owned());
-                if rules.is_ignored(&key, c.is_dir) != after.is_ignored(&new_key(&key), c.is_dir) {
+            // What can't be looked into may hold anything.
+            let Ok(inside) = self.fs.list(&dir) else {
+                return false;
+            };
+            for c in inside.iter().filter(|c| !wasl_fs::is_internal_name(&c.name)) {
+                let rel = format!("{dir}/{}", c.name);
+                let key = keys.get(&rel).map_or(rel.as_str(), |k| *k);
+                let out = rules.is_ignored(key, c.is_dir);
+                if out != after.is_ignored(&new_key(key), c.is_dir) {
                     return false;
                 }
-                if c.is_dir {
-                    todo.push(key);
+                if c.is_dir && !out {
+                    todo.push(rel);
                 }
             }
         }
@@ -2553,7 +2560,7 @@ enum Follow {
     Done(Vec<(String, String)>, Leaving),
     /// Not now: nothing under the name may be touched in this pull.
     Later,
-    /// This folder cannot rename the item in place.
+    /// This folder cannot rename the item in place, or it is more than a rename: a person decides.
     CannotTell,
 }
 
