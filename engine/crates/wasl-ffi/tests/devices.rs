@@ -207,9 +207,7 @@ async fn two_phones_pair_share_and_sync_through_the_binding() {
         .unwrap();
     assert_eq!(RunStatus::Skipped, held.status, "{held:?}");
     assert_eq!(Some(Blocker::WaitingForWifi), held.blocker);
-    b.engine
-        .set_pair_flags("p".into(), None, Some(true), None)
-        .unwrap();
+    b.engine.set_paused("p".into(), true, None).unwrap();
     let paused = b
         .devices
         .sync_pair_as("p".into(), Trigger::Instant)
@@ -217,9 +215,7 @@ async fn two_phones_pair_share_and_sync_through_the_binding() {
         .unwrap();
     assert_eq!(None, paused.blocker, "paused by the person: {paused:?}");
     assert_eq!(RunStatus::Skipped, paused.status);
-    b.engine
-        .set_pair_flags("p".into(), None, Some(false), None)
-        .unwrap();
+    b.engine.set_paused("p".into(), false, None).unwrap();
     let run = b.engine.run_pair("p".into(), Trigger::Instant).await;
     assert_eq!(Some(Blocker::WaitingForWifi), run.devices.unwrap().blocker);
     assert!(!b.root.join("photo.jpg").exists());
