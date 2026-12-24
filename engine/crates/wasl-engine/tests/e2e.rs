@@ -1296,8 +1296,9 @@ async fn a_folder_replaced_on_drive_is_asked_about_as_the_new_one() {
     assert_eq!(all, w.local_files(), "{:?}", run.message);
 }
 
-/// Many files deleted one by one on Drive are asked about side by side.
-#[tokio::test]
+/// Many files deleted one by one on Drive are asked about side by side. The clock is paused, so only
+/// the time Drive takes to answer counts, however busy the machine is.
+#[tokio::test(start_paused = true)]
 async fn a_big_deletion_on_drive_is_not_asked_about_one_file_after_another() {
     let delay = Duration::from_millis(100);
     let w = World::with(
@@ -1320,7 +1321,7 @@ async fn a_big_deletion_on_drive_is_not_asked_about_one_file_after_another() {
         assert!(w.drive.trash_path(&format!("Sync/f{i}.txt")));
     }
 
-    let at = std::time::Instant::now();
+    let at = tokio::time::Instant::now();
     let run = w.sync_from_preview().await;
     let took = at.elapsed();
     assert_eq!(160, stats(&w, &run).deleted_local, "{:?}", run.message);

@@ -44,6 +44,7 @@ wiremock.workspace = true
 rusqlite.workspace = true
 filetime.workspace = true
 wasl-drive.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 # The tests use the fault plan.
 wasl-engine = { path = ".", features = ["test-support"] }
 
