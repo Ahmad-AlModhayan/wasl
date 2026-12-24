@@ -287,6 +287,57 @@ fn stale_runs_close_and_old_runs_prune() {
     assert!(s.run("new").unwrap().is_some());
 }
 
+/// A step removes a few rows only, a run after its events; what a status reads is left.
+#[test]
+fn old_runs_go_in_small_steps() {
+    let mut s = store_with(&["p", "q"]);
+    let run = |s: &wasl_store::Store, id: &str, pair: &str, at, status| {
+        s.start_run(id, pair, "manual", at).unwrap();
+        s.finish_run(id, status, &wasl_store::RunStats::default(), None, at)
+            .unwrap();
+    };
+    let ids = |s: &wasl_store::Store, pair| -> Vec<String> {
+        let runs = s.runs(Some(pair), 50).unwrap();
+        runs.into_iter().map(|r| r.id).collect()
+    };
+    run(&s, "worked", "p", 1, RunStatus::Success);
+    for at in 2..10 {
+        run(&s, &format!("p{at}"), "p", at, RunStatus::Failed);
+    }
+    let events: Vec<_> = (0..25)
+        .map(|n| wasl_store::RunEvent {
+            at: 2,
+            level: EventLevel::Info,
+            action: "UPLOAD".into(),
+            key: Some(format!("{n}.txt")),
+            message: String::new(),
+            detail: None,
+            bytes: 1,
+            words: None,
+        })
+        .collect();
+    s.append_events("p2", &events).unwrap();
+    s.start_run("on", "q", "manual", 1).unwrap();
+    for at in 2..6 {
+        run(&s, &format!("q{at}"), "q", at, RunStatus::Success);
+    }
+
+    assert!(s.prune_runs_step(100, 10).unwrap());
+    assert_eq!((9, 15), (ids(&s, "p").len(), s.run_events("p2").unwrap().len()));
+    let mut steps = 1;
+    while s.prune_runs_step(100, 10).unwrap() {
+        steps += 1;
+        assert!(steps < 20);
+    }
+    assert_eq!(vec!["p9", "p8", "p7", "worked"], ids(&s, "p"));
+    assert_eq!(
+        vec!["q5", "q4", "q3", "on"],
+        ids(&s, "q"),
+        "one that still runs stays"
+    );
+    assert!(s.run_events("p2").unwrap().is_empty());
+}
+
 #[test]
 fn conflicts_open_and_resolve() {
     let s = store_with(&["p"]);

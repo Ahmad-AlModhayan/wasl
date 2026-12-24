@@ -2714,7 +2714,7 @@ async fn a_speed_limit_holds_an_upload_to_drive() {
     assert_eq!(limits, other.set_speed_limits(limits).await.unwrap());
 }
 
-/// Five failed runs of one folder, the newest first in the list, and what is left in their causes.
+/// Five failed runs of one folder a moment ago (the history lets old ones go), the newest first in the list, and what is left in their causes.
 fn failed_runs(store: &wasl_store::Store, pair: &str) {
     use wasl_proto::ErrorKind as K;
     let cause = "refused at C:\\Users\\sam\\Private\\tax.pdf for me@example.com, \
@@ -2729,7 +2729,7 @@ fn failed_runs(store: &wasl_store::Store, pair: &str) {
     .into_iter()
     .enumerate()
     {
-        let (id, at) = (format!("r{n}"), 1_000 * (n as i64 + 1));
+        let (id, at) = (format!("r{n}"), now_ms() - 60_000 + 1_000 * n as i64);
         store.start_run(&id, pair, "manual", at).unwrap();
         let stats = wasl_store::RunStats::default();
         store
@@ -2816,4 +2816,79 @@ async fn every_run_in_the_list_carries_its_words() {
             "as before"
         );
     }
+}
+
+/// The history keeps 90 days, as on the phone, and what a folder's status reads of its latest runs
+/// whatever their age.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_runs_leave_the_history_but_a_folders_latest_stay() {
+    const DAY: i64 = 24 * 3600 * 1000;
+    let g = google().await;
+    let seed = |s: &wasl_store::Store, root: &std::path::Path| {
+        let mut busy = pair(root);
+        busy.status.hold_for_preview = true;
+        s.create_pair(&busy).unwrap();
+        for days in [200, 150, 100, 91, 89, 3, 2, 1] {
+            let id = format!("run{days}");
+            s.start_run(&id, "p1", "schedule", now_ms() - days * DAY).unwrap();
+            let stats = wasl_store::RunStats::default();
+            s.finish_run(&id, RunStatus::Success, &stats, None, now_ms() - days * DAY)
+                .unwrap();
+        }
+    };
+    let d = start_timed(&g, true, None, None, Some(&seed), test_timing()).await;
+    let c = Client::connect(&d.paths).await.unwrap();
+    let mut left = Vec::new();
+    for _ in 0..100 {
+        let runs = c.runs(Some("p1"), 50).await.unwrap();
+        left = runs.into_iter().map(|r| r.id).collect();
+        if left.len() < 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(vec!["run1", "run2", "run3", "run89"], left);
+    c.shutdown().await.unwrap();
+    d.handle.await.unwrap().unwrap();
+}
+
+/// A patch sets and clears a pair's ordered rules, also those of a pair that never had any.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_patch_takes_the_ordered_rules() {
+    let g = google().await;
+    // Held, so that no run of its own is in the way of the moves below.
+    let seed = |s: &wasl_store::Store, root: &std::path::Path| {
+        let mut held = pair(root);
+        held.status.hold_for_preview = true;
+        s.create_pair(&held).unwrap();
+    };
+    let d = start_timed(&g, true, None, None, Some(&seed), test_timing()).await;
+    let c = Client::connect(&d.paths).await.unwrap();
+    for (value, stored) in [
+        (serde_json::json!(["!/Keep", "*.tmp"]), vec!["!/Keep", "*.tmp"]),
+        (serde_json::json!([]), vec![]),
+        (serde_json::json!(["*.bak"]), vec!["*.bak"]),
+        (serde_json::Value::Null, vec![]),
+    ] {
+        c.patch_pair("p1", serde_json::json!({ "ordered_rules": value }))
+            .await
+            .unwrap();
+        let now = c.pair("p1").await.unwrap().unwrap().ordered_rules;
+        assert_eq!(stored, now.unwrap_or_default(), "{value}");
+    }
+    // Named in a patch that also moves the pair they are the caller's, also when they are the same.
+    let rules = serde_json::json!(["*.bak"]);
+    let to = |dir: &str| d.root.with_file_name(dir).to_str().unwrap().to_owned();
+    let named = serde_json::json!({ "ordered_rules": rules });
+    c.patch_pair("p1", named).await.unwrap();
+    let both = serde_json::json!({ "ordered_rules": rules, "local_root": to("Pictures") });
+    c.patch_pair("p1", both).await.unwrap();
+    let now = c.pair("p1").await.unwrap().unwrap().ordered_rules;
+    assert_eq!(Some(vec!["*.bak".to_owned()]), now);
+    let moved = serde_json::json!({ "local_root": to("Documents") });
+    c.patch_pair("p1", moved).await.unwrap();
+    let now = c.pair("p1").await.unwrap().unwrap().ordered_rules;
+    assert_eq!(Some(Vec::new()), now);
+    c.shutdown().await.unwrap();
+    d.handle.await.unwrap().unwrap();
 }

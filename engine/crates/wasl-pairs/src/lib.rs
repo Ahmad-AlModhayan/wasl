@@ -248,10 +248,28 @@ impl Pairs {
     /// a new pair, and the pair's status stays the engine's. Another folder, Drive folder or vault
     /// starts the pair over and holds it for its preview; that is refused while the pair syncs
     /// and while an agent's changes on it wait (`Engine::update_pair`). A pair on a new vault's
-    /// folder is linked first, as when it is created. Returns whether the pair moved.
-    pub async fn update(&self, engine: &Engine, mut pair: Pair) -> Result<bool, PairError> {
+    /// folder is linked first, as when it is created. Moved to another folder on this device it
+    /// leaves the ordered rules of the old one behind, unless the save brings others or the new
+    /// folder's `.stignore` says the same ones. Returns whether the pair moved.
+    pub async fn update(&self, engine: &Engine, pair: Pair) -> Result<bool, PairError> {
+        self.save(engine, pair, false).await
+    }
+
+    /// [`Pairs::update`] for an app that names the ordered rules on purpose: they are saved as given,
+    /// also for a pair that moves and when they are the ones it had.
+    pub async fn update_with_rules(&self, engine: &Engine, pair: Pair) -> Result<bool, PairError> {
+        self.save(engine, pair, true).await
+    }
+
+    async fn save(&self, engine: &Engine, mut pair: Pair, brings_rules: bool) -> Result<bool, PairError> {
         self.check(&pair)?;
         let before = self.store.lock().get_pair(&pair.id)?;
+        if !brings_rules
+            && let Some(b) = &before
+            && rules_stay_behind(engine, b, &pair)
+        {
+            pair.ordered_rules = Some(Vec::new());
+        }
         let moved = before.as_ref().is_none_or(|b| {
             (&b.account_id, &b.drive_folder_id, &b.drive_id, &b.vault_id)
                 != (
@@ -293,6 +311,20 @@ impl Pairs {
         engine.cancel(id);
         Ok(())
     }
+}
+
+/// Whether the pair moves to another folder on this device with nothing but its old folder's ordered
+/// rules. They were read in that folder, and no app shows them: taken along, they would leave files of
+/// the new one out unseen. An app that saves the whole pair sends the stored rules back with it, so
+/// the same ones count as brought only where the new folder has them. The moved pair waits for its
+/// preview, which shows what syncs now.
+fn rules_stay_behind(engine: &Engine, before: &Pair, after: &Pair) -> bool {
+    let Some(old) = before.ordered_rules.as_ref().filter(|r| !r.is_empty()) else {
+        return false;
+    };
+    comparable(&before.local_root) != comparable(&after.local_root)
+        && after.ordered_rules.as_ref().is_none_or(|r| r == old)
+        && engine.rules_there(after).as_ref() != Some(old)
 }
 
 /// The rules that don't read the store: the ID, the folder, the Drive folder, Wasl's own data.
