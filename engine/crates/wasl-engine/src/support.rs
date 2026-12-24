@@ -232,15 +232,14 @@ pub(crate) fn source_to_send(
 ) -> std::io::Result<(ReadablePath, Option<(LocalEntry, ContentHash)>)> {
     // Looked at before a copy is made: a save during the copy is then a change to the next sync.
     let now = fs.stat(&e.rel).ok().flatten().filter(|n| !n.is_dir);
-    if let Some(copy) = hashed {
-        if now
+    if let Some(copy) = hashed
+        && now
             .as_ref()
             .is_some_and(|n| n.size == e.size && n.mtime_ms == e.mtime)
-        {
-            return Ok((copy, None));
-        }
-        // Dropped before the next one is made: a phone may not have room for both.
+    {
+        return Ok((copy, None));
     }
+    // An outdated copy is gone by here, before the next one is made: a phone may not have room for both.
     let source = fs.readable_path(&e.rel).map_err(|why| unreadable(&e.rel, why))?;
     if !source.copied {
         return Ok((source, None));
