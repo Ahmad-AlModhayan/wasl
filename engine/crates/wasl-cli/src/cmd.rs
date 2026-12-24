@@ -2338,6 +2338,8 @@ async fn history(pair: Option<String>, limit: u32, json: bool) -> R<u8> {
                     words,
                     run: wasl_proto::RunRecord {
                         message: r.message.as_deref().map(words::plain),
+                        // Said once, by `HistoryRun::words`.
+                        words: None,
                         ..r
                     },
                 })
@@ -2449,6 +2451,7 @@ async fn history_run(reference: &str, json: bool) -> R<u8> {
                 words: said,
                 run: wasl_proto::RunRecord {
                     message: run.message.as_deref().map(words::plain),
+                    words: None,
                     ..run
                 },
             },

@@ -205,6 +205,53 @@ pub struct Facts<'a> {
     pub runs: &'a [RunRecord],
 }
 
+/// What a run of `pair` says about how it ended, for a list of runs: worded as the folder's status
+/// words its latest ones, from the kind and the cause the run kept. `None` for a run that went well.
+pub fn run_words(pair: &Pair, run: &RunRecord, lang: Lang) -> Option<Rendered> {
+    outcome_words(Platform::current(), pair, run, run.message.as_deref(), None, lang)
+}
+
+/// The one place a run's outcome is worded. `failed`: the entry of a failed run where it is known
+/// already (`Some(None)`: known to be none); else it comes from the kind the run kept. A run stored
+/// before runs kept it (issue #57) reads as the fallback, quietly.
+fn outcome_words(
+    platform: Platform,
+    pair: &Pair,
+    run: &RunRecord,
+    cause: Option<&str>,
+    failed: Option<Option<&'static str>>,
+    lang: Lang,
+) -> Option<Rendered> {
+    let values = Values::default().folder(pair.name.clone());
+    // A pair that is gone has no folder to shorten in the Details.
+    let roots: Vec<&str> = Some(pair.local_root.as_str())
+        .filter(|r| !r.is_empty())
+        .into_iter()
+        .collect();
+    let secrets: Vec<&str> = pair.account_id.as_deref().into_iter().collect();
+    let mut say = |key: &str, values: &Values, raw: Option<&str>| {
+        words::render_with(key, values, lang, raw, &roots, &secrets, &mut |_| {})
+    };
+    match run.status {
+        RunStatus::Partial => {
+            let n = (run.stats.errors > 0).then_some(u64::from(run.stats.errors));
+            Some(partial_words(&mut say, &values, n, cause))
+        }
+        RunStatus::Failed => {
+            let key = failed.unwrap_or_else(|| {
+                run.error_kind
+                    .map(|k| words::classify_for(platform, k, cause.unwrap_or("")))
+            });
+            Some(say(
+                key.unwrap_or(words::FALLBACK),
+                &failure_values(&values, cause),
+                cause,
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Decides one folder's status in `lang`. A cause the catalogue can't name goes to `log` once.
 pub fn folder_status(facts: &Facts, lang: Lang, log: &mut dyn FnMut(String)) -> FolderStatus {
     folder_status_for(Platform::current(), facts, lang, log)
@@ -277,41 +324,11 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
         .take(LAST_RUNS)
         .enumerate()
         .map(|(i, r)| {
-            let newest = i == 0;
-            let words = match r.status {
-                RunStatus::Partial => {
-                    let n = (r.stats.errors > 0).then_some(u64::from(r.stats.errors));
-                    Some(partial_words(
-                        &mut say,
-                        &values,
-                        n,
-                        if newest { raw } else { None },
-                    ))
-                }
-                // The newest run's cause is kept with the folder. An older failure is worded from
-                // the kind its own run kept; a run stored before runs kept it (issue #57) reads as
-                // the fallback, quietly.
-                RunStatus::Failed => {
-                    let (key, cause) = if newest {
-                        (failed_key.unwrap_or(words::FALLBACK), raw)
-                    } else {
-                        let cause = r.message.as_deref();
-                        let key = r.error_kind.map_or(words::FALLBACK, |k| {
-                            words::classify_for(platform, k, cause.unwrap_or(""))
-                        });
-                        (key, cause)
-                    };
-                    Some(words::render_with(
-                        key,
-                        &failure_values(&values, cause),
-                        lang,
-                        cause,
-                        &roots,
-                        &secrets,
-                        &mut |_| {},
-                    ))
-                }
-                _ => None,
+            // The newest run's cause is kept with the folder.
+            let words = if i == 0 {
+                outcome_words(platform, pair, r, raw, Some(failed_key), lang)
+            } else {
+                outcome_words(platform, pair, r, r.message.as_deref(), None, lang)
             };
             LastRun {
                 run_id: r.id.clone(),
@@ -1372,6 +1389,7 @@ mod tests {
             error_kind: None,
             started_at: 10,
             ended_at: Some(20),
+            words: None,
         };
         let runs = [run("r2", RunStatus::Partial, 2), run("r1", RunStatus::Success, 0)];
         let mut f = facts(&p);
@@ -1403,6 +1421,7 @@ mod tests {
             error_kind: kind,
             started_at: 10,
             ended_at: Some(20),
+            words: None,
         };
         let runs = [
             run("r3", Some(ErrorKind::Network)),
@@ -1418,6 +1437,10 @@ mod tests {
             .map(|r| r.words.as_ref().unwrap().key.as_str())
             .collect();
         assert_eq!(vec!["error.network", "error.quota", words::FALLBACK], keys);
+        // The run list words them the same.
+        for (listed, run) in status.last_runs.iter().zip(&runs).skip(1) {
+            assert_eq!(listed.words, run_words(&p, run, Lang::En));
+        }
     }
 
     #[test]

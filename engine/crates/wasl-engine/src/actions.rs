@@ -145,6 +145,7 @@ impl Engine {
             remote_ids: Mutex::new(prepared.remote_ids),
             several: Default::default(),
             hashes: prepared.hashes,
+            copies: prepared.copies,
             apply,
             concurrency: self.config.concurrency,
             first_beside_devices: false,

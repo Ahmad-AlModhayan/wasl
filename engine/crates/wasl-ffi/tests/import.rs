@@ -90,6 +90,7 @@ fn run(id: &str, status: RunStatus, started: i64) -> ImportedRun {
             error_kind: None,
             started_at: started,
             ended_at: (status != RunStatus::Running).then_some(started + 1000),
+            words: None,
         },
         events: vec![RunEvent {
             at: started + 10,

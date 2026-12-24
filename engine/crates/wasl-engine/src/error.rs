@@ -106,7 +106,8 @@ impl EngineError {
         match self {
             EngineError::Drive(d) => match d {
                 DriveError::Auth { .. } => ErrorKind::Auth,
-                DriveError::Network(_) => ErrorKind::Network,
+                // Without the sign-in Drive can't be reached just now, and nothing is wrong at Google.
+                DriveError::Network(_) | DriveError::KeychainUnavailable(_) => ErrorKind::Network,
                 DriveError::RateLimited { .. } => ErrorKind::RateLimit,
                 DriveError::StorageQuota(_) => ErrorKind::Quota,
                 DriveError::NotFound(_) => ErrorKind::NotFound,

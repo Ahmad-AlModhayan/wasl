@@ -191,13 +191,17 @@ impl SafFs {
 
     /// `rel` opened for reading: by the descriptor's path when Android allows it, else from a copy
     /// made through the folder grant. Errors name the operation; callers name the file.
-    fn open_readable(&self, rel: &str) -> io::Result<(PathBuf, File, Box<dyn Send>)> {
+    fn open_readable(&self, rel: &str) -> io::Result<(ReadablePath, File)> {
         let rel = check_rel(rel)?;
         let (path, guard) = self
             .open_fd(rel)
             .map_err(|e| context("open it through the folder access", e))?;
         let by_path = match (self.reopen)(&path) {
-            Ok(file) => return Ok((path, file, Box::new(guard))),
+            Ok(file) => {
+                let mut readable = ReadablePath::plain(path);
+                readable.guard = Some(Box::new(guard));
+                return Ok((readable, file));
+            }
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => e,
             Err(e) => return Err(context("open it by its path", e)),
         };
@@ -212,7 +216,7 @@ impl SafFs {
         })?;
         let file =
             File::open(&copy.path).map_err(|e| context("open the copy made through the folder access", e))?;
-        Ok((copy.path.clone(), file, Box::new(copy)))
+        Ok((ReadablePath::copy(copy.path.clone(), Box::new(copy)), file))
     }
 
     fn copy_out(&self, rel: &str) -> io::Result<CopiedOut> {
@@ -288,18 +292,18 @@ impl LocalFs for SafFs {
     }
 
     fn open_read(&self, rel: &str) -> io::Result<Box<dyn Read + Send>> {
-        let (_, file, guard) = self.open_readable(rel)?;
-        Ok(Box::new(FdReader { file, _guard: guard }))
+        let (readable, file) = self.open_readable(rel)?;
+        Ok(Box::new(FdReader {
+            file,
+            _guard: readable,
+        }))
     }
 
     fn readable_path(&self, rel: &str) -> io::Result<ReadablePath> {
-        let (path, file, guard) = self.open_readable(rel)?;
+        let (readable, file) = self.open_readable(rel)?;
         // The caller opens the path itself; this check only finds out which path it may open.
         drop(file);
-        Ok(ReadablePath {
-            path,
-            guard: Some(guard),
-        })
+        Ok(readable)
     }
 
     fn staging_path(&self, rel: &str) -> io::Result<PathBuf> {
@@ -516,6 +520,7 @@ mod tests {
     fn an_upload_gets_a_path_it_can_open_while_it_needs_it() {
         let (_dir, _bridge, fs) = setup(false);
         let readable = fs.readable_path("todo.txt").unwrap();
+        assert!(readable.copied, "said to be a copy, so that it is not made twice");
         assert_eq!(
             b"changed on the phone".to_vec(),
             std::fs::read(&readable.path).unwrap()

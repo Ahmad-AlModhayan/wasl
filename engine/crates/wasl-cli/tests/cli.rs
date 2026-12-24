@@ -1532,6 +1532,7 @@ fn run_record(id: &str, pair: &str, status: RunStatus, message: &str) -> wasl_pr
         error_kind: None,
         started_at: 1_760_000_000_000,
         ended_at: Some(1_760_000_060_000),
+        words: None,
     }
 }
 

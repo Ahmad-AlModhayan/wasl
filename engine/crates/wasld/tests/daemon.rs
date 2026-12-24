@@ -2713,3 +2713,107 @@ async fn a_speed_limit_holds_an_upload_to_drive() {
     limits.up = 0;
     assert_eq!(limits, other.set_speed_limits(limits).await.unwrap());
 }
+
+/// Five failed runs of one folder, the newest first in the list, and what is left in their causes.
+fn failed_runs(store: &wasl_store::Store, pair: &str) {
+    use wasl_proto::ErrorKind as K;
+    let cause = "refused at C:\\Users\\sam\\Private\\tax.pdf for me@example.com, \
+                 Authorization: Bearer ya29.a0AfH6SMBsecret";
+    for (n, kind) in [
+        None,
+        Some(K::Quota),
+        Some(K::Network),
+        Some(K::Network),
+        Some(K::Network),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (id, at) = (format!("r{n}"), 1_000 * (n as i64 + 1));
+        store.start_run(&id, pair, "manual", at).unwrap();
+        let stats = wasl_store::RunStats::default();
+        store
+            .finish_run_with_kind(
+                &id,
+                wasl_core::RunStatus::Failed,
+                &stats,
+                Some(cause),
+                kind,
+                at + 1,
+            )
+            .unwrap();
+    }
+}
+
+fn clean(words: &wasl_proto::Rendered) {
+    let all = format!("{words:?}");
+    for secret in ["ya29", "me@example.com", "Private"] {
+        assert!(!all.contains(secret), "{secret} in {all}");
+    }
+    assert!(words.details.is_some(), "{all}");
+}
+
+fn arabic(text: &str) -> bool {
+    text.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c))
+}
+
+/// A run older than the newest three had only the engine's raw English: every run in the list now
+/// says how it ended, in the language asked for.
+#[tokio::test]
+async fn every_run_in_the_list_carries_its_words() {
+    let g = google().await;
+    let d = start_seeded(
+        &g,
+        false,
+        None,
+        None,
+        Some(&|store| {
+            store.set_account_email(ME, ME).unwrap();
+            let mut p = pair(std::path::Path::new("/seeded"));
+            p.enabled = false;
+            store.create_pair(&p).unwrap();
+            failed_runs(store, "p1");
+        }),
+    )
+    .await;
+    let en = Client::connect(&d.paths)
+        .await
+        .unwrap()
+        .runs(None, 10)
+        .await
+        .unwrap();
+    let ar = Client::connect(&d.paths)
+        .await
+        .unwrap()
+        .with_lang(wasl_proto::Lang::Ar)
+        .runs(Some("p1"), 10)
+        .await
+        .unwrap();
+    let keys = |runs: &[wasl_proto::RunRecord]| -> Vec<String> {
+        runs.iter()
+            .map(|r| r.words.as_ref().unwrap().key.clone())
+            .collect()
+    };
+    assert_eq!(
+        vec![
+            "error.network",
+            "error.network",
+            "error.network",
+            "error.quota",
+            wasl_proto::words::FALLBACK
+        ],
+        keys(&en)
+    );
+    assert_eq!(keys(&en), keys(&ar));
+    for (en, ar) in en.iter().zip(&ar) {
+        let (e, a) = (en.words.as_ref().unwrap(), ar.words.as_ref().unwrap());
+        assert!(!arabic(&e.text) && arabic(&a.text), "{} {}", e.text, a.text);
+        assert_eq!(e.fix, a.fix);
+        clean(e);
+        clean(a);
+        assert!(
+            en.message.as_ref().unwrap().starts_with("refused at"),
+            "as before"
+        );
+    }
+}
