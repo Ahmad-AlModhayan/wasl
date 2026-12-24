@@ -870,7 +870,7 @@ impl Rendered {
     /// The same entry, values and Details in `lang`.
     pub fn in_lang(&self, lang: Lang) -> Rendered {
         let mut r = words::render(&self.key, &self.values, lang, None, &[], &mut |_| {});
-        r.details = self.details.clone();
+        r.details = crate::plan_words::details_in_lang(self, lang);
         // A key this build doesn't know keeps its own key and text rather than the fallback's.
         if words::entry(&self.key).is_none() {
             return self.clone();

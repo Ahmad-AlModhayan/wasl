@@ -2405,6 +2405,39 @@ pub const ENTRIES: &[Entry] = &[
         "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.",
     ),
     e(
+        "note.same_name_on_drive_dot",
+        Forms::one_other(
+            "{count} item on Drive wasn't synced, because another item in the same Drive folder has the same name. It is inside {other}. If you don't need that folder synced, leave it out with a skip rule. Otherwise rename or remove one of the two on Drive, and the next sync picks it up: {file}",
+            "{count} items on Drive weren't synced, because another item in the same Drive folder has the same name. Most of them are inside folders like {other}. If you don't need those synced, leave them out with a skip rule. Otherwise rename or remove one of each on Drive, and the next sync picks them up: {file}",
+        ),
+        Forms::six(
+            "لم يبقَ أي عنصر على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. معظمها داخل مجلدات مثل {other}، فإن لم تكن تحتاج إلى مزامنتها فأضف قاعدة تستثنيها. وإلا فغيّر اسم أحد العنصرين على Drive أو احذفه، وستشمله المزامنة التالية: {file}",
+            "بقي عنصر واحد على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. وهو داخل {other}، فإن لم تكن تحتاج إلى مزامنة هذا المجلد فأضف قاعدة تستثنيه. وإلا فغيّر اسم أحد العنصرين على Drive أو احذفه، وستشمله المزامنة التالية: {file}",
+            "بقي عنصران على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. وهما داخل مجلدات مثل {other}، فإن لم تكن تحتاج إلى مزامنتها فأضف قاعدة تستثنيها. وإلا فغيّر اسم أحد العنصرين على Drive أو احذفه، وستشمله المزامنة التالية: {file}",
+            "بقيت {count} عناصر على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. معظمها داخل مجلدات مثل {other}، فإن لم تكن تحتاج إلى مزامنتها فأضف قاعدة تستثنيها. وإلا فغيّر اسم أحد العنصرين على Drive أو احذفه، وستشمله المزامنة التالية: {file}",
+            "بقي {count} عنصرًا على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. معظمها داخل مجلدات مثل {other}، فإن لم تكن تحتاج إلى مزامنتها فأضف قاعدة تستثنيها. وإلا فغيّر اسم أحد العنصرين على Drive أو احذفه، وستشمله المزامنة التالية: {file}",
+            "بقي {count} عنصر على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. معظمها داخل مجلدات مثل {other}، فإن لم تكن تحتاج إلى مزامنتها فأضف قاعدة تستثنيها. وإلا فغيّر اسم أحد العنصرين على Drive أو احذفه، وستشمله المزامنة التالية: {file}",
+        ),
+        None,
+        &[Count, File, Other],
+        "note.same_name_on_drive when more than half of the items are inside folders whose names start with a dot, which programs keep for themselves. {other} is the name of the one that holds the most, like .git; a skip rule is a rule that leaves files out of the sync.",
+    ),
+    e(
+        "note.and_more",
+        Forms::one_other("and {count} more", "and {count} more"),
+        Forms::six(
+            "ولا شيء غيرها",
+            "وعنصر واحد آخر",
+            "وعنصران آخران",
+            "و{count} عناصر أخرى",
+            "و{count} عنصرًا آخر",
+            "و{count} عنصر آخر",
+        ),
+        None,
+        &[Count],
+        "The last line of a long list of names, one per line, in a note's details. {count} is how many are not in the list.",
+    ),
+    e(
         "note.moved_into_waiting",
         Forms::one_other(
             "{count} file moved into a folder that isn't syncing now, so the other side keeps it where it was: {file}",

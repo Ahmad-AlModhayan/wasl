@@ -25,6 +25,7 @@ use wasl_ignore::legacy::PathFilter;
 use wasl_ignore::ordered::OrderedRules;
 use wasl_ignore::{IgnoreRules, Preset};
 use wasl_proto::devices::{UNNAMED_DEVICE, fit_name};
+use wasl_proto::plan_words::{NOTE_NAMES, dot_folder, own_files_first};
 use wasl_proto::status::DRIVE_FULL_PAUSE;
 use wasl_proto::words::{Lang, Values};
 use wasl_proto::{Note, PlanReason, ReasonWords};
@@ -900,7 +901,7 @@ impl Engine {
             self.log_item(run_id, EventLevel::Warn, crate::error::FILE_GONE, key, message);
         }
         for n in &prepared.notes {
-            self.log(run_id, EventLevel::Warn, "INFO", &n.text);
+            self.log_note(run_id, n);
         }
         // Not problems: kept out of the Problems list.
         for n in &prepared.infos {
@@ -1075,6 +1076,21 @@ impl Engine {
             key: None,
             message: message.to_owned(),
             detail: None,
+            bytes: 0,
+            words: None,
+        };
+        let _ = self.store.lock().append_events(run_id, &[e]);
+    }
+
+    /// [`Self::log`] for a note, with the names it lists.
+    fn log_note(&self, run_id: &str, note: &Note) {
+        let e = RunEvent {
+            at: self.clock.now_ms(),
+            level: EventLevel::Warn,
+            action: "INFO".to_owned(),
+            key: None,
+            message: note.text.clone(),
+            detail: note.words.details.clone(),
             bytes: 0,
             words: None,
         };
@@ -1453,7 +1469,7 @@ impl Engine {
         let Unsure {
             folders: unsure,
             moved_from,
-            rest: exact_dups,
+            rest: mut exact_dups,
         } = split_unsure(&exact_dups, &synced, &listing.entries, |k, b| {
             !rules.is_ignored(k, false) && (pair.docs_export || b.export_mime.is_none())
         });
@@ -1477,13 +1493,16 @@ impl Engine {
             notes.push(Note::about(twice, &unsure, text));
             drive_clashes.extend(unsure.iter().chain(&moved_from).cloned());
         }
+        // What the rules leave out isn't reported. This is for the note alone; the plan drops it below.
+        let folders: HashSet<&str> = listing
+            .entries
+            .iter()
+            .filter(|e| e.is_dir)
+            .map(|e| e.key.as_str())
+            .collect();
+        exact_dups.retain(|k| !rules.is_ignored(k, folders.contains(k.as_str())));
         if !exact_dups.is_empty() {
-            let text = format!(
-                "{} Drive item(s) weren't synced: another item in the same Drive folder has the same name, which Drive allows but a device folder doesn't. Rename or remove one of each on Drive and the next sync picks it up: {}",
-                exact_dups.len(),
-                exact_dups.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
-            );
-            notes.push(Note::about("note.same_name_on_drive", &exact_dups, text));
+            notes.push(same_name_on_drive(exact_dups, |k| folders.contains(k)));
         }
         let input = input
             .without_ignored(|k, d| rules.is_ignored(k, d))
@@ -1505,6 +1524,7 @@ impl Engine {
                 .any(|f| c == f || c.starts_with(&format!("{f}/")))
         });
         if !checked.moved_in.is_empty() {
+            own_files_first(&mut checked.moved_in, |_| false);
             let text = format!(
                 "{} file(s) moved into a folder that isn't syncing now wait with it, so the other side keeps them where they were: {}",
                 checked.moved_in.len(),
@@ -1516,19 +1536,21 @@ impl Engine {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            notes.push(Note::about("note.moved_into_waiting", &checked.moved_in, text));
+            let note = Note::about("note.moved_into_waiting", &checked.moved_in, text);
+            notes.push(note.naming_all(&checked.moved_in));
         }
         let mut input = checked.input;
         same_titles.extend(wasl_core::identity::hold_same_titles(&mut input));
         if !same_titles.is_empty() {
-            same_titles.sort();
+            own_files_first(&mut same_titles, |_| false);
             let text = format!(
                 "{} file(s) on this device weren't synced: a Google file on Drive has exactly the same name. They stay here as they are. {}: {}",
                 same_titles.len(),
                 after_rename(pair.method),
                 same_titles.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
             );
-            notes.push(Note::about(after_rename_key(pair.method), &same_titles, text));
+            let note = Note::about(after_rename_key(pair.method), &same_titles, text);
+            notes.push(note.naming_all(&same_titles));
         }
         if !behind_exports.is_empty() {
             behind_exports.sort();
@@ -2151,6 +2173,41 @@ fn split_unsure(
     out.folders = unsure.into_iter().cloned().collect();
     out.moved_from = moved_from.into_iter().collect();
     out
+}
+
+/// The note about `dups`, items Drive holds beside another of the same name. When more than half are
+/// inside folders like `.git`, it says that a rule can leave those out.
+fn same_name_on_drive(mut dups: Vec<String>, is_dir: impl Fn(&str) -> bool) -> Note {
+    own_files_first(&mut dups, &is_dir);
+    let mut dots: BTreeMap<&str, usize> = BTreeMap::new();
+    for name in dups.iter().filter_map(|k| dot_folder(k, is_dir(k))) {
+        *dots.entry(name).or_default() += 1;
+    }
+    let mostly = dots.values().sum::<usize>() * 2 > dups.len();
+    let dot = dots.into_iter().max_by_key(|&(_, n)| n).filter(|_| mostly);
+    let first = dups
+        .iter()
+        .take(NOTE_NAMES)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let text = |rule: &str| {
+        format!(
+            "{} Drive item(s) weren't synced: another item in the same Drive folder has the same name, which Drive allows but a device folder doesn't. {rule}Rename or remove one of each on Drive and the next sync picks it up: {first}",
+            dups.len()
+        )
+    };
+    let values = Values::default().count(dups.len() as u64).file(first.as_str());
+    let note = match dot {
+        Some((dot, _)) => {
+            let rule = format!(
+                "Most are inside folders like {dot}: if you don't need those synced, leave them out with a skip rule. "
+            );
+            Note::new("note.same_name_on_drive_dot", values.other(dot), text(&rule))
+        }
+        None => Note::new("note.same_name_on_drive", values, text("")),
+    };
+    note.naming_all(&dups)
 }
 
 /// Nothing else is at `to`. On a folder that folds case or accents, `to` may name the file being

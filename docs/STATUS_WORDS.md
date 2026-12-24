@@ -1882,6 +1882,34 @@ falling back to English.
 - Arabic (many): بقي {count} عنصرًا على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. غيّر اسم أحدهما على Drive أو احذفه، وستشمله المزامنة التالية: {file}
 - Arabic (other): بقي {count} عنصر على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. غيّر اسم أحدهما على Drive أو احذفه، وستشمله المزامنة التالية: {file}
 
+## `note.same_name_on_drive_dot`
+
+- Note: note.same_name_on_drive when more than half of the items are inside folders whose names start with a dot, which programs keep for themselves. {other} is the name of the one that holds the most, like .git; a skip rule is a rule that leaves files out of the sync.
+- Values: count, file, other
+- Fix: none
+- English (one): {count} item on Drive wasn't synced, because another item in the same Drive folder has the same name. It is inside {other}. If you don't need that folder synced, leave it out with a skip rule. Otherwise rename or remove one of the two on Drive, and the next sync picks it up: {file}
+- English (other): {count} items on Drive weren't synced, because another item in the same Drive folder has the same name. Most of them are inside folders like {other}. If you don't need those synced, leave them out with a skip rule. Otherwise rename or remove one of each on Drive, and the next sync picks them up: {file}
+- Arabic (zero): لم يبقَ أي عنصر على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. معظمها داخل مجلدات مثل {other}، فإن لم تكن تحتاج إلى مزامنتها فأضف قاعدة تستثنيها. وإلا فغيّر اسم أحد العنصرين على Drive أو احذفه، وستشمله المزامنة التالية: {file}
+- Arabic (one): بقي عنصر واحد على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. وهو داخل {other}، فإن لم تكن تحتاج إلى مزامنة هذا المجلد فأضف قاعدة تستثنيه. وإلا فغيّر اسم أحد العنصرين على Drive أو احذفه، وستشمله المزامنة التالية: {file}
+- Arabic (two): بقي عنصران على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. وهما داخل مجلدات مثل {other}، فإن لم تكن تحتاج إلى مزامنتها فأضف قاعدة تستثنيها. وإلا فغيّر اسم أحد العنصرين على Drive أو احذفه، وستشمله المزامنة التالية: {file}
+- Arabic (few): بقيت {count} عناصر على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. معظمها داخل مجلدات مثل {other}، فإن لم تكن تحتاج إلى مزامنتها فأضف قاعدة تستثنيها. وإلا فغيّر اسم أحد العنصرين على Drive أو احذفه، وستشمله المزامنة التالية: {file}
+- Arabic (many): بقي {count} عنصرًا على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. معظمها داخل مجلدات مثل {other}، فإن لم تكن تحتاج إلى مزامنتها فأضف قاعدة تستثنيها. وإلا فغيّر اسم أحد العنصرين على Drive أو احذفه، وستشمله المزامنة التالية: {file}
+- Arabic (other): بقي {count} عنصر على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. معظمها داخل مجلدات مثل {other}، فإن لم تكن تحتاج إلى مزامنتها فأضف قاعدة تستثنيها. وإلا فغيّر اسم أحد العنصرين على Drive أو احذفه، وستشمله المزامنة التالية: {file}
+
+## `note.and_more`
+
+- Note: The last line of a long list of names, one per line, in a note's details. {count} is how many are not in the list.
+- Values: count
+- Fix: none
+- English (one): and {count} more
+- English (other): and {count} more
+- Arabic (zero): ولا شيء غيرها
+- Arabic (one): وعنصر واحد آخر
+- Arabic (two): وعنصران آخران
+- Arabic (few): و{count} عناصر أخرى
+- Arabic (many): و{count} عنصرًا آخر
+- Arabic (other): و{count} عنصر آخر
+
 ## `note.moved_into_waiting`
 
 - Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.
