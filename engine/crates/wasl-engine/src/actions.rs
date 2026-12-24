@@ -232,6 +232,7 @@ impl Engine {
                 files: inside.len() as u32,
                 bytes: inside.iter().map(|f| size_of(f)).sum(),
                 on_drive: on_drive(d),
+                on_other_devices: false,
             });
         }
         for f in files.iter().filter(|f| !under_deleted_dir(f.key())) {
@@ -243,6 +244,7 @@ impl Engine {
                 files: 1,
                 bytes: size_of(f),
                 on_drive: on_drive(f),
+                on_other_devices: false,
             });
         }
         items.sort_by_key(|i| (!i.is_dir, i.key.to_lowercase()));
@@ -251,6 +253,7 @@ impl Engine {
             files_on_drive: files.iter().filter(|f| on_drive(f)).count() as u32,
             files_on_device: files.iter().filter(|f| !on_drive(f)).count() as u32,
             bytes: files.iter().map(|f| size_of(f)).sum(),
+            files_on_other_devices: 0,
             items,
         })
     }

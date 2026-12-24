@@ -1514,6 +1514,36 @@ falling back to English.
 - English: The Drive folder is empty but was synced before, so Wasl won't empty this device's folder to match it. Look at the changes first.
 - Arabic: مجلد Drive فارغ مع أنه زومن من قبل، لذلك لن يُفرغ وصل مجلد هذا الجهاز ليطابقه. راجع التغييرات أولًا.
 
+## `plan.held_delete_devices`
+
+- Note: A held sync between devices: `{count}` files are gone here and would be deleted on the others.
+- Values: count
+- Fix: `review`
+- English (one): This sync would delete {count} file on your other devices, so Wasl stopped to ask. They keep it until you decide.
+- English (other): This sync would delete {count} files on your other devices, so Wasl stopped to ask. They keep them until you decide.
+- Arabic (zero): لن تحذف هذه المزامنة أي ملف على أجهزتك الأخرى، لكن وصل توقف ليسألك.
+- Arabic (one): ستحذف هذه المزامنة ملفًا واحدًا على أجهزتك الأخرى، فتوقف وصل ليسألك. يبقى الملف عليها حتى تقرر.
+- Arabic (two): ستحذف هذه المزامنة ملفين على أجهزتك الأخرى، فتوقف وصل ليسألك. يبقيان عليها حتى تقرر.
+- Arabic (few): ستحذف هذه المزامنة {count} ملفات على أجهزتك الأخرى، فتوقف وصل ليسألك. تبقى عليها حتى تقرر.
+- Arabic (many): ستحذف هذه المزامنة {count} ملفًا على أجهزتك الأخرى، فتوقف وصل ليسألك. تبقى عليها حتى تقرر.
+- Arabic (other): ستحذف هذه المزامنة {count} ملف على أجهزتك الأخرى، فتوقف وصل ليسألك. تبقى عليها حتى تقرر.
+
+## `plan.held_empty_folder_devices`
+
+- Note: A held sync between devices: the folder here is empty.
+- Values: none
+- Fix: `review`
+- English: The folder on this device is empty but was synced before, so Wasl won't empty it on your other devices to match. Look at the changes first.
+- Arabic: المجلد على هذا الجهاز فارغ مع أنه زومن من قبل، لذلك لن يُفرغه وصل على أجهزتك الأخرى ليطابقه. راجع التغييرات أولًا.
+
+## `plan.held_empty_devices`
+
+- Note: A held sync between devices: the folder is empty on another device.
+- Values: none
+- Fix: `review`
+- English: This folder was emptied on another device, so Wasl won't empty it here to match. Look at the changes first.
+- Arabic: أُفرغ هذا المجلد على جهاز آخر، لذلك لن يُفرغه وصل هنا ليطابقه. راجع التغييرات أولًا.
+
 ## `plan.held_first_merge`
 
 - Note: A held first sync of two folders that both have files.

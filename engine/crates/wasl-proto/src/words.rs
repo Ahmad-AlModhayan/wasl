@@ -1990,6 +1990,46 @@ pub const ENTRIES: &[Entry] = &[
         "A held sync: the Drive folder is empty.",
     ),
     e(
+        "plan.held_delete_devices",
+        Forms::one_other(
+            "This sync would delete {count} file on your other devices, so Wasl stopped to ask. They keep it until you decide.",
+            "This sync would delete {count} files on your other devices, so Wasl stopped to ask. They keep them until you decide.",
+        ),
+        Forms::six(
+            "لن تحذف هذه المزامنة أي ملف على أجهزتك الأخرى، لكن وصل توقف ليسألك.",
+            "ستحذف هذه المزامنة ملفًا واحدًا على أجهزتك الأخرى، فتوقف وصل ليسألك. يبقى الملف عليها حتى تقرر.",
+            "ستحذف هذه المزامنة ملفين على أجهزتك الأخرى، فتوقف وصل ليسألك. يبقيان عليها حتى تقرر.",
+            "ستحذف هذه المزامنة {count} ملفات على أجهزتك الأخرى، فتوقف وصل ليسألك. تبقى عليها حتى تقرر.",
+            "ستحذف هذه المزامنة {count} ملفًا على أجهزتك الأخرى، فتوقف وصل ليسألك. تبقى عليها حتى تقرر.",
+            "ستحذف هذه المزامنة {count} ملف على أجهزتك الأخرى، فتوقف وصل ليسألك. تبقى عليها حتى تقرر.",
+        ),
+        Some(Review),
+        &[Count],
+        "A held sync between devices: `{count}` files are gone here and would be deleted on the others.",
+    ),
+    e(
+        "plan.held_empty_folder_devices",
+        Forms::single(
+            "The folder on this device is empty but was synced before, so Wasl won't empty it on your other devices to match. Look at the changes first.",
+        ),
+        Forms::single(
+            "المجلد على هذا الجهاز فارغ مع أنه زومن من قبل، لذلك لن يُفرغه وصل على أجهزتك الأخرى ليطابقه. راجع التغييرات أولًا.",
+        ),
+        Some(Review),
+        &[],
+        "A held sync between devices: the folder here is empty.",
+    ),
+    e(
+        "plan.held_empty_devices",
+        Forms::single(
+            "This folder was emptied on another device, so Wasl won't empty it here to match. Look at the changes first.",
+        ),
+        Forms::single("أُفرغ هذا المجلد على جهاز آخر، لذلك لن يُفرغه وصل هنا ليطابقه. راجع التغييرات أولًا."),
+        Some(Review),
+        &[],
+        "A held sync between devices: the folder is empty on another device.",
+    ),
+    e(
         "plan.held_first_merge",
         Forms::single(
             "Both folders already have files. Look at what the first sync will do before it starts.",

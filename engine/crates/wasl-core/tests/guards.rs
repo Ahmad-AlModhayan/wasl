@@ -191,3 +191,44 @@ fn disabled_mass_delete_guard_still_allows_the_first_merge_guard() {
     };
     assert!(evaluate(&cfg, &merge).is_some());
 }
+
+/// Between devices the thresholds are the ones for Drive, and the words name no Drive.
+#[test]
+fn between_devices_the_same_limits_hold_in_their_own_words() {
+    use wasl_core::guards::{arriving, gone_here};
+    let cfg = GuardConfig::default();
+    let key = |s: Option<wasl_core::guards::Stop>| s.map(|(b, w)| (b.count, w.key));
+    let said = |n: u32, k: &str| Some((n, k.to_owned()));
+    assert_eq!(None, key(gone_here(&cfg, 1000, 980, 20)));
+    assert_eq!(
+        said(21, "plan.held_delete_devices"),
+        key(gone_here(&cfg, 1000, 979, 21))
+    );
+    assert_eq!(None, key(gone_here(&cfg, 10, 6, 4)), "under five files");
+    assert_eq!(
+        said(5, "plan.held_delete_devices"),
+        key(gone_here(&cfg, 10, 5, 5))
+    );
+    assert_eq!(
+        said(3, "plan.held_empty_folder_devices").map(|(_, k)| k),
+        key(gone_here(&cfg, 3, 0, 3)).map(|(_, k)| k)
+    );
+    assert_eq!(None, key(arriving(&cfg, 1000, 980, 20)));
+    assert_eq!(
+        said(170, "plan.held_delete_device"),
+        key(arriving(&cfg, 204, 34, 170))
+    );
+    assert_eq!(
+        said(3, "plan.held_empty_devices").map(|(_, k)| k),
+        key(arriving(&cfg, 3, 0, 3)).map(|(_, k)| k)
+    );
+    let off = GuardConfig {
+        mass_delete_guard: false,
+        ..cfg
+    };
+    assert_eq!(None, key(gone_here(&off, 100, 0, 100)));
+    assert_eq!(None, key(arriving(&off, 100, 0, 100)));
+    let (block, words) = gone_here(&cfg, 100, 0, 100).unwrap();
+    assert!(!block.reason.contains("Drive"), "{}", block.reason);
+    assert_eq!(block.reason, words.text);
+}

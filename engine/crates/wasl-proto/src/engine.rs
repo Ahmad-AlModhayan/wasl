@@ -155,6 +155,11 @@ pub struct PendingDeletion {
     pub bytes: u64,
     /// True when the deletion would happen on Drive (the file is gone from the device).
     pub on_drive: bool,
+    /// True when the deletion would happen on the person's other devices (the file is gone from this
+    /// one). With neither, it would happen on this device.
+    #[serde(default)]
+    #[cfg_attr(feature = "ffi", uniffi(default = false))]
+    pub on_other_devices: bool,
 }
 
 /// Everything a stopped plan would delete ("Review deletions").
@@ -167,6 +172,10 @@ pub struct DeletionReview {
     pub files_on_drive: u32,
     pub files_on_device: u32,
     pub bytes: u64,
+    /// Files gone from this device that would be deleted on the person's other devices.
+    #[serde(default)]
+    #[cfg_attr(feature = "ffi", uniffi(default = 0))]
+    pub files_on_other_devices: u32,
 }
 
 /// One side of a conflict as the compare screen shows it.

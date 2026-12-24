@@ -374,6 +374,9 @@ pub enum BlockSide {
     /// The local folder (1.1.4 stored it as "phone").
     #[serde(rename = "phone")]
     Device,
+    /// The person's other devices: the files are gone from this one.
+    #[serde(rename = "devices")]
+    Devices,
 }
 
 /// Counts and samples for the preview and the run history. Serialised like 1.1.4's `PlanSummary`.
