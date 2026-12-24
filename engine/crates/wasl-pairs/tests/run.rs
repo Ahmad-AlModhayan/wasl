@@ -258,6 +258,8 @@ async fn news_during_an_automatic_run_waits_when_the_phone_left_its_wifi() {
     assert!(a.has("theirs.txt"));
     let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(4, asked, "asked before the second round too");
+    let st = a.saved().status;
+    assert_eq!(None, st.last_run_at, "the round left out is still due: {st:?}");
     drop(peer);
 }
 
@@ -302,6 +304,23 @@ async fn a_held_run_keeps_the_start_a_person_gave() {
     a.env.state.lock().unwrap().wifi = true;
     a.run(Trigger::Instant).await;
     assert!(a.has("theirs.txt"), "it starts on Wi-Fi");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_now_counts_for_the_run_that_follows_when_the_device_connects() {
+    let a = node("Phone", Route::Devices);
+    leaves_wifi(&a);
+    let r = a.run(Trigger::Manual).await;
+    assert_eq!(RunStatus::Skipped, r.outcome.status, "nobody is there yet: {r:?}");
+    let peer = with_a_peer(&a).await;
+    let r = a.run(Trigger::Instant).await;
+    assert!(a.has("theirs.txt"), "what the person asked for: {r:?}");
+    // Done: the next one is automatic again.
+    std::fs::write(peer.root.join("later.txt"), b"later").unwrap();
+    peer.run(Trigger::Manual).await;
+    let r = a.run(Trigger::Instant).await;
+    assert_eq!(Some(Blocker::WaitingForWifi), r.outcome.blocker, "{r:?}");
+    assert!(!a.has("later.txt"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

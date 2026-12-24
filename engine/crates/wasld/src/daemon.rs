@@ -321,8 +321,13 @@ impl Daemon {
             .take()
     }
 
+    /// [`Daemon::run_parts`], for its one result.
+    pub async fn run(&self, pair_id: &str, trigger: Trigger) -> wasl_engine::RunOutcome {
+        self.run_parts(pair_id, trigger).await.outcome
+    }
+
     /// Runs one pair across its route (`Pairs::run`) and tells the clients.
-    pub async fn run(&self, pair_id: &str, trigger: Trigger) -> PairOutcome {
+    pub async fn run_parts(&self, pair_id: &str, trigger: Trigger) -> PairOutcome {
         if trigger == Trigger::Preview && self.pairs.start_waits(&self.engine, pair_id) {
             self.emit(Event::Changed);
         }
@@ -1022,7 +1027,7 @@ impl Daemon {
                 ok(())
             }
             Request::Sync { id, trigger } => {
-                let outcome = self.run(&id, trigger).await;
+                let outcome = self.run_parts(&id, trigger).await;
                 ok(match wasl_ipc::server::request_lang() {
                     Some(lang) => outcome.in_lang(lang),
                     None => outcome,
@@ -1037,7 +1042,7 @@ impl Daemon {
                     .collect();
                 let mut out = Vec::new();
                 for id in ids {
-                    let outcome = self.run(&id, trigger).await;
+                    let outcome = self.run_parts(&id, trigger).await;
                     out.push(match wasl_ipc::server::request_lang() {
                         Some(lang) => outcome.in_lang(lang),
                         None => outcome,

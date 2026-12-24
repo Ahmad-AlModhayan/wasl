@@ -209,14 +209,16 @@ impl Pairs {
                 drive = then(drive, engine.sync(pair_id, again).await);
             }
         }
+        // Their turn before Drive counts when they had none after it.
+        let with_devices = match before {
+            Some(b) if with_devices.status == RunStatus::Skipped && b.status != RunStatus::Skipped => b,
+            _ => with_devices,
+        };
         PairRun {
             drive_message: drive.message.clone(),
             devices_message: with_devices.message.clone(),
             drive: Some(drive.clone()),
-            // They may have had their turn before Drive, and none after it.
-            devices: before
-                .filter(|_| with_devices.status == RunStatus::Skipped)
-                .or_else(|| Some(with_devices.clone())),
+            devices: Some(with_devices.clone()),
             waits_for_devices: false,
             outcome: merge(drive, with_devices),
         }

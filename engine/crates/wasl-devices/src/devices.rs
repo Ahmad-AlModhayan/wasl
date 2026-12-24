@@ -262,9 +262,17 @@ const NEW_WAY_WAIT: Duration = Duration::from_secs(10);
 /// How often a preview starts over because a connection broke, before it says so.
 const PREVIEW_CUTS: u32 = 3;
 
+/// How long a "Sync now" counts for the runs that finish what it asked for (its device connects a
+/// moment later, a connection breaks, there was more than one run reads): the folder's conditions
+/// don't hold those either. Counted from the press, and again from each such run that got further.
+const ASKED_FOR: Duration = Duration::from_secs(300);
+
 /// A pair's place in `Devices::running`, freed when dropped.
 struct RunningPlace<'a> {
     running: &'a Mutex<HashSet<String>>,
+    asked: &'a Mutex<HashMap<String, tokio::time::Instant>>,
+    /// Whether what the person asked for isn't done when this ends. A run that is stopped is.
+    unfinished: bool,
     id: &'a str,
 }
 
@@ -274,6 +282,12 @@ impl Drop for RunningPlace<'_> {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(self.id);
+        if !self.unfinished {
+            self.asked
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(self.id);
+        }
     }
 }
 
@@ -466,8 +480,10 @@ pub struct Devices {
     /// What the platform knows about this device now ([`Devices::set_device_state`]).
     device_state: Mutex<Option<StateNow>>,
     running: Mutex<HashSet<String>>,
-    /// Folders asked for during their run, and whether the person did: each runs once more after it.
-    again: Mutex<HashMap<String, bool>>,
+    /// Folders asked for during their run: each runs once more after it.
+    again: Mutex<HashSet<String>>,
+    /// Folders whose person asked for a run that isn't done yet, and when ([`ASKED_FOR`]).
+    asked: Mutex<HashMap<String, tokio::time::Instant>>,
     /// Folders whose last run left something, and when they run again for it.
     retries: Arc<Mutex<HashMap<String, Retry>>>,
     /// Says that a pair is to run, as another device's news does.
@@ -652,7 +668,8 @@ impl Devices {
             pair_locks: Mutex::new(wasl_engine::PairLocks::default()),
             device_state: Mutex::new(None),
             running: Mutex::new(HashSet::new()),
-            again: Mutex::new(HashMap::new()),
+            again: Mutex::new(HashSet::new()),
+            asked: Mutex::new(HashMap::new()),
             retries: Arc::default(),
             run_pair,
             looks,
@@ -713,7 +730,7 @@ impl Devices {
     /// follow: the person's own start goes on. Only having no internet connection holds nothing here:
     /// the devices may be on this network, and one that can't be reached is waited for anyway.
     fn held_by_conditions(&self, pair: &Pair, trigger: Trigger) -> Option<RunOutcome> {
-        if trigger.manual() {
+        if trigger.manual() || self.asked_lately(&pair.id) {
             return None;
         }
         let now = self
@@ -733,7 +750,24 @@ impl Devices {
         let why = blocker(&pair.conditions, &now, false);
         let mut held = outcome(RunStatus::Skipped, Some(CONDITIONS_MESSAGE.into()));
         held.blocker = why;
+        // While the Drive side waits, or there is none, the folder's status is the devices'.
+        if pair.route == wasl_core::Route::Devices || pair.status.only_drive_waits() {
+            self.nobody_to_retry_with(&pair, ErrorKind::transient);
+        }
         Some(held)
+    }
+
+    fn asked_lately(&self, pair_id: &str) -> bool {
+        let asked = self.asked.lock().unwrap_or_else(|p| p.into_inner());
+        asked.get(pair_id).is_some_and(|at| at.elapsed() < ASKED_FOR)
+    }
+
+    fn note_asked(&self, pair_id: &str) {
+        let now = tokio::time::Instant::now();
+        self.asked
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(pair_id.to_owned(), now);
     }
 
     fn pair_locks(&self) -> wasl_engine::PairLocks {
@@ -2399,47 +2433,43 @@ impl Devices {
         }
         // Before the preview's approval is used up below.
         if let Some(held) = self.held_by_conditions(pair, trigger) {
-            let now = self.as_saved(pair);
-            if now.route == wasl_core::Route::Devices || now.status.only_drive_waits() {
-                self.nobody_to_retry_with(pair, ErrorKind::transient);
-            }
             return held;
         }
         if let Some(held) = self.held_for_preview(pair) {
             return held;
         }
+        if trigger.manual() {
+            self.note_asked(&pair.id);
+        }
         {
             let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
             if !running.insert(pair.id.clone()) {
                 // A run is on: it runs once more when it finishes.
-                *self
-                    .again
+                self.again
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .entry(pair.id.clone())
-                    .or_default() |= trigger.manual();
+                    .insert(pair.id.clone());
                 return outcome(RunStatus::Skipped, Some("Already syncing with devices".into()));
             }
         }
         // Frees the pair's `running` place however this call ends, also when its caller drops it
         // while it waits for the lock below.
-        let _running = RunningPlace {
+        let mut place = RunningPlace {
             running: &self.running,
+            asked: &self.asked,
+            unfinished: false,
             id: &pair.id,
         };
         // The pair's lock, shared with Drive sync: this run waits its turn behind a Drive run of
         // the same folder, and reports "already syncing" if that run outlasts the wait. Held
         // until the run ends, however it ends.
         let Some(_pair_lock) = self.pair_locks().acquire_within(&pair.id, LOCK_WAIT).await else {
+            place.unfinished = true;
             return outcome(RunStatus::Skipped, Some("Already syncing".into()));
         };
         // Again under the lock: the wait may have been long, and the phone has left its Wi-Fi. Sync
         // now pressed meanwhile was left to this run, which then goes on for it.
-        let pressed = {
-            let again = self.again.lock().unwrap_or_else(|p| p.into_inner());
-            again.get(&pair.id) == Some(&true)
-        };
-        let mut by_hand = trigger.manual() || pressed;
+        let mut by_hand = trigger.manual() || self.asked_lately(&pair.id);
         if !by_hand && let Some(held) = self.held_by_conditions(pair, trigger) {
             return held;
         }
@@ -2455,6 +2485,7 @@ impl Devices {
         let (mut ignored, mut left);
         let mut rest = Rest::default();
         let mut now = self.as_saved(pair);
+        let mut dropped = false;
         loop {
             let round = self.sync_once(&now, &mut rest).await;
             (ignored, left) = (round.1, round.2);
@@ -2467,12 +2498,13 @@ impl Devices {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&pair.id);
-            if more.is_none() && !left {
+            if !more && !left {
                 break;
             }
             // Another round for what came meanwhile is automatic again, unless the person asked.
-            by_hand |= more == Some(true);
+            by_hand |= self.asked_lately(&pair.id);
             if !by_hand && self.held_by_conditions(pair, trigger).is_some() {
+                dropped = true;
                 break;
             }
             now = if left {
@@ -2496,6 +2528,14 @@ impl Devices {
             let cut = rest.failed.values().any(|(kind, _)| kind.transient());
             rest.waits = !planned && (rest.waits || cut);
         }
+        if by_hand {
+            let alone = result.message.as_deref() == Some(NO_PEER);
+            let broke_off = result.error_kind.is_some_and(ErrorKind::transient);
+            place.unfinished = alone || broke_off || rest.waits || rest.more;
+            if place.unfinished && (rest.moved || rest.more) {
+                self.note_asked(&pair.id);
+            }
+        }
         // Drive isn't asked on and on for a file a device has.
         rest.held &= whole;
         self.run_again_for(&pair.id, &rest);
@@ -2512,6 +2552,15 @@ impl Devices {
         );
         if whole {
             self.record(pair, &result, ignored, trigger);
+            if dropped {
+                // The round that was left out is due as soon as the conditions allow it.
+                let s = self.store.lock();
+                if let Ok(Some(now)) = s.get_pair(&pair.id) {
+                    let mut st = now.status;
+                    st.last_run_at = None;
+                    let _ = s.set_pair_status(&pair.id, &st);
+                }
+            }
         }
         result
     }

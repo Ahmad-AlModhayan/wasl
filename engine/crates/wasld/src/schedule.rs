@@ -294,7 +294,7 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                 let _started = Started(started.clone(), id.clone());
                 tokio::spawn(async move {
                     let _started = _started;
-                    let outcome = d.run(&id, trigger).await.outcome;
+                    let outcome = d.run(&id, trigger).await;
                     // The run's own record says whether the policy retries it.
                     // One in part that names its cause is a device's: that has a pause of its own.
                     let named = |k: ErrorKind| k != ErrorKind::Other;
