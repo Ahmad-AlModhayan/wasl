@@ -226,6 +226,7 @@ impl Store {
             [pair_id],
         )?;
         tx.execute("DELETE FROM blocked_plans WHERE pair_id = ?1", [pair_id])?;
+        tx.execute("DELETE FROM device_holds WHERE pair_id = ?1", [pair_id])?;
         // The devices side is what is new here, so it waits too.
         tx.execute(
             "DELETE FROM settings WHERE key = ?1",

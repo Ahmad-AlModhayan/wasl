@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use wasl_chunk::{ChunkList, ChunkLocation, ChunkParams, ChunkSource, Hash, plan_fetch};
+use wasl_core::guards::{self, Stop};
 use wasl_core::names::{NameRules, to_local_name_with};
 use wasl_core::nway::{
     ConflictMode, Index, IndexEntry, Scanned, Step, Version, conflict_key, is_racy, plan_with,
@@ -30,7 +31,7 @@ use wasl_ignore::{FileKind, IgnoreRules};
 use wasl_net::{DeviceId, IndexPage, Offer, PeerError, PeerLink, PeerResult, PeerService, ShareId};
 use wasl_proto::words::{Lang, Values};
 use wasl_proto::{Note, PlanReason, ReasonWords};
-use wasl_store::{OLD_INDEX_LIMIT, OVERWRITTEN, Pair, ScanNotes, SharedStore, Store};
+use wasl_store::{Answer, OLD_INDEX_LIMIT, OVERWRITTEN, Pair, Reading, ScanNotes, SharedStore, Store};
 
 use crate::apply::{Apply, remove_folder};
 use crate::engine::{Preview, PreviewWatch};
@@ -146,6 +147,13 @@ pub struct PullReport {
     pub changed_since_planned: Vec<String>,
     pub bytes_fetched: u64,
     pub bytes_local: u64,
+    /// Files the peer deleted that stay here until the person answers, and ones it changed that are
+    /// gone from here while that waits for an answer.
+    pub kept: usize,
+    /// Files the peer deleted that are newer here now, because the person wanted them back.
+    pub restored: usize,
+    /// Why its deletions wait for an answer.
+    pub stop: Option<Stop>,
 }
 
 impl PullReport {
@@ -154,9 +162,9 @@ impl PullReport {
     /// something else does: the next pull reads the same again, and says the same, so two devices
     /// could go on for ever.
     fn news(&self) -> bool {
-        self.taken + self.renamed + self.conflicts > 0
+        self.taken + self.renamed + self.conflicts + self.restored > 0
             || self.adopted > self.said_again
-            || (self.said_again > 0 && self.deferred == 0)
+            || (self.said_again > 0 && self.deferred + self.kept == 0)
     }
 }
 
@@ -171,6 +179,9 @@ pub struct DeviceSync {
     mode: ConflictMode,
     /// The rules the last scan compiled, rule files included.
     rules: Mutex<Option<Arc<IgnoreRules>>>,
+    /// What the last scan found gone and didn't record: the person is asked first. The index still
+    /// has it as it was, so the other devices hear nothing.
+    gone: Mutex<Arc<HashSet<String>>>,
     /// Most entries and bytes one pull collects from a peer.
     pull_limit: (usize, usize),
     #[cfg(any(test, feature = "test-support"))]
@@ -199,6 +210,7 @@ impl DeviceSync {
             clock,
             mode,
             rules: Mutex::new(None),
+            gone: Mutex::default(),
             pull_limit: (MAX_PULL_ENTRIES, MAX_PULL_BYTES),
             #[cfg(any(test, feature = "test-support"))]
             fault: None,
@@ -346,7 +358,9 @@ impl DeviceSync {
         );
         let mut index = self.load_index()?;
         // First, so what a stopped pull brought isn't taken for something made here.
-        let (arrived, unused) = self.finish_stopped_pull(&mut index, now).await?;
+        let removed = self.finish_stopped_removals(&mut index)?;
+        let (mut arrived, unused) = self.finish_stopped_pull(&mut index, now).await?;
+        arrived.extend(removed);
         let (pair, device) = (self.pair.clone(), self.me);
         let builder = crate::engine::rules_builder(&self.pair);
         // A name this disk maps (`a:b` on Windows) is found on disk under its local name and goes
@@ -364,7 +378,7 @@ impl DeviceSync {
                 reverse.entry(local).or_insert_with(|| k.clone());
             }
         }
-        let (report, rules) = tokio::task::spawn_blocking(move || {
+        let (report, rules, gone) = tokio::task::spawn_blocking(move || {
             let _hold = hold;
             let key_of = |rel: &str| reverse.get(rel).cloned().unwrap_or_else(|| rel.to_owned());
             let stop = watch.as_ref().map(|w| w.cancel_token().clone());
@@ -535,7 +549,46 @@ impl DeviceSync {
                 }
             }
             scanned.extend(aside);
+            // The mass-delete guard. This is the only place that records what is gone from here, so
+            // nothing deleted here reaches another device without passing it. A preview only looks:
+            // it leaves an answer to the run.
+            let answer = match &watch {
+                Some(_) => None,
+                None => store.lock().device_holds(&pair_id)?.here_answer,
+            };
+            let (gone, gone_folders) = index.gone(&scanned);
+            let mut held: HashSet<String> = HashSet::new();
+            let mut restored: Vec<String> = Vec::new();
+            if !gone.is_empty() && answer == Some(Answer::Restore) {
+                // It comes back from whoever has it, as what a rule left out does.
+                let (me, _) = new_participant(&store.lock(), device, now)?;
+                restored = gone.iter().chain(&gone_folders).cloned().collect();
+                index.start_over(&restored, me);
+            } else if !gone.is_empty() && answer.is_none() {
+                let cfg = crate::engine::guard_config(&store.lock(), &pair)?;
+                let there = scanned.iter().filter(|s| !s.is_dir && !index.is_aside(&s.key));
+                if guards::gone_here(&cfg, live_files(&index), count(there.count()), count(gone.len()))
+                    .is_some()
+                {
+                    let holding: HashSet<&str> = gone.iter().flat_map(|k| above(k)).collect();
+                    let folders = gone_folders.iter().filter(|k| holding.contains(k.as_str()));
+                    held = gone.iter().chain(folders).cloned().collect();
+                    scanned.extend(held.iter().filter_map(|k| {
+                        let e = index.entries.get(k)?;
+                        Some(Scanned {
+                            key: k.clone(),
+                            is_dir: e.version.is_dir,
+                            size: e.local_size,
+                            mtime: e.local_mtime,
+                            hash: None,
+                        })
+                    }));
+                }
+            }
             let changes = index.apply_scan(&scanned, now);
+            if answer == Some(Answer::Approve) {
+                index.mark_asked(&gone);
+            }
             report.changed += changes.changed.len() + same.len();
             report.moves = changes.moves.len();
             let before = now - TOMBSTONE_RETENTION_MS;
@@ -547,6 +600,8 @@ impl DeviceSync {
                 .collect();
             index.prune_tombstones(before);
             pruned.extend(forgotten);
+            let restoring = !restored.is_empty();
+            pruned.extend(restored);
             touched.extend(changes.changed);
             touched.extend(same);
             // What the others changed under a rule was read and turned down. With other rules, or once
@@ -555,8 +610,12 @@ impl DeviceSync {
             {
                 let mut s = store.lock();
                 let before = s.setting(&rules_key)?;
-                let read_again = back || before.is_some_and(|b| b != rules_now);
+                let read_again = back || restoring || before.is_some_and(|b| b != rules_now);
                 let note = (rules_key.as_str(), rules_now.as_str());
+                if answer.is_some() {
+                    // First: a stop in between asks once more, and never deletes unasked.
+                    s.change_device_holds(&pair_id, |h| (h.here, h.here_answer) = (None, None))?;
+                }
                 s.save_scan(
                     &pair_id,
                     &index,
@@ -570,17 +629,192 @@ impl DeviceSync {
                 )?;
                 save_unused(&s, &pair_id, &unused, now)?;
                 s.remove_setting(&arriving_key(&pair_id))?;
+                s.remove_setting(&removing_key(&pair_id))?;
                 s.remove_setting(&renaming_key(&pair_id))?;
             }
             if recut && report.unread_files.is_empty() {
                 store.lock().set_setting(&tier_key, CHUNK_TIER)?;
             }
-            Ok::<_, EngineError>((report, scan_rules))
+            Ok::<_, EngineError>((report, scan_rules, held))
         })
         .await
         .map_err(|e| EngineError::Other(e.to_string()))??;
         *self.rules.lock().unwrap_or_else(|p| p.into_inner()) = Some(rules);
+        *self.gone.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(gone);
         Ok(report)
+    }
+
+    fn gone(&self) -> Arc<HashSet<String>> {
+        self.gone.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Whether what is gone from here still waits for the person: the stop, and whether anything does.
+    /// Asked after the pulls: what another device deleted too needs no answer.
+    pub fn stop_here(&self) -> Result<(Option<Stop>, bool)> {
+        let gone = self.gone();
+        if gone.is_empty() {
+            return Ok((None, false));
+        }
+        let index = self.load_index()?;
+        let files = gone
+            .iter()
+            .filter(|k| index.get(k).is_some_and(|v| !v.deleted && !v.is_dir));
+        let (before, left) = (live_files(&index), count(files.count()));
+        let cfg = crate::engine::guard_config(&self.store.lock(), &self.pair)?;
+        let stop = guards::gone_here(&cfg, before, before.saturating_sub(left), left);
+        Ok((stop, left > 0))
+    }
+
+    /// The files here that `remote` would delete and nobody was asked about, and why the person is to
+    /// be asked first, if so. A file that only has another name there is not among them, and neither is
+    /// one that is gone from here already. When the reading takes several pulls (`truncated`, `begun`),
+    /// the rest is read too, only to count: the answer has to be about all of it.
+    async fn judge(
+        &self,
+        link: &dyn PeerLink,
+        index: &Index,
+        read: &PartRead<'_>,
+    ) -> Result<(Vec<String>, Option<Stop>)> {
+        let gone = self.gone();
+        let doomed = |k: &str, v: &Version| -> Option<Option<String>> {
+            let e = index.entries.get(k).filter(|e| v.deleted && e.seq > 0)?;
+            let mine = &e.version;
+            let goes = !mine.deleted
+                && !mine.is_dir
+                && !gone.contains(k)
+                && mine.vv.compare(&v.vv) == Causality::DominatedBy;
+            goes.then(|| mine.hash.clone())
+        };
+        // (key, hash, asked about already)
+        let mut out: Vec<(String, Option<String>, bool)> = read
+            .remote
+            .iter()
+            .filter_map(|(k, v)| Some((k.clone(), doomed(k, v)?, read.asked.contains(k))))
+            .collect();
+        if out.is_empty() {
+            return Ok((Vec::new(), None));
+        }
+        let here_now = out.len();
+        let known: HashSet<&str> = index
+            .entries
+            .values()
+            .filter(|e| !e.version.deleted)
+            .filter_map(|e| e.version.hash.as_deref())
+            .collect();
+        let mut arrivals = Arrivals::default();
+        let mut came = |k: &str, v: &Version, earlier: bool| {
+            if v.deleted || v.is_dir {
+                return;
+            }
+            let mine = index.get(k).filter(|l| !l.deleted);
+            arrivals.new += u32::from(mine.is_none());
+            // From the start of the index it is no news that a file here has the same content.
+            let old = !earlier && read.begun == 0 && mine.is_some_and(|l| l.hash == v.hash);
+            if old {
+                return;
+            }
+            arrivals.names.insert(self.name(k), v.hash.clone());
+            if let Some(h) = v.hash.as_ref().filter(|h| known.contains(h.as_str())) {
+                *arrivals.texts.entry(h.clone()).or_default() += 1;
+            }
+        };
+        for (k, v) in read.remote {
+            came(k, v, false);
+        }
+        let mut at = read.next;
+        while read.truncated {
+            let page = link
+                .changes_since(self.share, at, PAGE)
+                .await
+                .map_err(peer_error)?;
+            let asked = asked_on(&page);
+            for (k, v) in &page.entries {
+                came(k, v, false);
+                if let Some(hash) = doomed(k, v) {
+                    out.push((k.clone(), hash, asked.contains(k)));
+                }
+            }
+            if !page.more || page.next_since <= at {
+                break;
+            }
+            at = page.next_since;
+        }
+        let cfg = crate::engine::guard_config(&self.store.lock(), &self.pair)?;
+        let here = live_files(index).saturating_sub(count(gone.len()));
+        let verdict = |a: &Arrivals| {
+            let mut texts = a.texts.clone();
+            let mut unasked: Vec<usize> = Vec::new();
+            for (i, (k, hash, asked)) in out.iter().enumerate() {
+                let mut take = |h: &Option<String>| {
+                    let n = h.as_ref().and_then(|h| texts.get_mut(h)).filter(|n| **n > 0);
+                    n.map(|n| *n -= 1).is_some()
+                };
+                if *asked {
+                    continue;
+                }
+                match a.names.get(&self.name(k)) {
+                    // Renamed by case or accents only; its content may have changed as well.
+                    Some(new) => {
+                        take(new);
+                    }
+                    None if take(hash) => {}
+                    None => unasked.push(i),
+                }
+            }
+            let left = (here + a.new).saturating_sub(count(out.len()));
+            let stop = guards::arriving(&cfg, here, left, count(unasked.len()));
+            (unasked, stop)
+        };
+        let (mut unasked, mut stop) = verdict(&arrivals);
+        if stop.is_some() && read.start > read.begun {
+            // A renamed folder's new names come first: they may be in what an earlier pull took.
+            let mut earlier = Vec::new();
+            let mut at = read.begun;
+            while at < read.start {
+                let page = link
+                    .changes_since(self.share, at, PAGE)
+                    .await
+                    .map_err(peer_error)?;
+                earlier.extend(page.entries);
+                if !page.more || page.next_since <= at {
+                    break;
+                }
+                at = page.next_since;
+            }
+            let texts = &mut arrivals.texts;
+            for (k, v) in earlier.iter().filter(|(_, v)| !v.deleted && !v.is_dir) {
+                arrivals.names.insert(self.name(k), v.hash.clone());
+                if let Some(h) = v.hash.as_ref().filter(|h| known.contains(h.as_str())) {
+                    *texts.entry(h.clone()).or_default() += 1;
+                }
+            }
+            (unasked, stop) = verdict(&arrivals);
+        }
+        let mine = unasked.into_iter().filter(|i| *i < here_now);
+        Ok((mine.map(|i| out[i].0.clone()).collect(), stop))
+    }
+
+    /// What a stopped pull deleted here before it could save the index is recorded as the deletion the
+    /// other device made, with the person's answer to it. Returns the keys.
+    fn finish_stopped_removals(&self, index: &mut Index) -> Result<Vec<String>> {
+        let Some(note) = self.store.lock().setting(&removing_key(&self.pair.id))? else {
+            return Ok(Vec::new());
+        };
+        let removing: Vec<(String, Version, bool)> = serde_json::from_str(&note).unwrap_or_default();
+        let mut done = Vec::new();
+        for (key, v, agreed) in removing {
+            let older = index
+                .get(&key)
+                .is_some_and(|l| !l.deleted && l.vv.compare(&v.vv) == Causality::DominatedBy);
+            if older && matches!(self.fs.stat(&self.lp(&key)), Ok(None)) {
+                record(index, &key, v, 0, 0);
+                if agreed {
+                    index.mark_asked([&key]);
+                }
+                done.push(key);
+            }
+        }
+        Ok(done)
     }
 
     /// Tidies up after a stopped pull (see [`DeviceSync::pull`]): a file that had arrived is recorded
@@ -689,6 +923,7 @@ impl DeviceSync {
         &self,
         link: &dyn PeerLink,
         mut since: u64,
+        asked: &mut HashSet<String>,
     ) -> Result<(BTreeMap<String, Version>, u64, bool, bool)> {
         let mut remote: BTreeMap<String, Version> = BTreeMap::new();
         let (max_entries, max_bytes) = self.pull_limit;
@@ -699,6 +934,7 @@ impl DeviceSync {
                 .changes_since(self.share, since, PAGE)
                 .await
                 .map_err(peer_error)?;
+            let said = asked_on(&page);
             for (k, v) in page.entries {
                 // A key that could leave the folder (absolute, `..`, backslash, NUL) is the peer's
                 // bug and stops the pull. A drive-like prefix (`a:b.txt`) is a fine name on
@@ -708,6 +944,10 @@ impl DeviceSync {
                 }
                 collected += 1;
                 bytes += entry_bytes(&k, &v);
+                match said.contains(&k) {
+                    true => asked.insert(k.clone()),
+                    false => asked.remove(&k),
+                };
                 remote.insert(k, v);
             }
             if page.next_since <= since && page.more {
@@ -875,8 +1115,12 @@ impl DeviceSync {
         let mut theirs: BTreeSet<String> = BTreeSet::new();
         let (mut clashes, mut silent, mut waiting) = (BTreeSet::new(), Vec::new(), Vec::new());
         let mut notes: Vec<Note> = Vec::new();
+        let gone_here = self.gone();
+        let holds = self.store.lock().device_holds(&self.pair.id)?;
+        let mut stop: Option<Stop> = None;
         for link in links {
-            let (remote, _, truncated, waits) = self.collect(*link, 0).await?;
+            let mut asked = HashSet::new();
+            let (remote, next, truncated, waits) = self.collect(*link, 0, &mut asked).await?;
             // It gives no list to compare with, which is not the same as holding nothing.
             if waits {
                 waiting.push(link.peer());
@@ -894,6 +1138,12 @@ impl DeviceSync {
                     (e.version.vv.compare(&v.vv) == Causality::Dominates).then(|| (k.clone(), v.is_dir))
                 })
                 .collect();
+            // Not recorded yet: the person is asked first.
+            gone.extend(gone_here.iter().filter_map(|k| {
+                let (mine, v) = (index.get(k)?, remote.get(k).filter(|v| !v.deleted)?);
+                let same = matches!(mine.vv.compare(&v.vv), Causality::Dominates | Causality::Equal);
+                (same && !mine.deleted).then(|| (k.clone(), v.is_dir))
+            }));
             let there: BTreeSet<String> = if gone.is_empty() {
                 BTreeSet::new()
             } else {
@@ -914,6 +1164,20 @@ impl DeviceSync {
             if !remote.iter().any(|(_, v)| file(v)) {
                 silent.push(link.peer());
             }
+            let read = PartRead {
+                remote: &remote,
+                asked: &asked,
+                begun: 0,
+                start: 0,
+                next,
+                truncated,
+            };
+            let (_, arriving) = self.judge(*link, &index, &read).await?;
+            let answered = holds
+                .from
+                .get(&link.peer().to_string())
+                .is_some_and(|r| r.answer.is_some());
+            stop = stop.or(arriving.filter(|_| !answered && !holds.next_run));
             let steps = plan_with(&index, &remote, self.mode);
             let live: HashMap<&str, &Version> = remote.iter().map(|(k, v)| (k.as_str(), v)).collect();
             let mut clashing: BTreeSet<String> = BTreeSet::new();
@@ -946,7 +1210,7 @@ impl DeviceSync {
             }
             let mut not_read = 0;
             for (k, e) in &index.entries {
-                if e.seq == 0 || e.version.deleted || self.held(&clashing, k) {
+                if e.seq == 0 || e.version.deleted || gone_here.contains(k) || self.held(&clashing, k) {
                     continue;
                 }
                 let here = local_entry(&self.lp(k), &e.version, e.local_size, e.local_mtime);
@@ -1077,8 +1341,8 @@ impl DeviceSync {
         let mut s = PlanSummary {
             local_files: index
                 .entries
-                .values()
-                .filter(|e| e.seq > 0 && file(&e.version))
+                .iter()
+                .filter(|(k, e)| e.seq > 0 && file(&e.version) && !gone_here.contains(*k))
                 .count() as u32,
             remote_files: theirs.len() as u32,
             unchanged: same.iter().filter(|k| !out.contains_key(*k)).count() as u32,
@@ -1088,6 +1352,13 @@ impl DeviceSync {
         };
         if !waiting.is_empty() {
             s.not_compared = s.local_files;
+        }
+        if stop.is_none() && holds.here_answer.is_none() {
+            stop = self.stop_here()?.0;
+        }
+        let blocked = stop.is_some();
+        if let Some(stop) = stop {
+            stopped_by(&mut s, stop);
         }
         let mut sizes = HashMap::new();
         for a in out.values() {
@@ -1106,7 +1377,12 @@ impl DeviceSync {
                     s.delete_local += 1;
                     sizes.insert(key.clone(), mine(key).map_or(0, |e| e.local_size));
                 }
-                Action::DeleteRemote { .. } => s.delete_remote += 1,
+                Action::DeleteRemote { key, .. } => {
+                    s.delete_remote += 1;
+                    if let Some(e) = mine(key) {
+                        sizes.insert(key.clone(), e.local_size);
+                    }
+                }
                 Action::Skip { key, .. } => {
                     s.skips += 1;
                     if let Some(e) = mine(key) {
@@ -1129,7 +1405,7 @@ impl DeviceSync {
         let plan = SyncPlan {
             actions: out.into_values().collect(),
             summary: s,
-            blocked: false,
+            blocked,
         };
         let preview = Preview {
             plan,
@@ -1183,11 +1459,14 @@ impl DeviceSync {
     pub async fn pull(&self, link: &dyn PeerLink) -> Result<PullReport> {
         let peer = link.peer().to_string();
         let arriving_key = arriving_key(&self.pair.id);
-        if self.store.lock().setting(&arriving_key)?.is_some() {
+        let removing_key = removing_key(&self.pair.id);
+        let cut = |key: &str| -> Result<bool> { Ok(self.store.lock().setting(key)?.is_some()) };
+        if cut(&arriving_key)? || cut(&removing_key)? {
             self.scan().await?; // An earlier pull was stopped: its note is dealt with first.
         }
         let start = self.read_so_far(link).await?;
-        let (mut remote, mut since, mut truncated, _) = self.collect(link, start).await?;
+        let mut asked = HashSet::new();
+        let (mut remote, mut since, mut truncated, _) = self.collect(link, start, &mut asked).await?;
         let mut index = self.load_index()?;
         let both = self.both_renamed(&index, &remote);
         if start > 0 && !both.is_empty() {
@@ -1203,16 +1482,106 @@ impl DeviceSync {
             }
             in_parts = true;
             let more;
-            (more, since, truncated, _) = self.collect(link, since).await?;
+            (more, since, truncated, _) = self.collect(link, since, &mut asked).await?;
             remote.extend(more);
         }
         let mut report = PullReport {
             truncated,
             ..PullReport::default()
         };
-        let remote = self.allowed(remote, &mut report)?;
+        let mut remote = self.allowed(remote, &mut report)?;
         let read_at = index.seq;
         let mut changed: Vec<String> = Vec::new();
+        // The mass-delete guard, before anything here changes.
+        let holds = self.store.lock().device_holds(&self.pair.id)?;
+        let before = holds.from.get(&peer);
+        let answer = before
+            .and_then(|r| r.answer)
+            .or(holds.next_run.then_some(Answer::Approve));
+        let going_on = before.filter(|r| start > r.begun);
+        let begun = going_on.map_or(start, |r| r.begun);
+        let (unasked, stop) = self
+            .judge(
+                link,
+                &index,
+                &PartRead {
+                    remote: &remote,
+                    asked: &asked,
+                    begun,
+                    start,
+                    next: since,
+                    truncated,
+                },
+            )
+            .await?;
+        // The deletions a person agreed to: what is recorded of them says so.
+        let mut agreed: HashSet<String> = asked;
+        let mut held: HashSet<String> = HashSet::new();
+        match answer {
+            Some(Answer::Approve) => agreed.extend(unasked),
+            Some(Answer::Restore) => {
+                let back: HashSet<&str> = unasked.iter().map(String::as_str).collect();
+                let folders: HashSet<&str> = unasked.iter().flat_map(|k| above(k)).collect();
+                remote.retain(|(k, v)| {
+                    let wanted = back.contains(k.as_str()) || (v.deleted && folders.contains(k.as_str()));
+                    if wanted && let Some(e) = index.entries.get(k).cloned() {
+                        // Newer than the deletion, so the others get it back.
+                        let mut vv = e.version.vv.clone();
+                        vv.merge(&v.vv);
+                        let mine = Version {
+                            vv: vv.ticked(index.me),
+                            author: index.me,
+                            ..e.version.clone()
+                        };
+                        record_as(&mut index, k, mine, &e);
+                    }
+                    !wanted
+                });
+                report.restored = unasked.len();
+            }
+            // One answer is for all of a reading, so its later parts wait as the first did.
+            None => {
+                let on = going_on.and_then(|r| r.stop.clone());
+                let guarded = self.pair.mass_delete_guard;
+                report.stop = on.filter(|_| guarded && !unasked.is_empty()).or(stop);
+                if report.stop.is_some() {
+                    report.kept = unasked.len();
+                    held = unasked.into_iter().collect();
+                } else if guarded {
+                    report.stop = going_on.and_then(|r| r.stop.clone());
+                }
+            }
+        }
+        if report.stop.is_some() {
+            // A folder waits with what is in it.
+            remote.retain(|(k, v)| {
+                if held.contains(k) {
+                    return false;
+                }
+                let under = format!("{k}/");
+                let holds_files = v.deleted
+                    && index.get(k).is_some_and(|l| l.is_dir && !l.deleted)
+                    && index
+                        .entries
+                        .range(under.clone()..)
+                        .take_while(|(f, _)| f.starts_with(&under))
+                        .any(|(_, e)| !e.version.deleted && !e.version.is_dir);
+                !holds_files
+            });
+        }
+        // Gone from here and not recorded: a newer version of it waits for the same answer.
+        let gone = self.gone();
+        if !gone.is_empty() {
+            let all = remote.len();
+            remote.retain(|(k, v)| {
+                let mine = index.get(k).filter(|l| !l.deleted && gone.contains(k));
+                v.deleted
+                    || mine.is_none_or(|l| {
+                        matches!(l.vv.compare(&v.vv), Causality::Equal | Causality::Dominates)
+                    })
+            });
+            report.kept += all - remote.len();
+        }
         // Every key not dealt with yet, and in the end the ones left for a later pull: a folder
         // isn't judged while something in it still waits.
         let mut waiting = Waiting::default();
@@ -1221,7 +1590,14 @@ impl DeviceSync {
         let (steps, leaving) = self
             .same_names(
                 &mut index,
-                &PeerPage::new(&remote, truncated, in_parts),
+                &PeerPage {
+                    held: held
+                        .iter()
+                        .flat_map(|k| above(k).chain([k.as_str()]))
+                        .map(|k| self.name(k))
+                        .collect(),
+                    ..PeerPage::new(&remote, truncated, in_parts)
+                },
                 &mut waiting,
                 &mut moved,
                 &mut changed,
@@ -1269,6 +1645,21 @@ impl DeviceSync {
                 .chain(arriving)
                 .collect();
             self.note_arriving(&all)?;
+        }
+        // Files that are about to go: gone but not recorded after a stop, they would look deleted here,
+        // and the person would be asked about them once more.
+        let removing: Vec<(&str, &Version, bool)> = ordered
+            .iter()
+            .filter_map(|s| match s {
+                Step::Take { key, version } if version.deleted => Some((key.as_str(), version)),
+                _ => None,
+            })
+            .filter(|(k, _)| index.get(k).is_some_and(|l| !l.deleted && !l.is_dir))
+            .map(|(k, v)| (k, v, agreed.contains(k)))
+            .collect();
+        if !removing.is_empty() {
+            let note = serde_json::to_string(&removing).map_err(|e| EngineError::Other(e.to_string()))?;
+            self.store.lock().set_setting(&removing_key, &note)?;
         }
         let mut unused: BTreeSet<String> = BTreeSet::new();
         // A step that waits for something later in this same pull comes up once more at the end.
@@ -1381,6 +1772,34 @@ impl DeviceSync {
         // left half done is not saved: the next scan says what is there.
         let on_the_way = index.changes_since(read_at).into_iter().map(|(k, _)| k);
         changed.extend(on_the_way.filter(|k| !waiting.keys.contains(k)));
+        let agreed: Vec<String> = remote
+            .iter()
+            .filter(|(k, v)| {
+                agreed.contains(k)
+                    && index
+                        .entries
+                        .get(k)
+                        .is_some_and(|e| e.seq > read_at && e.version.vv == v.vv)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        index.mark_asked(&agreed);
+        let waits_for_answer = report.stop.is_some() || report.kept > 0;
+        // Where something waits for an answer the reading begins again once it is through: each run
+        // looks afresh, and the answer reaches all of it.
+        let reading = if waits_for_answer {
+            Some(Reading {
+                begun,
+                stop: report.stop.clone(),
+                answer: None,
+            })
+        } else {
+            truncated.then_some(Reading {
+                begun,
+                stop: None,
+                answer,
+            })
+        };
         let dropped: Vec<String> = changed
             .iter()
             .filter(|k| !index.entries.contains_key(*k))
@@ -1389,9 +1808,12 @@ impl DeviceSync {
         {
             let mut s = self.store.lock();
             // Read again from the same point next time unless everything was applied.
-            let since = (report.deferred == 0).then_some(since);
+            let since = match report.deferred == 0 && (truncated || !waits_for_answer) {
+                true => Some(since),
+                false => waits_for_answer.then_some(begun),
+            };
             let keys = (changed.as_slice(), dropped.as_slice());
-            s.save_pull(&self.pair.id, &index, keys, &peer, since, report.news())?;
+            s.save_pull(&self.pair.id, &index, keys, &peer, since, report.news(), reading)?;
             if !made_again.is_empty() || !moved.is_empty() {
                 let now = self.clock.now_ms();
                 unused.extend(load_unused(&s, &self.pair.id, now)?);
@@ -1401,6 +1823,7 @@ impl DeviceSync {
             }
             // Following a rename notes it down also when nothing in the folder was unchanged here.
             s.remove_setting(&arriving_key)?;
+            s.remove_setting(&removing_key)?;
             s.remove_setting(&renaming_key(&self.pair.id))?;
         }
         Ok(report)
@@ -1509,6 +1932,11 @@ impl DeviceSync {
                 }
                 continue;
             }
+            // Following the rename would settle what the person is asked about.
+            if peer.held.contains(nk) {
+                waiting.insert(nk.clone());
+                continue;
+            }
             if let ([old], [new]) = (here.as_slice(), there.as_slice()) {
                 let (old, new) = (*old, *new);
                 if renamed.contains_key(old) {
@@ -1608,7 +2036,7 @@ impl DeviceSync {
                 let any_of = |names: &HashSet<String>| {
                     names.contains(&nk) || above(&nk).any(|dir| names.contains(dir))
                 };
-                let held = any_of(&clashing);
+                let held = any_of(&clashing) || any_of(&peer.held);
                 let out = held || any_of(&waiting);
                 report.held += usize::from(held);
                 report.deferred += usize::from(out);
@@ -2099,7 +2527,9 @@ impl DeviceSync {
         waiting: &Waiting,
         report: &mut PullReport,
     ) -> Result<(), Deferred> {
-        if v.deleted && index.get(key).is_none_or(|l| l.deleted) {
+        let gone_too =
+            v.deleted && self.gone().contains(key) && matches!(self.fs.stat(&self.lp(key)), Ok(None));
+        if gone_too || v.deleted && index.get(key).is_none_or(|l| l.deleted) {
             // Nothing here under that key to delete: only its history is recorded. The disk is
             // not looked at, so on a folder that folds names the deletion of a spelling never
             // reaches another spelling's file; a file made here meanwhile is a newer version at
@@ -2578,6 +3008,8 @@ struct PeerPage<'a> {
     truncated: bool,
     /// More than one pull usually reads: read on for the other half of a rename.
     in_parts: bool,
+    /// The names of files that wait for the person, and of the folders above them.
+    held: HashSet<String>,
 }
 
 impl<'a> PeerPage<'a> {
@@ -2589,6 +3021,7 @@ impl<'a> PeerPage<'a> {
             contents: OnceLock::new(),
             truncated,
             in_parts,
+            held: HashSet::new(),
         }
     }
 
@@ -2875,6 +3308,12 @@ fn made_again(index: &Index, key: &str, is_dir: bool) -> bool {
 /// `[[from, to], ...]`, the folder itself last.
 fn renaming_key(pair_id: &str) -> String {
     format!("renaming:{pair_id}")
+}
+
+/// The setting that holds the files a pull is about to delete here, until the index is saved:
+/// `[[key, deletion, agreed to], ...]`.
+fn removing_key(pair_id: &str) -> String {
+    format!("removing:{pair_id}")
 }
 
 /// The setting that holds what a pull is putting where something was deleted, until the index is
@@ -3452,19 +3891,25 @@ impl PeerService for DeviceService {
                 next_since: since,
                 more: false,
                 waits_for_preview: true,
+                asked: Vec::new(),
             });
         };
-        let (rows, more) = self
-            .store
-            .lock()
-            .index_changes_since(&pair.id, since, limit)
-            .map_err(|e| PeerError::Remote(e.to_string()))?;
-        let next_since = rows.last().map_or(since, |(_, _, seq)| *seq);
+        let failed = |e: wasl_store::StoreError| PeerError::Remote(e.to_string());
+        let (rows, more, next_since, asked) = {
+            let s = self.store.lock();
+            let (rows, more) = s.index_changes_since(&pair.id, since, limit).map_err(failed)?;
+            let next_since = rows.last().map_or(since, |(_, _, seq)| *seq);
+            let asked = s.asked_deletions(&pair.id, since, next_since).map_err(failed)?;
+            (rows, more, next_since, asked)
+        };
+        let asked = (0u32..).zip(&rows).filter(|(_, (k, ..))| asked.contains(k));
+        let asked = asked.map(|(i, _)| i).collect();
         Ok(IndexPage {
             entries: rows.into_iter().map(|(k, v, _)| (k, v)).collect(),
             next_since,
             more,
             waits_for_preview: false,
+            asked,
         })
     }
 
@@ -3570,4 +4015,97 @@ pub fn shares_by_id(store: &SharedStore) -> Result<HashMap<ShareId, String>> {
         .into_iter()
         .filter_map(|(p, s)| ShareId::from_hex(&s).map(|s| (s, p)))
         .collect())
+}
+
+/// What a pull read of a peer's changes, for [`DeviceSync::judge`].
+struct PartRead<'a> {
+    remote: &'a [(String, Version)],
+    /// The deletions the peer says a person agreed to.
+    asked: &'a HashSet<String>,
+    /// Where the reading began, where this pull did, and where the next page is.
+    begun: u64,
+    start: u64,
+    next: u64,
+    truncated: bool,
+}
+
+/// The files that come with a reading: a deletion beside one of them may be half of a rename.
+#[derive(Default)]
+struct Arrivals {
+    /// Their names as this disk compares them, with the content each has.
+    names: HashMap<String, Option<String>>,
+    /// How many times each content that is here comes.
+    texts: HashMap<String, usize>,
+    /// The ones that are not here yet.
+    new: u32,
+}
+
+/// The deletions on `page` that a person agreed to.
+fn asked_on(page: &IndexPage) -> HashSet<String> {
+    let at = page.asked.iter().filter_map(|i| page.entries.get(*i as usize));
+    at.filter(|(_, v)| v.deleted).map(|(k, _)| k.clone()).collect()
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// The files of the folder as the other devices know it from this one.
+fn live_files(index: &Index) -> u32 {
+    let live = |e: &&IndexEntry| e.seq > 0 && !e.version.deleted && !e.version.is_dir;
+    count(index.entries.values().filter(live).count())
+}
+
+/// Says in `s` that `stop` holds the sync.
+fn stopped_by(s: &mut PlanSummary, (block, words): Stop) {
+    s.blocked_reason = Some(block.reason);
+    s.blocked_kind = Some(block.kind);
+    s.blocked_side = block.side;
+    s.blocked_percent = block.percent;
+    s.blocked_count = block.count;
+    s.held = Some(words);
+}
+
+/// Brings `pair`'s status and its stored stop in line with what is held between its devices, and
+/// returns the summary of a stop the person still has to answer. A stop of Drive's own stays as it is:
+/// one answer is for both.
+pub fn settle_stop(s: &Store, pair: &Pair, summary: &PlanSummary, now: i64) -> Result<Option<PlanSummary>> {
+    let Some(mut st) = s.get_pair(&pair.id)?.map(|p| p.status) else {
+        return Ok(None);
+    };
+    let (before, holds) = (st.clone(), s.device_holds(&pair.id)?);
+    let open = holds.open().cloned().map(|stop| {
+        let mut summary = summary.clone();
+        let on = match stop.0.side {
+            Some(wasl_core::BlockSide::Devices) => &mut summary.delete_remote,
+            _ => &mut summary.delete_local,
+        };
+        *on = (*on).max(stop.0.count);
+        stopped_by(&mut summary, stop);
+        summary
+    });
+    match &open {
+        Some(summary) => {
+            if holds.shown || !st.pending_approval || s.blocked_plan(&pair.id)?.is_none() {
+                let reason = summary.blocked_reason.clone().unwrap_or_default();
+                let json = serde_json::to_string(summary).unwrap_or_default();
+                s.put_blocked_plan(&pair.id, &reason, &json, now)?;
+                s.change_device_holds(&pair.id, |h| h.shown = true)?;
+                st.pending_approval = true;
+            }
+        }
+        None if holds.shown || pair.route == wasl_core::Route::Devices => {
+            st.pending_approval = false;
+            s.delete_blocked_plan(&pair.id)?;
+            s.change_device_holds(&pair.id, |h| h.shown = false)?;
+        }
+        None => {}
+    }
+    if pair.route == wasl_core::Route::Devices && !st.hold_for_preview {
+        st.approve_once = false;
+    }
+    if st != before {
+        s.set_pair_status(&pair.id, &st)?;
+    }
+    Ok(open)
 }

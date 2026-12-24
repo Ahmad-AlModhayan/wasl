@@ -31,7 +31,7 @@ use wasl_proto::plan_words::{NOTE_NAMES, dot_folder, own_files_first};
 use wasl_proto::status::DRIVE_FULL_PAUSE;
 use wasl_proto::words::{Lang, Values};
 use wasl_proto::{Note, PlanReason, ReasonWords};
-use wasl_store::{BinSide, EventLevel, Pair, PairStatus, RunEvent, RunStats, SharedStore, Store};
+use wasl_store::{BinSide, EventLevel, Pair, RunEvent, RunStats, SharedStore, Store};
 
 /// What the platform provides.
 pub trait Environment: Send + Sync {
@@ -602,17 +602,10 @@ impl Engine {
     /// once (FR-F2, FR-F3).
     pub fn approve_once(&self, pair_id: &str) -> Result<()> {
         let s = self.store.lock();
-        let p = s
-            .get_pair(pair_id)?
-            .ok_or_else(|| EngineError::NotFound(format!("pair {pair_id}")))?;
-        s.set_pair_status(
-            pair_id,
-            &PairStatus {
-                approve_once: true,
-                ..p.status
-            },
-        )?;
-        Ok(())
+        if s.get_pair(pair_id)?.is_none() {
+            return Err(EngineError::NotFound(format!("pair {pair_id}")));
+        }
+        Ok(s.set_approve_once(pair_id)?)
     }
 
     pub(crate) fn pair(&self, pair_id: &str) -> Result<Pair> {
@@ -932,6 +925,7 @@ impl Engine {
                     &serde_json::to_string(&summary).unwrap_or_default(),
                     self.clock.now_ms(),
                 )?;
+                s.change_device_holds(&pair.id, |h| h.shown = false)?;
                 let mut st = s.get_pair(&pair.id)?.map(|p| p.status).unwrap_or_default();
                 st.pending_approval = true;
                 s.set_pair_status(&pair.id, &st)?;
@@ -956,6 +950,13 @@ impl Engine {
                 st.hold_for_preview = false;
                 s.set_pair_status(&pair.id, &st)?;
                 s.delete_blocked_plan(&pair.id)?;
+                // What another device wants deleted here still waits for its answer. What is gone from
+                // here is judged again by the devices part.
+                s.change_device_holds(&pair.id, |h| {
+                    h.shown = false;
+                    h.here = None;
+                })?;
+                crate::devices::settle_stop(&s, pair, &PlanSummary::default(), self.clock.now_ms())?;
             }
         }
 
@@ -1467,6 +1468,7 @@ impl Engine {
             local_rel_by_key,
             remote: remote_by_key,
             taken,
+            asked: self.store.lock().asked_deletions(&pair.id, 0, i64::MAX as u64)?,
         };
         for k in input.remote.keys().cloned().collect::<Vec<_>>() {
             if !input.local_rel_by_key.contains_key(&k) {
@@ -1983,9 +1985,6 @@ impl Engine {
         name_rules: wasl_core::names::NameRules,
     ) -> Result<PlannerConfig> {
         let s = self.store.lock();
-        let num = |key: &str, default: u32| -> Result<u32> {
-            Ok(s.setting(key)?.and_then(|v| v.parse().ok()).unwrap_or(default))
-        };
         Ok(PlannerConfig {
             mode: pair.method,
             conflict_policy: pair.conflict_policy,
@@ -1994,11 +1993,8 @@ impl Engine {
             docs_export: pair.docs_export,
             docs_format: pair.docs_format,
             guards: GuardConfig {
-                mass_delete_guard: pair.mass_delete_guard,
-                mass_delete_min_files: num("mass_delete_min_files", 20)?,
-                mass_delete_threshold_percent: num("mass_delete_threshold_percent", 5)?,
-                first_merge_guard: true,
                 approved_once: approve,
+                ..guard_config(&s, pair)?
             },
             name_rules,
         })
@@ -2600,4 +2596,18 @@ fn path_filter(pair: &Pair) -> PathFilter {
     .with_ordered(OrderedRules::new(
         pair.ordered_rules.as_deref().unwrap_or_default(),
     ))
+}
+
+/// The mass-delete guard as the settings and `pair` have it; the same for Drive and between devices.
+pub(crate) fn guard_config(s: &Store, pair: &Pair) -> Result<GuardConfig> {
+    let num = |key: &str, default: u32| -> Result<u32> {
+        Ok(s.setting(key)?.and_then(|v| v.parse().ok()).unwrap_or(default))
+    };
+    Ok(GuardConfig {
+        mass_delete_guard: pair.mass_delete_guard,
+        mass_delete_min_files: num("mass_delete_min_files", 20)?,
+        mass_delete_threshold_percent: num("mass_delete_threshold_percent", 5)?,
+        first_merge_guard: true,
+        approved_once: false,
+    })
 }

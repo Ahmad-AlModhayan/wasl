@@ -18,6 +18,7 @@ mod agent_undo;
 mod backup;
 mod baseline;
 mod bin;
+mod device_holds;
 mod devices;
 mod drive_cache;
 mod history;
@@ -45,6 +46,7 @@ pub use agent_undo::{
 };
 pub use baseline::RACY_MS;
 pub use bin::{BinEntry, BinSide, NewBinEntry, OVERWRITTEN};
+pub use device_holds::{Answer, DeviceHolds, Reading};
 pub use devices::{ChunkRow, IndexRow, OLD_INDEX_LIMIT, ScanNotes};
 pub use history::{ConflictRecord, EventLevel, RunEvent, RunRecord, RunStats};
 pub use introductions::{NewOffer, OfferState, ReceivedOffer};
@@ -80,6 +82,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0017_find_by.sql"),
     include_str!("../migrations/0018_device_news.sql"),
     include_str!("../migrations/0019_other_parents.sql"),
+    include_str!("../migrations/0020_device_holds.sql"),
 ];
 
 /// Schema versions whose migration rebuilds a table other tables point at. SQLite's way: foreign

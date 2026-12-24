@@ -1010,12 +1010,20 @@ impl WaslEngine {
 
     /// Everything a stopped plan would delete ("Review deletions").
     pub async fn deletion_review(&self, pair_id: String) -> Result<DeletionReview, WaslError> {
-        Ok(self.engine.deletion_review(&pair_id).await?)
+        let devices = self.devices();
+        let review = self
+            .pairs
+            .deletion_review(&self.engine, devices.as_deref(), &pair_id);
+        Ok(review.await?)
     }
 
     /// Copies everything a stopped plan would delete back to the side that lost it.
     pub async fn restore_deletions(&self, pair_id: String) -> Result<u32, WaslError> {
-        let restored = self.engine.restore_deletions(&pair_id).await;
+        let devices = self.devices();
+        let restored = self
+            .pairs
+            .restore_deletions(&self.engine, devices.as_deref(), &pair_id)
+            .await;
         self.touched();
         Ok(restored?)
     }

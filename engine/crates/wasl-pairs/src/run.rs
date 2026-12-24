@@ -4,7 +4,7 @@ use crate::Pairs;
 use std::collections::HashMap;
 use wasl_core::{Route, RunStatus, SyncMode};
 use wasl_devices::Devices;
-use wasl_engine::{Engine, EngineError, HOLD_MESSAGE, Preview, RunOutcome, STOPPED, Trigger};
+use wasl_engine::{DeletionReview, Engine, EngineError, HOLD_MESSAGE, Preview, RunOutcome, STOPPED, Trigger};
 use wasl_store::Pair;
 
 /// Why a Devices-only pair didn't run: this device takes no part in device sync now.
@@ -283,6 +283,47 @@ impl Pairs {
         }
     }
 
+    /// Everything the pair's next run would delete, for "Review deletions".
+    pub async fn deletion_review(
+        &self,
+        engine: &Engine,
+        devices: Option<&Devices>,
+        pair_id: &str,
+    ) -> wasl_engine::Result<DeletionReview> {
+        let pair = self.store.lock().get_pair(pair_id)?;
+        let shown = self.store.lock().device_holds(pair_id)?.shown;
+        match pair.filter(|p| p.route == Route::Devices || (p.route == Route::DriveAndDevices && shown)) {
+            Some(pair) => with(devices)?.deletion_review(&pair).await,
+            None => engine.deletion_review(pair_id).await,
+        }
+    }
+
+    /// Takes back what a stopped run would delete: every file goes back to where it is missing.
+    /// Returns how many files came back.
+    pub async fn restore_deletions(
+        &self,
+        engine: &Engine,
+        devices: Option<&Devices>,
+        pair_id: &str,
+    ) -> wasl_engine::Result<u32> {
+        let (pair, holds) = {
+            let s = self.store.lock();
+            (s.get_pair(pair_id)?, s.device_holds(pair_id)?)
+        };
+        let Some(pair) = pair.filter(|p| p.route != Route::Drive) else {
+            return engine.restore_deletions(pair_id).await;
+        };
+        let mut back = 0;
+        // Drive's own stop first: files that are gone from here come back from there.
+        if pair.route == Route::DriveAndDevices && pair.status.pending_approval && !holds.shown {
+            back = engine.restore_deletions(pair_id).await?;
+            if holds.from.values().all(|r| r.stop.is_none()) {
+                return Ok(back);
+            }
+        }
+        Ok(back + with(devices)?.restore_deletions(&pair).await?)
+    }
+
     async fn run_with_devices_only(
         &self,
         devices: Option<&Devices>,
@@ -315,9 +356,19 @@ impl Pairs {
             } {
                 return PairRun::devices(skipped(&e.to_string()));
             }
+        } else if trigger == Trigger::Preview
+            // Started from a preview that shows a stop: that is the answer to it, as with Drive.
+            && let Err(e) = self.store.lock().set_approve_once(&pair.id)
+        {
+            return PairRun::devices(skipped(&e.to_string()));
         }
         PairRun::devices(devices.sync_pair(pair, trigger).await)
     }
+}
+
+/// This device in the group, or why nothing can be done with the others.
+fn with(devices: Option<&Devices>) -> wasl_engine::Result<&Devices> {
+    devices.ok_or_else(|| EngineError::said("refused.devices_off", Default::default()))
 }
 
 /// Why the person's own switches keep the pair from running, by the rule `Engine::sync` applies.
@@ -370,6 +421,10 @@ fn then(first: RunOutcome, second: RunOutcome) -> RunOutcome {
 /// Drive's, unless both say the same (a pair held for its preview).
 fn merge(drive: RunOutcome, devices: RunOutcome) -> RunOutcome {
     let mut out = drive;
+    // The devices stopped to ask: that is what the person has to see of this run.
+    if devices.status == RunStatus::Blocked && !matches!(out.status, RunStatus::Blocked | RunStatus::Failed) {
+        return devices;
+    }
     if matches!(devices.status, RunStatus::Failed | RunStatus::Partial) && out.status == RunStatus::Success {
         out.status = RunStatus::Partial;
         // A passing cause is retried only for a pair whose runs are the devices' own.

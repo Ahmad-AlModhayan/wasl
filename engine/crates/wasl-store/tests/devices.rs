@@ -196,7 +196,8 @@ fn news_stays_until_each_device_was_told_of_the_last_of_it() {
     assert!(s.device_news(Some("q")).unwrap().is_empty());
 
     // Something more comes up while X is being told.
-    s.save_pull("p", &idx, (&[], &[]), "Y", Some(4), true).unwrap();
+    s.save_pull("p", &idx, (&[], &[]), "Y", Some(4), true, None)
+        .unwrap();
     assert_eq!(4, s.peer_since("p", "Y").unwrap());
     s.spread_device_news(None, &members).unwrap();
     s.device_told("p", "X", 1).unwrap();

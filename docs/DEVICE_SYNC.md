@@ -176,8 +176,8 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
 - **Limits.** A device on a release before this rule doesn't announce again, so with one in the
   group two versions made at the same time can still stay different until one is edited. A deletion
   of more items than one pull reads (200,000) can bring a deleted folder back, empty.
-- **Safety** stays where it is: guards (FR-S*) run on the plan, every overwrite and delete goes
-  through the bin, mass-delete and first-merge holds apply.
+- **Safety:** every overwrite and delete goes through the bin, and many deletions at once are asked
+  about first (§4.1). What Drive would do is judged on its own plan (FR-S*).
 - The comparison is pure (no I/O) and property-tested: any interleaving of edits on 3 devices and
   Drive, delivered in any order, converges to one state; no change is lost except as a conflict
   copy; a delete is never undone by a stale peer.
@@ -225,6 +225,43 @@ participant with `wasl.vv` (above) replaces it later without changing the device
 baseline under another path, unchanged on the device since the last sync, with its new place free,
 is renamed locally and the baseline moves with it, so nothing is downloaded or binned. Android's
 folder picker renames only within one folder; a move there falls back to download and bin.
+
+### 4.1 Many deletions at once
+
+A sync that would delete more than 20 files, or at least 5 that are more than 5% of the folder, or that
+would empty a folder that was synced before, asks once before it does. The limits are the settings
+`mass_delete_min_files` and `mass_delete_threshold_percent`; a folder can turn the question off
+(`mass_delete_guard`). They are the same as for Drive (`wasl_core::guards`).
+
+- **Where the files went missing.** The scan finds them gone. If that is too many, it doesn't record it:
+  the index keeps them as they were, so no other device hears of it, and nothing fetches them back. The
+  rest of the scan counts as usual. The run ends as `BLOCKED`, and the folder needs the person.
+- **Where deletions arrive.** Before a pull changes anything, it counts the files here that it would
+  delete and that nobody was asked about. If they are too many they stay, with the folders above them,
+  and the rest is taken. The other device's changes are then read again from the same point at every run,
+  so the answer reaches all of them, and a device that changed its mind needs none.
+- **What doesn't count.** A file that only has another name now: a renamed folder is no question. A file a
+  rule leaves out. A file that is gone on both sides already.
+- **A pull in parts** reads on to the end first, only to count, as soon as one part would delete
+  something. The answer is for the whole reading, also when a pull is stopped in the middle.
+- **Yes** (`approve_once`) records or carries out the deletions. **Restore** brings back what is gone from
+  here, from a device that has it, and makes a version newer than the deletion of what is still here, so
+  it goes back to the others. A device that is away does its part when it is back. Files put back by hand
+  end the question by themselves.
+- **One question.** Each deletion a person said yes to is marked, and the mark goes along on the index page
+  (`asked`: the positions of those entries, left out when there are none). A device that reads a marked
+  deletion doesn't count it, and passes the mark on. A file that is back loses its mark. A folder that also
+  syncs with Drive has one stop: the answer is for both, and Drive's guard leaves out marked deletions,
+  only those.
+- **What is asked although it was small.** Each unmarked deletion counts where it arrives. Two deletions of
+  15 files each ask nothing on the device that makes them, but a device that was away gets 30 at once and
+  asks.
+- **Earlier releases** neither send nor read the mark. Deletions from one are judged where they arrive.
+  One that receives them deletes as it always did.
+- **What the mark doesn't protect against.** It is the word of a device in the person's own group. One that
+  marks deletions nobody agreed to can have them carried out here without a question, as it can already
+  replace the text of every file. The files go to this device's bin either way.
+- **Preview** judges in the same way and shows the same stop.
 
 ## 5. Chunked transfer (`wasl-chunk`)
 

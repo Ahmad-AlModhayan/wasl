@@ -185,20 +185,10 @@ impl Engine {
         let p = self
             .prepare(&pair, false, &tracker, &Arc::new(CancelToken::default()), false)
             .await?;
-        let deletions: Vec<&Action> = p.plan.actions.iter().filter(|a| a.is_delete()).collect();
-        let is_dir = |a: &Action| {
-            matches!(
-                a,
-                Action::DeleteLocal { is_dir: true, .. } | Action::DeleteRemote { is_dir: true, .. }
-            )
-        };
-        let on_drive = |a: &Action| matches!(a, Action::DeleteRemote { .. });
-        let dirs: Vec<&str> = deletions.iter().filter(|a| is_dir(a)).map(|a| a.key()).collect();
-        let under_deleted_dir = |k: &str| dirs.iter().any(|d| k != *d && k.starts_with(&format!("{d}/")));
         let size_of = |a: &Action| -> u64 {
             let k = a.key();
             let base = p.input.baseline.get(k);
-            if on_drive(a) {
+            if matches!(a, Action::DeleteRemote { .. }) {
                 p.input
                     .remote
                     .get(k)
@@ -214,48 +204,7 @@ impl Engine {
                     .unwrap_or(0)
             }
         };
-        let files: Vec<&&Action> = deletions.iter().filter(|a| !is_dir(a)).collect();
-        let mut items = Vec::new();
-        for d in deletions
-            .iter()
-            .filter(|a| is_dir(a) && !under_deleted_dir(a.key()))
-        {
-            let inside: Vec<&&&Action> = files
-                .iter()
-                .filter(|f| f.key().starts_with(&format!("{}/", d.key())))
-                .collect();
-            items.push(PendingDeletion {
-                key: d.key().to_owned(),
-                name: name_of(d.key()).to_owned(),
-                folder: parent_of(d.key()).to_owned(),
-                is_dir: true,
-                files: inside.len() as u32,
-                bytes: inside.iter().map(|f| size_of(f)).sum(),
-                on_drive: on_drive(d),
-                on_other_devices: false,
-            });
-        }
-        for f in files.iter().filter(|f| !under_deleted_dir(f.key())) {
-            items.push(PendingDeletion {
-                key: f.key().to_owned(),
-                name: name_of(f.key()).to_owned(),
-                folder: parent_of(f.key()).to_owned(),
-                is_dir: false,
-                files: 1,
-                bytes: size_of(f),
-                on_drive: on_drive(f),
-                on_other_devices: false,
-            });
-        }
-        items.sort_by_key(|i| (!i.is_dir, i.key.to_lowercase()));
-        Ok(DeletionReview {
-            summary: p.plan.summary.clone(),
-            files_on_drive: files.iter().filter(|f| on_drive(f)).count() as u32,
-            files_on_device: files.iter().filter(|f| !on_drive(f)).count() as u32,
-            bytes: files.iter().map(|f| size_of(f)).sum(),
-            files_on_other_devices: 0,
-            items,
-        })
+        Ok(review(&p.plan, size_of, false))
     }
 
     /// "Restore": copies every file the stopped plan would delete back to the side that lost it,
@@ -337,6 +286,7 @@ impl Engine {
                 s.set_pair_status(pair_id, &st)?;
             }
             s.delete_blocked_plan(pair_id)?;
+            s.change_device_holds(pair_id, |h| (h.here, h.shown) = (None, false))?;
         }
         Ok(stats.uploaded + stats.downloaded)
     }
@@ -856,5 +806,63 @@ impl Engine {
     /// The device copy's conflict name for a file, as the executor would make it now.
     pub fn conflict_copy_name(&self, name: &str) -> String {
         conflict_name(name, &self.config.device_name, &self.clock.stamp())
+    }
+}
+
+/// What `plan` would delete, for the person to look at. `between_devices`: what is gone from here
+/// would be deleted on the other devices, not on Drive.
+pub fn review(plan: &SyncPlan, size_of: impl Fn(&Action) -> u64, between_devices: bool) -> DeletionReview {
+    let deletions: Vec<&Action> = plan.actions.iter().filter(|a| a.is_delete()).collect();
+    let is_dir = |a: &Action| {
+        matches!(
+            a,
+            Action::DeleteLocal { is_dir: true, .. } | Action::DeleteRemote { is_dir: true, .. }
+        )
+    };
+    let on_drive = |a: &Action| matches!(a, Action::DeleteRemote { .. });
+    let dirs: Vec<&str> = deletions.iter().filter(|a| is_dir(a)).map(|a| a.key()).collect();
+    let under_deleted_dir = |k: &str| dirs.iter().any(|d| k != *d && k.starts_with(&format!("{d}/")));
+    let files: Vec<&&Action> = deletions.iter().filter(|a| !is_dir(a)).collect();
+    let mut items = Vec::new();
+    for d in deletions
+        .iter()
+        .filter(|a| is_dir(a) && !under_deleted_dir(a.key()))
+    {
+        let inside: Vec<&&&Action> = files
+            .iter()
+            .filter(|f| f.key().starts_with(&format!("{}/", d.key())))
+            .collect();
+        items.push(PendingDeletion {
+            key: d.key().to_owned(),
+            name: name_of(d.key()).to_owned(),
+            folder: parent_of(d.key()).to_owned(),
+            is_dir: true,
+            files: inside.len() as u32,
+            bytes: inside.iter().map(|f| size_of(f)).sum(),
+            on_drive: on_drive(d) && !between_devices,
+            on_other_devices: on_drive(d) && between_devices,
+        });
+    }
+    for f in files.iter().filter(|f| !under_deleted_dir(f.key())) {
+        items.push(PendingDeletion {
+            key: f.key().to_owned(),
+            name: name_of(f.key()).to_owned(),
+            folder: parent_of(f.key()).to_owned(),
+            is_dir: false,
+            files: 1,
+            bytes: size_of(f),
+            on_drive: on_drive(f) && !between_devices,
+            on_other_devices: on_drive(f) && between_devices,
+        });
+    }
+    items.sort_by_key(|i| (!i.is_dir, i.key.to_lowercase()));
+    let away = files.iter().filter(|f| on_drive(f)).count() as u32;
+    DeletionReview {
+        summary: plan.summary.clone(),
+        files_on_drive: if between_devices { 0 } else { away },
+        files_on_device: files.iter().filter(|f| !on_drive(f)).count() as u32,
+        bytes: files.iter().map(|f| size_of(f)).sum(),
+        files_on_other_devices: if between_devices { away } else { 0 },
+        items,
     }
 }

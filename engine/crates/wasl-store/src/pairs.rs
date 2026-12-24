@@ -278,6 +278,7 @@ impl Store {
             &[
                 "device_index",
                 "device_index_meta",
+                "device_holds",
                 "peer_progress",
                 "device_news",
                 "chunk_lists",
@@ -518,7 +519,7 @@ impl Store {
     pub fn set_approve_once(&self, pair_id: &str) -> Result<()> {
         self.conn
             .execute("UPDATE pairs SET approve_once = 1 WHERE id = ?1", [pair_id])?;
-        Ok(())
+        self.answer_device_holds(pair_id, crate::Answer::Approve)
     }
 
     /// Takes back the start of a Drive side that waits for its turn

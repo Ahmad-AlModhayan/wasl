@@ -38,8 +38,8 @@ use wasl_chunk::{ChunkList, Hash};
 use wasl_core::conditions::{DeviceState, blocker};
 use wasl_core::{ErrorKind, FindBy, PlanSummary, RunStatus};
 use wasl_engine::{
-    CONDITIONS_MESSAGE, DeviceService, DeviceSync, EngineError, Phase, Preview, PreviewWatch, RunOutcome,
-    SystemClock, Trigger,
+    CONDITIONS_MESSAGE, Clock, DeletionReview, DeviceService, DeviceSync, EngineError, Phase, Preview,
+    PreviewWatch, RunOutcome, SystemClock, Trigger,
 };
 use wasl_fs::LocalFs;
 use wasl_net::compress;
@@ -56,7 +56,7 @@ use wasl_proto::{
     devices::{UNNAMED_DEVICE, fit_name},
 };
 use wasl_proto::{Note, RetryPolicy};
-use wasl_store::{LogValue, NewOffer, OfferState, Pair, RunStats, SharedStore};
+use wasl_store::{Answer, LogValue, NewOffer, OfferState, Pair, RunStats, SharedStore};
 
 use crate::addresses::AddressBook;
 use crate::status::{DeviceInfo, DevicePort, LinkPath, OfferInfo, OfferStatus, PairSharing};
@@ -3195,7 +3195,7 @@ impl Devices {
                 Ok(mut r) => {
                     rest.synced_with.insert(peer);
                     rest.failed.remove(&peer);
-                    let moved = r.taken + r.renamed + r.conflicts > 0;
+                    let moved = r.taken + r.renamed + r.conflicts + r.restored > 0;
                     if cut {
                         (r.deferred, r.held) = (0, 0);
                         r.open_here.clear();
@@ -3222,6 +3222,15 @@ impl Devices {
         // What changed here since each device was last told, in this run or an earlier one. Waited for:
         // a phone may stop this app as soon as the run is over.
         self.tell_news(Some(&pair.id)).await;
+        let stop = match self.settle(&sync, pair, rest) {
+            Ok(stop) => stop,
+            Err(e) => return (failed(e), scan.ignored),
+        };
+        if let Some(summary) = stop {
+            let mut held = outcome(RunStatus::Blocked, summary.blocked_reason.clone());
+            held.summary = Some(summary);
+            return (held, scan.ignored);
+        }
         if rest.synced_with.is_empty() && rest.failed.is_empty() {
             // Nothing was synced: no device that has this folder is connected (#148).
             return (outcome(RunStatus::Skipped, Some(NO_PEER.into())), scan.ignored);
@@ -3309,6 +3318,52 @@ impl Devices {
     }
 
     /// Stops discovery, the group exchange and the endpoint.
+    /// After the pulls: whether the person has to be asked about deletions, or still has to answer.
+    /// Returns what the run did, with the stop.
+    fn settle(
+        &self,
+        sync: &DeviceSync,
+        pair: &Pair,
+        rest: &mut Rest,
+    ) -> wasl_engine::Result<Option<PlanSummary>> {
+        let (stop, more) = sync.stop_here()?;
+        // Another device deleted most of the same files: too few are left to ask about.
+        rest.more |= more && stop.is_none();
+        let s = self.store.lock();
+        s.change_device_holds(&pair.id, |h| {
+            h.here = stop;
+            h.next_run &= rest.synced_with.is_empty();
+        })?;
+        wasl_engine::settle_stop(&s, pair, &rest.summary, SystemClock.now_ms())
+    }
+
+    /// What `pair`'s next run would delete here or on the other devices, for the person to look at.
+    pub async fn deletion_review(&self, pair: &Pair) -> wasl_engine::Result<DeletionReview> {
+        let p = self.preview(pair).await?;
+        let size = |a: &wasl_core::Action| p.sizes.get(a.key()).copied().unwrap_or(0);
+        Ok(wasl_engine::review(&p.plan, size, true))
+    }
+
+    /// Takes back the deletions that wait for an answer in `pair`: what is gone from here comes back
+    /// from a device that has it, and what another device deleted goes back to it. A device that is
+    /// away does its part when it is back. Returns how many files are back now.
+    pub async fn restore_deletions(&self, pair: &Pair) -> wasl_engine::Result<u32> {
+        let asked = {
+            let s = self.store.lock();
+            s.answer_device_holds(&pair.id, Answer::Restore)?;
+            wasl_engine::settle_stop(&s, pair, &PlanSummary::default(), SystemClock.now_ms())?;
+            s.device_holds(&pair.id)?.from
+        };
+        let run = self.sync_pair(pair, Trigger::Manual).await;
+        let left = self.store.lock().device_holds(&pair.id)?.from;
+        let stops = asked.iter().filter(|(peer, _)| !left.contains_key(*peer));
+        let back: u32 = stops
+            .filter_map(|(_, r)| r.stop.as_ref())
+            .map(|(b, _)| b.count)
+            .sum();
+        Ok(back + run.summary.map_or(0, |s| s.downloads))
+    }
+
     pub fn close(&self) {
         for t in self.tasks().drain(..) {
             t.abort();

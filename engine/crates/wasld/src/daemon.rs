@@ -1148,10 +1148,12 @@ impl Daemon {
                 ok(())
             }
             Request::DeletionReview { pair_id } => {
-                ok(e.deletion_review(&pair_id).await.map_err(engine_err)?)
+                let review = self.pairs.deletion_review(e, self.devices.as_deref(), &pair_id);
+                ok(review.await.map_err(engine_err)?)
             }
             Request::RestoreDeletions { pair_id } => {
-                let n = e.restore_deletions(&pair_id).await.map_err(engine_err)?;
+                let restored = self.pairs.restore_deletions(e, self.devices.as_deref(), &pair_id);
+                let n = restored.await.map_err(engine_err)?;
                 self.emit(Event::Changed);
                 ok(n)
             }

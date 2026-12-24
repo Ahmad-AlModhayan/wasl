@@ -167,6 +167,9 @@ pub struct PlanInput {
     /// there: a device file a rule ignores, a name left out as a clash, a synced file held back.
     #[serde(default)]
     pub taken: std::collections::BTreeSet<String>,
+    /// Keys whose deletion here a person agreed to when Wasl stopped to ask, on this device or
+    /// another: the guard doesn't ask about them again.
+    pub asked: std::collections::HashSet<String>,
 }
 
 impl PlanInput {

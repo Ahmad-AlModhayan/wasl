@@ -1120,7 +1120,7 @@ impl<'a> Ctx<'a> {
             .count() as u32;
         let delete_remote_files = actions
             .iter()
-            .filter(|a| matches!(a, Action::DeleteRemote { is_dir: false, .. }))
+            .filter(|a| matches!(a, Action::DeleteRemote { is_dir: false, key, .. } if !input.asked.contains(key)))
             .count() as u32;
         let block = guards::evaluate(
             &cfg.guards,

@@ -27,7 +27,7 @@
 
 use crate::vv::{Causality, ShortId, VersionVector};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// One version of a file or folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +69,10 @@ pub struct IndexEntry {
     /// carry the same time: the next scan reads it again (git's racy-clean rule).
     #[serde(default)]
     pub read_again: bool,
+    /// A deletion a person said yes to when Wasl stopped to ask, here or on the device it came from.
+    /// Any new version, a file that is back among them, starts without it.
+    #[serde(default)]
+    pub asked: bool,
 }
 
 /// How near a file's modification time may be to the moment it was read before that time stops
@@ -152,6 +156,7 @@ impl Index {
                 local_size,
                 local_mtime,
                 read_again: false,
+                asked: false,
             },
         );
     }
@@ -217,6 +222,48 @@ impl Index {
             .collect();
         out.sort_by_key(|(s, _, _)| *s);
         out.into_iter().map(|(_, k, v)| (k, v)).collect()
+    }
+
+    /// What [`Index::apply_scan`] would record as deleted for `scan`: the files, and the folders. A
+    /// file that only has another name now is not among them: the scan has its content under a name
+    /// that is new or had another content.
+    pub fn gone(&self, scan: &[Scanned]) -> (Vec<String>, Vec<String>) {
+        let seen: HashSet<&str> = scan.iter().map(|s| s.key.as_str()).collect();
+        let mut appeared: HashMap<&str, usize> = HashMap::new();
+        for s in scan.iter().filter(|s| !s.is_dir) {
+            let Some(h) = s.hash.as_deref() else { continue };
+            let same = self
+                .get(&s.key)
+                .is_some_and(|v| !v.deleted && !v.is_dir && v.hash.as_deref() == Some(h) && v.size == s.size);
+            if !same {
+                *appeared.entry(h).or_default() += 1;
+            }
+        }
+        let (mut files, mut folders) = (Vec::new(), Vec::new());
+        // In the order of `apply_scan`, so both pair the same names.
+        for (k, e) in self.entries.iter().rev() {
+            if e.version.deleted || seen.contains(k.as_str()) {
+                continue;
+            }
+            if e.version.is_dir {
+                folders.push(k.clone());
+                continue;
+            }
+            match e.version.hash.as_deref().and_then(|h| appeared.get_mut(h)) {
+                Some(n) if *n > 0 => *n -= 1,
+                _ => files.push(k.clone()),
+            }
+        }
+        (files, folders)
+    }
+
+    /// Marks the deletions of `keys` as ones a person agreed to.
+    pub fn mark_asked<'a>(&mut self, keys: impl IntoIterator<Item = &'a String>) {
+        for k in keys {
+            if let Some(e) = self.entries.get_mut(k).filter(|e| e.version.deleted) {
+                e.asked = true;
+            }
+        }
     }
 
     /// Turns the folder as scanned into versions: a new or changed item gets a version ticked by

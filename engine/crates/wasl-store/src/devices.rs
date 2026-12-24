@@ -118,7 +118,7 @@ impl Store {
             return Ok(None);
         };
         let mut stmt = self.conn.prepare_cached(
-            "SELECT key, is_dir, deleted, hash, size, mtime, vv, author, seq, local_size, local_mtime
+            "SELECT key, is_dir, deleted, hash, size, mtime, vv, author, seq, local_size, local_mtime, asked
              FROM device_index WHERE pair_id = ?1",
         )?;
         let mut rows = stmt.query([pair_id])?;
@@ -146,6 +146,7 @@ impl Store {
                     local_size: to_u64(r.get(9)?),
                     local_mtime,
                     read_again,
+                    asked: r.get(11)?,
                 },
             );
         }
@@ -196,7 +197,9 @@ impl Store {
 
     /// [`Store::save_index`] for a pull from `from`: also how far its index was read, unless some of
     /// it waits (`since`), and that the others are to be told (`news`). All of it or nothing.
-    /// `only` and `removed` are the ones of [`Store::save_index`].
+    /// `only` and `removed` are the ones of [`Store::save_index`]. `reading`: how the device's changes
+    /// go on being read, when this pull was not all of it.
+    #[allow(clippy::too_many_arguments)]
     pub fn save_pull(
         &mut self,
         pair_id: &str,
@@ -205,12 +208,14 @@ impl Store {
         from: &str,
         since: Option<u64>,
         news: bool,
+        reading: Option<crate::Reading>,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
         write_index(&tx, pair_id, index, Some(only), removed)?;
         if let Some(since) = since {
             put_since(&tx, pair_id, from, since)?;
         }
+        crate::device_holds::put_reading(&tx, pair_id, from, reading)?;
         if news {
             put_news(&tx, pair_id, EVERYONE, false)?;
         }
@@ -507,13 +512,15 @@ fn write_index(
     {
         let mut put = tx.prepare_cached(
             "INSERT INTO device_index
-               (pair_id, key, is_dir, deleted, hash, size, mtime, vv, author, seq, local_size, local_mtime)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+               (pair_id, key, is_dir, deleted, hash, size, mtime, vv, author, seq, local_size, local_mtime,
+                asked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT (pair_id, key) DO UPDATE SET
                is_dir = excluded.is_dir, deleted = excluded.deleted, hash = excluded.hash,
                size = excluded.size, mtime = excluded.mtime, vv = excluded.vv,
                author = excluded.author, seq = excluded.seq,
-               local_size = excluded.local_size, local_mtime = excluded.local_mtime",
+               local_size = excluded.local_size, local_mtime = excluded.local_mtime,
+               asked = excluded.asked",
         )?;
         let picked: Vec<(&String, &IndexEntry)> = match only {
             None => index.entries.iter().collect(),
@@ -537,6 +544,7 @@ fn write_index(
                 to_i64(e.seq),
                 to_i64(e.local_size),
                 stored_time(e.local_mtime, e.read_again),
+                e.asked,
             ])?;
         }
         let mut del = tx.prepare_cached("DELETE FROM device_index WHERE pair_id = ?1 AND key = ?2")?;

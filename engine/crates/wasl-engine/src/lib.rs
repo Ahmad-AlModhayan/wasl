@@ -36,7 +36,7 @@ mod vault_v2_remote;
 
 pub use actions::{
     ConflictChoice, ConflictDetails, ConflictSide, ConflictUndo, DeletionReview, FileVersions,
-    PendingDeletion, RestoreFailure, RestoreResult, VersionEntry, VersionRef, VersionSource,
+    PendingDeletion, RestoreFailure, RestoreResult, VersionEntry, VersionRef, VersionSource, review,
 };
 pub use agent::{
     AGENT_HISTORY_MS, AGENT_REVERT, ChangesetDetails, MAX_BEGIN_COPY, MAX_SAVED_FILE, RevertReport, actor_id,
@@ -44,7 +44,7 @@ pub use agent::{
 pub use apply::{BIN_RETENTION_MS, CHANGED_SINCE_PLANNED, CHANGED_SINCE_PLANNED_MESSAGE, MAX_LOCAL_VERSIONS};
 pub use devices::{
     DeviceService, DeviceSync, MAX_PULL_BYTES, MAX_PULL_ENTRIES, PullReport, ScanReport,
-    TOMBSTONE_RETENTION_MS, same_names_note, shares_by_id,
+    TOMBSTONE_RETENTION_MS, same_names_note, settle_stop, shares_by_id,
 };
 pub use drive_remote::DriveRemote;
 pub use engine::{
