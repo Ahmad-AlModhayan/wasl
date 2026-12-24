@@ -406,7 +406,10 @@ fn bin_contents(w: &World) -> Vec<String> {
 #[tokio::test]
 async fn a_failed_overwrite_where_the_bin_cannot_copy_keeps_the_earlier_version() {
     let w = World::new();
-    *w.env.folding.lock().unwrap() = Some(Folding { android: false });
+    *w.env.folding.lock().unwrap() = Some(Folding {
+        android: false,
+        cannot_tell: false,
+    });
     w.engine
         .store()
         .lock()
@@ -427,7 +430,10 @@ async fn a_failed_overwrite_where_the_bin_cannot_copy_keeps_the_earlier_version(
 #[tokio::test]
 async fn a_failed_export_under_a_new_name_keeps_the_earlier_version() {
     let w = World::new();
-    *w.env.folding.lock().unwrap() = Some(Folding { android: false });
+    *w.env.folding.lock().unwrap() = Some(Folding {
+        android: false,
+        cannot_tell: false,
+    });
     w.engine
         .store()
         .lock()
