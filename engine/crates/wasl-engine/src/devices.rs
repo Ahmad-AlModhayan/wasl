@@ -15,7 +15,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use wasl_chunk::{ChunkList, ChunkLocation, ChunkParams, ChunkSource, Hash, plan_fetch};
@@ -113,6 +113,9 @@ pub struct PullReport {
     /// Of those, the ones whose version did not change and is only announced again. A pull that leaves
     /// something for later reads the same again, and announces them again too.
     pub said_again: usize,
+    /// Files and folders renamed here because the peer renamed them, or a folder above them, by case or
+    /// accents. What was changed or made here moved along under a name only this index has so far.
+    pub renamed: usize,
     /// Conflicts resolved here (the losing content kept as a copy or binned).
     pub conflicts: usize,
     /// Changes left for later: the local file changed since the last scan, or a step failed.
@@ -151,7 +154,7 @@ impl PullReport {
     /// something else does: the next pull reads the same again, and says the same, so two devices
     /// could go on for ever.
     fn news(&self) -> bool {
-        self.taken + self.conflicts > 0
+        self.taken + self.renamed + self.conflicts > 0
             || self.adopted > self.said_again
             || (self.said_again > 0 && self.deferred == 0)
     }
@@ -1137,10 +1140,12 @@ impl DeviceSync {
         let (mut remote, mut since, mut truncated, _) = self.collect(link, start).await?;
         let mut index = self.load_index()?;
         // The old names of a big renamed folder come after all its new ones.
+        let mut in_parts = false;
         for _ in 0..MORE_FOR_A_RENAME {
             if !truncated || !self.half_a_rename(&index, &remote) {
                 break;
             }
+            in_parts = true;
             let more;
             (more, since, truncated, _) = self.collect(link, since).await?;
             remote.extend(more);
@@ -1160,7 +1165,7 @@ impl DeviceSync {
         let (steps, leaving) = self
             .same_names(
                 &mut index,
-                &remote,
+                &PeerPage::new(&remote, truncated, in_parts),
                 &mut waiting,
                 &mut moved,
                 &mut changed,
@@ -1337,9 +1342,10 @@ impl DeviceSync {
                 // What the index says of a folder that still waits is not saved.
                 unused.retain(|k| waiting.keys.contains(k) || index.get(k).is_none_or(|l| l.deleted));
                 save_unused(&s, &self.pair.id, &unused, now)?;
-                s.remove_setting(&arriving_key)?;
-                s.remove_setting(&renaming_key(&self.pair.id))?;
             }
+            // Following a rename notes it down also when nothing in the folder was unchanged here.
+            s.remove_setting(&arriving_key)?;
+            s.remove_setting(&renaming_key(&self.pair.id))?;
         }
         Ok(report)
     }
@@ -1361,15 +1367,13 @@ impl DeviceSync {
     async fn same_names(
         &self,
         index: &mut Index,
-        remote: &[(String, Version)],
+        peer: &PeerPage<'_>,
         open: &mut Waiting,
         noted: &mut Vec<(String, Version)>,
         changed: &mut Vec<String>,
         report: &mut PullReport,
     ) -> (Vec<Step>, Leaving) {
-        use wasl_core::identity::name_key;
-        let mut steps = plan_with(index, remote, self.mode);
-        let peer = PeerPage::new(remote, report.truncated, |k| name_key(&self.lp(k)));
+        let mut steps = plan_with(index, peer.remote, self.mode);
         let theirs = &peer.versions;
         // Every live name on either side, as this disk has it: two keys that the disk would give
         // one name are one name, whatever they look like on the peer.
@@ -1477,7 +1481,7 @@ impl DeviceSync {
                     && (!we_renamed || peer_done || from_folder || new > old)
                 {
                     match self
-                        .follow_rename(index, (old, new), &peer, noted, changed, report)
+                        .follow_rename(index, (old, new), peer, noted, changed, report)
                         .await
                     {
                         Follow::Done(moved, left) => {
@@ -1488,6 +1492,7 @@ impl DeviceSync {
                         // Something in it changed since the scan, or is open: the steps would
                         // take the folder apart, so all of it waits for the next pull.
                         Follow::Later => {
+                            report.open_here.extend(self.open_inside(old));
                             waiting.insert(nk.clone());
                             continue;
                         }
@@ -1518,7 +1523,7 @@ impl DeviceSync {
         report.clashes.sort();
         report.clashes.dedup();
         if !changed.is_empty() {
-            steps = plan_with(index, remote, self.mode);
+            steps = plan_with(index, peer.remote, self.mode);
         }
         // Moved along, to go once the file steps have copied them. Where the peer has an item of its own
         // under the name, that decides.
@@ -1690,6 +1695,7 @@ impl DeviceSync {
             return Follow::CannotTell;
         }
         let theirs = &peer.versions;
+        let spelled = peer.spelled(|k| name_key(&self.lp(k)));
         let under = format!("{old}/");
         // Parents before what they hold.
         let moving: Vec<(String, IndexEntry)> = index
@@ -1741,8 +1747,7 @@ impl DeviceSync {
                     .and_then(|p| to.get(p).cloned())
                     .unwrap_or_else(|| format!("{new}{}", &k[old.len()..k.len() - name_of(k).len() - 1]));
                 let nk = name_key(&self.lp(k));
-                let theirs_here: Vec<&str> = peer
-                    .spelled
+                let theirs_here: Vec<&str> = spelled
                     .get(&nk)
                     .filter(|_| spellings[&nk] == 1)
                     .into_iter()
@@ -1777,6 +1782,20 @@ impl DeviceSync {
             }
             to.insert(k, dest);
         }
+        // What nobody changed here follows as it is. The rest does only if this device's rules pick the
+        // same items under both names: if not, it is more than a rename, and a person decides.
+        let as_it_is = !peer.in_parts
+            && moving.iter().all(|(k, e)| {
+                let now = format!("{new}{}", &k[old.len()..]);
+                unchanged(k, e)
+                    && peer_has(&now, e)
+                    && index
+                        .get(&now)
+                        .is_none_or(|v| v.vv.compare(&theirs[now.as_str()].vv) == Causality::DominatedBy)
+            });
+        if !as_it_is && !self.rules_pick_the_same(old, &to) {
+            return Follow::CannotTell;
+        }
         // Deletions first, deepest first. A folder that still holds something moves along.
         let mut holds: HashSet<&str> = HashSet::new();
         let mut later: HashSet<&str> = HashSet::new();
@@ -1784,11 +1803,7 @@ impl DeviceSync {
         for (k, e) in moving.iter().rev() {
             let k = k.as_str();
             if dropped.contains(k) && !(e.version.is_dir && holds.contains(k)) {
-                let moved_on = e
-                    .version
-                    .hash
-                    .as_deref()
-                    .is_some_and(|h| peer.contents.contains(h));
+                let moved_on = e.version.hash.as_deref().is_some_and(|h| peer.has_content(h));
                 if moved_on || holds_later.contains(k) {
                     later.insert(k);
                     holds_later.extend(parent_of(k));
@@ -1895,6 +1910,7 @@ impl DeviceSync {
                 index.entries.remove(from);
             } else {
                 record(index, from, tomb, 0, 0);
+                report.renamed += 1;
             }
             self.copy_chunks(from, dest);
             changed.extend([from.clone(), dest.clone()]);
@@ -1909,6 +1925,39 @@ impl DeviceSync {
             .map(|(k, _)| (k.clone(), to[k.as_str()].clone()))
             .collect();
         Follow::Done(moved, left)
+    }
+
+    /// Whether the rules pick the same items of the folder `old` on the disk when each has its new name.
+    /// `to`: the new key of what the index knows; the rest goes along with its folder.
+    fn rules_pick_the_same(&self, old: &str, to: &HashMap<&str, String>) -> bool {
+        let new_key = |key: &str| {
+            let known = above(key).chain([key]).filter(|k| to.contains_key(k)).last();
+            known.map_or_else(|| key.to_owned(), |k| format!("{}{}", to[k], &key[k.len()..]))
+        };
+        let Ok(rules) = self.rules() else {
+            return false;
+        };
+        let after = rules.renamed(new_key);
+        let keys: HashMap<String, &str> = to.keys().map(|k| (self.lp(k), *k)).collect();
+        let mut todo = vec![old.to_owned()];
+        while let Some(dir) = todo.pop() {
+            let rel = self.lp(&dir);
+            // A file holds nothing, and what can't be listed is not renamed either.
+            for c in self.fs.list(&rel).unwrap_or_default() {
+                if wasl_fs::is_internal_name(&c.name) {
+                    continue;
+                }
+                let known = keys.get(&format!("{rel}/{}", c.name));
+                let key = known.map_or_else(|| format!("{dir}/{}", c.name), |k| (*k).to_owned());
+                if rules.is_ignored(&key, c.is_dir) != after.is_ignored(&new_key(&key), c.is_dir) {
+                    return false;
+                }
+                if c.is_dir {
+                    todo.push(key);
+                }
+            }
+        }
+        true
     }
 
     /// Deletes the item at `key`, which the peer deleted (`gone`) and which is unchanged here.
@@ -2338,6 +2387,27 @@ impl DeviceSync {
         false
     }
 
+    /// What a program has open ([`Self::held_open`]) of the file or folder `key` and everything in it on
+    /// the disk, also what a rule leaves out or no scan has seen: any of it keeps a folder from being
+    /// renamed.
+    fn open_inside(&self, key: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        if !cfg!(windows) {
+            return found;
+        }
+        let mut todo = vec![self.lp(key)];
+        while let Some(rel) = todo.pop() {
+            if self.held_open(&rel) {
+                found.push(rel.clone());
+            }
+            let inside = self.fs.list(&rel).unwrap_or_default();
+            let inside = inside.iter().filter(|c| !wasl_fs::is_internal_name(&c.name));
+            todo.extend(inside.map(|c| format!("{rel}/{}", c.name)));
+        }
+        found.sort();
+        found
+    }
+
     /// Before taking the winner of a conflict: keeps the local (losing) content as a conflict
     /// copy, or bins it. Whether there was such content.
     async fn resolve(
@@ -2434,27 +2504,46 @@ impl DeviceSync {
 /// What a pull read from the peer, looked up in each way the name rule needs.
 struct PeerPage<'a> {
     versions: HashMap<&'a str, &'a Version>,
-    /// The live keys by name key.
-    spelled: HashMap<String, Vec<&'a str>>,
-    /// The hashes of the live files.
-    contents: HashSet<&'a str>,
+    remote: &'a [(String, Version)],
+    /// The live keys by name key, worked out for the first rename there is to follow.
+    spelled: OnceLock<HashMap<String, Vec<&'a str>>>,
+    /// The hashes of the live files, worked out for the first file that left a renamed folder.
+    contents: OnceLock<HashSet<&'a str>>,
     /// More was left to read: a key that is not here may still exist on the peer.
     truncated: bool,
+    /// More than one pull usually reads: read on for the other half of a rename.
+    in_parts: bool,
 }
 
 impl<'a> PeerPage<'a> {
-    fn new(remote: &'a [(String, Version)], truncated: bool, name_key: impl Fn(&str) -> String) -> Self {
-        let mut spelled: HashMap<String, Vec<&str>> = HashMap::new();
-        let live = || remote.iter().filter(|(_, v)| !v.deleted);
-        for (k, _) in live() {
-            spelled.entry(name_key(k)).or_default().push(k);
-        }
+    fn new(remote: &'a [(String, Version)], truncated: bool, in_parts: bool) -> Self {
         PeerPage {
             versions: remote.iter().map(|(k, v)| (k.as_str(), v)).collect(),
-            spelled,
-            contents: live().filter_map(|(_, v)| v.hash.as_deref()).collect(),
+            remote,
+            spelled: OnceLock::new(),
+            contents: OnceLock::new(),
             truncated,
+            in_parts,
         }
+    }
+
+    fn live(&self) -> impl Iterator<Item = &'a (String, Version)> + use<'a> {
+        self.remote.iter().filter(|(_, v)| !v.deleted)
+    }
+
+    fn spelled(&self, name_key: impl Fn(&str) -> String) -> &HashMap<String, Vec<&'a str>> {
+        self.spelled.get_or_init(|| {
+            let mut spelled: HashMap<String, Vec<&str>> = HashMap::new();
+            for (k, _) in self.live() {
+                spelled.entry(name_key(k)).or_default().push(k);
+            }
+            spelled
+        })
+    }
+
+    fn has_content(&self, hash: &str) -> bool {
+        let hashes = || self.live().filter_map(|(_, v)| v.hash.as_deref()).collect();
+        self.contents.get_or_init(hashes).contains(hash)
     }
 }
 

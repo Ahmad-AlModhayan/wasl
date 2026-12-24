@@ -159,7 +159,9 @@ impl Run {
     /// Renames what is at `from`, unless something else has the name `to`.
     fn rename(&mut self, i: usize, from: &str, to: &str) {
         let (f, t) = (self.d[i].root.join(from), self.d[i].root.join(to));
-        if f.exists() && t.parent().is_some_and(Path::is_dir) && (same(from, to) || !t.exists()) {
+        // Two spellings are one item only where the disk folds case.
+        let real = |p: &Path| std::fs::canonicalize(p).ok();
+        if f.exists() && t.parent().is_some_and(Path::is_dir) && (!t.exists() || real(&f) == real(&t)) {
             std::fs::rename(f, t).unwrap();
             self.log.push(format!("{i} renames {from} to {to}"));
         }
