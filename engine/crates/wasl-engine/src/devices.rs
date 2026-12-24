@@ -702,14 +702,14 @@ impl DeviceSync {
             .filter_map(|e| e.version.hash.as_deref())
             .collect();
         let mut arrivals = Arrivals::default();
-        let mut came = |k: &str, v: &Version, earlier: bool| {
+        let mut came = |k: &str, v: &Version| {
             if v.deleted || v.is_dir {
                 return;
             }
             let mine = index.get(k).filter(|l| !l.deleted);
             arrivals.new += u32::from(mine.is_none());
             // From the start of the index it is no news that a file here has the same content.
-            let old = !earlier && read.begun == 0 && mine.is_some_and(|l| l.hash == v.hash);
+            let old = read.begun == 0 && mine.is_some_and(|l| l.hash == v.hash);
             if old {
                 return;
             }
@@ -719,25 +719,27 @@ impl DeviceSync {
             }
         };
         for (k, v) in read.remote {
-            came(k, v, false);
+            came(k, v);
         }
         let mut at = read.next;
-        while read.truncated {
-            let page = link
-                .changes_since(self.share, at, PAGE)
-                .await
-                .map_err(peer_error)?;
-            let asked = asked_on(&page);
-            for (k, v) in &page.entries {
-                came(k, v, false);
-                if let Some(hash) = doomed(k, v) {
-                    out.push((k.clone(), hash, asked.contains(k)));
+        if read.truncated {
+            loop {
+                let page = link
+                    .changes_since(self.share, at, PAGE)
+                    .await
+                    .map_err(peer_error)?;
+                let asked = asked_on(&page);
+                for (k, v) in &page.entries {
+                    came(k, v);
+                    if let Some(hash) = doomed(k, v) {
+                        out.push((k.clone(), hash, asked.contains(k)));
+                    }
                 }
+                if !page.more || page.next_since <= at {
+                    break;
+                }
+                at = page.next_since;
             }
-            if !page.more || page.next_since <= at {
-                break;
-            }
-            at = page.next_since;
         }
         let cfg = crate::engine::guard_config(&self.store.lock(), &self.pair)?;
         let here = live_files(index).saturating_sub(count(gone.len()));
@@ -1317,6 +1319,19 @@ impl DeviceSync {
                     }
                 };
                 out.insert(key, action);
+            }
+        }
+        if links.is_empty() {
+            // Nobody to compare with: what is gone from here is still known.
+            for key in gone_here.iter() {
+                let deletion = Action::DeleteRemote {
+                    key: key.clone(),
+                    remote_id: String::new(),
+                    is_dir: index.get(key).is_some_and(|v| v.is_dir),
+                    reason: "deleted here".into(),
+                    why: Some(PlanReason::DeletedHere),
+                };
+                out.insert(key.clone(), deletion);
             }
         }
         for key in &clashes {
@@ -4074,6 +4089,15 @@ pub fn settle_stop(s: &Store, pair: &Pair, summary: &PlanSummary, now: i64) -> R
     let Some(mut st) = s.get_pair(&pair.id)?.map(|p| p.status) else {
         return Ok(None);
     };
+    if pair.route == wasl_core::Route::Drive {
+        // It syncs with no device any more.
+        s.change_device_holds(&pair.id, |h| {
+            *h = wasl_store::DeviceHolds {
+                shown: h.shown,
+                ..Default::default()
+            }
+        })?;
+    }
     let (before, holds) = (st.clone(), s.device_holds(&pair.id)?);
     let open = holds.open().cloned().map(|stop| {
         let mut summary = summary.clone();

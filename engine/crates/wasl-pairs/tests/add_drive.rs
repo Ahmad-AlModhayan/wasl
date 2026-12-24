@@ -1516,3 +1516,49 @@ async fn small_deletions_from_a_device_still_add_up_for_drive() {
     );
     assert_eq!(400, on_drive(&drive).len());
 }
+
+/// A question about a device that is gone, or that the person doesn't want asked, ends by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_nobody_needs_any_more_ends() {
+    for why in ["removed", "unshared", "guard off"] {
+        let (a, b, _) = two().await;
+        a.fill(100);
+        settle(&a, &b).await;
+        b.change(|p| p.mass_delete_guard = false);
+        b.remove(80);
+        b.ok(Trigger::Manual).await;
+        a.stops().await;
+        match why {
+            "removed" => {
+                a.devices.remove_member(b.devices.id()).unwrap();
+            }
+            "unshared" => a.store.lock().remove_share_id("p").unwrap(),
+            _ => a.change(|p| p.mass_delete_guard = false),
+        }
+        let r = a.run(Trigger::Manual).await;
+        assert_ne!(RunStatus::Blocked, r.status, "{why}: {r:?}");
+        a.asks_nothing();
+        assert_eq!(
+            if why == "guard off" { 20 } else { 100 },
+            a.files().len(),
+            "{why}"
+        );
+    }
+}
+
+/// What is gone from here can be looked at with no other device near.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_about_this_device_can_be_looked_at_alone() {
+    let (a, b, _) = two().await;
+    a.fill(100);
+    settle(&a, &b).await;
+    a.devices.close();
+    b.remove(100);
+    b.stops().await;
+    let review = b.review().await;
+    assert_eq!(
+        (100, 100),
+        (review.files_on_other_devices, review.items.len() as u32)
+    );
+    assert!(review.bytes > 0);
+}

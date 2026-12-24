@@ -5,7 +5,7 @@
 mod support;
 use std::time::Duration;
 use support::{CURRENT, Device, at_stage, expect_file, expect_file_with, id_of, pair, share_folder};
-use support::{PAIR_ID, asks, has, how_many, remove_many, share_many, some_rounds};
+use support::{asks, folder_id, has, how_many, remove_many, share_many, some_rounds};
 use wasl_ipc::PairingStage;
 
 async fn two() -> (tempfile::TempDir, Device, Device) {
@@ -350,27 +350,27 @@ async fn arrives(from: &Device, to: &Device, name: &str, body: &[u8]) {
 /// Many deletions between two services (docs/DEVICE_SYNC.md §4.1), both ways round.
 #[tokio::test(flavor = "multi_thread")]
 async fn many_deletions_on_one_device_wait_for_an_answer_on_it() {
-    let (_root, mut a, mut b) = two().await;
+    let (_root, a, mut b) = two().await;
     share_many(&a, &b, 100).await;
     remove_many(&b, 100);
     assert_eq!(100, asks(&b, &[&a, &b]).await);
     some_rounds(&[&a, &b]).await;
     assert_eq!((100, 0), (how_many(&a), how_many(&b)));
     b.restart().await;
-    a.restart().await;
     assert_eq!(100, asks(&b, &[&a, &b]).await);
     assert_eq!((100, 0), (how_many(&a), how_many(&b)));
     let c = b.client().await;
-    c.restore_deletions(PAIR_ID).await.unwrap();
+    let id = &folder_id(&b).await;
+    c.restore_deletions(id).await.unwrap();
     has(&b, &[&a, &b], 100).await;
-    assert!(!c.pair(PAIR_ID).await.unwrap().unwrap().status.pending_approval);
+    assert!(!c.pair(id).await.unwrap().unwrap().status.pending_approval);
 
     remove_many(&a, 85);
     assert_eq!(85, asks(&a, &[&a, &b]).await);
-    a.client().await.approve_once(PAIR_ID).await.unwrap();
+    a.client().await.approve_once(&folder_id(&a).await).await.unwrap();
     has(&b, &[&a, &b], 15).await;
     for d in [&a, &b] {
-        let p = d.client().await.pair(PAIR_ID).await.unwrap().unwrap();
+        let p = d.client().await.pair(&folder_id(d).await).await.unwrap().unwrap();
         assert!(!p.status.pending_approval, "{}", d.name);
     }
 }

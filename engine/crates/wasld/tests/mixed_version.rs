@@ -23,7 +23,7 @@ use std::time::Duration;
 use support::{
     CURRENT, Device, PAIR_ID, eventually, expect_file, expect_file_with, id_of, pair, share_folder,
 };
-use support::{asks, has, how_many, remove_many, share_many, some_rounds};
+use support::{asks, folder_id, has, how_many, remove_many, share_many, some_rounds};
 use wasl_core::{Reach, Route};
 use wasl_ipc::{Behind, ClientError, Request};
 use wasl_proto::{FindBy, Lang};
@@ -617,13 +617,14 @@ async fn many_deletions_with_the_previous_release_are_asked_about_on_this_one() 
     assert_eq!(204, how_many(&new));
     // Its files win again, there too.
     let c = new.client().await;
-    assert_eq!(170, c.restore_deletions(PAIR_ID).await.unwrap());
+    let id = &folder_id(&new).await;
+    assert_eq!(170, c.restore_deletions(id).await.unwrap());
     has(&old, &both, 204).await;
     assert_eq!(204, how_many(&new));
 
     remove_many(&old, 170);
     assert_eq!(170, asks(&new, &both).await);
-    c.approve_once(PAIR_ID).await.unwrap();
+    c.approve_once(id).await.unwrap();
     has(&new, &both, 34).await;
 
     std::fs::write(new.path("stays.txt"), "stays").unwrap();
@@ -634,6 +635,6 @@ async fn many_deletions_with_the_previous_release_are_asked_about_on_this_one() 
     assert_eq!(34, asks(&new, &both).await);
     some_rounds(&both).await;
     assert_eq!(34, how_many(&old), "it hears nothing before the answer");
-    c.approve_once(PAIR_ID).await.unwrap();
+    c.approve_once(id).await.unwrap();
     has(&old, &both, 0).await;
 }

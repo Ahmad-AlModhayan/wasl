@@ -79,6 +79,14 @@ impl Store {
             .execute("DELETE FROM pair_share_devices WHERE pair_id = ?1", [pair_id])?;
         self.conn
             .execute("DELETE FROM device_news WHERE pair_id = ?1", [pair_id])?;
+        // Nobody is left to answer about.
+        if self.device_holds(pair_id)?.shown {
+            self.conn
+                .execute("UPDATE pairs SET pending_approval = 0 WHERE id = ?1", [pair_id])?;
+            self.delete_blocked_plan(pair_id)?;
+        }
+        self.conn
+            .execute("DELETE FROM device_holds WHERE pair_id = ?1", [pair_id])?;
         // Without devices beside it, a Drive side that waits is the whole folder waiting.
         crate::pairs::forget_drive_marks(&self.conn, pair_id)
     }

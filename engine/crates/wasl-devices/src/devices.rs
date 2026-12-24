@@ -485,6 +485,8 @@ pub struct Devices {
     /// Folders whose person asked for a run that isn't done yet, and when ([`ASKED_FOR`]).
     asked: Mutex<HashMap<String, tokio::time::Instant>>,
     /// Folders whose last run left something, and when they run again for it.
+    /// By folder: files another device deleted that its last run sent back, for the answer to a restore.
+    sent_back: Mutex<HashMap<String, u32>>,
     retries: Arc<Mutex<HashMap<String, Retry>>>,
     /// Says that a pair is to run, as another device's news does.
     run_pair: mpsc::UnboundedSender<String>,
@@ -670,6 +672,7 @@ impl Devices {
             running: Mutex::new(HashSet::new()),
             again: Mutex::new(HashSet::new()),
             asked: Mutex::new(HashMap::new()),
+            sent_back: Mutex::default(),
             retries: Arc::default(),
             run_pair,
             looks,
@@ -3196,6 +3199,10 @@ impl Devices {
                     rest.synced_with.insert(peer);
                     rest.failed.remove(&peer);
                     let moved = r.taken + r.renamed + r.conflicts + r.restored > 0;
+                    if r.restored > 0 {
+                        let mut back = self.sent_back.lock().unwrap_or_else(|p| p.into_inner());
+                        *back.entry(pair.id.clone()).or_default() += r.restored as u32;
+                    }
                     if cut {
                         (r.deferred, r.held) = (0, 0);
                         r.open_here.clear();
@@ -3330,6 +3337,10 @@ impl Devices {
         // Another device deleted most of the same files: too few are left to ask about.
         rest.more |= more && stop.is_none();
         let s = self.store.lock();
+        // A device that has the folder no more, or a guard that is off now: nothing is left to ask.
+        s.drop_device_stops(&pair.id, |peer| {
+            !pair.mass_delete_guard || !s.share_allows(&pair.id, peer).unwrap_or(true)
+        })?;
         s.change_device_holds(&pair.id, |h| {
             h.here = stop;
             h.next_run &= rest.synced_with.is_empty();
@@ -3339,28 +3350,59 @@ impl Devices {
 
     /// What `pair`'s next run would delete here or on the other devices, for the person to look at.
     pub async fn deletion_review(&self, pair: &Pair) -> wasl_engine::Result<DeletionReview> {
-        let p = self.preview(pair).await?;
+        let p = match self.preview(pair).await {
+            Ok(p) => p,
+            Err(e) => match self.gone_here(pair).await? {
+                Some(p) => p,
+                None => return Err(e),
+            },
+        };
         let size = |a: &wasl_core::Action| p.sizes.get(a.key()).copied().unwrap_or(0);
         Ok(wasl_engine::review(&p.plan, size, true))
+    }
+
+    /// What is gone from here and waits for an answer, without any other device; `None` when nothing is.
+    async fn gone_here(&self, pair: &Pair) -> wasl_engine::Result<Option<Preview>> {
+        let (share, holds) = {
+            let s = self.store.lock();
+            (s.share_id(&pair.id)?, s.device_holds(&pair.id)?)
+        };
+        let Some(share) = share.as_deref().and_then(ShareId::from_hex) else {
+            return Ok(None);
+        };
+        if holds.here.is_none() || holds.here_answer.is_some() {
+            return Ok(None);
+        }
+        let Some(lock) = self.pair_locks().acquire_within(&pair.id, LOCK_WAIT).await else {
+            return Ok(None);
+        };
+        let sync = DeviceSync::new(
+            self.store.clone(),
+            (self.open_folder)(pair)?,
+            pair.clone(),
+            share,
+            self.key.id(),
+            Arc::new(SystemClock),
+        );
+        let watch = PreviewWatch::new(&pair.id, Arc::default(), None);
+        sync.scan_watched(&watch, lock).await?;
+        let (preview, ..) = sync.preview(&[]).await?;
+        Ok(preview.plan.blocked.then_some(preview))
     }
 
     /// Takes back the deletions that wait for an answer in `pair`: what is gone from here comes back
     /// from a device that has it, and what another device deleted goes back to it. A device that is
     /// away does its part when it is back. Returns how many files are back now.
     pub async fn restore_deletions(&self, pair: &Pair) -> wasl_engine::Result<u32> {
-        let asked = {
+        {
             let s = self.store.lock();
             s.answer_device_holds(&pair.id, Answer::Restore)?;
             wasl_engine::settle_stop(&s, pair, &PlanSummary::default(), SystemClock.now_ms())?;
-            s.device_holds(&pair.id)?.from
-        };
+        }
+        let kept = || self.sent_back.lock().unwrap_or_else(|p| p.into_inner());
+        kept().remove(&pair.id);
         let run = self.sync_pair(pair, Trigger::Manual).await;
-        let left = self.store.lock().device_holds(&pair.id)?.from;
-        let stops = asked.iter().filter(|(peer, _)| !left.contains_key(*peer));
-        let back: u32 = stops
-            .filter_map(|(_, r)| r.stop.as_ref())
-            .map(|(b, _)| b.count)
-            .sum();
+        let back = kept().remove(&pair.id).unwrap_or(0);
         Ok(back + run.summary.map_or(0, |s| s.downloads))
     }
 

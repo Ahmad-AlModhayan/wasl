@@ -157,22 +157,23 @@ impl Device {
             return format!("(device {} does not answer)", self.name);
         };
         match c.status().await {
-            Ok(s) => s
-                .pairs
-                .iter()
-                .map(|p| {
-                    format!(
-                        "pair {} on {}: running={} hold={} last={:?} error={:?}",
+            Ok(s) => {
+                let mut said = Vec::new();
+                for p in &s.pairs {
+                    let runs = c.runs(Some(&p.pair.id), 6).await.unwrap_or_default();
+                    let runs: Vec<_> = runs.into_iter().map(|r| (r.status, r.message)).collect();
+                    said.push(format!(
+                        "pair {} on {}: running={} hold={} last={:?} error={:?} runs={runs:#?}",
                         p.pair.id,
                         self.name,
                         p.running,
                         p.pair.status.hold_for_preview,
                         p.pair.status.last_status,
-                        p.pair.status.last_error
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
+                        p.pair.status.last_error,
+                    ));
+                }
+                said.join("\n")
+            }
             Err(e) => format!("(status of {}: {e})", self.name),
         }
     }
@@ -399,15 +400,22 @@ pub fn remove_many(d: &Device, n: usize) {
     }
 }
 
+/// The ID `d` gave the folder: the device that joins makes its own.
+pub async fn folder_id(d: &Device) -> String {
+    let s = d.client().await.status().await.unwrap();
+    s.pairs[0].pair.id.clone()
+}
+
 /// Waits until `d` stops to ask, and returns how many files it is about.
 pub async fn asks(d: &Device, all: &[&Device]) -> u32 {
+    let id = &folder_id(d).await;
     eventually(&format!("a question on {}", d.name), all, || async {
         for d in all {
             d.sync_now().await;
         }
         let c = d.client().await;
-        let held = c.pair(PAIR_ID).await.ok()??.status.pending_approval;
-        let review = c.deletion_review(PAIR_ID).await;
+        let held = c.pair(id).await.ok()??.status.pending_approval;
+        let review = c.deletion_review(id).await;
         if let (true, Err(e)) = (held, &review) {
             panic!("no review: {e}");
         }
