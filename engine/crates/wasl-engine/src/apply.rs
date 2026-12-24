@@ -112,11 +112,22 @@ pub(crate) fn remove_folder(
     if !held.is_empty() && fs.list(rel).map_err(EngineError::from_name_io)?.is_empty() {
         for file in held {
             let at = format!("{rel}/{}", file.name);
-            let location = fs.move_to_bin(&at).map_err(EngineError::from_name_io)?;
+            // It leaves the folder last: a stop or an error on the way loses nothing and leaves nothing
+            // in the bin that no record knows, but for a second copy.
+            let Some(location) = fs.bin_copy(&at).map_err(EngineError::from_name_io)? else {
+                continue;
+            };
             // Restored under its private name, it would be hidden again.
             let seen = at.strip_suffix(wasl_fs::PART_SUFFIX).unwrap_or(&at);
             let entry = binned(clock, pair, seen, seen, "DELETED", location, file.size);
-            store.lock().add_to_bin(&entry)?;
+            let added = store.lock().add_to_bin(&entry).map_err(EngineError::from);
+            if let Err(e) = added.and_then(|_| Ok(fs.remove_unless_saved(&at, &file)?)) {
+                // A copy that can't go either (a program has the file open) keeps its record.
+                if fs.purge_from_bin(&entry.location).is_ok() {
+                    let _ = store.lock().remove_from_bin(&entry.id);
+                }
+                return Err(e);
+            }
         }
     }
     fs.remove_dir_if_empty(rel).map_err(EngineError::from_name_io)

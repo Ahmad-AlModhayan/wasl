@@ -876,6 +876,38 @@ async fn a_saved_file_under_a_private_name_goes_to_the_bin_with_its_folder() {
     assert_eq!(Some("saved"), w.read("gone/in/1766000000000_4321_7").as_deref());
 }
 
+/// A program that has the file open keeps it in its folder until the next sync, and it isn't lost.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_saved_file_under_a_private_name_that_is_open_waits_for_the_next_sync() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let w = World::new();
+    w.write("keep.txt", "keep");
+    w.write("gone/f.txt", "x");
+    w.sync().await;
+    let held = "gone/1766000000000_4321_7.wasl-part";
+    w.write(held, "saved");
+    assert!(w.drive.trash_path("Sync/gone"));
+    // Others may read it, not delete it.
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(w.path(held));
+    let open = open.unwrap();
+    w.sync_from_preview().await;
+    assert_eq!(Some("saved"), w.read(held).as_deref());
+    drop(open);
+    w.sync().await;
+    assert!(!w.path("gone").exists());
+    let bin = w.engine.store().lock().bin_entries(Some(&w.pair_id)).unwrap();
+    let saved = bin
+        .iter()
+        .find(|b| b.entry.key == "gone/1766000000000_4321_7")
+        .unwrap();
+    w.engine.restore_from_bin(&saved.entry.id).await.unwrap();
+    assert_eq!(Some("saved"), w.read("gone/1766000000000_4321_7").as_deref());
+}
+
 /// A folder that keeps another file stays, and so does the one under a private name in it.
 #[tokio::test]
 async fn a_saved_file_under_a_private_name_stays_while_its_folder_does() {

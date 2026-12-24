@@ -351,8 +351,8 @@ fn held_name(target: &Path) -> PathBuf {
     target.with_file_name(format!("{}_{}_{n}{PART_SUFFIX}", now_ms(), std::process::id()))
 }
 
-/// Whether `name` is one [`held_name`] makes. A staged file is called after its target, and a stopped
-/// transfer's chunks are in a folder: those are Wasl's own.
+/// Whether `name` is one [`held_name`] makes. A staged file is called after its target, and the folder
+/// with a stopped transfer's chunks after the staged file: those are Wasl's own.
 fn is_held_name(name: &str) -> bool {
     let number = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
     name.strip_suffix(PART_SUFFIX)
@@ -639,7 +639,9 @@ impl LocalFs for StdFs {
             .iter()
             .filter(|e| !is_internal_name(&e.file_name().to_string_lossy()))
             .collect();
-        if !leftovers.is_empty() || !self.held_files(rel)?.is_empty() {
+        // What was taken aside is a person's, and may even be a folder.
+        let held = |e: &fs::DirEntry| is_held_name(&e.file_name().to_string_lossy());
+        if !leftovers.is_empty() || entries.iter().any(held) {
             return Ok(false);
         }
         for e in &entries {
@@ -666,8 +668,14 @@ impl LocalFs for StdFs {
             let Ok(name) = e.file_name().into_string() else {
                 continue;
             };
-            if is_held_name(&name) && e.file_type()?.is_file() {
-                held.push(entry(name, &e.metadata()?));
+            if !is_held_name(&name) {
+                continue;
+            }
+            match e.metadata() {
+                Ok(m) if m.is_file() => held.push(entry(name, &m)),
+                Ok(_) => {}
+                Err(e) if nothing_there(&e) => {} // it has its name back
+                Err(e) => return Err(e),
             }
         }
         Ok(held)
