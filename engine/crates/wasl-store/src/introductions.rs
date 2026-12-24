@@ -510,6 +510,7 @@ impl Store {
             // The names members said they go by (`peer_name:<id>`).
             "DELETE FROM settings WHERE key >= 'peer_name:' AND key < 'peer_name;'",
             "DELETE FROM settings WHERE key GLOB 'device_addresses:*'",
+            "DELETE FROM settings WHERE key GLOB 'peer_has:*'",
             "DELETE FROM settings WHERE key = 'joining_device'",
         ] {
             tx.execute(sql, [])?;

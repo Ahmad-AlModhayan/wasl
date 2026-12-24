@@ -249,7 +249,7 @@ impl Daemon {
         );
         // One lock per pair for Drive and device runs alike (wasl#20).
         if let Some(d) = &devices {
-            d.set_pair_locks(engine.pair_locks());
+            d.work_with(&engine);
         }
         engine.recover().map_err(|e| e.to_string())?;
         // Not fatal: the copy is tried again at the next start, and the agent tables, which sync
@@ -674,7 +674,7 @@ impl Daemon {
                 )
             };
             states.push(PairState {
-                running: self.engine.is_running(&pair.id),
+                running: self.engine.is_syncing(&pair.id),
                 progress: self.engine.progress(&pair.id),
                 blocked: pair.status.pending_approval,
                 open_conflicts,

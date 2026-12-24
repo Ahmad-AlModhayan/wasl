@@ -294,6 +294,7 @@ impl Store {
             [&p.id],
         )?;
         tx.execute("DELETE FROM settings WHERE key = ?1", [folder_bytes_key(&p.id)])?;
+        crate::devices::forget_what_peers_have(&tx, &p.id)?;
         tx.commit()?;
         Ok(true)
     }
@@ -494,6 +495,7 @@ impl Store {
             self.decline_offers_of(&share)?;
         }
         self.remove_setting(&folder_bytes_key(pair_id))?;
+        crate::devices::forget_what_peers_have(&self.conn, pair_id)?;
         forget_drive_marks(&self.conn, pair_id)
     }
 

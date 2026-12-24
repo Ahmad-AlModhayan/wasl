@@ -34,6 +34,7 @@ use wasl_proto::{Note, PlanReason, ReasonWords};
 use wasl_store::{Answer, OLD_INDEX_LIMIT, OVERWRITTEN, Pair, Reading, ScanNotes, SharedStore, Store};
 
 use crate::apply::{Apply, remove_folder};
+use crate::device_runs::{DeviceRun, DeviceRuns};
 use crate::engine::{Preview, PreviewWatch};
 use crate::error::{EngineError, Result};
 use crate::support::{CancelToken, Clock, Phase, SystemClock, new_id};
@@ -128,6 +129,8 @@ pub struct PullReport {
     /// The peer had more changes than one pull collects ([`MAX_PULL_ENTRIES`]); the next pull
     /// continues from where this one stopped.
     pub truncated: bool,
+    /// The run was stopped, and this pull ended between two of its steps. What was left is `deferred`.
+    pub stopped: bool,
     /// Entries a peer sent that this device will not act on (ignored or internal paths,
     /// inconsistent versions).
     pub rejected: usize,
@@ -184,6 +187,8 @@ pub struct DeviceSync {
     gone: Mutex<Arc<HashSet<String>>>,
     /// Most entries and bytes one pull collects from a peer.
     pull_limit: (usize, usize),
+    /// The run this is a part of: it is told what is fetched, and it can be stopped.
+    run: Option<Arc<DeviceRun>>,
     #[cfg(any(test, feature = "test-support"))]
     fault: Option<Arc<crate::fault::FaultPlan>>,
 }
@@ -212,8 +217,34 @@ impl DeviceSync {
             rules: Mutex::new(None),
             gone: Mutex::default(),
             pull_limit: (MAX_PULL_ENTRIES, MAX_PULL_BYTES),
+            run: None,
             #[cfg(any(test, feature = "test-support"))]
             fault: None,
+        }
+    }
+
+    /// The run this is a part of.
+    pub fn in_run(mut self, run: Arc<DeviceRun>) -> Self {
+        self.run = Some(run);
+        self
+    }
+
+    /// Whether a person, or the end of the program, stopped the run.
+    fn stopped(&self) -> bool {
+        self.run.as_ref().is_some_and(|r| r.is_stopped())
+    }
+
+    /// `work`, or `None` once the run is stopped.
+    async fn unless_stopped<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        match &self.run {
+            Some(run) => run.unless_stopped(work).await,
+            None => Some(work.await),
+        }
+    }
+
+    fn run(&self, f: impl FnOnce(&DeviceRun)) {
+        if let Some(run) = &self.run {
+            f(run);
         }
     }
 
@@ -1467,7 +1498,9 @@ impl DeviceSync {
         }
         let start = self.read_so_far(link).await?;
         let mut asked = HashSet::new();
-        let (mut remote, mut since, mut truncated, _) = self.collect(link, start, &mut asked).await?;
+        // Nothing here has changed yet, so a stop is free to drop what is being read.
+        let read = self.unless_stopped(self.collect(link, start, &mut asked)).await;
+        let (mut remote, mut since, mut truncated, _) = read.ok_or(EngineError::Cancelled)??;
         let mut index = self.load_index()?;
         let both = self.both_renamed(&index, &remote);
         if start > 0 && !both.is_empty() {
@@ -1666,7 +1699,33 @@ impl DeviceSync {
         // A step that waits for something later in this same pull comes up once more at the end.
         let mut todo: VecDeque<(Step, bool)> = ordered.into_iter().map(|s| (s, false)).collect();
         let mut waited: Vec<Step> = Vec::new();
+        let texts_here: HashSet<&str> = index
+            .entries
+            .values()
+            .filter(|e| !e.version.deleted)
+            .filter_map(|e| e.version.hash.as_deref())
+            .collect();
+        let to_fetch: Vec<(&str, u64)> = todo
+            .iter()
+            .filter_map(|(s, _)| match s {
+                Step::Take { key, version }
+                | Step::Conflict {
+                    key, winner: version, ..
+                } => Some((key.as_str(), version)),
+                Step::Adopt { .. } => None,
+            })
+            .filter(|(_, v)| !v.deleted && !v.is_dir)
+            .filter(|(_, v)| v.hash.as_deref().is_some_and(|h| !texts_here.contains(h)))
+            .map(|(k, v)| (k, v.size))
+            .collect();
+        self.run(|r| r.expect(&to_fetch));
         while let Some((step, last_try)) = todo.pop_front() {
+            if self.stopped() {
+                // Between two steps: what is done is saved below, and the rest is read again.
+                report.stopped = true;
+                report.deferred += 1 + todo.len() + waited.len();
+                break;
+            }
             let key = step_key(&step).to_owned();
             let again = (!last_try).then(|| step.clone());
             let outcome = match step {
@@ -1743,6 +1802,12 @@ impl DeviceSync {
             if outcome.is_err() && made_again.contains(&key) {
                 unused.extend(self.remove_unused_folders(deleted_above(&index, &key).collect()));
             }
+            match &outcome {
+                Ok(()) => self.run(|r| r.done(&key, false)),
+                Err(Deferred::Never | Deferred::Refused) => self.run(|r| r.done(&key, true)),
+                // Still to fetch, from this device or another one.
+                Err(Deferred::Later | Deferred::Waits) => {}
+            }
             match (outcome, again) {
                 (Err(Deferred::Waits), Some(step)) => waited.push(step),
                 (Ok(()), _) => changed.push(key),
@@ -1785,6 +1850,13 @@ impl DeviceSync {
             .map(|(k, _)| k.clone())
             .collect();
         index.mark_asked(&agreed);
+        let same_there: Vec<u64> = remote
+            .iter()
+            .filter_map(|(k, v)| {
+                let mine = index.entries.get(k)?;
+                (mine.seq > 0 && mine.version.vv == v.vv).then_some(mine.seq)
+            })
+            .collect();
         let waits_for_answer = report.stop.is_some() || report.kept > 0;
         // Where something waits for an answer the reading begins again once it is through: each run
         // looks afresh, and the answer reaches all of it.
@@ -1806,13 +1878,13 @@ impl DeviceSync {
             .filter(|k| !index.entries.contains_key(*k))
             .cloned()
             .collect();
+        // Read again from the same point next time unless everything was applied.
+        let since = match report.deferred == 0 && (truncated || !waits_for_answer) {
+            true => Some(since),
+            false => waits_for_answer.then_some(begun),
+        };
         {
             let mut s = self.store.lock();
-            // Read again from the same point next time unless everything was applied.
-            let since = match report.deferred == 0 && (truncated || !waits_for_answer) {
-                true => Some(since),
-                false => waits_for_answer.then_some(begun),
-            };
             let keys = (changed.as_slice(), dropped.as_slice());
             s.save_pull(&self.pair.id, &index, keys, &peer, since, report.news(), reading)?;
             if !made_again.is_empty() || !moved.is_empty() {
@@ -1826,6 +1898,14 @@ impl DeviceSync {
             s.remove_setting(&arriving_key)?;
             s.remove_setting(&removing_key)?;
             s.remove_setting(&renaming_key(&self.pair.id))?;
+        }
+        self.run(|r| {
+            r.runs()
+                .says_the_same(&self.store, &self.pair.id, link.peer(), same_there);
+        });
+        // Asked once more, now that all of it is here: that tells the other device so.
+        if let Some(all) = since.filter(|s| *s > start && !truncated && !waits_for_answer) {
+            let _ = self.unless_stopped(link.changes_since(self.share, all, 1)).await;
         }
         Ok(report)
     }
@@ -2608,7 +2688,9 @@ impl DeviceSync {
         if exists.as_ref().is_some_and(|d| d.is_dir) && waiting.inside(key) {
             return Err(Deferred::Waits);
         }
-        let list = self.chunk_list(link, key, blake3).await.ok_or(Deferred::Later)?;
+        self.run(|r| r.fetches(key, &rel));
+        let list = self.unless_stopped(self.chunk_list(link, key, blake3)).await;
+        let list = list.flatten().ok_or(Deferred::Later)?;
         if list.size != v.size {
             return Err(Deferred::Never);
         }
@@ -2782,8 +2864,14 @@ impl DeviceSync {
         // Fetch what is not here, checked as it arrives; then assemble without the network. A
         // local chunk that turns out stale is fetched and the assembly runs again.
         let mut wanted: Vec<Hash> = plan.to_fetch().iter().map(|c| c.hash).collect();
+        let mut times: HashMap<Hash, u64> = HashMap::new();
+        for h in &wanted {
+            *times.entry(*h).or_default() += 1;
+        }
         let lens: HashMap<Hash, usize> = list.chunks.iter().map(|c| (c.hash, c.len as usize)).collect();
         let mut result = None;
+        let mut have = plan.bytes_local();
+        self.run(|r| r.have(key, have));
         // Whether the staging file is this pull's own, to take away again when the file can't be made.
         let mut made = false;
         // Several chunks in flight hide the round trip of each request (most of the time on an
@@ -2811,7 +2899,11 @@ impl DeviceSync {
                     }
                 })
                 .buffer_unordered(in_flight);
-            while let Some((h, got)) = fetches.next().await {
+            loop {
+                let Some(next) = self.unless_stopped(fetches.next()).await else {
+                    break 'tries;
+                };
+                let Some((h, got)) = next else { break };
                 let Ok(bytes) = got else {
                     break 'tries;
                 };
@@ -2822,6 +2914,8 @@ impl DeviceSync {
                 if std::fs::write(spool.join(wasl_chunk::to_hex(&h)), &bytes).is_err() {
                     break 'tries;
                 }
+                have += bytes.len() as u64 * times.get(&h).copied().unwrap_or(1);
+                self.run(|r| r.have(key, have));
             }
             let (fs, plan2, staged2, spool2) = (self.fs.clone(), plan.clone(), staged.clone(), spool.clone());
             made = true;
@@ -3593,6 +3687,8 @@ pub struct DeviceService {
     refused: Arc<RefusedWays>,
     /// `refused` changed since it was last asked.
     refusals_changed: Arc<std::sync::atomic::AtomicBool>,
+    /// What the other devices fetch and have.
+    runs: DeviceRuns,
 }
 
 /// What is in the folders offered before their first sync, when there is no index to ask, by pair
@@ -3667,7 +3763,14 @@ impl DeviceService {
             saved: Arc::new(tokio::sync::watch::Sender::new(())),
             refused: Arc::default(),
             refusals_changed: Arc::default(),
+            runs: DeviceRuns::default(),
         }
+    }
+
+    /// The runs with other devices, for the engine ([`crate::Engine::set_device_runs`]) and for the
+    /// runs that fetch.
+    pub fn runs(&self) -> &DeviceRuns {
+        &self.runs
     }
 
     /// Told of every save of a folder ([`DeviceService::with_saves`]): what is being served looks
@@ -3717,6 +3820,7 @@ impl DeviceService {
             saved: self.saved.clone(),
             refused: self.refused.clone(),
             refusals_changed: self.refusals_changed.clone(),
+            runs: self.runs.clone(),
         }
     }
 
@@ -3903,6 +4007,8 @@ impl PeerService for DeviceService {
             let asked = s.asked_deletions(&pair.id, since, next_since).map_err(failed)?;
             (rows, more, next_since, asked)
         };
+        self.runs
+            .asked(&self.store, &pair.id, peer, since, (next_since, more));
         let asked = (0u32..).zip(&rows).filter(|(_, (k, ..))| asked.contains(k));
         let asked = asked.map(|(i, _)| i).collect();
         Ok(IndexPage {
@@ -3933,6 +4039,7 @@ impl PeerService for DeviceService {
 
     async fn chunk(&self, peer: DeviceId, pair: ShareId, hash: Hash) -> PeerResult<Vec<u8>> {
         let pair = self.started(pair, peer)?.ok_or(PeerError::Gone)?;
+        let _sending = self.runs.sends(&pair.id, peer);
         let fs = (self.local_fs)(&pair).map_err(|e| PeerError::Remote(e.to_string()))?;
         let rows = self
             .store

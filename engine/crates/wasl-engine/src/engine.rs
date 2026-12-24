@@ -245,6 +245,8 @@ pub struct Engine {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) config: EngineConfig,
     listener: Option<ProgressListener>,
+    /// What goes on with other devices ([`Engine::set_device_runs`]).
+    device_runs: Mutex<crate::device_runs::DeviceRuns>,
     active: Mutex<HashMap<String, Arc<Active>>>,
     /// One lock per pair, shared with device sync (wasl#20).
     pair_locks: crate::PairLocks,
@@ -327,6 +329,7 @@ impl Engine {
             clock,
             config,
             listener,
+            device_runs: Mutex::default(),
             active: Mutex::new(HashMap::new()),
             pair_locks: crate::PairLocks::default(),
             saving: Mutex::new(HashMap::new()),
@@ -445,13 +448,30 @@ impl Engine {
         }
     }
 
-    /// Live progress of a pair's run.
+    /// Live progress of a pair's run: with Drive, or of what it fetches from other devices.
     pub fn progress(&self, pair_id: &str) -> Option<Progress> {
-        self.active
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(pair_id)
-            .map(|a| a.tracker.snapshot())
+        let drive = {
+            let active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+            active.get(pair_id).map(|a| a.tracker.snapshot())
+        };
+        drive.or_else(|| self.device_runs().progress(pair_id))
+    }
+
+    /// Whether the pair is syncing, as its status says it: a Drive run is on, or files come from
+    /// another device. A run with devices that finds nothing to fetch doesn't count.
+    pub fn is_syncing(&self, pair_id: &str) -> bool {
+        self.is_running(pair_id) || self.device_runs().progress(pair_id).is_some()
+    }
+
+    /// Takes the runs with other devices: their progress is told as a Drive run's is, and what stops
+    /// a pair here stops them too. Call before the first run.
+    pub fn set_device_runs(&self, runs: crate::device_runs::DeviceRuns) {
+        runs.set_listener(self.listener.clone());
+        *self.device_runs.lock().unwrap_or_else(|p| p.into_inner()) = runs;
+    }
+
+    fn device_runs(&self) -> crate::device_runs::DeviceRuns {
+        self.device_runs.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// What a start of the pair does before its Drive run begins (waits for another run, or lets the
@@ -487,6 +507,7 @@ impl Engine {
     /// Stops a pair's run, and a start of it that waits. Files done so far stay synced.
     pub fn cancel(&self, pair_id: &str) {
         self.stop_waiting(|id| id == pair_id);
+        self.device_runs().stop(pair_id);
         let _ = self.store.lock().drop_waiting_start(pair_id);
         if let Some(a) = self.active.lock().unwrap_or_else(|p| p.into_inner()).get(pair_id) {
             a.cancel.cancel();
@@ -495,6 +516,7 @@ impl Engine {
 
     pub fn cancel_all(&self) {
         self.stop_waiting(|_| true);
+        self.device_runs().stop_all();
         for a in self.active.lock().unwrap_or_else(|p| p.into_inner()).values() {
             a.cancel.cancel();
         }

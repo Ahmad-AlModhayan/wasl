@@ -94,7 +94,7 @@ fn node(name: &str, route: Route) -> Node {
         },
     )
     .unwrap();
-    devices.set_pair_locks(engine.pair_locks());
+    devices.work_with(&engine);
     let state = env.clone();
     devices.set_device_state(move || state.device_state());
     let mut pair = Pair::new("p", "Shared", root.to_str().unwrap());

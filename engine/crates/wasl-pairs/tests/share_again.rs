@@ -72,7 +72,7 @@ fn node(name: &str) -> Node {
         },
     )
     .unwrap();
-    devices.set_pair_locks(engine.pair_locks());
+    devices.work_with(&engine);
     Node {
         pairs: Pairs::new(store.clone(), Arc::new(Nothing)),
         store,

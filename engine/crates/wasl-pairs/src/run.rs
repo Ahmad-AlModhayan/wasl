@@ -117,15 +117,16 @@ impl Pairs {
                 && matches!(self.store.lock().first_drive_sync(pair_id), Ok(true));
             let ready = engine.unless_stopped(pair_id, async {
                 let locks = engine.pair_locks();
-                if starts && locks.acquire_within(pair_id, DEVICES_RUN_WAIT).await.is_none() {
-                    return false;
-                }
-                if let (true, Some(devices)) = (first, devices) {
-                    before = Some(devices.sync_pair(&pair, trigger).await);
-                }
-                true
+                !starts || locks.acquire_within(pair_id, DEVICES_RUN_WAIT).await.is_some()
             });
-            match ready.await {
+            let stop = engine.stop_pressed(pair_id);
+            let mut ready = ready.await;
+            if let (Some(true), true, Some(devices)) = (ready, first, devices) {
+                // Not dropped by a stop: it ends by itself, between two files.
+                before = Some(devices.sync_pair(&pair, trigger).await);
+                ready = (!stop.is_cancelled()).then_some(true);
+            }
+            match ready {
                 None => {
                     let mut stopped = skipped(STOPPED);
                     stopped.status = RunStatus::Cancelled;

@@ -104,7 +104,7 @@ fn node(name: &str, drive: &Arc<MemoryRemote>) -> Node {
         },
     )
     .unwrap();
-    devices.set_pair_locks(engine.pair_locks());
+    devices.work_with(&engine);
     let mut pair = Pair::new("p", "Shared", root.to_str().unwrap());
     pair.route = Route::Devices;
     store.lock().create_pair(&pair).unwrap();

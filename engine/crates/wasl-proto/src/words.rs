@@ -376,6 +376,22 @@ pub const ENTRIES: &[Entry] = &[
         "A folder is syncing now.",
     ),
     e(
+        "folder.sending",
+        Forms::single("Sending {folder} to {device}…"),
+        Forms::single("يجري إرسال {folder} إلى {device}…"),
+        None,
+        &[Folder, Device],
+        "Another device is getting files of the folder from this one now. {device} is that device's name.",
+    ),
+    e(
+        "folder.device_behind",
+        Forms::single("{device} doesn't have everything in {folder} yet."),
+        Forms::single("لا يحتوي {device} على كل ما في {folder} بعد."),
+        None,
+        &[Folder, Device],
+        "A folder that syncs only between devices: {device} is connected, isn't getting files now, and lacks some of what is here.",
+    ),
+    e(
         "folder.off",
         Forms::single("{folder} is turned off."),
         Forms::single("{folder} غير مفعّل."),

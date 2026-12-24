@@ -803,6 +803,53 @@ pub fn with_peers(
     status
 }
 
+/// Adds, last of all, what the connected devices have of the folder, by their ids. While one of them is
+/// `fetching` from this device the folder is syncing, and says to which: nothing in numbers, as how
+/// much of it that device has already isn't known here. A folder that syncs only between devices and
+/// would read synced waits instead for one that is `behind`: it doesn't have everything that is here.
+pub fn with_what_they_have(
+    mut status: FolderStatus,
+    fetching: &[String],
+    behind: &[String],
+    only_devices: bool,
+    lang: Lang,
+) -> FolderStatus {
+    for p in status
+        .peers
+        .iter_mut()
+        .filter(|p| fetching.contains(&p.device_id))
+    {
+        p.state = DevicePresence::Syncing;
+    }
+    let first = |ids: &[String]| {
+        let named = status.peers.iter().find(|p| ids.contains(&p.device_id));
+        named.map(|p| p.name.clone())
+    };
+    let rests = match status.state {
+        FolderState::Synced | FolderState::PartlySynced => true,
+        FolderState::Waiting => status.wait != Some(WaitReason::Paused),
+        _ => false,
+    };
+    let (key, device, state, wait) = if let Some(name) = first(fetching).filter(|_| rests) {
+        ("folder.sending", name, FolderState::Syncing, None)
+    } else if let Some(name) = first(behind).filter(|_| status.state == FolderState::Synced && only_devices) {
+        (
+            "folder.device_behind",
+            name,
+            FolderState::Waiting,
+            Some(WaitReason::Device),
+        )
+    } else {
+        return status;
+    };
+    let values = Values::default().folder(status.name.clone()).device(device);
+    status.words = words::render(key, &values, lang, None, &[], &mut |_| {});
+    status.state = state;
+    status.wait = wait;
+    status.short = Some(short_words(&status, lang));
+    status
+}
+
 /// One of a folder's devices is kept from it only by the way its devices are to find each other
 /// (`Pair::find_by`), which a person chose on one of the two alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

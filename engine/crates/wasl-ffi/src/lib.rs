@@ -951,7 +951,7 @@ impl WaslEngine {
     }
 
     pub fn is_running(&self, id: String) -> bool {
-        self.engine.is_running(&id)
+        self.engine.is_syncing(&id)
     }
 
     pub fn progress(&self, id: String) -> Option<Progress> {
@@ -1180,7 +1180,17 @@ impl WaslEngine {
     }
 
     pub fn baseline_file_count(&self, pair_id: String) -> Result<u64, WaslError> {
-        Ok(self.engine.store().lock().baseline_file_count(&pair_id)?)
+        let s = self.engine.store().lock();
+        // A folder that syncs only with devices has no Drive baseline: its files are in the index.
+        Ok(match s.baseline_file_count(&pair_id)? {
+            0 => s.index_totals(&pair_id)?.map_or(0, |(files, _)| files),
+            files => files,
+        })
+    }
+
+    /// The bytes of the folder's files as last synced, with Drive or with devices; `None` before that.
+    pub fn folder_bytes(&self, pair_id: String) -> Result<Option<u64>, WaslError> {
+        Ok(self.engine.store().lock().folder_bytes(&pair_id)?)
     }
 
     pub fn baseline_entry(&self, pair_id: String, key: String) -> Result<Option<BaselineEntry>, WaslError> {

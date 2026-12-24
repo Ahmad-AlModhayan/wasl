@@ -3,7 +3,7 @@
 
 use crate::{Result, Store, StoreError, to_i64, to_u64};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use wasl_core::nway::{Index, IndexEntry, Version};
 use wasl_core::vv::VersionVector;
 
@@ -354,7 +354,7 @@ impl Store {
             "DELETE FROM peer_progress WHERE pair_id = ?1 AND peer = ?2",
             params![pair_id, peer],
         )?;
-        Ok(())
+        self.remove_setting(&peer_has_key(pair_id, peer))
     }
 
     /// Forgets how far every peer's index of the pair was read: each is read from its start again.
@@ -431,6 +431,43 @@ impl Store {
             )
             .optional()?;
         Ok(b.and_then(|b| b.try_into().ok()))
+    }
+
+    /// Up to which sequence number of this device's index of the pair `peer` is known to have
+    /// everything; `None` when nothing is known.
+    pub fn peer_has(&self, pair_id: &str, peer: &str) -> Result<Option<u64>> {
+        let kept = self.setting(&peer_has_key(pair_id, peer))?;
+        Ok(kept.and_then(|v| v.parse().ok()))
+    }
+
+    pub fn set_peer_has(&self, pair_id: &str, peer: &str, seq: u64) -> Result<()> {
+        self.set_setting(&peer_has_key(pair_id, peer), &seq.to_string())
+    }
+
+    /// Whether the pair's index has nothing above `seq`.
+    pub fn index_ends_at(&self, pair_id: &str, seq: u64) -> Result<bool> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT 1 FROM device_index WHERE pair_id = ?1 AND seq > ?2 LIMIT 1")?;
+        Ok(!stmt.exists(params![pair_id, to_i64(seq)])?)
+    }
+
+    /// The highest sequence number of the pair's index up to which every entry above `from` is one of
+    /// `these`; `from` when the first one isn't.
+    pub fn index_had_up_to(&self, pair_id: &str, from: u64, these: &BTreeSet<u64>) -> Result<u64> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT seq FROM device_index WHERE pair_id = ?1 AND seq > ?2 ORDER BY seq")?;
+        let mut rows = stmt.query(params![pair_id, to_i64(from)])?;
+        let mut up_to = from;
+        while let Some(r) = rows.next()? {
+            let seq = to_u64(r.get(0)?);
+            if !these.contains(&seq) {
+                break;
+            }
+            up_to = seq;
+        }
+        Ok(up_to)
     }
 
     /// Index entries of a pair with a sequence number above `since`, in sequence order, at most
@@ -592,5 +629,18 @@ fn put_since(c: &Connection, pair_id: &str, peer: &str, since: u64) -> Result<()
 
 fn forget_progress(c: &Connection, pair_id: &str) -> Result<()> {
     c.execute("DELETE FROM peer_progress WHERE pair_id = ?1", [pair_id])?;
+    forget_what_peers_have(c, pair_id)
+}
+
+fn peer_has_key(pair_id: &str, peer: &str) -> String {
+    format!("peer_has:{pair_id}:{peer}")
+}
+
+/// Forgets what the other devices are known to have of the pair.
+pub(crate) fn forget_what_peers_have(c: &Connection, pair_id: &str) -> Result<()> {
+    c.execute(
+        "DELETE FROM settings WHERE substr(key, 1, length(?1)) = ?1",
+        [peer_has_key(pair_id, "")],
+    )?;
     Ok(())
 }

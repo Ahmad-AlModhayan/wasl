@@ -108,6 +108,22 @@ falling back to English.
 - English: Syncing {folder}…
 - Arabic: تجري مزامنة {folder}…
 
+## `folder.sending`
+
+- Note: Another device is getting files of the folder from this one now. {device} is that device's name.
+- Values: folder, device
+- Fix: none
+- English: Sending {folder} to {device}…
+- Arabic: يجري إرسال {folder} إلى {device}…
+
+## `folder.device_behind`
+
+- Note: A folder that syncs only between devices: {device} is connected, isn't getting files now, and lacks some of what is here.
+- Values: folder, device
+- Fix: none
+- English: {device} doesn't have everything in {folder} yet.
+- Arabic: لا يحتوي {device} على كل ما في {folder} بعد.
+
 ## `folder.off`
 
 - Note: The person turned the folder off; nothing syncs.

@@ -444,6 +444,24 @@ the CLI all return it with a stable key, the values and the words in the caller'
 offline, reads `waiting` with `folder.waiting_device` (or `folder.cant_reach_device`), naming the
 device. A folder that also syncs through Drive stays up to date and lists the device in `peers`.
 
+**While files are copied** (`wasl-engine/src/device_runs.rs`):
+
+- *Here.* From the first file to fetch until the run ends the folder is `syncing`, with the same
+  progress as a Drive run (files and bytes done and in all, the current file). Files whose content is
+  here already don't count, so a run with nothing to fetch says nothing. The totals grow when more is
+  found and never fall; a file another device didn't finish is counted once.
+- *There.* While a connected device asks for parts of files the folder is `syncing` with
+  `folder.sending`, without numbers: how much of a file that device had already isn't known here. It
+  ends when that device has everything, goes away, or asks for nothing for 10 seconds.
+- *What a device has.* It asks for "what changed after N" only once it has everything up to N, except
+  for the next page of the same answer. After a pull it asks once more, so the sender knows at once. A
+  device of an older version doesn't; it is known to have an entry when its own index shows the same
+  version. N is kept in the store (`peer_has:<pair>:<device>`). A folder of route `devices` that would
+  read up to date reads `waiting` with `folder.device_behind` while a connected device lacks something.
+  Before anything is known of a device nothing is said of it.
+- *A stop* (stop, pause, quit) ends the run between two files, gives up the file being fetched and
+  saves what is done; the state leaves `syncing` at once.
+
 ## 8. Phases
 
 1. **Core model**: version vectors, the N-way comparison with renames, its property tests; the
