@@ -5012,8 +5012,8 @@ async fn two_devices_that_each_gave_up_the_others_name_agree_on_one() {
 }
 
 /// #174: a file whose name has the greatest length a disk takes, or nearly, comes from another device,
-/// also when another name has the same start, and so does its next version. What a stopped transfer left
-/// is never synced and is gone once the file is here.
+/// also when another name has the same start, and so does its next version. The staged file a stopped
+/// transfer left is never synced and is gone once the file is here.
 #[tokio::test(flavor = "multi_thread")]
 async fn files_with_the_longest_names_come_from_another_device() {
     let (a, b) = (Device::new(1), Device::new(2));
