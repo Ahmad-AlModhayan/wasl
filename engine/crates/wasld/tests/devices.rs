@@ -612,7 +612,7 @@ async fn a_pair_that_may_use_the_internet_again_reconnects_within_seconds() {
         a.daemon.devices.clone().unwrap(),
         b.daemon.devices.clone().unwrap(),
     );
-    db.endpoint().close_accepted(|_| false);
+    db.endpoint().close_accepted(|_| false, |_| false);
     eventually("the link is gone", || da.connected().is_empty()).await;
     tokio::time::sleep(NOTICED).await;
     assert!(da.connected().is_empty());
@@ -4668,6 +4668,10 @@ async fn a_code_leads_to_this_device_the_way_that_was_chosen() {
 #[cfg(not(target_os = "macos"))]
 #[path = "devices/news.rs"]
 mod news;
+#[path = "devices/noticed.rs"]
+mod noticed;
+#[path = "devices/told.rs"]
+mod told;
 #[path = "devices/ways.rs"]
 mod ways;
 

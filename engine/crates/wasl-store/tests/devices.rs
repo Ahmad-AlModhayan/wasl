@@ -78,6 +78,25 @@ fn the_index_round_trips_with_tombstones_and_large_ids() {
 }
 
 #[test]
+fn the_index_says_what_was_at_a_local_path() {
+    let mut s = store();
+    assert!(
+        !s.index_may_hold("p", "a.txt").unwrap(),
+        "no sync with devices yet"
+    );
+    assert!(!s.index_may_hold("p", "a：b.txt").unwrap());
+    let mut idx = Index::new(7);
+    idx.apply_scan(&[file("a.txt", "a", 1), file("gone.txt", "b", 1)], 10);
+    idx.apply_scan(&[file("a.txt", "a", 1)], 20);
+    s.save_index("p", &idx, None, &[]).unwrap();
+    assert!(s.index_may_hold("p", "a.txt").unwrap());
+    assert!(!s.index_may_hold("p", "gone.txt").unwrap(), "deleted by then");
+    assert!(!s.index_may_hold("p", "never.txt").unwrap());
+    // It may be `a:b.txt` on the other devices, which this path alone can't tell.
+    assert!(s.index_may_hold("p", "a：b.txt").unwrap());
+}
+
+#[test]
 fn peer_progress_is_per_pair_and_peer() {
     let s = store();
     assert_eq!(0, s.peer_since("p", "WASL-X").unwrap());

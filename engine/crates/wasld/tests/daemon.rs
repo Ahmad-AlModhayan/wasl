@@ -218,6 +218,7 @@ fn test_timing() -> Timing {
         settle: Duration::from_millis(400),
         skip_wait: Duration::from_secs(1),
         bin_purge_every: Duration::from_secs(3600),
+        check: Duration::from_secs(30),
         retry: wasl_proto::RetryPolicy::DEFAULT,
     }
 }

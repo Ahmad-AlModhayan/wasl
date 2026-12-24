@@ -165,6 +165,17 @@ fn cut_to(name: &str, limit: usize) -> String {
     base + &ext_part
 }
 
+/// Whether the local path `rel` can be what [`to_local_name_with`] made of another name: it has one of
+/// the look-alikes put there, or may have been cut. The other way round nothing can be told: a person
+/// can type a look-alike too.
+pub fn may_stand_for_another(rel: &str) -> bool {
+    let put_there = |c: char| {
+        matches!(c, '␀' | '␣' | '＿' | '．' | '～') || "\"*:<>?\\|/".chars().any(|r| full_width(r) == Some(c))
+    };
+    // A cut leaves the name a few bytes under the limit at most.
+    rel.chars().any(put_there) || rel.split('/').any(|part| part.len() > MAX_NAME_BYTES - 16)
+}
+
 /// What a name still is once mapped, when the disk will refuse it anyway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameRefusal {

@@ -1499,6 +1499,7 @@ impl Daemon {
                     })?
                     .collect();
                 let (mut needs_update, mut was_reset) = (None, None);
+                let mut removed = false;
                 let last = match d.connect_any(&addrs).await {
                     Some(Ok(id)) => {
                         self.emit(Event::Changed);
@@ -1509,12 +1510,21 @@ impl Daemon {
                         match e {
                             wasl_devices::ConnectError::NeedsUpdate(n) => needs_update = Some(n),
                             wasl_devices::ConnectError::WasReset(r) => was_reset = Some(r),
+                            wasl_devices::ConnectError::Removed(_) => removed = true,
                             wasl_devices::ConnectError::Failed(_) => {}
                         }
                         said
                     }
                     None => format!("Can't find {address}"),
                 };
+                if removed {
+                    return Err(RemoteError::refused(
+                        ErrorKind::Invalid,
+                        "pair.device_removed",
+                        Values::default(),
+                        format!("Couldn't connect to {address}: {last}"),
+                    ));
+                }
                 // Still a network failure to a client from before `needs_update` existed.
                 let mut err = RemoteError::refused(
                     ErrorKind::Network,

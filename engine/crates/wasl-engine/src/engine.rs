@@ -406,7 +406,7 @@ impl Engine {
 
     /// Whether the local path `rel` (local names, `/`-separated) is as the last sync left it: a
     /// file with the size and mtime the baseline holds, a folder the baseline holds, or nothing
-    /// where the baseline has nothing. A run's own writes pass once the run has recorded them; an
+    /// where neither the baseline nor the index a sync with devices keeps has anything. A run's own writes pass once the run has recorded them; an
     /// edit made after the run wrote the file does not (issue #88). A file recorded within
     /// `RACY_MS` of its own modification, or modified within `RACY_MS` of the pair's last run,
     /// counts as changed: a coarse file clock (FAT 2 s, HFS+ 1 s) can give an edit made just after
@@ -427,7 +427,12 @@ impl Engine {
             return false;
         };
         match (fs.stat(rel), base) {
-            (Ok(None), None) => true,
+            // A folder synced with devices only has no baseline: its index says what was here.
+            (Ok(None), None) => self
+                .store
+                .lock()
+                .index_may_hold(pair_id, rel)
+                .is_ok_and(|held| !held),
             (Ok(Some(d)), Some(b)) if d.is_dir => b.is_dir,
             (Ok(Some(d)), Some(b)) => {
                 let racy = pair

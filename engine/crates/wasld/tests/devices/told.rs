@@ -1,0 +1,188 @@
+//! What a folder and the devices say when trying again doesn't help: this device was removed, or two
+//! names are one name to the devices.
+
+use super::*;
+use wasl_proto::{FolderState, FolderStatus};
+
+fn folder(n: &Node, lang: Lang) -> FolderStatus {
+    let mut all = n.daemon.folder_statuses(lang).unwrap();
+    assert_eq!(1, all.len());
+    all.remove(0)
+}
+
+/// The key of what `n` says of its other device.
+fn other_device(n: &Node) -> String {
+    let all = n.daemon.status(Lang::En).unwrap().devices;
+    let others: Vec<String> = all
+        .into_iter()
+        .filter(|d| !d.this_device)
+        .map(|d| d.words.key)
+        .collect();
+    others.join(" ")
+}
+
+async fn until(what: &str, there: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if there() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("not within ten seconds: {what}");
+}
+
+/// B hears of its removal over the connection it has, or at its next try when it had none, whichever of
+/// the two made the connection; and it learns nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_device_says_so_and_no_longer_waits_for_the_other() {
+    for connected in [true, false] {
+        let (a, b) = pair_up().await;
+        let (da, db) = (
+            a.daemon.devices.clone().unwrap(),
+            b.daemon.devices.clone().unwrap(),
+        );
+        std::fs::write(a.root.join("before.txt"), b"x").unwrap();
+        a.daemon.run("p", Trigger::Manual).await;
+        assert_eq!(
+            RunStatus::Success,
+            b.daemon.run("p", Trigger::Manual).await.status
+        );
+        assert_eq!(FolderState::Synced, folder(&b, Lang::En).state);
+        if !connected {
+            // B is away while it is removed.
+            db.end_usual_connection(&da.id());
+            da.end_usual_connection(&db.id());
+        }
+        da.remove_member(db.id()).unwrap();
+        std::fs::write(a.root.join("after.txt"), b"secret").unwrap();
+        a.daemon.run("p", Trigger::Manual).await;
+
+        let r = db.connect(da.local_addr().unwrap()).await;
+        let said = r.expect_err("A must not accept it").to_string();
+        assert!(said.contains("removed this device"), "{said}");
+        until("B says it was removed", || {
+            folder(&b, Lang::En).words.key == "folder.device_removed"
+        })
+        .await;
+        let en = folder(&b, Lang::En);
+        assert_eq!(FolderState::NeedsYou, en.state);
+        assert_eq!(1, en.needs_you.len(), "{:?}", en.needs_you);
+        assert!(en.words.text.contains("was removed"), "{}", en.words.text);
+        assert!(folder(&b, Lang::Ar).words.text.contains("أُزيل هذا الجهاز"));
+        assert_eq!("device.removed_this_device", other_device(&b));
+
+        // A sync by hand says the same, and brings nothing.
+        let rb = b.daemon.run("p", Trigger::Manual).await;
+        assert_eq!(RunStatus::Skipped, rb.status, "{:?}", rb.message);
+        assert!(
+            rb.message
+                .as_deref()
+                .is_some_and(|m| m.contains("removed from your devices")),
+            "{:?}",
+            rb.message
+        );
+        assert!(!b.root.join("after.txt").exists());
+        // What it knew of the group stays as it was: the removal itself isn't sent to it.
+        assert_eq!(2, db.members().len());
+        // A has nothing to say about itself.
+        assert_ne!("folder.device_removed", folder(&a, Lang::En).words.key);
+    }
+}
+
+/// After a restart the removed device has a new key and a group of its own. Its folder still says what
+/// happened, until the device is added again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_device_goes_on_saying_so_until_it_is_added_again() {
+    let (a, b) = pair_up().await;
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.remove_member(db.id()).unwrap();
+    until("B says it was removed", || {
+        folder(&b, Lang::En).words.key == "folder.device_removed"
+    })
+    .await;
+    let old = db.id();
+    let again = Daemon::open(config(restart_copy(&b, "again"), b.secrets.clone(), "Desktop")).unwrap();
+    let d = again.devices.clone().unwrap();
+    assert_ne!(old, d.id(), "a new key");
+    let key = || again.folder_statuses(Lang::En).unwrap()[0].words.key.clone();
+    assert_eq!("folder.device_removed_add", key());
+
+    da.add_member(d.public_key(), &d.name(), 1).unwrap();
+    d.join(&da.group_ops(), &da.public_key()).unwrap();
+    assert_ne!("folder.device_removed_add", key());
+    assert_eq!(da.id(), d.connect(da.local_addr().unwrap()).await.unwrap());
+}
+
+/// Only the removed device is told. One that never was in the group is refused as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stranger_is_not_told_about_removals() {
+    let (a, b) = pair_up().await;
+    let c = node("Stranger");
+    let (da, db, dc) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+        c.daemon.devices.clone().unwrap(),
+    );
+    da.remove_member(db.id()).unwrap();
+    // C trusts A, so it gets as far as A's own check.
+    dc.add_member(da.public_key(), &da.name(), 1).unwrap();
+    let said = dc
+        .connect(da.local_addr().unwrap())
+        .await
+        .expect_err("A doesn't know C")
+        .to_string();
+    assert!(!said.contains("removed"), "{said}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_ne!("folder.device_removed", folder(&c, Lang::En).words.key);
+}
+
+/// `Case Song.mp3` on one device and `case song.mp3` on the other: both say which names clash and that
+/// one needs a new name, everything else counts as synced, and the new name is all it takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_that_clash_are_named_and_the_rest_counts_as_synced() {
+    let (a, b) = pair_up().await;
+    std::fs::write(a.root.join("Case Song.mp3"), b"a's song").unwrap();
+    std::fs::write(b.root.join("case song.mp3"), b"b's song, another").unwrap();
+    for i in 0..5 {
+        std::fs::write(a.root.join(format!("{i}.mp3")), format!("{i}")).unwrap();
+    }
+    for _ in 0..2 {
+        a.daemon.run("p", Trigger::Manual).await;
+        b.daemon.run("p", Trigger::Manual).await;
+    }
+    assert!(b.root.join("4.mp3").exists());
+    for n in [&a, &b] {
+        let said = folder(n, Lang::En);
+        let of = &n.daemon.devices.as_ref().unwrap().name();
+        assert_eq!("folder.names_clash", said.words.key, "{of}: {}", said.words.text);
+        assert_eq!(FolderState::NeedsYou, said.state);
+        assert_eq!(1, said.needs_you.len());
+        for name in ["Case Song.mp3", "case song.mp3"] {
+            assert!(said.words.text.contains(name), "{of}: {}", said.words.text);
+            assert!(folder(n, Lang::Ar).words.text.contains(name));
+        }
+        assert!(
+            !said.words.text.contains("try again"),
+            "{of}: {}",
+            said.words.text
+        );
+        assert!(said.last_synced_at.is_some(), "{of}: the other files are in step");
+        let run = &said.last_runs[0];
+        assert_eq!("folder.names_clash", run.words.as_ref().unwrap().key);
+        let items = n.daemon.engine.run_items(&run.run_id, Lang::En).unwrap();
+        assert_eq!(2, items.len(), "{of}: the run's report lists them: {items:?}");
+    }
+
+    std::fs::rename(b.root.join("case song.mp3"), b.root.join("Other song.mp3")).unwrap();
+    for _ in 0..2 {
+        b.daemon.run("p", Trigger::Manual).await;
+        a.daemon.run("p", Trigger::Manual).await;
+    }
+    for n in [&a, &b] {
+        assert_eq!(FolderState::Synced, folder(n, Lang::En).state);
+        assert_eq!(7, std::fs::read_dir(&n.root).unwrap().count());
+    }
+}

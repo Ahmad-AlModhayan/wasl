@@ -286,6 +286,14 @@ falling back to English.
 - English: Can't reach
 - Arabic: تعذّر الوصول إليه
 
+## `device.removed_this_device`
+
+- Note: Status of another device that said this one was removed from its devices. This device can't connect to it any more.
+- Values: device
+- Fix: none
+- English: Removed this device
+- Arabic: أزال هذا الجهاز
+
 ## `pair.bad_code`
 
 - Note: The person typed something that isn't an 8-character pairing code (or a scanned code). Case, spaces and dashes don't matter. Shown beside the code field.
@@ -519,6 +527,46 @@ falling back to English.
 - Arabic (few): {count} ملفات في {folder} مفتوحة في برنامج آخر على هذا الجهاز، لذلك لا تمكن مزامنتها بعد. يواصل وصل المحاولة. أغلقها لتتم مزامنتها.
 - Arabic (many): {count} ملفًا في {folder} مفتوحة في برنامج آخر على هذا الجهاز، لذلك لا تمكن مزامنتها بعد. يواصل وصل المحاولة. أغلقها لتتم مزامنتها.
 - Arabic (other): {count} ملف في {folder} مفتوحة في برنامج آخر على هذا الجهاز، لذلك لا تمكن مزامنتها بعد. يواصل وصل المحاولة. أغلقها لتتم مزامنتها.
+
+## `folder.names_clash`
+
+- Note: The headline and needs-you item of a folder synced between devices that has the same name twice, spelled in two ways (`Song.mp3` and `song.mp3`). {file} is up to five of the names, separated by commas. Trying again doesn't help; a new name does.
+- Values: folder, file
+- Fix: `open_to_rename`
+- English: These names in {folder} clash: {file}. Your devices can't tell them apart, so they don't sync until you rename one.
+- Arabic: هذه الأسماء في {folder} متعارضة: {file}. لا تميّز أجهزتك بينها، لذلك لن تتم مزامنتها حتى تغيّر أحدها.
+
+## `run.name_clash`
+
+- Note: A line in the report of a sync between devices, one for each name of a clash (`folder.names_clash`).
+- Values: file
+- Fix: `open_to_rename`
+- English: {file} wasn't synced, because another item in its folder has the same name in another spelling. Rename one of the two.
+- Arabic: لم تتم مزامنة {file}، لأن عنصرًا آخر في مجلده يحمل الاسم نفسه بكتابة مختلفة. غيّر أحد الاسمين.
+
+## `folder.device_removed`
+
+- Note: The headline and needs-you item of a folder on a device that another one of the group says was removed. The restart gives the device a new identity, which it needs to be added again.
+- Values: folder
+- Fix: none
+- English: This device was removed from your devices, so {folder} no longer syncs with them. Restart Wasl here, then add this device again.
+- Arabic: أُزيل هذا الجهاز من أجهزتك، لذلك لم تعد {folder} تتزامن معها. أعد تشغيل وصل هنا، ثم أضِف هذا الجهاز من جديد.
+
+## `folder.device_removed_add`
+
+- Note: `folder.device_removed` once Wasl has been restarted on the removed device.
+- Values: folder
+- Fix: none
+- English: This device was removed from your devices, so {folder} no longer syncs with them. Add this device again to go on.
+- Arabic: أُزيل هذا الجهاز من أجهزتك، لذلك لم تعد {folder} تتزامن معها. أضِف هذا الجهاز من جديد للمتابعة.
+
+## `folder.no_device_connected`
+
+- Note: Why a sync asked for by hand did nothing: the folder syncs with devices only, and none that has it is connected.
+- Values: folder
+- Fix: none
+- English: None of the devices {folder} syncs with is connected now.
+- Arabic: لا يوجد الآن أي جهاز متصل من الأجهزة التي تتزامن معها {folder}.
 
 ## `folder.device_retry`
 
