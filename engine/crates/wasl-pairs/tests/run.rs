@@ -492,3 +492,110 @@ async fn pausing_and_turning_off_stop_the_devices_part_as_they_stop_drive() {
         assert!(a.has("theirs.txt"), "{route:?}");
     }
 }
+
+/// Bytes that don't get smaller on the way.
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x.to_le_bytes()
+    };
+    (0..len / 8).flat_map(|_| next()).collect()
+}
+
+fn status(n: &Node) -> wasl_proto::FolderStatus {
+    let all = n.engine.folder_statuses(Lang::En, &|_| None, &mut |_| ()).unwrap();
+    n.devices.with_peers(all, Lang::En).remove(0)
+}
+
+/// `a` begins to fetch 4 MB from its peer at 1 MB/s.
+async fn fetching(route: Route) -> (Arc<Node>, Node, tokio::task::JoinHandle<PairRun>) {
+    let a = Arc::new(node("Phone", route));
+    let peer = with_a_peer(&a).await;
+    a.run(Trigger::Manual).await;
+    assert!(a.has("theirs.txt"));
+    std::fs::write(peer.root.join("big.bin"), noise(1, 4 << 20)).unwrap();
+    peer.run(Trigger::Manual).await;
+    a.store.lock().set_setting("speed_limit_down", "1048576").unwrap();
+    let here = a.clone();
+    let run = tokio::spawn(async move { here.run(Trigger::Manual).await });
+    for _ in 0..400 {
+        if a.engine.progress("p").is_some_and(|p| p.bytes_done > 0) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    (a, peer, run)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_sides_say_a_folder_is_syncing_while_a_file_comes() {
+    let (a, peer, run) = fetching(Route::Devices).await;
+    assert!(a.engine.is_syncing("p") && !a.engine.is_running("p"));
+    let (here, there) = (status(&a), status(&peer));
+    assert_eq!(FolderState::Syncing, here.state, "{here:?}");
+    assert_eq!("folder.syncing", here.words.key);
+    assert_eq!(FolderState::Syncing, there.state, "{there:?}");
+    assert_eq!("Sending Shared to Phone…", there.words.text);
+    assert_eq!(None, peer.engine.progress("p"), "no numbers that aren't known");
+    let p = a.engine.progress("p").unwrap();
+    assert_eq!((1, 0, 4 << 20), (p.total_actions, p.done_actions, p.bytes_total));
+    assert_eq!(Some("big.bin"), p.current_file.as_deref());
+    let r = run.await.unwrap();
+    assert_eq!(RunStatus::Success, r.outcome.status, "{r:?}");
+    let (here, there) = (status(&a), status(&peer));
+    assert_eq!(FolderState::Synced, here.state, "{here:?}");
+    assert_eq!(FolderState::Synced, there.state, "{there:?}");
+
+    // Something new that the other one hasn't fetched yet: not up to date there.
+    std::fs::write(peer.root.join("new.txt"), b"new").unwrap();
+    peer.run(Trigger::Manual).await;
+    let there = status(&peer);
+    assert_eq!(FolderState::Waiting, there.state, "{there:?}");
+    assert_eq!("Phone doesn't have everything in Shared yet.", there.words.text);
+    a.run(Trigger::Manual).await;
+    assert_eq!(FolderState::Synced, status(&peer).state);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_ends_what_comes_from_a_device_at_once() {
+    for route in [Route::Devices, Route::DriveAndDevices] {
+        let (a, peer, run) = fetching(route).await;
+        let asked = std::time::Instant::now();
+        a.engine.cancel("p");
+        assert_ne!(FolderState::Syncing, status(&a).state, "{route:?}");
+        let r = run.await.unwrap();
+        assert!(asked.elapsed() < std::time::Duration::from_secs(2), "{route:?}");
+        if route == Route::Devices {
+            assert_eq!((RunStatus::Cancelled, Some(wasl_engine::STOPPED)), said(&r), "{r:?}");
+        }
+        assert!(!a.has("big.bin"), "{route:?}");
+        let left = std::fs::read_dir(&a.root).unwrap().count();
+        assert_eq!(1, left, "{route:?}: nothing half done is left");
+        assert_eq!(None, a.engine.progress("p"));
+        // "Sync now" gets it after all.
+        a.store.lock().set_setting("speed_limit_down", "0").unwrap();
+        a.run(Trigger::Manual).await;
+        assert!(a.has("big.bin"), "{route:?}");
+        assert_ne!(FolderState::Syncing, status(&peer).state, "{route:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_goes_away_leaves_nobody_syncing() {
+    let (a, peer, run) = fetching(Route::Devices).await;
+    a.devices.close();
+    let r = run.await.unwrap();
+    assert_ne!(RunStatus::Success, r.outcome.status, "{r:?}");
+    assert_eq!(None, a.engine.progress("p"));
+    for _ in 0..200 {
+        if status(&peer).state != FolderState::Syncing {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let there = status(&peer);
+    assert_eq!("folder.waiting_device", there.words.key, "today's words: {there:?}");
+}

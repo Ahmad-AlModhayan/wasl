@@ -1225,7 +1225,7 @@ impl Devices {
     fn with_what_they_have(
         &self,
         status: FolderStatus,
-        there: &HashSet<DeviceId>,
+        there: &[DeviceId],
         only_devices: bool,
         lang: Lang,
     ) -> FolderStatus {

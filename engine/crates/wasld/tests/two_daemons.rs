@@ -374,3 +374,71 @@ async fn many_deletions_on_one_device_wait_for_an_answer_on_it() {
         assert!(!p.status.pending_approval, "{}", d.name);
     }
 }
+
+/// While a file is copied both services say the folder is syncing, the one that gets it with numbers,
+/// and neither says "up to date" before it is there. A pause ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_devices_say_syncing_until_a_file_is_there_and_a_pause_ends_it() {
+    use wasl_proto::FolderState::{Synced, Syncing};
+    let (_root, a, b) = two().await;
+    pair(&a, &b).await;
+    share_folder(&a, &b).await;
+    let (ca, cb) = (a.client().await, b.client().await);
+    std::fs::write(a.path("first.txt"), "first").unwrap();
+    expect_file(&b, &[&a, &b], "first.txt", Some("first")).await;
+
+    cb.set_setting("speed_limit_down", "524288").await.unwrap();
+    std::fs::write(a.path("big.bin"), noise(1, 3 << 20)).unwrap();
+    let (mut here, mut there, mut last) = (0, 0, 0);
+    for _ in 0..300 {
+        let from = ca.status().await.unwrap().pairs.remove(0).status.unwrap();
+        let to = cb.status().await.unwrap().pairs.remove(0);
+        let arrived = b.path("big.bin").exists();
+        if let Some(p) = &to.progress {
+            assert!(to.running);
+            assert_eq!(Some(Syncing), to.status.as_ref().map(|s| s.state), "{to:?}");
+            assert_eq!(3 << 20, p.bytes_total);
+            assert!(p.bytes_done >= last, "{} after {last}", p.bytes_done);
+            last = p.bytes_done;
+            here += 1;
+        }
+        if from.words.key == "folder.sending" {
+            assert_eq!(Syncing, from.state);
+            there += 1;
+        }
+        assert!(here == 0 || arrived || from.state != Synced, "{from:?}");
+        if arrived {
+            break;
+        }
+        a.sync_now().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(here > 5 && there > 5, "syncing: {here} times on B, {there} on A");
+    support::eventually("both up to date", &[&a, &b], || async {
+        for c in [&ca, &cb] {
+            let now = c.status().await.unwrap().pairs.remove(0).status.unwrap();
+            if now.state != Synced {
+                return None;
+            }
+        }
+        Some(())
+    })
+    .await;
+
+    std::fs::write(a.path("bigger.bin"), noise(2, 20 << 20)).unwrap();
+    support::eventually("B fetching", &[&a, &b], || async {
+        a.sync_now().await;
+        let now = cb.status().await.unwrap().pairs.remove(0);
+        now.progress.filter(|p| p.bytes_done > 0).map(|_| ())
+    })
+    .await;
+    cb.set_paused(PAIR_ID, true, None).await.unwrap();
+    // At once, and it stays so: the run has really ended.
+    for _ in 0..2 {
+        let now = cb.status().await.unwrap().pairs.remove(0);
+        assert!(!now.running && now.progress.is_none(), "{now:?}");
+        assert_eq!("folder.paused", now.status.unwrap().words.key);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    assert!(!b.path("bigger.bin").exists());
+}
