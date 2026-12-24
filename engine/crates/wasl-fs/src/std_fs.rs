@@ -1,7 +1,8 @@
 //! [`LocalFs`] over the operating system's file system (desktop, Android All files access).
 
-use crate::PART_SUFFIX;
 use crate::local::{FsEntry, LocalFs, ReadablePath, check_rel, is_internal_name};
+use crate::names::MAX_NAME_BYTES;
+use crate::{CIPHER_PART_SUFFIX, PART_SUFFIX, own_name};
 use filetime::FileTime;
 use std::collections::HashSet;
 use std::fs;
@@ -78,11 +79,7 @@ impl StdFs {
         let name = rel.rsplit('/').next().unwrap_or(rel);
         // Never over a binned file, even one another process put there.
         loop {
-            let location = format!(
-                "{}_{}_{name}",
-                now_ms(),
-                BIN_COUNTER.fetch_add(1, Ordering::Relaxed)
-            );
+            let location = bin_location(name);
             let target = self.bin_path(&location)?;
             if fs::symlink_metadata(&target).is_err() {
                 let moved = move_file(&src, &target, seen)?;
@@ -136,6 +133,12 @@ impl StdFs {
         }
         Ok(self.bin_dir.join(location))
     }
+}
+
+/// A new location in the bin for a file called `name`.
+fn bin_location(name: &str) -> String {
+    let n = BIN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    own_name(&format!("{}_{n}_{name}", now_ms()), "")
 }
 
 /// Whether `e` says that nothing is at a path. For `d/x.txt` where `d` is a file, Windows answers
@@ -525,9 +528,15 @@ impl LocalFs for StdFs {
 
     fn staging_path(&self, rel: &str) -> io::Result<PathBuf> {
         let target = self.path(rel)?;
-        let mut name = target.file_name().unwrap_or_default().to_os_string();
-        name.push(PART_SUFFIX);
-        Ok(target.with_file_name(name))
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        // An earlier version used the name in full, which a disk that counts letters instead of bytes
+        // takes: what a stopped run left there goes.
+        for ending in [PART_SUFFIX, CIPHER_PART_SUFFIX] {
+            if name.len() + ending.len() > MAX_NAME_BYTES {
+                let _ = fs::remove_file(target.with_file_name(format!("{name}{ending}")));
+            }
+        }
+        Ok(target.with_file_name(own_name(&name, PART_SUFFIX)))
     }
 
     fn install(&self, staged: &Path, rel: &str, mtime_ms: Option<i64>) -> io::Result<FsEntry> {
@@ -761,11 +770,7 @@ impl LocalFs for StdFs {
         fs::create_dir_all(&self.bin_dir)?;
         let name = rel.rsplit('/').next().unwrap_or(rel);
         loop {
-            let location = format!(
-                "{}_{}_{name}",
-                now_ms(),
-                BIN_COUNTER.fetch_add(1, Ordering::Relaxed)
-            );
+            let location = bin_location(name);
             let target = self.bin_path(&location)?;
             if fs::symlink_metadata(&target).is_err() {
                 // A second name for the same bytes: the install renames a new file over `src`, and

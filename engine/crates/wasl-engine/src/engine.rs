@@ -1016,7 +1016,7 @@ impl Engine {
             events: Mutex::new(Vec::new()),
             fatal: Mutex::new(None),
             first_error: Mutex::new(None),
-            incoming: Mutex::new(HashSet::new()),
+            incoming: Mutex::new(HashMap::new()),
             missing,
             several: Default::default(),
             apply,

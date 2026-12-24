@@ -1465,10 +1465,10 @@ falling back to English.
 ## `pair.address_needs_internet`
 
 - Note: Saving a typed address on the internet for a folder that is kept to the home network. `{device}` is the address.
-- Values: folder, device
+- Values: device
 - Fix: none
-- English: {device} is outside your home network and Tailscale. Let {folder} sync over the internet first, or type another address.
-- Arabic: {device} خارج شبكة منزلك وخارج Tailscale. اسمح أولًا بمزامنة {folder} عبر الإنترنت، أو اكتب عنوانًا آخر.
+- English: {device} is outside your home network and Tailscale. Type an address on your home network or its Tailscale address.
+- Arabic: {device} خارج شبكة منزلك وخارج Tailscale. اكتب عنوانًا على شبكة منزلك، أو عنوانه في Tailscale.
 
 ## `plan.held_delete_drive`
 

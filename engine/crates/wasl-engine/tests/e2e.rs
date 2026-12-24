@@ -3964,3 +3964,88 @@ async fn a_file_recorded_just_after_it_was_modified_is_not_as_last_synced_howeve
     assert_eq!(RunStatus::Success, again.status);
     assert_eq!(0, again.summary.map_or(0, |s| s.uploads));
 }
+
+/// A name of the greatest length a disk takes, 255 bytes, that ends in `end`.
+fn longest_name(end: &str) -> String {
+    format!("{}{end}", "a".repeat(255 - end.len()))
+}
+
+/// What is in the device folder itself, Wasl's own files too.
+fn all_names(w: &World) -> Vec<String> {
+    let dir = std::fs::read_dir(&w.env.root).unwrap();
+    dir.map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+/// #174: a file whose name has the greatest length comes from Drive, also when another name has the
+/// same start, and later versions of it and its deletion come too.
+#[tokio::test]
+async fn a_drive_file_with_the_longest_name_is_downloaded_replaced_and_deleted() {
+    let w = World::new();
+    let (one, two) = (longest_name("1.txt"), longest_name("2.txt"));
+    let arabic = format!("{}.txt", "\u{645}".repeat(125));
+    w.put_drive(&one, "one");
+    w.put_drive(&two, "two");
+    w.put_drive(&arabic, "arabic");
+    w.put_drive(&format!("{}.txt", "b".repeat(296)), "cut to fit");
+    let r = w.sync_from_preview().await;
+    assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    let here = w.local_files();
+    let read = |name: &str| here.get(name).map(String::as_str);
+    assert_eq!(
+        (Some("one"), Some("two"), Some("arabic")),
+        (read(&one), read(&two), read(&arabic))
+    );
+    assert_eq!(4, here.len());
+    assert!(here.values().any(|c| c == "cut to fit"));
+
+    w.put_drive(&one, "one, changed");
+    assert!(w.drive.trash_path(&format!("Sync/{two}")));
+    let r = w.sync_from_preview().await;
+    assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    let here = w.local_files();
+    assert_eq!(Some("one, changed"), here.get(&one).map(String::as_str));
+    assert_eq!(None, here.get(&two));
+    let bin = w.engine.store().lock().bin_entries(None).unwrap();
+    assert_eq!(2, bin.len(), "the first version and the deleted file");
+    let deleted = bin.iter().find(|b| b.entry.key == two).unwrap();
+    w.engine.restore_from_bin(&deleted.entry.id).await.unwrap();
+    assert_eq!(Some("two"), w.read(&two).as_deref());
+    assert!(all_names(&w).iter().all(|n| !n.ends_with(".wasl-part")));
+}
+
+/// What a stopped run left of a file with a long name, under the staging name of this version or the
+/// longer one of an earlier version (a disk that counts letters took it), is never synced and is gone
+/// once the file is here.
+#[tokio::test]
+async fn what_a_stopped_download_of_a_long_name_left_is_never_synced_and_goes() {
+    let w = World::new();
+    let ascii = longest_name(".txt");
+    let arabic = format!("{}.txt", "\u{645}".repeat(122));
+    let fs = wasl_fs::StdFs::new(w.env.root.clone(), w.env.bin.clone());
+    let mut left: Vec<_> = [&ascii, &arabic]
+        .map(|n| wasl_fs::LocalFs::staging_path(&fs, n).unwrap())
+        .into();
+    if cfg!(windows) {
+        left.push(w.path(&format!("{arabic}.wasl-part")));
+        left.push(w.path(&format!("{arabic}.dsv.wasl-part")));
+    }
+    for at in &left {
+        std::fs::write(at, "half of it").unwrap();
+    }
+    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+    assert!(w.drive_files().is_empty(), "{:?}", w.drive_files());
+    w.put_drive(&ascii, "ascii");
+    w.put_drive(&arabic, "arabic");
+    let r = w.sync_from_preview().await;
+    assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    let mut names = all_names(&w);
+    names.sort();
+    assert_eq!(vec![ascii.clone(), arabic.clone()], names);
+    let read = |name: &str| w.read(name);
+    assert_eq!(
+        (Some("ascii"), Some("arabic")),
+        (read(&ascii).as_deref(), read(&arabic).as_deref())
+    );
+    assert_eq!(2, w.drive_files().len());
+}

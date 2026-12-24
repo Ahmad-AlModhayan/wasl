@@ -58,7 +58,8 @@ pub trait LocalFs: Send + Sync {
     fn readable_path(&self, rel: &str) -> io::Result<ReadablePath>;
 
     /// Where a download for `rel` is written before [`LocalFs::install`] puts it in place. On a
-    /// plain file system this sits next to the target, so installing is an atomic rename.
+    /// plain file system this sits next to the target, so installing is an atomic rename. The same
+    /// name every time, within what a disk takes ([`crate::own_name`]).
     fn staging_path(&self, rel: &str) -> io::Result<PathBuf>;
 
     /// Puts the staged file at `rel` (replacing a file already there in one atomic step), after

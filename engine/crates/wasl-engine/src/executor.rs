@@ -7,7 +7,7 @@ use crate::error::{EngineError, FILE_GONE, NAME_REFUSED, Result};
 use crate::missing::{Answer, Missing};
 use crate::remote::{Named, Remote, RemoteInfo, UploadSpec};
 use crate::support::{CancelToken, Clock, Copies, HashCache, Phase, Tracker, new_id};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use wasl_core::identity::name_key;
@@ -98,9 +98,9 @@ pub(crate) struct Executor {
     pub fatal: Mutex<Option<EngineError>>,
     /// The first file that failed and why, for the run's one-line result.
     pub first_error: Mutex<Option<String>>,
-    /// Local names (under `name_key`) this plan's downloads write. An export moving off one of them
+    /// Local names this plan's downloads write, by their `name_key`. An export moving off one of them
     /// leaves the old file to that download, which bins it as it installs (#139).
-    pub incoming: Mutex<HashSet<String>>,
+    pub incoming: Mutex<HashMap<String, String>>,
     /// What to ask Drive about before it is deleted here.
     pub missing: Missing,
     /// Held while an item that is in several places of the pair is uploaded: an edit made in another
@@ -155,7 +155,7 @@ impl Executor {
             .actions
             .iter()
             .filter_map(|a| match a {
-                Action::Download { local_rel, .. } => Some(name_key(local_rel)),
+                Action::Download { local_rel, .. } => Some((name_key(local_rel), local_rel.clone())),
                 _ => None,
             })
             .collect();
@@ -1108,25 +1108,40 @@ impl Executor {
         // A previous export under another name (the format changed, or a real file took the name)
         // goes to the bin only while it is still that export: another item holds none of its name,
         // and the file there has the size and time the export left (#139). Anything else is a real
-        // file, maybe the same file in another case, or one downloaded a moment ago.
+        // file, maybe the same file in another case, or one downloaded a moment ago. Where case makes
+        // two files, an edited export under the old spelling of the same name goes there too.
         let prev = self.store.lock().baseline_entry(&self.pair.id, key)?;
         if let Some(p) = prev
             && p.export_mime.is_some()
             && p.local_rel != local_rel
         {
-            let rel = p.local_rel.clone();
-            let on_disk = self.fs(move |fs| fs.stat(&rel)).await?;
-            let held = self
+            let mut others = self
                 .store
                 .lock()
-                .local_rel_held_by_other(&self.pair.id, &p.local_rel, key)?
-                || self.lock(&self.incoming).contains(&name_key(&p.local_rel));
+                .local_rels_of_others(&self.pair.id, &p.local_rel, key)?;
+            others.extend(self.lock(&self.incoming).get(&name_key(&p.local_rel)).cloned());
+            let (rel, new) = (p.local_rel.clone(), local_rel.to_owned());
+            let (on_disk, held, respelled) = self
+                .fs(move |fs| {
+                    let held = others.iter().any(|o| !two_files(fs, &rel, o));
+                    let respelled = name_key(&rel) == name_key(&new) && two_files(fs, &rel, &new);
+                    Ok((fs.stat(&rel)?, held, respelled))
+                })
+                .await?;
             match on_disk {
                 Some(st)
                     if !held && !st.is_dir && st.size == p.local_size && st.mtime_ms == p.local_mtime =>
                 {
                     // Trimmed by the install below, once the new export is in place.
                     self.apply.bin_untrimmed(key, &p.local_rel, OVERWRITTEN).await?;
+                }
+                Some(st) if !held && !st.is_dir && respelled => {
+                    if !self.apply.as_planned(&p.local_rel).await? {
+                        let _ = std::fs::remove_file(&staging);
+                        return self.changed_since_planned(key);
+                    }
+                    let reason = self.replaced_as(key, &p.local_rel).await?;
+                    self.apply.bin_untrimmed(key, &p.local_rel, reason).await?;
                 }
                 Some(_) => self.event(
                     EventLevel::Info,
@@ -1499,4 +1514,10 @@ fn folder_entry(key: &str, local_rel: &str) -> BaselineEntry {
         remote_version: None,
         export_mime: None,
     }
+}
+
+/// Whether `other` surely isn't the file at `rel`, though the two may differ only in case: two files
+/// on a folder that tells case apart. A folder that can't tell doesn't know its own file either.
+fn two_files(fs: &dyn LocalFs, rel: &str, other: &str) -> bool {
+    rel != other && fs.is_same_file(rel, rel).unwrap_or(false) && !fs.is_same_file(rel, other).unwrap_or(true)
 }

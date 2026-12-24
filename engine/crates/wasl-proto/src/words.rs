@@ -1920,13 +1920,13 @@ pub const ENTRIES: &[Entry] = &[
     e(
         "pair.address_needs_internet",
         Forms::single(
-            "{device} is outside your home network and Tailscale. Let {folder} sync over the internet first, or type another address.",
+            "{device} is outside your home network and Tailscale. Type an address on your home network or its Tailscale address.",
         ),
         Forms::single(
-            "{device} خارج شبكة منزلك وخارج Tailscale. اسمح أولًا بمزامنة {folder} عبر الإنترنت، أو اكتب عنوانًا آخر.",
+            "{device} خارج شبكة منزلك وخارج Tailscale. اكتب عنوانًا على شبكة منزلك، أو عنوانه في Tailscale.",
         ),
         None,
-        &[Folder, Device],
+        &[Device],
         "Saving a typed address on the internet for a folder that is kept to the home network. `{device}` is the address.",
     ),
     e(

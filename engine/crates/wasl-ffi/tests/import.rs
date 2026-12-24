@@ -234,20 +234,23 @@ async fn an_imported_bin_file_restores_to_its_folder() {
     std::fs::create_dir_all(&root).unwrap();
     let e = engine(dir.path());
     e.create_pair(pair(&root)).unwrap();
-    let exported = dir.path().join("x");
-    std::fs::write(&exported, "older").unwrap();
-    e.import_bin_entry(
-        bin("t1", BinSide::Local, "dir/old.txt"),
-        Some(exported.to_string_lossy().into_owned()),
-    )
-    .unwrap();
+    // The second has a name of the greatest length a disk takes.
+    for (id, key) in [
+        ("t1", "dir/old.txt".to_owned()),
+        ("t2", format!("dir/{}.txt", "a".repeat(251))),
+    ] {
+        let exported = dir.path().join("x");
+        std::fs::write(&exported, "older").unwrap();
+        e.import_bin_entry(
+            bin(id, BinSide::Local, &key),
+            Some(exported.to_string_lossy().into_owned()),
+        )
+        .unwrap();
 
-    let r = e.restore_bin_entries(vec!["t1".into()]).await.unwrap();
-    assert_eq!(1, r.restored.len(), "{:?}", r.failed);
-    assert_eq!(
-        "older",
-        std::fs::read_to_string(root.join("dir/old.txt")).unwrap()
-    );
+        let r = e.restore_bin_entries(vec![id.into()]).await.unwrap();
+        assert_eq!(1, r.restored.len(), "{:?}", r.failed);
+        assert_eq!("older", std::fs::read_to_string(root.join(&key)).unwrap());
+    }
 }
 
 #[test]

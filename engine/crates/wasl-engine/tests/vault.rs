@@ -930,3 +930,21 @@ async fn an_edit_in_a_download_only_vault_pair_is_not_pushed_out_of_the_bin() {
         assert_eq!(vec!["only on this device", "v2"], bin, "recorded: {recorded}");
     }
 }
+
+/// #174: next to a destination with the longest name, the encrypted copy still has a name that fits.
+#[tokio::test]
+async fn a_file_with_the_longest_name_is_downloaded_and_leaves_no_encrypted_copy() {
+    let f = Fixture::new();
+    f.upload(&f.folder, "a.txt", b"text").await;
+    let entry = f.entry("a.txt").await;
+    let out = f.dir.path().join("out");
+    let fs = wasl_fs::StdFs::new(out.clone(), f.dir.path().join("bin"));
+    std::fs::create_dir_all(&out).unwrap();
+    for len in [241, 245, 255] {
+        let dest = wasl_fs::LocalFs::staging_path(&fs, &"a".repeat(len)).unwrap();
+        f.vault.download(&entry, &dest, &|_| {}).await.unwrap();
+        assert_eq!(b"text".to_vec(), std::fs::read(&dest).unwrap(), "{len}");
+        std::fs::remove_file(&dest).unwrap();
+        assert_eq!(0, std::fs::read_dir(&out).unwrap().count(), "{len}");
+    }
+}

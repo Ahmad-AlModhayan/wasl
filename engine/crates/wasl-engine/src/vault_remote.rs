@@ -505,7 +505,7 @@ fn encrypt_into_place(cipher: &VaultCipher, src: &Path, dst: &Path) -> Result<[u
 fn cipher_temp(dest: &Path) -> PathBuf {
     let name = dest.file_name().unwrap_or_default().to_string_lossy();
     let stem = name.strip_suffix(wasl_fs::PART_SUFFIX).unwrap_or(&name);
-    dest.with_file_name(format!("{stem}.dsv{}", wasl_fs::PART_SUFFIX))
+    dest.with_file_name(wasl_fs::own_name(stem, wasl_fs::CIPHER_PART_SUFFIX))
 }
 
 fn split_key(key: &str) -> (&str, &str) {

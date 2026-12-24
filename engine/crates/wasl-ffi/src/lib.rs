@@ -665,11 +665,8 @@ impl WaslEngine {
                 .chars()
                 .filter(|c| !matches!(c, '/' | '\\' | '\0'))
                 .collect();
-            let location = format!(
-                "{}_import_{}",
-                entry.deleted_at,
-                if name.is_empty() { "file" } else { &name }
-            );
+            let name = if name.is_empty() { "file" } else { &name };
+            let location = wasl_fs::own_name(&format!("{}_import_{name}", entry.deleted_at), "");
             let dir = self.bin_dir.join(&pair.id);
             std::fs::create_dir_all(&dir).map_err(io)?;
             let target = dir.join(&location);

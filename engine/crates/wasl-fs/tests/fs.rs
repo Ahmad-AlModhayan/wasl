@@ -668,3 +668,44 @@ fn nothing_is_below_a_file() {
     assert!(!fs.remove_dir_if_empty("d/e").unwrap());
     assert!(fs.bin_copy("d/x.txt").unwrap().is_none());
 }
+
+/// #174: Wasl's own names for a file stay within the 255 bytes a disk takes, are told apart by the whole
+/// name, and are never listed. A name that fits is as it always was.
+#[test]
+fn staging_and_bin_names_of_the_longest_names_fit_and_differ() {
+    let (d, fs) = setup();
+    let root = d.path().join("pair");
+    let staged = |name: &str| {
+        let p = fs.staging_path(name).unwrap();
+        assert_eq!(Some(root.as_path()), p.parent());
+        p.file_name().unwrap().to_str().unwrap().to_owned()
+    };
+    for fits in ["a.txt".to_owned(), "a".repeat(245)] {
+        assert_eq!(format!("{fits}.wasl-part"), staged(&fits));
+    }
+    let long = [
+        "a".repeat(246),
+        "a".repeat(255),
+        format!("{}b", "a".repeat(254)),
+        "\u{645}".repeat(127),
+        format!("a{}", "\u{645}".repeat(127)),
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for name in &long {
+        let part = staged(name);
+        assert!(part.len() <= 255 && part.ends_with(".wasl-part"), "{part}");
+        assert_eq!(part, staged(name));
+        write(&root, name, "old");
+        fs::write(root.join(&part), "new").unwrap();
+        assert_eq!(1, fs.list("").unwrap().len(), "{part}");
+        let copy = fs.bin_copy(name).unwrap().unwrap();
+        fs.install(&root.join(&part), name, None).unwrap();
+        assert_eq!("new", read(&fs, name));
+        let moved = fs.move_to_bin(name).unwrap();
+        assert!(copy.len() <= 255 && moved.len() <= 255 && copy != moved);
+        fs.restore_from_bin(&copy, name).unwrap();
+        assert_eq!("old", read(&fs, name));
+        fs::remove_file(root.join(name)).unwrap();
+        assert!(seen.insert(part));
+    }
+}
