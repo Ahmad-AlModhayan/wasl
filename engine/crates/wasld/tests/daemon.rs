@@ -2871,6 +2871,19 @@ async fn a_patch_takes_the_ordered_rules() {
         let now = c.pair("p1").await.unwrap().unwrap().ordered_rules;
         assert_eq!(stored, now.unwrap_or_default(), "{value}");
     }
+    // Named in a patch that also moves the pair they are the caller's, also when they are the same.
+    let rules = serde_json::json!(["*.bak"]);
+    let to = |dir: &str| d.root.with_file_name(dir).to_str().unwrap().to_owned();
+    let named = serde_json::json!({ "ordered_rules": rules });
+    c.patch_pair("p1", named).await.unwrap();
+    let both = serde_json::json!({ "ordered_rules": rules, "local_root": to("Pictures") });
+    c.patch_pair("p1", both).await.unwrap();
+    let now = c.pair("p1").await.unwrap().unwrap().ordered_rules;
+    assert_eq!(Some(vec!["*.bak".to_owned()]), now);
+    let moved = serde_json::json!({ "local_root": to("Documents") });
+    c.patch_pair("p1", moved).await.unwrap();
+    let now = c.pair("p1").await.unwrap().unwrap().ordered_rules;
+    assert_eq!(Some(Vec::new()), now);
     c.shutdown().await.unwrap();
     d.handle.await.unwrap().unwrap();
 }

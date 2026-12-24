@@ -918,10 +918,14 @@ impl Daemon {
                             format!("No pair {id}"),
                         )
                     })?;
-                self.pairs
-                    .update(e, patched(&pair, changes)?)
-                    .await
-                    .map_err(|err| pair_err(err, lang))?;
+                let names_rules = changes.get("ordered_rules").is_some();
+                let pair = patched(&pair, changes)?;
+                let saved = if names_rules {
+                    self.pairs.update_with_rules(e, pair).await
+                } else {
+                    self.pairs.update(e, pair).await
+                };
+                saved.map_err(|err| pair_err(err, lang))?;
                 if let Some(d) = &self.devices {
                     d.folder_saved();
                 }

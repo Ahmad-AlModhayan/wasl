@@ -182,10 +182,11 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
         let Ok(pairs) = daemon.pairs() else { continue };
         if !began {
             began = true;
-            // A start saved before the service ended. After a failed run the retry has its own clock.
-            let saved =
-                |p: &&Pair| p.status.drive_start_waits() && p.status.last_status != Some(RunStatus::Failed);
-            for p in pairs.iter().filter(saved) {
+            // A start saved before the service ended. A failure the policy retries has its own clock.
+            for p in pairs.iter().filter(|p| p.status.drive_start_waits()) {
+                if timing.retry.plan(&p.status).is_some() {
+                    continue;
+                }
                 daemon.keep_drive_start(&p.id);
             }
         }
@@ -284,8 +285,7 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
             let trigger = if retry.is_some_and(|r| r.next_at.is_none_or(|at| now_ms >= at)) {
                 Some(Trigger::Schedule)
             } else if runs_on_its_own(p) && daemon.drive_start_due(p) {
-                // Its sync with devices has ended, however that went: Drive's turn. By the schedule's
-                // rules, so not on a network the person's conditions keep it from.
+                // Its sync with devices has ended, however that went: Drive's turn.
                 Some(Trigger::Schedule)
             } else if retry.is_some() && p.status.last_status == Some(RunStatus::Failed) {
                 None

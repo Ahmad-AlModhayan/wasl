@@ -251,10 +251,21 @@ impl Pairs {
     /// folder is linked first, as when it is created. Moved to another folder on this device it
     /// leaves the ordered rules of the old one behind, unless the save brings others or the new
     /// folder's `.stignore` says the same ones. Returns whether the pair moved.
-    pub async fn update(&self, engine: &Engine, mut pair: Pair) -> Result<bool, PairError> {
+    pub async fn update(&self, engine: &Engine, pair: Pair) -> Result<bool, PairError> {
+        self.save(engine, pair, false).await
+    }
+
+    /// [`Pairs::update`] for an app that names the ordered rules on purpose: they are saved as given,
+    /// also for a pair that moves and when they are the ones it had.
+    pub async fn update_with_rules(&self, engine: &Engine, pair: Pair) -> Result<bool, PairError> {
+        self.save(engine, pair, true).await
+    }
+
+    async fn save(&self, engine: &Engine, mut pair: Pair, brings_rules: bool) -> Result<bool, PairError> {
         self.check(&pair)?;
         let before = self.store.lock().get_pair(&pair.id)?;
-        if let Some(b) = &before
+        if !brings_rules
+            && let Some(b) = &before
             && rules_stay_behind(engine, b, &pair)
         {
             pair.ordered_rules = Some(Vec::new());

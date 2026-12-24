@@ -5181,13 +5181,21 @@ async fn a_saved_start_of_the_drive_side_runs_once_when_the_run_with_devices_end
     schedule.abort();
 }
 
-/// The same after a restart of the service. A paused folder waits until it is resumed.
+/// The same after a restart of the service, also when the run before it failed for good: that may
+/// have been the devices' own. A folder that is paused isn't run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_saved_start_of_the_drive_side_outlives_the_service_and_waits_while_paused() {
     let a = node("Laptop");
     drive_added(&a);
-    a.daemon.store.lock().set_approve_once("p").unwrap();
-    a.daemon.store.lock().set_paused("p", true, None).unwrap();
+    {
+        let s = a.daemon.store.lock();
+        let mut st = s.get_pair("p").unwrap().unwrap().status;
+        st.last_status = Some(RunStatus::Failed);
+        st.last_error_kind = Some(wasl_core::ErrorKind::Io);
+        st.approve_once = true;
+        s.set_pair_status("p", &st).unwrap();
+        s.set_paused("p", true, None).unwrap();
+    }
     let schedule = quick_schedule(&a);
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(0, runs_of(&a), "paused");
