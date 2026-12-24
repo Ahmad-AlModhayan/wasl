@@ -122,7 +122,21 @@ fn chunk_lists_and_locations() {
     s.put_chunk_list("p", "big.bin", &[8; 32], b"list2", &[(c1, 0, 15)])
         .unwrap();
     assert!(s.locate_chunks("p", &c2).unwrap().is_empty());
-    s.forget_chunks("p", "big.bin").unwrap();
+    // The list stays while the index says the file is here, and goes when it says the file is gone.
+    let mut idx = Index::new(1);
+    let file = Scanned {
+        key: "big.bin".into(),
+        is_dir: false,
+        size: 15,
+        mtime: 1,
+        hash: Some("08".repeat(32)),
+    };
+    let keys = ["big.bin".to_string()];
+    idx.apply_scan(&[file], 1);
+    s.save_index("p", &idx, Some(&keys), &[]).unwrap();
+    assert_eq!(1, s.locate_chunks("p", &c1).unwrap().len());
+    idx.apply_scan(&[], 2);
+    s.save_index("p", &idx, Some(&keys), &[]).unwrap();
     assert!(s.locate_chunks("p", &c1).unwrap().is_empty());
     assert_eq!(None, s.chunked_blake3("p", "big.bin").unwrap());
 }
@@ -182,7 +196,7 @@ fn news_stays_until_each_device_was_told_of_the_last_of_it() {
     assert!(s.device_news(Some("q")).unwrap().is_empty());
 
     // Something more comes up while X is being told.
-    s.save_pull("p", &idx, &[], "Y", Some(4), true).unwrap();
+    s.save_pull("p", &idx, (&[], &[]), "Y", Some(4), true).unwrap();
     assert_eq!(4, s.peer_since("p", "Y").unwrap());
     s.spread_device_news(None, &members).unwrap();
     s.device_told("p", "X", 1).unwrap();

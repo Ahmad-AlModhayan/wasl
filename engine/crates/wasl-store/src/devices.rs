@@ -196,17 +196,18 @@ impl Store {
 
     /// [`Store::save_index`] for a pull from `from`: also how far its index was read, unless some of
     /// it waits (`since`), and that the others are to be told (`news`). All of it or nothing.
+    /// `only` and `removed` are the ones of [`Store::save_index`].
     pub fn save_pull(
         &mut self,
         pair_id: &str,
         index: &Index,
-        only: &[String],
+        (only, removed): (&[String], &[String]),
         from: &str,
         since: Option<u64>,
         news: bool,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
-        write_index(&tx, pair_id, index, Some(only), &[])?;
+        write_index(&tx, pair_id, index, Some(only), removed)?;
         if let Some(since) = since {
             put_since(&tx, pair_id, from, since)?;
         }
@@ -414,21 +415,6 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The local file at `key` was removed or replaced by content without a chunk list.
-    pub fn forget_chunks(&mut self, pair_id: &str, key: &str) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM chunk_lists WHERE pair_id = ?1 AND key = ?2",
-            params![pair_id, key],
-        )?;
-        tx.execute(
-            "DELETE FROM chunks WHERE pair_id = ?1 AND key = ?2",
-            params![pair_id, key],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
     /// The whole-file BLAKE3 recorded for `key`.
     pub fn chunked_blake3(&self, pair_id: &str, key: &str) -> Result<Option<[u8; 32]>> {
         let b: Option<Vec<u8>> = self
@@ -556,6 +542,20 @@ fn write_index(
         let mut del = tx.prepare_cached("DELETE FROM device_index WHERE pair_id = ?1 AND key = ?2")?;
         for key in removed {
             del.execute(params![pair_id, key])?;
+        }
+        // The chunk list of a file goes with the entry that said it was here, never before it: with
+        // the old entry back after a stop, the file would be offered and could not be sent.
+        let mut lists = tx.prepare_cached("DELETE FROM chunk_lists WHERE pair_id = ?1 AND key = ?2")?;
+        let mut chunks = tx.prepare_cached("DELETE FROM chunks WHERE pair_id = ?1 AND key = ?2")?;
+        let is_file = |k: &String| index.get(k).is_some_and(|v| !v.deleted && !v.is_dir);
+        for key in only
+            .unwrap_or_default()
+            .iter()
+            .chain(removed)
+            .filter(|k| !is_file(k))
+        {
+            lists.execute(params![pair_id, key])?;
+            chunks.execute(params![pair_id, key])?;
         }
     }
     Ok(())

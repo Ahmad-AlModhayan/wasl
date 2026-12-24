@@ -187,6 +187,7 @@ impl IgnoreRulesBuilder {
     }
 }
 
+#[derive(Clone)]
 struct Level {
     kind: FileKind,
     gi: Gitignore,
@@ -220,6 +221,7 @@ fn compile<'a>(
 }
 
 /// Compiled rules for one pair.
+#[derive(Clone)]
 pub struct IgnoreRules {
     /// Origin of every compiled line, by the index stored in the line's `from` field.
     origins: Vec<RuleOrigin>,
@@ -232,6 +234,16 @@ pub struct IgnoreRules {
 impl IgnoreRules {
     pub fn builder() -> IgnoreRulesBuilder {
         IgnoreRulesBuilder::default()
+    }
+
+    /// The rules once folders have other names: a rule file goes with the folder it is in. `new_key`
+    /// gives the key of each folder with a rule file then.
+    pub fn renamed(&self, new_key: impl Fn(&str) -> String) -> IgnoreRules {
+        let levels = self.levels.iter().map(|(dir, l)| (new_key(dir), l.clone()));
+        IgnoreRules {
+            levels: levels.collect(),
+            ..self.clone()
+        }
     }
 
     /// True when the key must stay out of every route (SRS FR-G4).
