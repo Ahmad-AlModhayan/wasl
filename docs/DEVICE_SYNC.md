@@ -434,7 +434,11 @@ Syncthing's mark (`.stfolder`) or rules (`.stignore`), and what the rules become
   dropping it once it holds nothing would read as a deletion.
 - `(?d)` lets Syncthing delete an ignored file that is in the way of deleting its folder. Wasl never
   deletes ignored files, so the rule is carried over without it and the folder stays.
-- Syncthing syncs hidden files; a pair that takes its folder over sets `sync_hidden`.
+- The rules belong to the folder they were read in. A pair moved to another folder on this device
+  loses them, unless the save brings others or the new folder's `.stignore` says the same; it waits
+  for its preview, as any moved pair. A patch sets or clears them (`ordered_rules`).
+- Syncthing syncs hidden files; a pair that takes its folder over sets `sync_hidden`. That is an
+  option like any other and stays when the pair moves.
 - `.stfolder`, `.stversions` and `.stignore` in the folder's root, and unfinished downloads
   (`.syncthing.*`, `~syncthing~*`) anywhere, never sync, in any pair. Below the root the first three
   sync like any other file, as in Syncthing.

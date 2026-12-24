@@ -5114,3 +5114,86 @@ async fn a_device_that_failed_and_left_is_not_forgotten_by_the_next_round() {
     assert_eq!(RunStatus::Partial, row.status, "{:?}", row.message);
     assert_eq!((1, 3000), (row.stats.downloaded, row.stats.bytes_down));
 }
+
+/// A folder that syncs with devices and has Drive added beside them, not due for hours. Its account
+/// isn't signed in, so the Drive part of a run fails for good; `a` is on its own, so its devices part
+/// has nobody to sync with and only the Drive part leaves a run in the history.
+fn drive_added(a: &Node) {
+    let s = a.daemon.store.lock();
+    let mut p = s.get_pair("p").unwrap().unwrap();
+    p.instant_sync = false;
+    p.interval_minutes = 600;
+    s.update_pair(&p).unwrap();
+    p.account_id = Some("me@example.com".into());
+    p.drive_folder_id = Some("A".into());
+    p.route = Route::DriveAndDevices;
+    s.add_drive(&p).unwrap();
+    let mut st = s.get_pair("p").unwrap().unwrap().status;
+    st.last_run_at = Some(wasl_engine::Clock::now_ms(&wasl_engine::SystemClock));
+    s.set_pair_status("p", &st).unwrap();
+    assert!(s.get_pair("p").unwrap().unwrap().status.only_drive_waits());
+}
+
+fn quick_schedule(a: &Node) -> tokio::task::JoinHandle<()> {
+    let timing = wasld::schedule::Timing {
+        tick: Duration::from_millis(50),
+        skip_wait: Duration::from_millis(100),
+        ..Default::default()
+    };
+    tokio::spawn(wasld::schedule::run(a.daemon.clone(), timing))
+}
+
+fn runs_of(a: &Node) -> usize {
+    a.daemon.store.lock().runs(Some("p"), 50).unwrap().len()
+}
+
+async fn first_run(a: &Node) {
+    for _ in 0..200 {
+        if runs_of(a) > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("Drive didn't start within ten seconds");
+}
+
+/// Start pressed on the Drive preview while a run with devices goes on, longer than the start waits:
+/// Drive has its turn when that run ends, whoever began it, and not hours later. One that fails is not
+/// started again and again for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_start_of_the_drive_side_runs_once_when_the_run_with_devices_ends() {
+    let a = node("Laptop");
+    drive_added(&a);
+    let schedule = quick_schedule(&a);
+    let with_devices = a.daemon.engine.pair_locks().try_acquire("p").unwrap();
+    let r = a.daemon.run("p", Trigger::Preview).await;
+    assert_eq!(Some(wasl_pairs::DRIVE_STARTS_NEXT), r.message.as_deref(), "{r:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(0, runs_of(&a), "the devices still sync");
+    drop(with_devices);
+    first_run(&a).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        1,
+        runs_of(&a),
+        "a Drive part that failed waits for the usual retry"
+    );
+    schedule.abort();
+}
+
+/// The same after a restart of the service. A paused folder waits until it is resumed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_start_of_the_drive_side_outlives_the_service_and_waits_while_paused() {
+    let a = node("Laptop");
+    drive_added(&a);
+    a.daemon.store.lock().set_approve_once("p").unwrap();
+    a.daemon.store.lock().set_paused("p", true, None).unwrap();
+    let schedule = quick_schedule(&a);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(0, runs_of(&a), "paused");
+    a.daemon.store.lock().set_paused("p", false, None).unwrap();
+    first_run(&a).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(1, runs_of(&a));
+    schedule.abort();
+}

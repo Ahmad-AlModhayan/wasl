@@ -21,12 +21,14 @@ impl PairsEnv for Env {
     }
 }
 
-/// An engine that never runs a pair: saving and deleting need only its locks and its store.
+/// An engine that never runs a pair: saving and deleting need only its locks, its store and a look
+/// into a pair's folder.
 struct Idle;
 
 impl Environment for Idle {
-    fn local_fs(&self, _: &Pair) -> wasl_engine::Result<Arc<dyn LocalFs>> {
-        Err(EngineError::Other("not used".into()))
+    fn local_fs(&self, pair: &Pair) -> wasl_engine::Result<Arc<dyn LocalFs>> {
+        let bin = format!("{}-bin", pair.local_root);
+        Ok(Arc::new(wasl_fs::StdFs::new(&pair.local_root, bin)))
     }
     fn remote(&self, _: &Pair) -> wasl_engine::Result<Arc<dyn Remote>> {
         Err(EngineError::Other("not used".into()))
@@ -313,4 +315,53 @@ async fn a_refusal_is_worded_by_the_catalogue_in_either_language() {
     assert_eq!("pair.agent_changes", agent.key);
     assert_eq!(Some(wasl_proto::words::Fix::Review), agent.fix);
     assert!(PairError::Refused("x".into()).words(Lang::En).is_none());
+}
+
+/// Rules taken over from Syncthing belong to the folder they were read in. A pair moved elsewhere
+/// doesn't take them along unseen, unless the save brings rules or the new place has the same ones.
+#[tokio::test]
+async fn a_moved_pair_leaves_the_rules_of_its_old_folder_behind() {
+    let rules = |r: &[&str]| Some(r.iter().map(|r| (*r).to_owned()).collect::<Vec<_>>());
+    let w = world();
+    for dir in ["old", "bare", "same", "other"] {
+        std::fs::create_dir(w.path(dir)).unwrap();
+    }
+    std::fs::write(w.path("same/.stignore"), "!/Keep\n*.tmp\n").unwrap();
+    std::fs::write(w.path("other/.stignore"), "*.bak\n").unwrap();
+    // As a takeover stores them: resolved for this system.
+    let same = wasl_fs::StdFs::new(w.path("same"), w.path("same-bin"));
+    let read = wasl_engine::syncthing_folder(&same, wasl_proto::Lang::En).unwrap();
+    assert_eq!(2, read.rules.len());
+    let old = Some(read.rules);
+    let mut p = drive_pair("a", "Music", &w.path("old"));
+    p.sync_hidden = true;
+    p.ordered_rules = old.clone();
+    w.pairs.create(p.clone()).await.unwrap();
+
+    // The folder the save names, the rules it names, and the ones the pair has afterwards.
+    for (to, given, kept) in [
+        ("old", None, old.clone()),
+        ("old", old.clone(), old.clone()),
+        ("bare", None, rules(&[])),
+        ("bare", old.clone(), rules(&[])),
+        ("bare", rules(&["*.new"]), rules(&["*.new"])),
+        ("same", old.clone(), old.clone()),
+        ("other", old.clone(), rules(&[])),
+    ] {
+        w.store.lock().update_pair(&p).unwrap();
+        let mut edit = p.clone();
+        edit.local_root = w.path(to);
+        edit.ordered_rules = given.clone();
+        w.pairs.update(&w.engine, edit).await.unwrap();
+        let now = w.stored("a");
+        assert_eq!(kept, now.ordered_rules, "{to} with {given:?}");
+        assert!(now.sync_hidden, "an option the person sees stays as it is");
+    }
+
+    // Another Drive folder is no other place on this device.
+    w.store.lock().update_pair(&p).unwrap();
+    let mut edit = p.clone();
+    edit.drive_folder_id = Some("another".into());
+    w.pairs.update(&w.engine, edit).await.unwrap();
+    assert_eq!(old, w.stored("a").ordered_rules);
 }

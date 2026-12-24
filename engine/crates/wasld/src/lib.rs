@@ -7,6 +7,7 @@
 pub mod daemon;
 pub mod disk;
 pub mod env;
+mod history;
 mod journal;
 pub mod kind;
 #[cfg(feature = "miqyas")]
@@ -59,6 +60,8 @@ pub async fn serve(paths: &Paths, cfg: DaemonConfig, timing: schedule::Timing) -
     let viewing = tokio::spawn(views::run(daemon.views.clone(), timing.tick));
     // Agent undo: journals changes in watched folders while a session is open (#57).
     let journaling = tokio::spawn(journal::run(daemon.clone(), timing.tick));
+    // Runs older than the history keeps.
+    let forgetting = tokio::spawn(history::run(daemon.clone()));
     // macOS: the File Provider extension's own socket, in the app group's container, answering
     // its requests only (docs/ON_DEMAND.md §2.6). Without it the extension can show nothing.
     let providing = daemon.views.provider().and_then(|host| {
@@ -117,6 +120,7 @@ pub async fn serve(paths: &Paths, cfg: DaemonConfig, timing: schedule::Timing) -
     statusing.abort();
     viewing.abort();
     journaling.abort();
+    forgetting.abort();
     // Views disconnect; their folders stay set up for the next start.
     daemon.views.close_all().await;
     serving.abort();

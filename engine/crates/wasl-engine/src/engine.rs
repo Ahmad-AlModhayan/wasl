@@ -390,6 +390,13 @@ impl Engine {
             .contains_key(pair_id)
     }
 
+    /// The rules Syncthing's `.stignore` gives in the pair's own folder; `None` when that can't be read.
+    pub fn rules_there(&self, pair: &Pair) -> Option<Vec<String>> {
+        let fs = self.env.local_fs(pair).ok()?;
+        let found = crate::syncthing::syncthing_folder(fs.as_ref(), wasl_proto::Lang::En).ok()?;
+        Some(found.rules)
+    }
+
     /// Whether the pair's own folder can be opened now. May block for as long as the place it is on does.
     pub fn folder_opens(&self, pair: &Pair) -> bool {
         self.env

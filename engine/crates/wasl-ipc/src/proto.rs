@@ -294,8 +294,9 @@ pub enum Request {
         lang: Option<Lang>,
     },
     /// Saves only the fields of a pair that `changes` names: an object of [`Pair`] fields with
-    /// their new values (`null` clears an optional one; `conditions` is replaced whole). What it
-    /// doesn't name stays as stored. `id`, `status`, `created_at` and unknown names are refused.
+    /// their new values (`null` clears an optional one; `conditions` is replaced whole, and so are
+    /// `ordered_rules`, which `null` or an empty list clears). What it doesn't name stays as stored,
+    /// but for the `ordered_rules` of a pair that moves to another folder ([`Pair`]). `id`, `status`, `created_at` and unknown names are refused.
     /// The pair rules and the `lang` are as for [`Request::UpdatePair`].
     PatchPair {
         id: String,

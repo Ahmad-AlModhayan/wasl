@@ -278,6 +278,53 @@ impl Store {
         )?)
     }
 
+    /// A small step of removing the runs that started before `before`, with their events, for a
+    /// service that goes on using the database: at most `rows` rows in one go. Says whether more are
+    /// left. What a folder's status reads stays, however old: its latest runs, and the last one that
+    /// went through ([`Store::last_skipped`]).
+    pub fn prune_runs_step(&self, before: i64, rows: u32) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let pairs: Vec<String> = tx
+            .prepare_cached("SELECT DISTINCT pair_id FROM runs")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut room = i64::from(rows);
+        for pair in pairs {
+            let old: Vec<String> = tx
+                .prepare_cached(
+                    "SELECT id FROM runs WHERE pair_id = ?1 AND started_at < ?2 AND status != 'RUNNING'
+                        AND rowid NOT IN (SELECT rowid FROM runs WHERE pair_id = ?1
+                                          ORDER BY started_at DESC, rowid DESC LIMIT ?3)
+                        AND rowid NOT IN (SELECT rowid FROM runs
+                                          WHERE pair_id = ?1 AND status IN ('SUCCESS', 'PARTIAL')
+                                          ORDER BY started_at DESC, rowid DESC LIMIT 1)
+                     ORDER BY started_at LIMIT ?4",
+                )?
+                .query_map(
+                    params![pair, before, wasl_proto::status::LAST_RUNS as i64, room],
+                    |r| r.get(0),
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            for id in old {
+                // A run can have many thousands of events: they go over several steps, the run last.
+                room -= tx.execute(
+                    "DELETE FROM run_events WHERE rowid IN
+                        (SELECT rowid FROM run_events WHERE run_id = ?1 LIMIT ?2)",
+                    params![id, room],
+                )? as i64;
+                if room > 0 {
+                    room -= tx.execute("DELETE FROM runs WHERE id = ?1", [&id])? as i64;
+                }
+                if room <= 0 {
+                    tx.commit()?;
+                    return Ok(true);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(false)
+    }
+
     pub fn add_conflict(&self, c: &ConflictRecord) -> Result<()> {
         self.conn.execute(
             "INSERT INTO conflicts (id, pair_id, key, detected_at, policy, local_copy_rel, remote_file_id, message, resolved, resolved_at)

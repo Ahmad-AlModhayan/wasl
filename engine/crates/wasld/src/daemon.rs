@@ -82,6 +82,10 @@ pub struct Daemon {
     cooldowns: Mutex<Cooldowns>,
     /// The "no catalogue entry" lines already printed, so one cause is logged once.
     unnamed_logged: Mutex<std::collections::HashSet<String>>,
+    /// Pairs whose Drive side was started while they synced with devices, for longer than the start
+    /// waits: the schedule runs them when that sync ends. Gone once the Drive part ran, however it
+    /// ended: one that failed is retried like any run.
+    drive_starts: Mutex<std::collections::HashSet<String>>,
 }
 
 /// At most this many progress events per pair and second reach the clients.
@@ -291,6 +295,7 @@ impl Daemon {
             confirming: Arc::new(Mutex::new(None)),
             cooldowns: Mutex::new(Cooldowns::default()),
             unnamed_logged: Mutex::default(),
+            drive_starts: Mutex::default(),
         }))
     }
 
@@ -335,6 +340,15 @@ impl Daemon {
             .pairs
             .run(&self.engine, self.devices.as_deref(), pair_id, trigger)
             .await;
+        if run.outcome.message.as_deref() == Some(wasl_pairs::DRIVE_STARTS_NEXT) {
+            self.keep_drive_start(pair_id);
+        } else if run
+            .drive
+            .as_ref()
+            .is_some_and(|d| d.status != wasl_core::RunStatus::Skipped)
+        {
+            self.drive_starts().remove(pair_id);
+        }
         let done = PairOutcome {
             outcome: run.outcome,
             drive: run.drive,
@@ -348,6 +362,25 @@ impl Daemon {
         });
         self.emit(Event::Changed);
         done
+    }
+
+    fn drive_starts(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.drive_starts.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The pair's saved start of its Drive side has its turn when its sync with devices ends.
+    pub(crate) fn keep_drive_start(&self, pair_id: &str) {
+        self.drive_starts().insert(pair_id.to_owned());
+    }
+
+    /// Whether the pair's saved start has its turn now: it still stands (not stopped, not for another
+    /// folder), and nothing else runs the pair.
+    pub(crate) fn drive_start_due(&self, pair: &Pair) -> bool {
+        let mut starts = self.drive_starts();
+        if !pair.status.drive_start_waits() {
+            starts.remove(&pair.id);
+        }
+        starts.contains(&pair.id) && !self.engine.pair_locks().is_held(&pair.id)
     }
 
     /// The pair whose folder holds `path` (the innermost, if pairs nest) and `path` relative to it.
@@ -1834,6 +1867,16 @@ fn patched(pair: &Pair, changes: serde_json::Value) -> Result<Pair, RemoteError>
     };
     let mut fields = serde_json::to_value(pair).map_err(|e| invalid(e.to_string()))?;
     for (name, value) in changes {
+        // Not among the fields while the pair has none, and `None` in a save leaves them as they are:
+        // here `null` clears them, as it does any field.
+        if name == "ordered_rules" {
+            fields[name] = if value.is_null() {
+                serde_json::json!([])
+            } else {
+                value
+            };
+            continue;
+        }
         // Who the pair is, and what only the engine writes.
         match fields.get_mut(&name) {
             Some(field) if !["id", "status", "created_at"].contains(&name.as_str()) => *field = value,
