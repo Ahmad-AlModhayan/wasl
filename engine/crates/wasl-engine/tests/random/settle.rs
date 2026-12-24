@@ -167,11 +167,19 @@ impl Run {
         }
     }
 
-    /// A person settles the names the devices report: every device spells them in lower case.
+    /// A person settles the names the devices report: every device spells them in lower case, and gives
+    /// a second item of that name another one.
     fn settle_names(&mut self, clashes: &[String]) {
         for i in 0..3 {
             for name in clashes {
-                self.rename(i, name, &name.to_lowercase());
+                let own = name.rfind('/').map_or(0, |at| at + 1);
+                let lower = format!("{}{}", &name[..own], name[own..].to_lowercase());
+                self.rename(i, name, &lower);
+                let all = everything(&self.d[i]);
+                let still = all.contains_key(name) || all.contains_key(&format!("{name}/"));
+                if still && *name != lower {
+                    self.rename(i, name, &format!("{lower}-{i}"));
+                }
             }
         }
     }
@@ -281,13 +289,14 @@ impl Run {
                 busy |= p.taken + p.adopted + p.deferred + p.conflicts + p.deleted + p.rejected > 0;
                 clashes.extend(p.clashes);
             }
-            if round == 5 {
+            // One name settled can bring up the next: a folder's, and then one inside it.
+            if round >= 5 && round % 3 == 2 {
                 self.settle_names(&clashes);
             }
             if !busy {
                 break;
             }
-            if round == 12 {
+            if round == 18 {
                 return Err("never settles".into());
             }
         }

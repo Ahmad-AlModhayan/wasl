@@ -4888,27 +4888,50 @@ async fn an_edited_folder_follows_a_rename_only_where_the_rules_pick_the_same_it
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn rules_are_compared_by_the_names_of_this_disk() {
-    for (rule, follows) in [("/Q\u{ff1a} 1/x.log", false), ("x.log", true)] {
+    for (rule, follows) in [("/What\u{ff1f} 1/x.log", false), ("x.log", true)] {
         let (a, mut b) = (Device::new(1), Device::windows(2));
-        a.write("Q: 1/a.txt", b"one");
+        a.write("What? 1/a.txt", b"one");
         a.sync.scan().await.unwrap();
         set_rules(&mut b, &[rule]);
         b.pull_from(&a).await;
-        b.write("Q\u{ff1a} 1/x.log", b"x");
-        b.write("Q\u{ff1a} 1/a.txt", b"edited");
-        std::fs::rename(a.root.join("Q: 1"), a.root.join("q: 1")).unwrap();
+        b.write("What\u{ff1f} 1/x.log", b"x");
+        b.write("What\u{ff1f} 1/a.txt", b"edited");
+        std::fs::rename(a.root.join("What? 1"), a.root.join("what? 1")).unwrap();
         a.sync.scan().await.unwrap();
         let r = b.pull_from(&a).await;
         assert_eq!(follows, r.clashes.is_empty(), "{rule}: {r:?}");
         let left = if follows {
-            "q\u{ff1a} 1/x.log"
+            "what\u{ff1f} 1/x.log"
         } else {
-            "Q\u{ff1a} 1/x.log"
+            "What\u{ff1f} 1/x.log"
         };
         assert!(
             names_of(&b).contains(&left.to_owned()),
             "{rule}: {:?}",
             names_of(&b)
         );
+    }
+}
+
+/// Each of two devices gave up the name the other has, and one of them read that in an earlier pull: they
+/// still agree on one name, and don't both wait for the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_devices_that_each_gave_up_the_others_name_agree_on_one() {
+    for (one, other) in [("D", "d"), ("d", "D")] {
+        let (a, b) = (Device::new(1), Device::new(2));
+        a.write(&format!("{one}/old.txt"), b"old");
+        a.sync.scan().await.unwrap();
+        std::fs::remove_dir_all(a.root.join(one)).unwrap();
+        b.write(&format!("{other}/b.txt"), b"written on B");
+        b.sync.scan().await.unwrap();
+        std::fs::rename(b.root.join(other), b.root.join(one)).unwrap();
+        // B reads to the end that A gave the name up.
+        a.sync.scan().await.unwrap();
+        assert_eq!(0, b.pull_from(&a).await.deferred);
+        a.write(&format!("{other}/a.txt"), b"written on A");
+        until_quiet(&[&a, &b]).await;
+        assert_eq!(a.files(), b.files());
+        assert!(a.holds(b"written on A") && a.holds(b"written on B"));
+        assert_eq!(2, a.files().len());
     }
 }

@@ -743,6 +743,26 @@ impl DeviceSync {
                 .any(|(k, _)| new.contains_key(&self.name(k)))
     }
 
+    /// Whether `remote` has a name live that was given up here for another spelling, and says nothing of
+    /// that one. If the peer gave it up too, an earlier pull may have read that: without it, each of the
+    /// two devices would wait for the other to follow.
+    fn both_renamed(&self, index: &Index, remote: &BTreeMap<String, Version>) -> bool {
+        let back: HashSet<String> = remote
+            .iter()
+            .filter(|(k, v)| {
+                let mine = index.get(k).filter(|l| l.deleted && !v.deleted);
+                mine.is_some_and(|l| l.vv.compare(&v.vv) == Causality::Concurrent)
+            })
+            .map(|(k, _)| self.name(k))
+            .collect();
+        !back.is_empty()
+            && index
+                .entries
+                .iter()
+                .filter(|(k, e)| !e.version.deleted && e.seq > 0 && !remote.contains_key(*k))
+                .any(|(k, _)| back.contains(&self.name(k)))
+    }
+
     /// Of what a peer sent, the entries this device acts on; the rest are counted in `report`.
     /// The pair's rules apply to what peers send as much as to what the scan finds: an ignored or
     /// internal path, or a file version without a valid hash, is never acted on.
@@ -1139,6 +1159,9 @@ impl DeviceSync {
         let start = self.read_so_far(link).await?;
         let (mut remote, mut since, mut truncated, _) = self.collect(link, start).await?;
         let mut index = self.load_index()?;
+        if start > 0 && self.both_renamed(&index, &remote) {
+            (remote, since, truncated, _) = self.collect(link, 0).await?;
+        }
         // The old names of a big renamed folder come after all its new ones.
         let mut in_parts = false;
         for _ in 0..MORE_FOR_A_RENAME {
