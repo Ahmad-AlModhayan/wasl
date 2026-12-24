@@ -2532,7 +2532,8 @@ impl Devices {
             let alone = result.message.as_deref() == Some(NO_PEER);
             let broke_off = result.error_kind.is_some_and(ErrorKind::transient);
             place.unfinished = alone || broke_off || rest.waits || rest.more;
-            if place.unfinished && (rest.moved || rest.more) {
+            // Not for a file that waits to be read: that can go on for good.
+            if rest.more || (broke_off && rest.moved) {
                 self.note_asked(&pair.id);
             }
         }
@@ -2552,14 +2553,14 @@ impl Devices {
         );
         if whole {
             self.record(pair, &result, ignored, trigger);
-            if dropped {
-                // The round that was left out is due as soon as the conditions allow it.
-                let s = self.store.lock();
-                if let Ok(Some(now)) = s.get_pair(&pair.id) {
-                    let mut st = now.status;
-                    st.last_run_at = None;
-                    let _ = s.set_pair_status(&pair.id, &st);
-                }
+        }
+        if dropped {
+            // The round that was left out is due as soon as the conditions allow it.
+            let s = self.store.lock();
+            if let Ok(Some(now)) = s.get_pair(&pair.id) {
+                let mut st = now.status;
+                st.last_run_at = None;
+                let _ = s.set_pair_status(&pair.id, &st);
             }
         }
         result

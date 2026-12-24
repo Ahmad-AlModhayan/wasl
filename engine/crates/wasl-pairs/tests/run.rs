@@ -306,6 +306,28 @@ async fn a_held_run_keeps_the_start_a_person_gave() {
     assert!(a.has("theirs.txt"), "it starts on Wi-Fi");
 }
 
+/// The devices go before the first run with a Drive side added to them. What they did then is the
+/// devices part's answer when the phone leaves its Wi-Fi during the Drive part.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_devices_part_that_went_before_drive_is_the_one_told() {
+    let a = node("Phone", Route::DriveAndDevices);
+    let _peer = with_a_peer(&a).await;
+    a.store.lock().set_setting("drive_first:p", "1").unwrap();
+    let env = a.env.clone();
+    *a.env.during_drive.lock().unwrap() = Some(Box::new(move || {
+        env.state.lock().unwrap().wifi = false;
+    }));
+    let r = a.run(Trigger::Schedule).await;
+    assert!(a.has("theirs.txt"), "{r:?}");
+    let devices = r.devices.clone().expect("they had their turn");
+    assert_eq!(
+        (RunStatus::Success, None),
+        (devices.status, devices.blocker.clone()),
+        "{r:?}"
+    );
+    assert_eq!(devices.message, r.devices_message);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sync_now_counts_for_the_run_that_follows_when_the_device_connects() {
     let a = node("Phone", Route::Devices);
