@@ -388,7 +388,8 @@ impl DeviceSync {
             if stopped() {
                 return Err(EngineError::Cancelled);
             }
-            let scan = scan?;
+            // A folder that is gone is said as that, not as a file that can't be read.
+            let scan = scan.map_err(|e| crate::support::root_gone(fs.as_ref()).unwrap_or(e))?;
             // One that is gone by now is no trouble: the next scan says so.
             let there = |rel: &String| !matches!(fs.stat(rel), Ok(None));
             let mut report = ScanReport {

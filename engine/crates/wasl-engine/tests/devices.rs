@@ -5037,3 +5037,55 @@ async fn files_with_the_longest_names_come_from_another_device() {
     assert_eq!(4, a.files().len());
     assert_eq!(1, b.bin_count(), "the first version of the edited file");
 }
+
+/// The folder was moved away, or its drive unplugged: that is what is said, and it isn't everything in
+/// it deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_is_gone_says_so_and_nothing_is_deleted_elsewhere() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("one.txt", b"one");
+    a.write("sub/two.txt", b"two");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    let both = b.files();
+    assert_eq!(2, both.len());
+
+    let away = a.root.with_file_name("moved");
+    std::fs::rename(&a.root, &away).unwrap();
+    for _ in 0..2 {
+        let e = a.sync.scan().await.unwrap_err();
+        assert_eq!(wasl_core::ErrorKind::FolderMissing, e.kind(), "{e}");
+        b.pull_from(&a).await;
+        assert_eq!(both, b.files());
+    }
+    std::fs::rename(&away, &a.root).unwrap();
+    assert_eq!(0, a.sync.scan().await.unwrap().changed);
+    b.pull_from(&a).await;
+    assert_eq!((both, 0), (b.files(), b.bin_count()));
+}
+
+/// The folder goes while files are still coming: what comes next must not make it again, with next to
+/// nothing in it. The next look would take the rest for deleted, here and then on every device.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_goes_during_a_sync_is_not_made_again() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("kept.txt", b"kept");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    b.write("new/folder/file.txt", b"new");
+    b.sync.scan().await.unwrap();
+
+    a.sync.scan().await.unwrap();
+    let away = a.root.with_file_name("moved");
+    std::fs::rename(&a.root, &away).unwrap();
+    let _ = a.sync.pull(&a.link_to(&b)).await;
+    assert!(!a.root.exists(), "made again");
+    assert!(a.sync.scan().await.is_err());
+    b.pull_from(&a).await;
+    assert!(b.holds(b"kept") && b.holds(b"new"));
+
+    std::fs::rename(&away, &a.root).unwrap();
+    a.pull_from(&b).await;
+    b.pull_from(&a).await;
+    assert_eq!((2, a.files()), (b.files().len(), b.files()));
+}

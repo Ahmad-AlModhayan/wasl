@@ -621,7 +621,13 @@ impl LocalFs for StdFs {
     }
 
     fn mkdir(&self, rel: &str) -> io::Result<()> {
-        fs::create_dir_all(self.path(rel)?)
+        let path = self.path(rel)?;
+        // Never the pair's own folder on the way: one that was moved, or whose drive is unplugged, would
+        // be here again with next to nothing in it, and the rest would read as deleted.
+        if !rel.is_empty() {
+            fs::metadata(&self.root)?;
+        }
+        fs::create_dir_all(path)
     }
 
     fn remove_file(&self, rel: &str) -> io::Result<()> {
