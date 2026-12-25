@@ -3858,10 +3858,12 @@ fn settle_conflicts(
     gone_there: &HashMap<String, VersionVector>,
     now: i64,
 ) -> Result<()> {
-    // One the person wants back comes from another device: it is as good as here.
+    // One the person wants back comes from another device: it is as good as here, unless it was deleted
+    // there as well.
     let waits: HashSet<String> = {
-        let waits = s.waiting(pair_id)?;
-        waits.iter().map(|k| local_path(fs, k)).collect()
+        let waits = s.waiting(pair_id)?.into_iter();
+        let comes = waits.filter(|k| index.get(k).is_none_or(|v| !v.deleted));
+        comes.map(|k| local_path(fs, &k)).collect()
     };
     // Also asked of the disk: a name this disk can't hold is mapped, a file that a program has open or
     // is saving anew may not be in the index.

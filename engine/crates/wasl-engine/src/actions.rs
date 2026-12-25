@@ -475,7 +475,13 @@ impl Engine {
                 self.restore_one(id).await?;
             }
         }
-        self.store.lock().unresolve_conflict(&u.conflict_id)?;
+        let s = self.store.lock();
+        if let Some(c) = &c
+            && let Some(copy) = &c.local_copy_rel
+        {
+            s.not_chosen_away(&c.pair_id, copy)?;
+        }
+        s.unresolve_conflict(&u.conflict_id)?;
         Ok(())
     }
 

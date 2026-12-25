@@ -562,6 +562,8 @@ impl Engine {
             let _ = crate::devices::settle_stop(&s, &pair, &PlanSummary::default(), self.clock.now_ms());
         }
         drop(s);
+        // Also one that began just now, with the answer in its hands.
+        self.device_runs().stop(pair_id);
         if let Some(a) = self.active.lock().unwrap_or_else(|p| p.into_inner()).get(pair_id) {
             a.cancel.cancel();
         }

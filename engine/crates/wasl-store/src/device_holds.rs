@@ -260,11 +260,7 @@ impl Store {
             begin_again(&tx, pair_id, peer, reading.begun)?;
             if let Some(stop) = reading.answered.take() {
                 // Some of it was carried out: the question is about the rest, however few that are.
-                let done = tx.execute(
-                    "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?3 AND key NOT IN
-                     (SELECT key FROM device_index WHERE pair_id = ?1 AND deleted = 0)",
-                    params![pair_id, peer, ANSWERED],
-                )?;
+                forget_done(&tx, pair_id, peer)?;
                 let files =
                     "SELECT COUNT(*) FROM device_index WHERE pair_id = ?1 AND deleted = 0 AND is_dir = 0";
                 let left: u32 = tx.query_row(
@@ -275,9 +271,9 @@ impl Store {
                     |r| r.get(0),
                 )?;
                 let here: u32 = tx.query_row(&format!("{files} AND seq > 0"), [pair_id], |r| r.get(0))?;
-                let rest = match done {
-                    0 => Some(stop),
-                    _ => arriving(
+                let rest = match stop.0.count == left {
+                    true => Some(stop),
+                    false => arriving(
                         &GuardConfig::default().still_asking(),
                         here,
                         here.saturating_sub(left),
@@ -388,6 +384,15 @@ impl Store {
     /// that is no deletion to ask about.
     pub fn chosen_away(&self, pair_id: &str, rel: &str) -> Result<()> {
         put_held(&self.conn, pair_id, HERE, &[rel.to_owned()], CHOSEN)
+    }
+
+    /// The choice was undone: the file is one like any other.
+    pub fn not_chosen_away(&self, pair_id: &str, rel: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?3 AND key = ?4",
+            params![pair_id, HERE, CHOSEN, rel],
+        )?;
+        Ok(())
     }
 
     pub fn chosen(&self, pair_id: &str) -> Result<HashSet<String>> {
@@ -568,6 +573,16 @@ fn forget(conn: &Connection, pair_id: &str, peer: &str, what: i64) -> Result<()>
     Ok(())
 }
 
+/// An answer about `peer`'s deletions was carried out for the files that aren't here any more.
+fn forget_done(conn: &Connection, pair_id: &str, peer: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?3 AND key NOT IN
+         (SELECT key FROM device_index WHERE pair_id = ?1 AND deleted = 0)",
+        params![pair_id, peer, ANSWERED],
+    )?;
+    Ok(())
+}
+
 /// What was one thing about these files is another now.
 fn turn(conn: &Connection, pair_id: &str, peer: &str, from: i64, to: i64) -> Result<()> {
     conn.execute(
@@ -632,6 +647,9 @@ pub(crate) fn put_reading(conn: &Connection, pair_id: &str, peer: &str, note: Re
     if note.reading.as_ref().is_some_and(|r| r.answer.is_none()) {
         // The answer is carried out: it says nothing about the next question.
         forget(conn, pair_id, peer, ANSWERED)?;
+    } else if note.reading.is_some() {
+        // Nor does the rest of one say anything about a file that went by it, should that come back.
+        forget_done(conn, pair_id, peer)?;
     }
     match note.reading {
         Some(r) => {

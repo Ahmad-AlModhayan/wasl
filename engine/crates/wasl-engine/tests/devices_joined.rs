@@ -778,3 +778,71 @@ async fn a_stop_with_no_run_on_takes_an_answer_back_too() {
     a.run(&b).await;
     assert_eq!((60, Some(30)), (a.there(0..60), a.asked()));
 }
+
+/// The rest of a yes waits for a file that a program has open. What went by it and came back since is not
+/// among it any more: deleted once more, it is asked about like anything else.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_yes_that_waits_for_the_last_file_is_not_one_about_files_that_came_back() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (a, b) = pair_of(60, true, false).await;
+    b.remove(0..40);
+    b.run(&a).await;
+    a.run(&b).await;
+    a.answer(true);
+    let mut open = std::fs::OpenOptions::new();
+    let open = open.read(true).share_mode(1).open(a.root.join(name(0))).unwrap();
+    a.run(&b).await;
+    assert_eq!((21, None), (a.there(0..60), a.asked()));
+    for i in 1..40 {
+        b.write(&name(i), format!("text of {i}").as_bytes());
+    }
+    b.run(&a).await;
+    a.run(&b).await;
+    assert_eq!(60, a.there(0..60));
+    b.remove(1..40);
+    b.run(&a).await;
+    a.run(&b).await;
+    assert_eq!(60, a.there(0..60), "nobody was asked about these");
+    assert!(a.asked().is_some_and(|n| n >= 39), "{:?}", a.asked());
+    drop(open);
+    a.run(&b).await;
+    assert_eq!((60, Some(40)), (a.there(0..60), a.asked()));
+}
+
+/// The person wants a file of a conflict back, and the other device deleted it meanwhile: it doesn't come,
+/// and there is nothing left to choose between.
+#[tokio::test]
+async fn a_conflict_ends_when_a_file_that_is_wanted_back_was_deleted_there_too() {
+    let (a, b) = conflict_on(60).await;
+    let copy = a.conflicts()[0].local_copy_rel.clone().unwrap();
+    std::fs::remove_file(a.root.join(&copy)).unwrap();
+    a.remove(0..30);
+    a.run(&b).await;
+    assert_eq!(Some(31), a.asked());
+    std::fs::remove_file(b.root.join(&copy)).unwrap();
+    b.run(&a).await;
+    a.answer(false);
+    for _ in 0..3 {
+        a.run(&b).await;
+        b.run(&a).await;
+    }
+    assert_eq!((60, None), (a.there(0..60), a.asked()));
+    assert!(!a.root.join(&copy).exists());
+    assert!(a.conflicts().is_empty(), "one version is left");
+}
+
+/// A choice that was undone before any sync: the copy is a file like any other again.
+#[tokio::test]
+async fn a_choice_undone_before_a_sync_excuses_no_deletion() {
+    for choice in [ConflictChoice::KeepDrive, ConflictChoice::KeepDevice] {
+        let (a, b) = conflict_on(100).await;
+        let open = a.conflicts().remove(0);
+        let undo = a.engine.resolve_conflict(&open.id, choice).await.unwrap();
+        a.engine.undo_conflict(&undo).await.unwrap();
+        std::fs::remove_file(a.root.join(open.local_copy_rel.unwrap())).unwrap();
+        a.remove(0..30);
+        a.run(&b).await;
+        assert_eq!(Some(31), a.asked(), "{choice:?}");
+    }
+}
