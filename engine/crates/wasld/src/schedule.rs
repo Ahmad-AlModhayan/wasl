@@ -27,7 +27,8 @@
 //! A run that is skipped (its conditions, device sync off), fails, is blocked or is cancelled takes
 //! nothing, and the pair waits `Timing::skip_wait` before it tries again. A partial run takes what
 //! was seen before it and also waits, so its failed items are not retried on every tick (one between
-//! devices that names its cause doesn't: it has a pause of its own, and the rest goes on). Each run in
+//! devices that names its cause doesn't: it has a pause of its own, and the rest goes on). So does one in
+//! a folder without Drive that stops to ask about deletions: the rest of its work is done. Each run in
 //! a row that fails, is blocked or is cancelled waits longer ([`backoff`]), also once the retries
 //! below have given up; a run that succeeds, a change to the pair, an approval or signing in again
 //! ends the wait ([`Standing`]).
@@ -337,6 +338,7 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                 let (ch, retry) = (changed.clone(), retry_at.clone());
                 let (skip_wait, policy) = (timing.skip_wait, timing.retry);
                 let as_of = Standing::of(p, &no_sign_in);
+                let only_devices = p.route == wasl_core::Route::Devices;
                 let _started = Started(started.clone(), id.clone());
                 tokio::spawn(async move {
                     let _started = _started;
@@ -349,7 +351,11 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                     let in_part = outcome.status == RunStatus::Partial
                         && (outcome.error_kind.is_some_and(named)
                             || outcome.message.as_deref().is_some_and(clash));
+                    // Between devices only, a run that stops to ask did the rest of its work: what is left
+                    // waits for the answer, and the next change counts at once.
+                    let asks = only_devices && outcome.status == RunStatus::Blocked;
                     let retried = in_part
+                        || asks
                         || outcome.status == RunStatus::Failed
                             && outcome.error_kind.is_some_and(ErrorKind::transient)
                             && d.store
@@ -685,7 +691,9 @@ fn after_run(
     retried: bool,
 ) -> bool {
     match outcome.status {
-        RunStatus::Success | RunStatus::Partial => {
+        RunStatus::Success | RunStatus::Partial | RunStatus::Blocked
+            if retried || outcome.status != RunStatus::Blocked =>
+        {
             if let Some(seen) = seen {
                 seen.taken_by_run(start);
             }

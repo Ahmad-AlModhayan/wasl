@@ -265,7 +265,8 @@ would empty a folder that was synced before, asks once before it does. The limit
 - **An answer is for the stop that was shown.** Wasl keeps the names of the files each stop is about, and
   which stop the person sees. **Yes** (`approve_once`) is for those files and no others: whatever went
   missing since is counted by itself and asked about if it is too much. With several stops, the next one is
-  shown after the first has its answer. An answer ends with the run it was given for.
+  shown after the first has its answer. An answer ends with the run it was given for: a stop or
+  a pause before that run came to what is gone from here puts the question back.
 - **Which stop the person saw.** Each stop has an id made from its files (`stop_id`, on the review and on the
   stored stop), and an app sends it back with the answer. If the stop is another one by now, nothing is
   approved or restored, and the answer is `refused.stop_changed`. An app that sends none (0.5.0) answers the

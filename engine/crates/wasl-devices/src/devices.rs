@@ -2665,7 +2665,7 @@ impl Devices {
             .unless_stopped(locks.acquire_within(&pair.id, LOCK_WAIT))
             .await
         else {
-            return outcome(RunStatus::Cancelled, Some(wasl_engine::STOPPED.into()));
+            return self.stopped(pair);
         };
         let Some(_pair_lock) = turn else {
             place.unfinished = true;
@@ -2683,7 +2683,7 @@ impl Devices {
         }
         // News of the group first, so a device removed elsewhere gets nothing from this run.
         if run.unless_stopped(self.exchange_groups()).await.is_none() {
-            return outcome(RunStatus::Cancelled, Some(wasl_engine::STOPPED.into()));
+            return self.stopped(pair);
         }
         let started = std::time::Instant::now();
         self.note("devices.start", &pair.id, &[]);
@@ -2705,7 +2705,7 @@ impl Devices {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&pair.id);
             if run.is_stopped() {
-                result = outcome(RunStatus::Cancelled, Some(wasl_engine::STOPPED.into()));
+                result = self.stopped(pair);
                 result.summary = Some(rest.summary.clone());
                 // The person stopped it: nothing goes on by itself.
                 (rest.waits, rest.more, rest.held) = (false, false, false);
@@ -2785,6 +2785,17 @@ impl Devices {
             }
         }
         result
+    }
+
+    /// A stopped run's outcome. An answer about what is gone from here that it didn't come to ends with it:
+    /// the question is there again, and no later run deletes anything for a yes the person took back.
+    fn stopped(&self, pair: &Pair) -> RunOutcome {
+        let s = self.store.lock();
+        if s.device_holds(&pair.id).is_ok_and(|h| h.here_answer.is_some()) {
+            let _ = s.drop_answer_here(&pair.id);
+            let _ = wasl_engine::settle_stop(&s, pair, &PlanSummary::default(), SystemClock.now_ms());
+        }
+        outcome(RunStatus::Cancelled, Some(wasl_engine::STOPPED.into()))
     }
 
     /// What a run left goes on by itself: at once when a device had more than one pull reads, else
@@ -2976,7 +2987,8 @@ impl Devices {
             if !rest.clashes.is_empty() {
                 st.last_error = Some(wasl_engine::same_names_note(&rest.clashes));
                 st.last_error_kind = Some(ErrorKind::Other);
-            } else if st.last_error.as_ref().is_some_and(clash) {
+            } else if !rest.synced_with.is_empty() && st.last_error.as_ref().is_some_and(clash) {
+                // Only a run that saw the other device's names can tell that it is over.
                 (st.last_error, st.last_error_kind) = (None, None);
             }
         } else {
@@ -3493,7 +3505,9 @@ impl Devices {
             }
         }
         if run.is_stopped() {
-            // A question that came up before the stop is asked all the same.
+            // A question that came up before the stop is asked all the same, also one with an answer this
+            // run didn't come to ([`Devices::stopped`]).
+            let _ = self.store.lock().drop_answer_here(&pair.id);
             if let Err(e) = self.stopped_to_ask(&sync, pair, rest) {
                 return (failed(e), scan.ignored);
             }

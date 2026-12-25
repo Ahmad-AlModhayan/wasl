@@ -751,6 +751,37 @@ async fn a_question_stays_while_files_arrive_and_through_a_stop() {
     }
 }
 
+/// Yes, and then a stop before the run came to it: the question is there again, and the runs that follow by
+/// themselves delete nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_ends_with_the_run_that_is_stopped() {
+    let (a, peer) = a_hundred(Route::Devices).await;
+    a.remove(0..100);
+    a.run(Trigger::Schedule).await;
+    let id = a.stop_id().unwrap();
+    std::fs::write(peer.root.join("big.bin"), noise(3, 4 << 20)).unwrap();
+    peer.run(Trigger::Manual).await;
+    a.store.lock().set_setting("speed_limit_down", "1048576").unwrap();
+    let here = a.clone();
+    let run = tokio::spawn(async move { here.run(Trigger::Manual).await });
+    for _ in 0..400 {
+        if a.engine.progress("p").is_some_and(|p| p.bytes_done > 0) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    a.engine.approve_once("p").unwrap();
+    a.engine.cancel("p");
+    assert_eq!(RunStatus::Cancelled, run.await.unwrap().outcome.status);
+    assert_eq!((Some(id), vec![ASKS.to_owned()]), (a.stop_id(), a.asks()));
+    a.store.lock().set_setting("speed_limit_down", "0").unwrap();
+    assert_eq!(RunStatus::Blocked, a.run(Trigger::Schedule).await.outcome.status);
+    peer.run(Trigger::Schedule).await;
+    assert_eq!(102, count(&peer));
+    assert_eq!(100, a.restore().await);
+    assert_eq!(102, count(&a));
+}
+
 /// The files `f*` a node has.
 fn status_files(n: &Node) -> usize {
     count(n) - usize::from(n.has("big.bin"))

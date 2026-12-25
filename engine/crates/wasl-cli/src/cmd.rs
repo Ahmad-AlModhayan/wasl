@@ -2598,23 +2598,26 @@ async fn problems(json: bool) -> R<u8> {
     let mut pairs = Vec::new();
     for ps in &st.pairs {
         let p = &ps.pair;
-        let problem =
-            if ps.blocked || p.status.pending_approval || p.status.last_status == Some(RunStatus::Blocked) {
-                "blocked"
-            } else if p.status.last_status == Some(RunStatus::Failed) && !retrying(ps) {
-                "failed"
-            } else if let Some(item) = ps.status.as_ref().and_then(asks_for) {
-                pairs.push(PairProblem {
-                    pair_id: p.id.clone(),
-                    name: p.name.clone(),
-                    problem: "needs_you",
-                    message: p.status.last_error.as_deref().map(words::plain),
-                    words: Some(item.in_lang(words::lang())),
-                });
-                continue;
-            } else {
-                continue;
-            };
+        // Between devices only, a question ends without a run when nobody is there to run with.
+        let drive_blocked =
+            p.route != wasl_proto::Route::Devices && p.status.last_status == Some(RunStatus::Blocked);
+        let asks = ps.status.as_ref().and_then(asks_for);
+        let problem = if ps.blocked || p.status.pending_approval || drive_blocked {
+            "blocked"
+        } else if p.status.last_status == Some(RunStatus::Failed) && !retrying(ps) {
+            "failed"
+        } else if let Some(item) = asks {
+            pairs.push(PairProblem {
+                pair_id: p.id.clone(),
+                name: p.name.clone(),
+                problem: "needs_you",
+                message: p.status.last_error.as_deref().map(words::plain),
+                words: Some(item.in_lang(words::lang())),
+            });
+            continue;
+        } else {
+            continue;
+        };
         let words = (problem == "failed").then(|| {
             let raw = p.status.last_error.clone().unwrap_or_default();
             // A sign-in that can't be read says so, as the account's own line does.
@@ -2636,6 +2639,16 @@ async fn problems(json: bool) -> R<u8> {
             message: p.status.last_error.as_deref().map(words::plain),
             words,
         });
+        if let Some(item) = asks.filter(|_| problem == "blocked") {
+            // Waits for the person beside the question.
+            pairs.push(PairProblem {
+                pair_id: p.id.clone(),
+                name: p.name.clone(),
+                problem: "needs_you",
+                message: p.status.last_error.as_deref().map(words::plain),
+                words: Some(item.in_lang(words::lang())),
+            });
+        }
     }
     let agent_changes: Vec<wasl_proto::Changeset> = c
         .agent_changesets(None, false)
