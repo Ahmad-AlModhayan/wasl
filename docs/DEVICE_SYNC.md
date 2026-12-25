@@ -419,9 +419,10 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   15 minutes after each round that reached nobody, and every 15 minutes from then on. The waits start again from one
   minute when a link to the device is made or lost, when a connection the device made itself ends, when it sends something after two minutes of silence, and when it
   sends new addresses. A device that goes on reaching this one while no dial reaches it, behind a firewall for example,
-  is dialed less and less like one that is away. A device whose connection was lost is dialed at once and every 5
+  is dialed less and less like one that is away. A device whose connection was lost is dialed at once and about every 5
   seconds for the first minute, at most 12 times in 5 minutes, before those waits begin: it may only be starting again,
-  or the network may be gone for a moment. The waits start again with a round now when a person
+  or the network may be gone for a moment. The same begins anew when this device's networks change. A network that is
+  gone for longer without this device noticing (a switch between the two is off) is found again by the longer waits. The waits start again with a round now when a person
   presses Sync now or Connect, when an app says that it was opened (`LookForDevices`), when this device's own
   addresses change or it slept for 5 minutes or more, which is noticed within 5 seconds, and when its network becomes metered or stops being so. On a
   metered network home addresses are left out: a home Wi-Fi marked as metered counts as mobile data, so only discovery
@@ -437,10 +438,12 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   other one and asks over that. A device that is killed, or loses its network, closes nothing, so the connection to
   it looks open until it idles out after 30 seconds. So when a member makes a new connection to this device, the one
   this device has to it is asked for a sign, and closed when none comes within 2 seconds; then the member is dialed back at
-  the address it came from (home network and Tailscale only, counted as one of its messages, SECURITY.md S2-5). The new
+  the address it came from (home network and Tailscale only, also on a metered network, counted as one of its messages,
+  SECURITY.md S2-5). The new
   connection makes this device ask and nothing more: one that works stays, and only a member's proven key leads to the
   question, about that member's own connection. The same question goes to every connection after this device's networks
-  changed or it slept. A service that stops tells the others before it ends.
+  changed or it slept for more than 15 seconds. A service that an app or the command line stops tells the others
+  before it ends; one that the system ends is noticed like one that was killed.
 - **How a folder's devices find each other** (`Pair.find_by`, the same four choices, saved with `PatchPair`). Automatic
   is all of the above. With another choice the folder syncs only over a connection that is made that way: home
   network, Tailscale, or the typed address (compared without its port, since a router may change it). It is kept on

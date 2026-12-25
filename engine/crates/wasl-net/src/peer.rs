@@ -256,7 +256,7 @@ pub trait PeerService: Send + Sync {
         std::future::pending().await
     }
 
-    /// `peer`, whose key was checked, made a connection of its own from `remote`, and its hello was
+    /// `peer`, whose key was checked, made a connection of its own from `remote`, where it was
     /// answered. It may be no member: while a code is open anyone gets this far.
     fn connected(&self, _peer: DeviceId, _remote: SocketAddr) {}
 

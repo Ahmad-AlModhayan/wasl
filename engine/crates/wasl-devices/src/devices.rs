@@ -1917,8 +1917,7 @@ impl Devices {
     }
 
     /// The dial back to `id`, which made a connection from `from`; `None` while there is one to it from
-    /// here, or when it may not be dialed for this. One beyond the home network is dialed by the rules
-    /// for the internet only.
+    /// here, or when it may not be dialed for this.
     fn dial_back(
         &self,
         id: DeviceId,
@@ -1926,8 +1925,7 @@ impl Devices {
     ) -> Option<FuturesUnordered<impl Future<Output = Option<(SocketAddr, QuicLink)>> + Send + 'static + use<>>>
     {
         let linked = self.links().get(&id).is_some_and(QuicLink::is_open);
-        let near = self.nets.kind(from.ip()) != NetKind::Public;
-        (!linked && near && self.addresses.may_dial_back(id)).then(|| self.dials(id, &[from], false))
+        (!linked && self.addresses.may_dial_back(id, from)).then(|| self.dials(id, &[from], false))
     }
 
     /// Keeps `link`, just made to a saved address, if its device is still a member.
@@ -4212,6 +4210,25 @@ async fn redial_saved(devices: Weak<Devices>, book: Arc<AddressBook>) {
     }
 }
 
+/// What to do after a look at this device's networks and its sleep.
+#[derive(Debug, PartialEq, Eq)]
+struct Awake {
+    /// Look for the devices that are not connected as after a start.
+    start_over: bool,
+    /// Ask the connections from before for a sign.
+    ask: bool,
+}
+
+/// This device is `on` a network, its networks changed (`moved`), and this much time went by since the
+/// last look, [`INTERNET_EVERY`] on a device that stays awake.
+fn awake(on: bool, moved: bool, gone: Duration) -> Awake {
+    Awake {
+        start_over: gone > SLEPT_LONG,
+        // With no network there is no sign to wait for, and the network may be back in a moment.
+        ask: on && (moved || gone > SLEPT),
+    }
+}
+
 /// Follows whether a pair may use the internet. While none may, not even a paused one, no
 /// connection to a public address stays open ([`Devices::close_beyond_home`]). Once one may, the
 /// devices that are not connected are looked for at once.
@@ -4226,14 +4243,17 @@ async fn follow_internet(devices: Weak<Devices>) {
         let looked = std::time::SystemTime::now();
         tokio::time::sleep(INTERNET_EVERY).await;
         let Some(d) = devices.upgrade() else { return };
-        let slept = looked.elapsed().unwrap_or_default();
+        let gone = looked.elapsed().unwrap_or_default();
         let on = d.addresses.on_a_network();
         let moved = d.addresses.moved();
-        if moved || slept > SLEPT_LONG {
+        let after = awake(on, moved, gone);
+        if after.start_over {
             d.addresses.start_over();
+        } else if moved {
+            // The waits started over when the change was noticed.
+            d.addresses.news.notify_one();
         }
-        // With no network there is no sign to wait for, and the network may be back in a moment.
-        if on && (moved || slept > SLEPT) {
+        if after.ask {
             tokio::spawn(end_silent(d.made_here(None)));
         }
         let (dials, open) = {
@@ -4424,6 +4444,7 @@ mod tests {
         let group = fresh_group(&key, "Phone", &dir.path().join("group.json")).unwrap();
         let book = Arc::new(AddressBook::new(store.clone(), Nets::system(), None));
         let no_folder = |_: &Pair| unreachable!("no folder is opened");
+        let (came, mut arrivals) = mpsc::unbounded_channel();
         let gate = Gate {
             inner: Arc::new(DeviceService::new(store.clone(), no_folder, |_, _, _| {})),
             addresses: book.clone(),
@@ -4431,12 +4452,15 @@ mod tests {
             group: Arc::new(Mutex::new(group)),
             pairing: Arc::default(),
             group_changed: mpsc::unbounded_channel().0,
-            came: mpsc::unbounded_channel().0,
+            came,
             store,
             default_name: "Phone".into(),
             on_change: Arc::default(),
         };
         let member = DeviceId::from_public_key(&[7; 32]);
+        // While a code is open a stranger gets as far as this: nothing is looked at for it.
+        gate.connected(member, "192.168.1.2:2222".parse().unwrap());
+        assert!(arrivals.try_recv().is_err());
         assert!(book.hear(member));
         assert_eq!(vec![member], book.take_heard());
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -4448,6 +4472,20 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert!(book.hear(member));
         assert_eq!(vec![member], book.take_heard());
+    }
+
+    #[test]
+    fn after_a_sleep_connections_are_asked_and_after_a_long_one_devices_are_looked_for() {
+        let look = |on, moved, secs| {
+            let a = awake(on, moved, Duration::from_secs(secs));
+            (a.start_over, a.ask)
+        };
+        assert_eq!((false, false), look(true, false, 5), "awake all the time");
+        assert_eq!((false, true), look(true, true, 5), "another network");
+        assert_eq!((false, true), look(true, false, 60), "a short sleep");
+        assert_eq!((true, true), look(true, false, 3600), "a long one");
+        assert_eq!((false, false), look(false, true, 60), "no network yet");
+        assert_eq!((true, false), look(false, false, 3600));
     }
 
     #[test]

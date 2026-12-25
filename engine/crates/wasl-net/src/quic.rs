@@ -984,6 +984,8 @@ async fn serve_connection(
     slots: Arc<tokio::sync::Semaphore>,
     versions: VersionRange,
 ) {
+    // Proven by the handshake, which needs answers sent there. A later packet can name any other.
+    let from = plain(incoming.remote_address());
     let Ok(conn) = incoming.await else {
         return;
     };
@@ -1020,7 +1022,7 @@ async fn serve_connection(
             return;
         }
     }
-    service.connected(peer, plain(conn.remote_address()));
+    service.connected(peer, from);
     let mut asked = false;
     while let Ok((send, recv)) = conn.accept_bi().await {
         if !(who.trust)(&pk) {

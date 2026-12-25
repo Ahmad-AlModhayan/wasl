@@ -339,9 +339,15 @@ impl AddressBook {
         self.rounds().values_mut().for_each(|r| r.found(id));
     }
 
-    /// Whether `id`, which just made a connection of its own, may be dialed for that. It counts as one
-    /// of its messages does.
-    pub(crate) fn may_dial_back(&self, id: DeviceId) -> bool {
+    /// Whether `id`, which just made a connection of its own from `from`, may be dialed there for that.
+    /// It counts as one of its messages does. Beyond the home network the rules for the internet hold.
+    pub(crate) fn may_dial_back(&self, id: DeviceId, from: SocketAddr) -> bool {
+        if from.port() < 1024
+            || self.nets.kind(from.ip()) == NetKind::Public
+            || self.nets.is_nobodys(from, self.listen)
+        {
+            return false;
+        }
         let mut all = self.rounds();
         all.entry(FindBy::Automatic)
             .or_default()
@@ -350,7 +356,7 @@ impl AddressBook {
 
     /// All that are not connected are dialed now, and the waits start over.
     pub(crate) fn start_over(&self) {
-        self.rounds().values_mut().for_each(Rounds::restart);
+        self.rounds().values_mut().for_each(|r| r.restart(Instant::now()));
         self.news.notify_one();
     }
 
@@ -390,7 +396,7 @@ impl AddressBook {
             if before.replace(now).is_some() {
                 self.moved.store(true, Ordering::Relaxed);
             }
-            self.rounds().values_mut().for_each(Rounds::restart);
+            self.rounds().values_mut().for_each(|r| r.restart(Instant::now()));
         }
         on
     }
@@ -526,6 +532,19 @@ mod tests {
         b.nets.kind_known(device);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(Some(NetKind::Private), b.nets.kind_known(device));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_device_is_dialed_back_at_home_only_and_four_times_a_minute() {
+        let b = book(true);
+        for elsewhere in ["8.8.8.8:2222", "192.168.1.1:53", "192.168.1.1:1023"] {
+            assert!(!b.may_dial_back(id(), a(elsewhere)), "{elsewhere}");
+        }
+        let times = |b: &AddressBook, from: &str| (0..20).filter(|_| b.may_dial_back(id(), a(from))).count();
+        assert_eq!(4, times(&b, "192.168.1.2:1024"));
+        assert_eq!(0, times(&b, "100.64.0.9:2222"), "one count for all");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(4, times(&b, "100.64.0.9:2222"));
     }
 
     /// The minutes in which `id` is dialed while it stays connected to this device from its side: a

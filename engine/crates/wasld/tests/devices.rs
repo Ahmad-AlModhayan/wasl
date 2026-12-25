@@ -2269,14 +2269,18 @@ async fn a_removal_and_an_addition_reach_the_other_members() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pair_kept_to_the_lan_never_syncs_over_a_link_beyond_it() {
-    let (a, b) = (node("Laptop"), node("Desktop"));
+    // B sees A out on the internet, so it makes no connection home for A to answer with one.
+    let (a, b) = (
+        node("Laptop"),
+        node_with("Desktop", |c| c.nets = at("203.0.113.5", false)),
+    );
+    set_reach(&b, wasl_core::Reach::LanAndInternet, false);
     let (da, db) = (
         a.daemon.devices.clone().unwrap(),
         b.daemon.devices.clone().unwrap(),
     );
     da.add_member(db.public_key(), "Desktop", 1).unwrap();
     db.join(&da.group_ops(), &da.public_key()).unwrap();
-    db.connect(da.local_addr().unwrap()).await.unwrap();
     // A's link to B is one made over the internet (as a hole punch would be).
     let link = da
         .endpoint()

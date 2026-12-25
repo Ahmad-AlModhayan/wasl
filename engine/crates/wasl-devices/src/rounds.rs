@@ -156,9 +156,12 @@ impl Rounds {
     }
 
     /// Everything starts over, with a round now: this device's networks changed, or what they cost.
-    pub(crate) fn restart(&mut self) {
+    /// One that was connected before is looked for as if it was lost now: the first round may come before
+    /// the network carries anything.
+    pub(crate) fn restart(&mut self, now: Instant) {
         for r in self.0.values_mut() {
             (r.last, r.failed) = (None, 0);
+            r.lost = r.lost.map(|_| now);
         }
     }
 
@@ -209,7 +212,7 @@ mod tests {
         assert_eq!(vec![0, 1, 3, 8, 23], minutes(&mut r, t, 25));
         let t = t + MINUTE * 25;
         assert!(!r.due(id(), t));
-        r.restart();
+        r.restart(t);
         assert!(r.due(id(), t));
         r.started(id(), t);
         // Asked for twice in a row by a person: one round.
@@ -249,6 +252,19 @@ mod tests {
         r.started(id(), t);
         r.found(id());
         assert!(!r.due(id(), t + SOON_EVERY));
+    }
+
+    #[test]
+    fn a_network_that_was_away_for_long_brings_the_quick_rounds_back() {
+        let (mut r, t) = (Rounds::default(), Instant::now());
+        // One that was never connected is dialed once, one that was every five seconds again.
+        r.started(id(), t);
+        r.restart(t + MINUTE);
+        assert_eq!(vec![0], seconds(&mut r, t + MINUTE, 59));
+        r.lost(id(), t + MINUTE * 2);
+        let back = t + MINUTE * 30;
+        r.restart(back);
+        assert_eq!(vec![0, 5, 10, 15, 20], seconds(&mut r, back, 21));
     }
 
     #[test]
