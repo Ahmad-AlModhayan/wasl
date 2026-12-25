@@ -303,9 +303,11 @@ async fn a_conflict_whose_other_version_was_deleted_before_it_came_goes() {
     let (a, b) = (Device::new(1), Device::new(2));
     a_waits_for_the_other_version(&a, &b).await;
     std::fs::remove_file(b.root.join("away")).unwrap();
+    // Not the last file of the folder: that would be a question of its own on B.
+    std::fs::write(b.root.join("other.txt"), "other").unwrap();
     b.sync.scan().await.unwrap();
     a.pull(&b).await;
-    assert_eq!(1, a.files().len());
+    assert_eq!(2, a.files().len(), "the copy and the other file");
     assert!(a.open().is_empty(), "there is one file and nothing to choose");
 }
 

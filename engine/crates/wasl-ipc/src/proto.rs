@@ -361,6 +361,11 @@ pub enum Request {
     },
     ApproveOnce {
         id: String,
+        /// Which stop the person saw (`stop_id` of the review or the stopped plan). If it is another one
+        /// by now, nothing is done and the answer is `refused.stop_changed`. Without it, the answer is for
+        /// the stop there is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_id: Option<String>,
     },
     BlockedPlan {
         id: String,
@@ -401,6 +406,11 @@ pub enum Request {
     },
     RestoreDeletions {
         pair_id: String,
+        /// Which stop the person saw (`stop_id` of the review or the stopped plan). If it is another one
+        /// by now, nothing is done and the answer is `refused.stop_changed`. Without it, the answer is for
+        /// the stop there is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_id: Option<String>,
     },
     FileVersions {
         pair_id: String,

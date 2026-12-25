@@ -100,6 +100,8 @@ impl Device {
         });
         let mut pair = Pair::new("p", "Shared", root.to_str().unwrap());
         pair.route = Route::Devices;
+        // These tests are about what moves; tests/devices_guard.rs has the guard on.
+        pair.mass_delete_guard = false;
         store.lock().create_pair(&pair).unwrap();
         store.lock().set_share_id("p", &SHARE.to_hex()).unwrap();
         // The test devices (seeds 1 to 9) know each other (docs/INTRODUCTIONS.md §3.1).
@@ -986,6 +988,7 @@ impl PeerService for Endless {
             next_since: since + limit as u64,
             more: true,
             waits_for_preview: false,
+            asked: Vec::new(),
         })
     }
     async fn chunk_list(

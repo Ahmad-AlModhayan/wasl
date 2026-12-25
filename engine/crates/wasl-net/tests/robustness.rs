@@ -125,6 +125,7 @@ fn responses() -> Vec<Vec<u8>> {
             next_since: 99,
             more: true,
             waits_for_preview: false,
+            asked: Vec::new(),
         }),
         Response::ChunkList(chunk_list()),
         Response::Chunk((0..300u16).map(|i| i as u8).collect()),

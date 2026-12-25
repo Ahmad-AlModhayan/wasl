@@ -605,6 +605,7 @@ mod tests {
                     next_since,
                     more,
                     waits_for_preview: false,
+                    asked: Vec::new(),
                 })),
             chunk_list().prop_map(Response::ChunkList),
             proptest::collection::vec(any::<u8>(), 0..2000).prop_map(Response::Chunk),
@@ -850,6 +851,7 @@ mod tests {
             next_since: 0,
             more: false,
             waits_for_preview: false,
+            asked: Vec::new(),
         });
         assert!(matches!(
             decode_response(body(&encode(&big_page))),

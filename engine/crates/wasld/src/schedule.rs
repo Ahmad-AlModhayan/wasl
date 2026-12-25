@@ -615,6 +615,8 @@ struct Standing {
     settings: Pair,
     hold_for_preview: bool,
     approve_once: bool,
+    /// A stop waits for the person: a yes to one between devices ends it without `approve_once`.
+    pending_approval: bool,
     last_success_at: Option<i64>,
     signed_out: bool,
 }
@@ -628,6 +630,7 @@ impl Standing {
             },
             hold_for_preview: p.status.hold_for_preview,
             approve_once: p.status.approve_once,
+            pending_approval: p.status.pending_approval,
             last_success_at: p.status.last_success_at,
             signed_out: p.account_id.as_ref().is_some_and(|a| signed_out.contains(a)),
         }
@@ -642,9 +645,11 @@ impl Standing {
             || self.last_success_at != now.last_success_at
             || (self.hold_for_preview && !now.hold_for_preview)
             || (!self.approve_once && now.approve_once)
+            || (self.pending_approval && !now.pending_approval)
             || (self.signed_out && !now.signed_out);
         self.hold_for_preview = now.hold_for_preview;
         self.approve_once = now.approve_once;
+        self.pending_approval = now.pending_approval;
         self.signed_out = now.signed_out;
         over
     }

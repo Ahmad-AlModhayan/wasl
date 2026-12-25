@@ -23,6 +23,7 @@ use std::time::Duration;
 use support::{
     CURRENT, Device, PAIR_ID, eventually, expect_file, expect_file_with, id_of, pair, share_folder,
 };
+use support::{asks, folder_id, has, how_many, remove_many, share_many, some_rounds};
 use wasl_core::{Reach, Route};
 use wasl_ipc::{Behind, ClientError, Request};
 use wasl_proto::{FindBy, Lang};
@@ -82,6 +83,9 @@ async fn pair_sync_both_ways_and_remove(a: &Device, b: &Device) {
     std::fs::write(b.path("from-b.txt"), "two, edited").unwrap();
     expect_file(a, &both, "from-b.txt", Some("two, edited")).await;
 
+    // Emptying the folder is a question of its own.
+    std::fs::write(a.path("stays.txt"), "stays").unwrap();
+    expect_file(b, &both, "stays.txt", Some("stays")).await;
     std::fs::remove_file(a.path("from-a.txt")).unwrap();
     expect_file(b, &both, "from-a.txt", None).await;
     std::fs::remove_file(b.path("from-b.txt")).unwrap();
@@ -597,5 +601,93 @@ async fn what_changed_while_one_of_three_was_away_comes_and_then_all_are_quiet()
         println!("{} runs until quiet", runs - before);
         assert!(runs - before <= 20, "{} runs for one file", runs - before);
         before = runs;
+    }
+}
+
+/// The previous release tells nobody that many deletions were asked about: this one asks where they
+/// arrive. What this one's person agreed to, the previous release carries out as it always did.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_deletions_with_the_previous_release_are_asked_about_on_this_one() {
+    let (_root, old, new) = mixed().await;
+    let both = [&old, &new];
+    share_many(&old, &new, 204).await;
+    remove_many(&old, 170).await;
+    asks(&new, &both, 170).await;
+    some_rounds(&both).await;
+    assert_eq!(204, how_many(&new));
+    // Its files win again, there too.
+    let c = new.client().await;
+    let id = &folder_id(&new).await;
+    assert_eq!(170, c.restore_deletions(id).await.unwrap());
+    has(&old, &both, 204).await;
+    assert_eq!(204, how_many(&new));
+
+    remove_many(&old, 170).await;
+    asks(&new, &both, 170).await;
+    c.approve_once(id).await.unwrap();
+    has(&new, &both, 34).await;
+
+    std::fs::write(new.path("stays.txt"), "stays").unwrap();
+    expect_file(&old, &both, "stays.txt", Some("stays")).await;
+    for i in 170..204 {
+        std::fs::remove_file(new.path(&format!("many-{i}.txt"))).unwrap();
+    }
+    asks(&new, &both, 34).await;
+    some_rounds(&both).await;
+    assert_eq!(34, how_many(&old), "it hears nothing before the answer");
+    c.approve_once(id).await.unwrap();
+    has(&old, &both, 0).await;
+}
+
+/// The previous release says nothing at the end of a transfer, so what it has shows in its own index:
+/// this one still says "sending" and "up to date" at the right time, and shows what it gets.
+#[tokio::test(flavor = "multi_thread")]
+async fn progress_and_up_to_date_hold_with_the_previous_release() {
+    use wasl_proto::FolderState::{Synced, Syncing};
+    let (_root, old, new) = mixed().await;
+    pair(&new, &old).await;
+    share_folder(&new, &old).await;
+    let all = [&old, &new];
+    let c = new.client().await;
+    let body = |seed: u32| -> Vec<u8> {
+        let mut x = seed | 1;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        };
+        (0..2 << 20).map(|_| next()).collect()
+    };
+    for (key, from, to, name) in [
+        ("speed_limit_up", &new, &old, "to-old.bin"),
+        ("speed_limit_down", &old, &new, "to-new.bin"),
+    ] {
+        c.set_setting(key, "524288").await.unwrap();
+        std::fs::write(from.path(name), body(name.bytes().map(u32::from).sum())).unwrap();
+        let (mut sending, mut fetching) = (0, 0);
+        for _ in 0..300 {
+            let now = c.status().await.unwrap().pairs.remove(0);
+            let state = now.status.unwrap();
+            if state.words.key == "folder.sending" {
+                assert_eq!(Syncing, state.state);
+                sending += 1;
+            }
+            fetching += usize::from(now.progress.is_some_and(|p| p.bytes_total == 2 << 20));
+            if to.path(name).exists() {
+                break;
+            }
+            from.sync_now().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        match key {
+            "speed_limit_up" => assert!(sending > 5, "sending {sending} times"),
+            _ => assert!(fetching > 5, "fetching {fetching} times"),
+        }
+        eventually("up to date here", &all, || async {
+            let now = c.status().await.ok()?.pairs.remove(0).status?;
+            (now.state == Synced).then_some(())
+        })
+        .await;
     }
 }

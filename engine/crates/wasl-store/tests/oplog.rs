@@ -310,6 +310,21 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
     after.remove("device_notes");
     assert_eq!(1, s.device_notes().unwrap().len());
     assert!(s.device_kinds().unwrap().is_empty());
+    // Schema v20 adds device_index.asked, blocked_plans.stop_id, device_holds and device_held, all empty for a folder from before.
+    for name in [
+        "device_index",
+        "device_index_asked",
+        "device_holds",
+        "device_held",
+        "blocked_plans",
+    ] {
+        let (was, is) = (before.remove(name), after.remove(name));
+        assert_eq!(
+            was.map_or(0, |t| t.1.len()),
+            is.map_or(0, |t| t.1.len()),
+            "{name}"
+        );
+    }
     // Schema v16 adds pairs.ordered_rules (NULL for every pair stored before it), and v17
     // adds pairs.find_by: automatic for every pair from before it, the rest as it was.
     let (_, old_pairs) = before.remove("pairs").unwrap();

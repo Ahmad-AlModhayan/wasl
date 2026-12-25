@@ -35,7 +35,7 @@ fn entry(key: &str) -> BaselineEntry {
     }
 }
 
-const TABLES: [&str; 45] = [
+const TABLES: [&str; 47] = [
     "accounts",
     "agent_changesets",
     "agent_entries",
@@ -54,6 +54,8 @@ const TABLES: [&str; 45] = [
     "chunk_lists",
     "chunks",
     "conflicts",
+    "device_held",
+    "device_holds",
     "device_index",
     "device_index_meta",
     "device_news",

@@ -67,8 +67,10 @@ pub fn held(block: &Block, removes_here: u32, removes_drive: u32) -> Rendered {
     let mut count = block.count;
     let key = match (block.kind, block.side) {
         (BlockKind::Deletions, Some(BlockSide::Device)) => "plan.held_delete_device",
+        (BlockKind::Deletions, Some(BlockSide::Devices)) => "plan.held_delete_devices",
         (BlockKind::Deletions, _) => "plan.held_delete_drive",
         (BlockKind::Wipe, Some(BlockSide::Device)) => "plan.held_empty_drive",
+        (BlockKind::Wipe, Some(BlockSide::Devices)) => "plan.held_empty_folder_devices",
         (BlockKind::Wipe, _) => "plan.held_empty_folder",
         // A mirror's first sync removes files on one side: say how many.
         (BlockKind::FirstMerge, _) if removes_here > 0 => {
@@ -83,6 +85,71 @@ pub fn held(block: &Block, removes_here: u32, removes_drive: u32) -> Rendered {
     };
     let values = Values::default().count(u64::from(count));
     render(key, &values, Lang::En, None, &[], &mut |_| {})
+}
+
+/// A stop between devices: the block, and its words from the catalogue in English.
+pub type Stop = (Block, Rendered);
+
+/// The guard on a scan for the other devices: `gone` of the `before` files the folder had are gone
+/// from this device, `now` are left, and recording that deletes them on the others.
+pub fn gone_here(cfg: &GuardConfig, before: u32, now: u32, gone: u32) -> Option<Stop> {
+    let input = GuardInput {
+        baseline_files: before,
+        local_files: now,
+        remote_files: before,
+        delete_remote_files: gone,
+        ..GuardInput::default()
+    };
+    between_devices(cfg, &input, Some(BlockSide::Devices))
+}
+
+/// The guard on what another device sends: it would delete `delete` of the `here` files on this one
+/// that nobody was asked about, and leave `left` of them.
+pub fn arriving(cfg: &GuardConfig, here: u32, left: u32, delete: u32) -> Option<Stop> {
+    let input = GuardInput {
+        baseline_files: here,
+        local_files: here,
+        remote_files: left,
+        delete_local_files: delete,
+        ..GuardInput::default()
+    };
+    between_devices(cfg, &input, Some(BlockSide::Device))
+}
+
+impl GuardConfig {
+    /// For files a person was asked about and did not answer: they stay held, however few they are.
+    pub fn still_asking(self) -> GuardConfig {
+        GuardConfig {
+            mass_delete_min_files: 0,
+            approved_once: false,
+            ..self
+        }
+    }
+}
+
+/// The same thresholds as for Drive, in the words for devices.
+fn between_devices(cfg: &GuardConfig, input: &GuardInput, side: Option<BlockSide>) -> Option<Stop> {
+    let cfg = GuardConfig {
+        first_merge_guard: false,
+        ..*cfg
+    };
+    let mut block = Block {
+        side,
+        ..evaluate(&cfg, input)?
+    };
+    let words = match (block.kind, side) {
+        (BlockKind::Wipe, Some(BlockSide::Device)) => render(
+            "plan.held_empty_devices",
+            &Values::default(),
+            Lang::En,
+            None,
+            &[],
+            &mut |_| {},
+        ),
+        _ => held(&block, 0, 0),
+    };
+    block.reason.clone_from(&words.text);
+    Some((block, words))
 }
 
 /// The guard that stops this plan, if any. Later rules take precedence, as in 1.1.4: a wipe beats

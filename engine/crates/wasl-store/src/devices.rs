@@ -3,7 +3,7 @@
 
 use crate::{Result, Store, StoreError, to_i64, to_u64};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use wasl_core::nway::{Index, IndexEntry, Version};
 use wasl_core::vv::VersionVector;
 
@@ -79,6 +79,13 @@ impl Store {
             .execute("DELETE FROM pair_share_devices WHERE pair_id = ?1", [pair_id])?;
         self.conn
             .execute("DELETE FROM device_news WHERE pair_id = ?1", [pair_id])?;
+        // Nobody is left to answer about.
+        if self.device_holds(pair_id)?.shown.is_some() {
+            self.conn
+                .execute("UPDATE pairs SET pending_approval = 0 WHERE id = ?1", [pair_id])?;
+            self.delete_blocked_plan(pair_id)?;
+        }
+        crate::device_holds::forget_all(&self.conn, pair_id)?;
         // Without devices beside it, a Drive side that waits is the whole folder waiting.
         crate::pairs::forget_drive_marks(&self.conn, pair_id)
     }
@@ -118,7 +125,7 @@ impl Store {
             return Ok(None);
         };
         let mut stmt = self.conn.prepare_cached(
-            "SELECT key, is_dir, deleted, hash, size, mtime, vv, author, seq, local_size, local_mtime
+            "SELECT key, is_dir, deleted, hash, size, mtime, vv, author, seq, local_size, local_mtime, asked
              FROM device_index WHERE pair_id = ?1",
         )?;
         let mut rows = stmt.query([pair_id])?;
@@ -146,6 +153,7 @@ impl Store {
                     local_size: to_u64(r.get(9)?),
                     local_mtime,
                     read_again,
+                    asked: r.get(11)?,
                 },
             );
         }
@@ -190,13 +198,23 @@ impl Store {
         if notes.news {
             put_news(&tx, pair_id, EVERYONE, false)?;
         }
+        crate::device_holds::put_scan(
+            &tx,
+            pair_id,
+            notes.answered,
+            notes.renewed,
+            notes.unseen,
+            &notes.here,
+        )?;
         tx.commit()?;
         Ok(())
     }
 
     /// [`Store::save_index`] for a pull from `from`: also how far its index was read, unless some of
     /// it waits (`since`), and that the others are to be told (`news`). All of it or nothing.
-    /// `only` and `removed` are the ones of [`Store::save_index`].
+    /// `only` and `removed` are the ones of [`Store::save_index`]. `reading`: how the device's changes
+    /// go on being read, when this pull was not all of it.
+    #[allow(clippy::too_many_arguments)]
     pub fn save_pull(
         &mut self,
         pair_id: &str,
@@ -205,12 +223,14 @@ impl Store {
         from: &str,
         since: Option<u64>,
         news: bool,
+        reading: crate::ReadingNote,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
         write_index(&tx, pair_id, index, Some(only), removed)?;
         if let Some(since) = since {
             put_since(&tx, pair_id, from, since)?;
         }
+        crate::device_holds::put_reading(&tx, pair_id, from, reading)?;
         if news {
             put_news(&tx, pair_id, EVERYONE, false)?;
         }
@@ -365,7 +385,7 @@ impl Store {
             "DELETE FROM peer_progress WHERE pair_id = ?1 AND peer = ?2",
             params![pair_id, peer],
         )?;
-        Ok(())
+        self.remove_setting(&peer_has_key(pair_id, peer))
     }
 
     /// Forgets how far every peer's index of the pair was read: each is read from its start again.
@@ -444,6 +464,43 @@ impl Store {
         Ok(b.and_then(|b| b.try_into().ok()))
     }
 
+    /// Up to which sequence number of this device's index of the pair `peer` is known to have
+    /// everything; `None` when nothing is known.
+    pub fn peer_has(&self, pair_id: &str, peer: &str) -> Result<Option<u64>> {
+        let kept = self.setting(&peer_has_key(pair_id, peer))?;
+        Ok(kept.and_then(|v| v.parse().ok()))
+    }
+
+    pub fn set_peer_has(&self, pair_id: &str, peer: &str, seq: u64) -> Result<()> {
+        self.set_setting(&peer_has_key(pair_id, peer), &seq.to_string())
+    }
+
+    /// Whether the pair's index has nothing above `seq`.
+    pub fn index_ends_at(&self, pair_id: &str, seq: u64) -> Result<bool> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT 1 FROM device_index WHERE pair_id = ?1 AND seq > ?2 LIMIT 1")?;
+        Ok(!stmt.exists(params![pair_id, to_i64(seq)])?)
+    }
+
+    /// The highest sequence number of the pair's index up to which every entry above `from` is one of
+    /// `these`; `from` when the first one isn't.
+    pub fn index_had_up_to(&self, pair_id: &str, from: u64, these: &BTreeSet<u64>) -> Result<u64> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT seq FROM device_index WHERE pair_id = ?1 AND seq > ?2 ORDER BY seq")?;
+        let mut rows = stmt.query(params![pair_id, to_i64(from)])?;
+        let mut up_to = from;
+        while let Some(r) = rows.next()? {
+            let seq = to_u64(r.get(0)?);
+            if !these.contains(&seq) {
+                break;
+            }
+            up_to = seq;
+        }
+        Ok(up_to)
+    }
+
     /// Index entries of a pair with a sequence number above `since`, in sequence order, at most
     /// `limit`, and whether more follow (what a peer asks for, read straight from the table).
     pub fn index_changes_since(
@@ -497,7 +554,7 @@ impl Store {
 }
 
 /// What is saved together with the index of a scan ([`Store::save_scan`]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ScanNotes<'a> {
     /// The rules it went by: a setting, its key and value.
     pub rules: (&'a str, &'a str),
@@ -506,6 +563,14 @@ pub struct ScanNotes<'a> {
     /// Every device the folder is shared with is to be told ([`Store::device_news`]), however this
     /// run ends.
     pub news: bool,
+    /// It carried out the answer about what is gone from here.
+    pub answered: bool,
+    /// Restored files ([`Store::restoring`]) that are newer now.
+    pub renewed: &'a [String],
+    /// Files that wait for the person: held by this scan, or not to be looked at.
+    pub unseen: &'a [String],
+    /// The files it found.
+    pub here: std::collections::HashSet<&'a str>,
 }
 
 fn write_index(
@@ -523,13 +588,15 @@ fn write_index(
     {
         let mut put = tx.prepare_cached(
             "INSERT INTO device_index
-               (pair_id, key, is_dir, deleted, hash, size, mtime, vv, author, seq, local_size, local_mtime)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+               (pair_id, key, is_dir, deleted, hash, size, mtime, vv, author, seq, local_size, local_mtime,
+                asked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT (pair_id, key) DO UPDATE SET
                is_dir = excluded.is_dir, deleted = excluded.deleted, hash = excluded.hash,
                size = excluded.size, mtime = excluded.mtime, vv = excluded.vv,
                author = excluded.author, seq = excluded.seq,
-               local_size = excluded.local_size, local_mtime = excluded.local_mtime",
+               local_size = excluded.local_size, local_mtime = excluded.local_mtime,
+               asked = excluded.asked",
         )?;
         let picked: Vec<(&String, &IndexEntry)> = match only {
             None => index.entries.iter().collect(),
@@ -553,6 +620,7 @@ fn write_index(
                 to_i64(e.seq),
                 to_i64(e.local_size),
                 stored_time(e.local_mtime, e.read_again),
+                e.asked,
             ])?;
         }
         let mut del = tx.prepare_cached("DELETE FROM device_index WHERE pair_id = ?1 AND key = ?2")?;
@@ -600,5 +668,18 @@ fn put_since(c: &Connection, pair_id: &str, peer: &str, since: u64) -> Result<()
 
 fn forget_progress(c: &Connection, pair_id: &str) -> Result<()> {
     c.execute("DELETE FROM peer_progress WHERE pair_id = ?1", [pair_id])?;
+    forget_what_peers_have(c, pair_id)
+}
+
+fn peer_has_key(pair_id: &str, peer: &str) -> String {
+    format!("peer_has:{pair_id}:{peer}")
+}
+
+/// Forgets what the other devices are known to have of the pair.
+pub(crate) fn forget_what_peers_have(c: &Connection, pair_id: &str) -> Result<()> {
+    c.execute(
+        "DELETE FROM settings WHERE substr(key, 1, length(?1)) = ?1",
+        [peer_has_key(pair_id, "")],
+    )?;
     Ok(())
 }

@@ -18,6 +18,7 @@ mod agent_undo;
 mod backup;
 mod baseline;
 mod bin;
+mod device_holds;
 mod devices;
 mod drive_cache;
 mod history;
@@ -45,6 +46,7 @@ pub use agent_undo::{
 };
 pub use baseline::RACY_MS;
 pub use bin::{BinEntry, BinSide, NewBinEntry, OVERWRITTEN};
+pub use device_holds::{Answer, DeviceHolds, Reading, ReadingNote, Shown, StopAt};
 pub use devices::{ChunkRow, IndexRow, OLD_INDEX_LIMIT, ScanNotes};
 pub use history::{ConflictFiles, ConflictRecord, EventLevel, RunEvent, RunRecord, RunStats};
 pub use introductions::{NewOffer, OfferState, ReceivedOffer};
@@ -80,7 +82,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0017_find_by.sql"),
     include_str!("../migrations/0018_device_news.sql"),
     include_str!("../migrations/0019_other_parents.sql"),
-    include_str!("../migrations/0020_conflicts_between_devices.sql"),
+    include_str!("../migrations/0020_between_devices.sql"),
 ];
 
 /// Schema versions whose migration rebuilds a table other tables point at. SQLite's way: foreign
@@ -515,6 +517,63 @@ mod tests {
                    DROP TABLE child;
                    ALTER TABLE child2 RENAME TO child;";
         apply(&mut c, sql, 99, true).unwrap();
+    }
+
+    /// Every table, index and column with its type, and what each column is when nothing is said.
+    fn schema(s: &Store) -> Vec<String> {
+        let list = |sql: &str| -> Vec<String> {
+            let mut q = s.conn.prepare(sql).unwrap();
+            let rows = q.query_map([], |r| r.get(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        list(
+            "SELECT m.type || ' ' || m.name || ' ' || COALESCE(c.name || ' ' || c.type || ' ' || c.\"notnull\" || ' ' || COALESCE(c.dflt_value, '-'), '')
+             FROM sqlite_schema m LEFT JOIN pragma_table_info(m.name) c ORDER BY 1",
+        )
+    }
+
+    /// The schema of release 0.5.0.
+    const V0_5_0: usize = 14;
+
+    #[test]
+    fn a_database_of_the_last_release_and_an_empty_one_end_up_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = Store::open(dir.path().join("new.db")).unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let old = Store::open_with(&path, &MIGRATIONS[..V0_5_0]).unwrap();
+            old.conn
+                .execute_batch(
+                    "INSERT INTO pairs (id, name, local_root, route, reach, method, conflict_policy)
+                     VALUES ('p', 'Photos', 'C:/x', 'devices', 'lan', 'two_way', 'keep_both');
+                     INSERT INTO conflicts (id, pair_id, key, detected_at, policy, message)
+                     VALUES ('c', 'p', 'a.txt', 5, 'keep_both', 'm');
+                     INSERT INTO blocked_plans (pair_id, reason, summary_json) VALUES ('p', 'r', '{}');
+                     INSERT INTO device_index (pair_id, key, is_dir, deleted, size, mtime, vv, author, seq, local_size, local_mtime)
+                     VALUES ('p', 'a.txt', 0, 0, 1, 1, '[]', 1, 3, 1, 1);",
+                )
+                .unwrap();
+        }
+        let old = Store::open(&path).unwrap();
+        assert_eq!(MIGRATIONS.len() as i64, old.schema_version().unwrap());
+        assert_eq!(schema(&empty), schema(&old));
+
+        let open = old.open_conflicts(Some("p")).unwrap();
+        assert_eq!(1, open.len());
+        assert_eq!(
+            (false, None),
+            (open[0].between_devices, open[0].other_device.as_deref())
+        );
+        let one = |sql: &str| -> i64 { old.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(
+            1,
+            one("SELECT COUNT(*) FROM device_index WHERE key = 'a.txt' AND seq = 3 AND asked = 0")
+        );
+        assert_eq!(1, one("SELECT COUNT(*) FROM blocked_plans WHERE stop_id IS NULL"));
+        assert_eq!(
+            0,
+            one("SELECT COUNT(*) FROM device_held") + one("SELECT COUNT(*) FROM device_holds")
+        );
     }
 
     /// A database at schema 2 holding one row, closed (so the file is all of it).

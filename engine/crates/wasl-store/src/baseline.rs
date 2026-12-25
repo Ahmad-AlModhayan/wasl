@@ -136,6 +136,9 @@ impl Store {
 }
 
 fn put(tx: &Transaction<'_>, pair_id: &str, e: &BaselineEntry) -> Result<()> {
+    // It is on Drive (again): that a person agreed to delete it before says nothing about this one.
+    tx.prepare_cached("UPDATE device_index SET asked = 0 WHERE pair_id = ?1 AND key = ?2 AND asked = 1")?
+        .execute(params![pair_id, e.key])?;
     tx.execute(
         "INSERT OR REPLACE INTO file_state
             (pair_id, key, side, is_dir, size, mtime_ns, md5, local_name, export_mime)

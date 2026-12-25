@@ -371,14 +371,33 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
             needs.push(partial_words(&mut say, &values, partial_count, raw));
         }
     }
+    // A question about deletions or a conflict must not hide what else the last run left to the person: a
+    // folder that isn't there any more, or names that clash. A paused or running folder says it after that.
+    let mut left = None;
+    if (st.pending_approval || facts.open_conflicts > 0)
+        && needs.is_empty()
+        && !(facts.running || pair.paused)
+    {
+        left = left_by_last_run(platform, facts, &values, failed_key, &mut say);
+    }
+    if ran == Some(RunStatus::Failed) {
+        needs.extend(left.take());
+    }
     if st.pending_approval {
         needs.push(say("folder.needs_approval", &values, None));
+        // The other thing a sync between devices can leave to the person, in the same run.
+        if ran == Some(RunStatus::Blocked)
+            && let Some(names) = raw.and_then(words::names_clash)
+        {
+            needs.push(say("folder.names_clash", &values.clone().file(names), raw));
+        }
     }
+    needs.extend(left);
     if facts.open_conflicts > 0 {
         let v = values.clone().count(u64::from(facts.open_conflicts));
         needs.push(say("folder.conflicts", &v, None));
     }
-    if facts.free_bytes == Some(0) {
+    if facts.free_bytes == Some(0) && !needs.iter().any(|n| n.key == "error.disk_full") {
         needs.push(say("error.disk_full", &values, None));
     }
     // The engine stopped it, not the person, and only the person can make room on Drive.
@@ -522,6 +541,35 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
         status.words = say("folder.waiting_schedule", &values, None);
     }
     status
+}
+
+/// What the last run left that only the person can put right, for a folder that needs them for
+/// something else as well. Alone it is the folder's own state ([`decide_folder`]).
+fn left_by_last_run(
+    platform: Platform,
+    facts: &Facts,
+    values: &Values,
+    failed_key: Option<&'static str>,
+    say: &mut impl FnMut(&str, &Values, Option<&str>) -> Rendered,
+) -> Option<Rendered> {
+    let st = &facts.pair.status;
+    let raw = st.last_error.as_deref();
+    let kind = st.last_error_kind.unwrap_or(ErrorKind::Other);
+    match st.last_status? {
+        RunStatus::Failed if !kind.transient() || retry::plan(st).is_none() => {
+            let key = failed_key.unwrap_or(words::FALLBACK);
+            Some(say(key, &failure_values(values, raw), raw))
+        }
+        RunStatus::Partial if !kind.transient() => {
+            if raw.and_then(words::names_clash).is_some() {
+                return Some(partial_words(say, values, None, raw));
+            }
+            let key = words::classify_for(platform, kind, raw.unwrap_or(""));
+            (kind != ErrorKind::Other && FIXABLE.contains(&key))
+                .then(|| say(key, &failure_values(values, raw), raw))
+        }
+        _ => None,
+    }
 }
 
 /// The lasting failures a person can do something about; the rest read "failed". A passing failure
@@ -811,6 +859,59 @@ pub fn with_peers(
             status.short = Some(short_words(&status, lang));
         }
     }
+    status
+}
+
+/// Adds, last of all, what the connected devices have of the folder, by their ids. While one of them is
+/// `fetching` from this device the folder is syncing, and says to which: nothing in numbers, as how
+/// much of it that device has already isn't known here. A folder that syncs only between devices and
+/// would read synced waits instead while one lacks something another has: this device, by its name
+/// (`here`), or one that is `behind`.
+pub fn with_what_they_have(
+    mut status: FolderStatus,
+    fetching: &[String],
+    here: Option<&str>,
+    behind: &[String],
+    only_devices: bool,
+    lang: Lang,
+) -> FolderStatus {
+    for p in status
+        .peers
+        .iter_mut()
+        .filter(|p| fetching.contains(&p.device_id))
+    {
+        p.state = DevicePresence::Syncing;
+    }
+    let first = |ids: &[String]| {
+        let named = status.peers.iter().find(|p| ids.contains(&p.device_id));
+        named.map(|p| p.name.clone())
+    };
+    let rests = match status.state {
+        FolderState::Synced | FolderState::PartlySynced => true,
+        FolderState::Waiting => status.wait != Some(WaitReason::Paused),
+        _ => false,
+    };
+    let (key, device, state, wait) = if let Some(name) = first(fetching).filter(|_| rests) {
+        ("folder.sending", name, FolderState::Syncing, None)
+    } else if let Some(name) = here
+        .map(str::to_owned)
+        .or_else(|| first(behind))
+        .filter(|_| status.state == FolderState::Synced && only_devices)
+    {
+        (
+            "folder.device_behind",
+            name,
+            FolderState::Waiting,
+            Some(WaitReason::Device),
+        )
+    } else {
+        return status;
+    };
+    let values = Values::default().folder(status.name.clone()).device(device);
+    status.words = words::render(key, &values, lang, None, &[], &mut |_| {});
+    status.state = state;
+    status.wait = wait;
+    status.short = Some(short_words(&status, lang));
     status
 }
 
@@ -1400,6 +1501,63 @@ mod tests {
         assert!(s.needs_you[1].text.contains("2 files"));
     }
 
+    /// Two devices can leave three things to the person at once, and an open conflict hides none.
+    #[test]
+    fn a_conflict_a_clash_and_a_stop_are_said_together() {
+        let mut p = pair();
+        p.status.last_error = Some(words::names_clash_message(&["Foo.txt".into(), "foo.txt".into()]));
+        p.status.last_error_kind = Some(ErrorKind::Other);
+        let decided = |p: &Pair, conflicts| {
+            let mut f = facts(p);
+            f.open_conflicts = conflicts;
+            decide(&f)
+        };
+        p.status.last_status = Some(RunStatus::Blocked);
+        p.status.pending_approval = true;
+        let s = decided(&p, 1);
+        let all = vec!["folder.needs_approval", "folder.names_clash", "folder.conflicts"];
+        assert_eq!((FolderState::NeedsYou, all), (s.state, keys(&s)));
+        // Answered: the other two stay.
+        p.status.last_status = Some(RunStatus::Partial);
+        p.status.pending_approval = false;
+        assert_eq!(
+            vec!["folder.names_clash", "folder.conflicts"],
+            keys(&decided(&p, 1))
+        );
+        assert_eq!(vec!["folder.names_clash"], keys(&decided(&p, 0)));
+        // The names were set right, and the folder is up to date but for the choice.
+        p.status.last_status = Some(RunStatus::Success);
+        (p.status.last_error, p.status.last_error_kind) = (None, None);
+        assert_eq!(vec!["folder.conflicts"], keys(&decided(&p, 1)));
+        assert_eq!(FolderState::Synced, decided(&p, 0).state);
+    }
+
+    #[test]
+    fn a_conflict_does_not_hide_that_the_folder_is_gone() {
+        let mut p = pair();
+        p.status.last_status = Some(RunStatus::Failed);
+        p.status.last_error = Some("The pair's folder on this device isn't there any more (x).".into());
+        p.status.last_error_kind = Some(ErrorKind::FolderMissing);
+        let mut f = facts(&p);
+        let alone = keys(&decide(&f)).join(" ");
+        f.open_conflicts = 1;
+        assert_eq!(vec![alone.as_str(), "folder.conflicts"], keys(&decide(&f)));
+        p.status.pending_approval = true;
+        let mut f = facts(&p);
+        f.open_conflicts = 1;
+        assert_eq!(
+            vec![alone.as_str(), "folder.needs_approval", "folder.conflicts"],
+            keys(&decide(&f))
+        );
+        p.status.pending_approval = false;
+        // One that is being tried again is no news yet.
+        p.status.last_error_kind = Some(ErrorKind::Network);
+        p.status.consecutive_failures = 1;
+        let mut f = facts(&p);
+        f.open_conflicts = 1;
+        assert_eq!(vec!["folder.conflicts"], keys(&decide(&f)));
+    }
+
     #[test]
     fn a_running_folder_is_syncing_unless_the_person_is_needed() {
         let mut p = pair();
@@ -1883,6 +2041,53 @@ mod tests {
         );
         assert_eq!("folder.waiting_device", both.words.key);
         assert_eq!(Some("Laptop"), both.words.values.device.as_deref());
+    }
+
+    #[test]
+    fn what_the_devices_have_moves_a_folder_that_would_read_up_to_date() {
+        let p = Pair {
+            route: crate::Route::Devices,
+            ..pair()
+        };
+        let there = || {
+            vec![
+                peer("Phone", DevicePresence::Online),
+                peer("Laptop", DevicePresence::Online),
+            ]
+        };
+        let ids: Vec<String> = there().into_iter().map(|p| p.device_id).collect();
+        let (phone, laptop) = (&ids[..1], &ids[1..]);
+        let base = |p: &Pair, only| with_peers(decide(&facts(p)), there(), only, Lang::En);
+        let say = |p: &Pair, f: &[String], here: Option<&str>, b: &[String], only| {
+            let s = with_what_they_have(base(p, only), f, here, b, only, Lang::En);
+            (s.state, s.words.key.clone(), s.words.values.device.clone())
+        };
+        let of = |state, key: &str, device: &str| (state, key.to_owned(), Some(device.to_owned()));
+        let sending = of(FolderState::Syncing, "folder.sending", "Laptop");
+        assert_eq!(sending, say(&p, laptop, None, phone, true));
+        assert_eq!(sending, say(&p, laptop, None, phone, false), "with Drive too");
+        let behind = |name| of(FolderState::Waiting, "folder.device_behind", name);
+        assert_eq!(behind("Phone"), say(&p, &[], None, &ids, true));
+        assert_eq!(behind("Tablet"), say(&p, &[], Some("Tablet"), &ids, true));
+        assert_eq!(
+            base(&p, false),
+            with_what_they_have(base(&p, false), &[], None, &ids, false, Lang::En),
+            "Drive has it"
+        );
+        let s = with_what_they_have(base(&p, true), laptop, None, &[], true, Lang::Ar);
+        assert_eq!(DevicePresence::Syncing, s.peers[1].state);
+        assert_eq!(DevicePresence::Online, s.peers[0].state);
+        // The person's own stop and what needs them go first.
+        let paused = Pair {
+            paused: true,
+            ..p.clone()
+        };
+        assert_eq!(
+            base(&paused, true).words,
+            with_what_they_have(base(&paused, true), &ids, None, &ids, true, Lang::En).words
+        );
+        let off = Pair { enabled: false, ..p };
+        assert_eq!(FolderState::Off, say(&off, &ids, None, &ids, true).0);
     }
 
     #[test]

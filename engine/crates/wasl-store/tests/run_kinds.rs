@@ -72,7 +72,10 @@ fn runs_stored_before_the_migration_read_with_no_kind_and_the_store_opens() {
              DROP TABLE device_news;
              ALTER TABLE drive_nodes DROP COLUMN other_parents_json;
              ALTER TABLE conflicts DROP COLUMN between_devices; ALTER TABLE conflicts DROP COLUMN other_device;
-             ALTER TABLE conflicts DROP COLUMN both_here; ALTER TABLE conflicts DROP COLUMN awaited;",
+             ALTER TABLE conflicts DROP COLUMN both_here; ALTER TABLE conflicts DROP COLUMN awaited;
+             DROP INDEX device_index_asked;
+             ALTER TABLE device_index DROP COLUMN asked;
+             DROP TABLE device_holds; DROP TABLE device_held; ALTER TABLE blocked_plans DROP COLUMN stop_id;",
         )
         .unwrap();
         conn.pragma_update(None, "user_version", 13).unwrap();

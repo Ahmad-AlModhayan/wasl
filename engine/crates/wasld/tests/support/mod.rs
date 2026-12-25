@@ -157,22 +157,23 @@ impl Device {
             return format!("(device {} does not answer)", self.name);
         };
         match c.status().await {
-            Ok(s) => s
-                .pairs
-                .iter()
-                .map(|p| {
-                    format!(
-                        "pair {} on {}: running={} hold={} last={:?} error={:?}",
+            Ok(s) => {
+                let mut said = Vec::new();
+                for p in &s.pairs {
+                    let runs = c.runs(Some(&p.pair.id), 6).await.unwrap_or_default();
+                    let runs: Vec<_> = runs.into_iter().map(|r| (r.status, r.message)).collect();
+                    said.push(format!(
+                        "pair {} on {}: running={} hold={} last={:?} error={:?} runs={runs:#?}",
                         p.pair.id,
                         self.name,
                         p.running,
                         p.pair.status.hold_for_preview,
                         p.pair.status.last_status,
-                        p.pair.status.last_error
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
+                        p.pair.status.last_error,
+                    ));
+                }
+                said.join("\n")
+            }
             Err(e) => format!("(status of {}: {e})", self.name),
         }
     }
@@ -355,4 +356,93 @@ pub async fn expect_file_with(d: &Device, all: &[&Device], rel: &str, content: O
         None
     })
     .await;
+}
+
+/// How many files `d` has of the ones [`share_many`] made.
+pub fn how_many(d: &Device) -> usize {
+    let names = std::fs::read_dir(&d.folder).unwrap();
+    names
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("many-")
+        })
+        .count()
+}
+
+/// Pairs the two and gives both the same `n` files.
+pub async fn share_many(a: &Device, b: &Device, n: usize) {
+    pair(a, b).await;
+    share_folder(a, b).await;
+    for i in 0..n {
+        std::fs::write(a.path(&format!("many-{i}.txt")), format!("text of {i}")).unwrap();
+    }
+    has(b, &[a, b], n).await;
+    // The runs their coming started are over before anything is deleted.
+    some_rounds(&[a, b]).await;
+}
+
+/// Waits until `d` has `n` of them.
+pub async fn has(d: &Device, all: &[&Device], n: usize) {
+    eventually(&format!("{n} files on {}", d.name), all, || async {
+        for d in all {
+            d.sync_now().await;
+        }
+        (how_many(d) == n).then_some(())
+    })
+    .await;
+}
+
+/// Deletes the first `n` of them on `d`, all between two runs: one that looks at the folder meanwhile
+/// would find a few gone, which is no reason to ask, and then the rest.
+pub async fn remove_many(d: &Device, n: usize) {
+    let (c, id) = (d.client().await, folder_id(d).await);
+    c.set_paused(&id, true, None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    for i in 0..n {
+        std::fs::remove_file(d.path(&format!("many-{i}.txt"))).unwrap();
+    }
+    c.set_paused(&id, false, None).await.unwrap();
+}
+
+/// The ID `d` gave the folder: the device that joins makes its own.
+pub async fn folder_id(d: &Device) -> String {
+    let s = d.client().await.status().await.unwrap();
+    s.pairs[0].pair.id.clone()
+}
+
+/// Waits until `d` stops to ask about `n` files. A run that began while they were being deleted asks
+/// about the ones gone by then, and the next one about all of them.
+pub async fn asks(d: &Device, all: &[&Device], n: u32) {
+    let id = &folder_id(d).await;
+    eventually(
+        &format!("a question about {n} files on {}", d.name),
+        all,
+        || async {
+            for d in all {
+                d.sync_now().await;
+            }
+            let c = d.client().await;
+            let held = c.pair(id).await.ok()??.status.pending_approval;
+            let review = c.deletion_review(id).await;
+            if let (true, Err(e)) = (held, &review) {
+                panic!("no review: {e}");
+            }
+            let review = review.ok().filter(|_| held)?;
+            (review.files_on_device + review.files_on_other_devices == n).then_some(())
+        },
+    )
+    .await
+}
+
+/// Both sync a few times, so what should not happen has had its chance to.
+pub async fn some_rounds(all: &[&Device]) {
+    for _ in 0..3 {
+        for d in all {
+            d.sync_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
 }

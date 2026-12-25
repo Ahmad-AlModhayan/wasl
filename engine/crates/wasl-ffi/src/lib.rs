@@ -222,6 +222,9 @@ pub struct BlockedPlan {
     pub reason: String,
     pub summary: Option<PlanSummary>,
     pub created_at: i64,
+    /// Which stop it is: sent back with the answer, it is for this stop only. `None` for one from before.
+    #[uniffi(default = None)]
+    pub stop_id: Option<String>,
 }
 
 struct TokenBridge(Arc<dyn TokenSource>);
@@ -951,30 +954,31 @@ impl WaslEngine {
     }
 
     pub fn is_running(&self, id: String) -> bool {
-        self.engine.is_running(&id)
+        self.engine.is_syncing(&id)
     }
 
     pub fn progress(&self, id: String) -> Option<Progress> {
         self.engine.progress(&id)
     }
 
-    /// The user approved a stopped plan, or started from the preview.
-    pub fn approve_once(&self, id: String) -> Result<(), WaslError> {
-        let set = self.engine.approve_once(&id);
+    /// The user approved a stopped plan, or started from the preview. `stop_id`: which stop they saw. If it
+    /// is another one by now, nothing is approved and the error is `refused.stop_changed`.
+    #[uniffi::method(default(stop_id = None))]
+    pub fn approve_once(&self, id: String, stop_id: Option<String>) -> Result<(), WaslError> {
+        let set = self.engine.approve_stop(&id, stop_id.as_deref());
         self.touched();
         Ok(set?)
     }
 
     pub fn blocked_plan(&self, id: String) -> Result<Option<BlockedPlan>, WaslError> {
-        Ok(self
-            .engine
-            .store()
-            .lock()
-            .blocked_plan(&id)?
+        let s = self.engine.store().lock();
+        let stop_id = s.shown_id(&id)?;
+        Ok(s.blocked_plan(&id)?
             .map(|(reason, json, created_at)| BlockedPlan {
                 reason,
                 summary: serde_json::from_str(&json).ok(),
                 created_at,
+                stop_id,
             }))
     }
 
@@ -1010,12 +1014,26 @@ impl WaslEngine {
 
     /// Everything a stopped plan would delete ("Review deletions").
     pub async fn deletion_review(&self, pair_id: String) -> Result<DeletionReview, WaslError> {
-        Ok(self.engine.deletion_review(&pair_id).await?)
+        let devices = self.devices();
+        let review = self
+            .pairs
+            .deletion_review(&self.engine, devices.as_deref(), &pair_id);
+        Ok(review.await?)
     }
 
-    /// Copies everything a stopped plan would delete back to the side that lost it.
-    pub async fn restore_deletions(&self, pair_id: String) -> Result<u32, WaslError> {
-        let restored = self.engine.restore_deletions(&pair_id).await;
+    /// Copies everything a stopped plan would delete back to the side that lost it. `stop_id` as for
+    /// [`WaslEngine::approve_once`].
+    #[uniffi::method(default(stop_id = None))]
+    pub async fn restore_deletions(
+        &self,
+        pair_id: String,
+        stop_id: Option<String>,
+    ) -> Result<u32, WaslError> {
+        let devices = self.devices();
+        let restored = self
+            .pairs
+            .restore_deletions(&self.engine, devices.as_deref(), &pair_id, stop_id.as_deref())
+            .await;
         self.touched();
         Ok(restored?)
     }
@@ -1143,7 +1161,7 @@ impl WaslEngine {
 
     /// Forgets a stopped plan (the user dealt with it another way).
     pub fn clear_blocked_plan(&self, id: String) -> Result<(), WaslError> {
-        self.set_pair_flags(id.clone(), None, Some(false), None)?;
+        self.set_pair_flags(id.clone(), Some(false), Some(false), None)?;
         let gone = self.engine.store().lock().delete_blocked_plan(&id);
         self.touched();
         Ok(gone?)
@@ -1172,7 +1190,17 @@ impl WaslEngine {
     }
 
     pub fn baseline_file_count(&self, pair_id: String) -> Result<u64, WaslError> {
-        Ok(self.engine.store().lock().baseline_file_count(&pair_id)?)
+        let s = self.engine.store().lock();
+        // A folder that syncs only with devices has no Drive baseline: its files are in the index.
+        Ok(match s.baseline_file_count(&pair_id)? {
+            0 => s.index_totals(&pair_id)?.map_or(0, |(files, _)| files),
+            files => files,
+        })
+    }
+
+    /// The bytes of the folder's files as last synced, with Drive or with devices; `None` before that.
+    pub fn folder_bytes(&self, pair_id: String) -> Result<Option<u64>, WaslError> {
+        Ok(self.engine.store().lock().folder_bytes(&pair_id)?)
     }
 
     pub fn baseline_entry(&self, pair_id: String, key: String) -> Result<Option<BaselineEntry>, WaslError> {

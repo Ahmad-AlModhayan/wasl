@@ -376,6 +376,22 @@ pub const ENTRIES: &[Entry] = &[
         "A folder is syncing now.",
     ),
     e(
+        "folder.sending",
+        Forms::single("Sending {folder} to {device}…"),
+        Forms::single("يجري إرسال {folder} إلى {device}…"),
+        None,
+        &[Folder, Device],
+        "Another device is getting files of the folder from this one now. {device} is that device's name.",
+    ),
+    e(
+        "folder.device_behind",
+        Forms::single("{folder} isn't up to date on {device} yet."),
+        Forms::single("لم يُحدَّث {folder} على {device} بعد."),
+        None,
+        &[Folder, Device],
+        "A folder that syncs only between devices: {device} is connected, isn't getting files now, and doesn't have the folder as it is here: it lacks files, or keeps ones deleted here until its person is asked.",
+    ),
+    e(
         "folder.off",
         Forms::single("{folder} is turned off."),
         Forms::single("{folder} غير مفعّل."),
@@ -1426,6 +1442,14 @@ pub const ENTRIES: &[Entry] = &[
         "A command about a file that is outside every synced folder.",
     ),
     e(
+        "refused.stop_changed",
+        Forms::single("This changed while you were looking. Look again."),
+        Forms::single("تغيّر هذا وأنت تنظر إليه. انظر مرة أخرى."),
+        None,
+        &[],
+        "An answer to a question about deletions that is another question by now. Nothing was approved or restored.",
+    ),
+    e(
         "refused.devices_off",
         Forms::single("Device sync is off on this computer."),
         Forms::single("المزامنة بين الأجهزة متوقفة على هذا الحاسوب."),
@@ -2062,6 +2086,46 @@ pub const ENTRIES: &[Entry] = &[
         Some(Review),
         &[],
         "A held sync: the Drive folder is empty.",
+    ),
+    e(
+        "plan.held_delete_devices",
+        Forms::one_other(
+            "This sync would delete {count} file on your other devices, so Wasl stopped to ask. They keep it until you decide.",
+            "This sync would delete {count} files on your other devices, so Wasl stopped to ask. They keep them until you decide.",
+        ),
+        Forms::six(
+            "لن تحذف هذه المزامنة أي ملف على أجهزتك الأخرى، لكن وصل توقف ليسألك.",
+            "ستحذف هذه المزامنة ملفًا واحدًا على أجهزتك الأخرى، فتوقف وصل ليسألك. يبقى الملف عليها حتى تقرر.",
+            "ستحذف هذه المزامنة ملفين على أجهزتك الأخرى، فتوقف وصل ليسألك. يبقيان عليها حتى تقرر.",
+            "ستحذف هذه المزامنة {count} ملفات على أجهزتك الأخرى، فتوقف وصل ليسألك. تبقى عليها حتى تقرر.",
+            "ستحذف هذه المزامنة {count} ملفًا على أجهزتك الأخرى، فتوقف وصل ليسألك. تبقى عليها حتى تقرر.",
+            "ستحذف هذه المزامنة {count} ملف على أجهزتك الأخرى، فتوقف وصل ليسألك. تبقى عليها حتى تقرر.",
+        ),
+        Some(Review),
+        &[Count],
+        "A held sync between devices: `{count}` files are gone here and would be deleted on the others.",
+    ),
+    e(
+        "plan.held_empty_folder_devices",
+        Forms::single(
+            "The folder on this device is empty but was synced before, so Wasl won't empty it on your other devices to match. Look at the changes first.",
+        ),
+        Forms::single(
+            "المجلد على هذا الجهاز فارغ مع أنه زومن من قبل، لذلك لن يُفرغه وصل على أجهزتك الأخرى ليطابقه. راجع التغييرات أولًا.",
+        ),
+        Some(Review),
+        &[],
+        "A held sync between devices: the folder here is empty.",
+    ),
+    e(
+        "plan.held_empty_devices",
+        Forms::single(
+            "This folder was emptied on another device, so Wasl won't empty it here to match. Look at the changes first.",
+        ),
+        Forms::single("أُفرغ هذا المجلد على جهاز آخر، لذلك لن يُفرغه وصل هنا ليطابقه. راجع التغييرات أولًا."),
+        Some(Review),
+        &[],
+        "A held sync between devices: the folder is empty on another device.",
     ),
     e(
         "plan.held_first_merge",

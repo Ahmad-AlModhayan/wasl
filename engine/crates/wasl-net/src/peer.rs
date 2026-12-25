@@ -73,6 +73,11 @@ pub struct IndexPage {
     /// "not said": a device from before this field neither sends nor reads it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waits_for_preview: bool,
+    /// The positions in `entries` of the deletions a person agreed to when Wasl stopped to ask,
+    /// on the answering device or on one it got them from. The device that reads them doesn't ask
+    /// about these again. A device from before this field neither sends nor reads it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<u32>,
 }
 
 /// Most group heads one device sends when asking for the operations it lacks (security review

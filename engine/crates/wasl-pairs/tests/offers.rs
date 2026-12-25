@@ -82,7 +82,7 @@ fn world() -> World {
         },
     )
     .unwrap();
-    devices.set_pair_locks(engine.pair_locks());
+    devices.work_with(&engine);
     let key = DeviceKey::generate().unwrap();
     devices.add_member(key.public(), "Laptop", 1).unwrap();
     store
