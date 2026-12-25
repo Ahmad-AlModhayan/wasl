@@ -5178,6 +5178,36 @@ async fn the_pieces_of_a_transfer_that_was_cut_off_go_at_the_next_look() {
     assert_eq!(0, b.bin_count());
 }
 
+/// Taking back what an agent changed puts the earlier version together beside its place, with its old
+/// time, and that can be the only copy: while a session waits, no such file is taken for a leftover.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_agents_session_puts_back_is_no_leftover() {
+    use wasl_store::{Changeset, ChangesetStatus};
+    let d = Device::new(1);
+    d.write("a.txt", b"a");
+    d.sync.scan().await.unwrap();
+    let cs = Changeset {
+        id: "cs".into(),
+        pair_id: Some("p".into()),
+        actor: "agent:test".into(),
+        label: None,
+        scope: String::new(),
+        session: None,
+        status: ChangesetStatus::Held,
+        started_at: 1,
+        ended_at: Some(2),
+        decided_at: None,
+    };
+    d.store.lock().create_changeset(&cs, &[]).unwrap();
+    long_ago(&d, "a.txt.wasl-part", b"the earlier version");
+    d.sync.scan().await.unwrap();
+    assert_eq!(vec!["a.txt.wasl-part"], own_names(&d));
+    let decided = ChangesetStatus::Reverted;
+    d.store.lock().decide_changeset("cs", decided, 3).unwrap();
+    d.sync.scan().await.unwrap();
+    assert!(own_names(&d).is_empty());
+}
+
 /// Only what Wasl made: the same endings on a person's file or folder, and what another program put in a
 /// folder of pieces, stay.
 #[tokio::test(flavor = "multi_thread")]

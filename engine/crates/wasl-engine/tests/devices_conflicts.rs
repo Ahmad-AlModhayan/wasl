@@ -309,6 +309,49 @@ async fn a_conflict_whose_other_version_was_deleted_before_it_came_goes() {
     assert!(a.open().is_empty(), "there is one file and nothing to choose");
 }
 
+/// A third device deleted the file as it was before: the version A waits for still comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_of_an_older_version_elsewhere_does_not_settle_a_conflict() {
+    let (a, b, c) = (Device::new(1), Device::new(2), Device::new(3));
+    a.write("base", 0);
+    a.sync.scan().await.unwrap();
+    c.pull(&a).await;
+    a_waits_for_the_other_version(&a, &b).await;
+    std::fs::remove_file(c.root.join("f.txt")).unwrap();
+    c.sync.scan().await.unwrap();
+    a.pull(&c).await;
+    assert_eq!(1, a.open().len());
+    std::fs::rename(b.root.join("away"), b.root.join("f.txt")).unwrap();
+    a.pull(&b).await;
+    assert_eq!((2, 1), (a.files().len(), a.open().len()));
+}
+
+/// The app is closed in the middle of "keep this device's": the other version is in the bin, the copy
+/// not yet in its place. The deletion the next sync sees is this device's own, also when it comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_choice_that_was_cut_short_is_asked_again() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    two_edits(&a, &b).await;
+    let open = a.open();
+    a.store.lock().set_both_here(&open[0].id, false).unwrap();
+    std::fs::remove_file(a.root.join("f.txt")).unwrap();
+    for _ in 0..3 {
+        a.pull(&b).await;
+        b.pull(&a).await;
+    }
+    assert_eq!(1, a.files().len());
+    assert_eq!(open, a.open());
+    let r = a
+        .engine
+        .resolve_conflict(&open[0].id, ConflictChoice::KeepDevice)
+        .await;
+    r.unwrap();
+    a.sync.scan().await.unwrap();
+    b.pull(&a).await;
+    assert_eq!(vec![("f.txt".to_owned(), "from a".to_owned())], b.files());
+    assert_eq!(a.files(), b.files());
+}
+
 /// Keeping the other version would put the only one that is here into the bin.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_other_version_can_be_chosen_only_once_it_is_here() {

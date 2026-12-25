@@ -11,7 +11,7 @@ pub use wasl_proto::store::{ConflictRecord, EventLevel, RunEvent, RunRecord, Run
 pub struct ConflictFiles {
     pub original: bool,
     pub copy: bool,
-    /// The other device has deleted the original.
+    /// The other version was deleted elsewhere before it came.
     pub original_deleted: bool,
 }
 
@@ -370,20 +370,37 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Records a conflict between devices: `awaited` is the version vector of the other version, which is
+    /// still to come.
+    pub fn add_device_conflict(&self, c: &ConflictRecord, awaited: &str) -> Result<()> {
+        self.add_conflict(c)?;
+        self.conn.execute(
+            "UPDATE conflicts SET awaited = ?2 WHERE id = ?1",
+            [c.id.as_str(), awaited],
+        )?;
+        Ok(())
+    }
+
     /// Settles the pair's open conflicts between devices of which one file is gone by now, deleted or
     /// renamed here or elsewhere. The other version may still be on its way: an original counts as gone
-    /// once it has been here, or when the other device deleted it before it came.
+    /// once it has been here, or when it was deleted elsewhere before it came. `files` is also given
+    /// what [`Store::add_device_conflict`] was told to await.
     pub fn settle_device_conflicts(
         &self,
         pair_id: &str,
         at: i64,
-        files: impl Fn(&ConflictRecord) -> ConflictFiles,
+        files: impl Fn(&ConflictRecord, Option<&str>) -> ConflictFiles,
     ) -> Result<()> {
         for c in self.open_conflicts(Some(pair_id))? {
             if !c.between_devices {
                 continue;
             }
-            let f = files(&c);
+            let awaited: Option<String> =
+                self.conn
+                    .query_row("SELECT awaited FROM conflicts WHERE id = ?1", [&c.id], |r| {
+                        r.get(0)
+                    })?;
+            let f = files(&c, awaited.as_deref());
             if f.original && f.copy {
                 self.set_both_here(&c.id, true)?;
             } else if !f.copy || f.original_deleted {

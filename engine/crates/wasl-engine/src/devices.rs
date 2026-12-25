@@ -405,8 +405,12 @@ impl DeviceSync {
                 .map(|p| (root.join(&p.rel), p.is_dir, p.mtime))
                 .chain(staged_elsewhere(fs.as_ref(), root))
                 .collect();
-            // Drive's part of the pair puts its files together under such names too.
-            left.retain(|(_, is_dir, _)| *is_dir || pair.route == wasl_core::Route::Devices);
+            // Drive's part of the pair puts its files together under such names too, and so does taking
+            // back what an agent changed: that goes on beside a scan, while its session waits, and what
+            // it puts together can be the only copy.
+            let files_too = pair.route == wasl_core::Route::Devices
+                && store.lock().changesets(Some(&pair_id), false)?.is_empty();
+            left.retain(|(_, is_dir, _)| *is_dir || files_too);
             remove_left_behind(&left, SystemClock.now_ms());
             // One that is gone by now is no trouble: the next scan says so.
             let there = |rel: &String| !matches!(fs.stat(rel), Ok(None));
@@ -604,7 +608,7 @@ impl DeviceSync {
                     },
                 )?;
                 save_unused(&s, &pair_id, &unused, now)?;
-                settle_conflicts(&s, fs.as_ref(), &pair_id, &index, &HashSet::new(), now)?;
+                settle_conflicts(&s, fs.as_ref(), &pair_id, &index, &HashMap::new(), now)?;
                 s.remove_setting(&arriving_key(&pair_id))?;
                 s.remove_setting(&renaming_key(&pair_id))?;
             }
@@ -1242,15 +1246,20 @@ impl DeviceSync {
             (more, since, truncated, _) = self.collect(link, since).await?;
             remote.extend(more);
         }
+        let was = |key: &str| index.get(key).filter(|v| v.deleted).map(|v| v.vv.clone());
+        // What was deleted elsewhere, and is news here: a deletion of this device's own can come back.
+        // Without a text, too: a device that has put its version aside for another keeps the text.
+        let gone_there: HashMap<String, VersionVector> = remote
+            .iter()
+            .filter(|(_, v)| v.deleted && v.hash.is_none())
+            .filter(|(k, v)| was(k).is_none_or(|own| !covers(&own, &v.vv)))
+            .map(|(k, v)| (k.clone(), v.vv.clone()))
+            .collect();
         let mut report = PullReport {
             truncated,
             ..PullReport::default()
         };
         let remote = self.allowed(remote, &mut report)?;
-        // Without a text: a device that has put its own version aside and waits for another says it has
-        // none too, but with the text it had.
-        let gone = remote.iter().filter(|(_, v)| v.deleted && v.hash.is_none());
-        let gone_there: HashSet<String> = gone.map(|(k, _)| k.clone()).collect();
         let read_at = index.seq;
         let mut changed: Vec<String> = Vec::new();
         // Every key not dealt with yet, and in the end the ones left for a later pull: a folder
@@ -1366,11 +1375,13 @@ impl DeviceSync {
                     winner,
                     copy_key,
                 } => {
+                    // As the other device has it: `winner` has seen the version here too.
+                    let theirs = remote.iter().find(|(k, _)| *k == key).map(|(_, v)| &v.vv);
                     let r = self
                         .resolve(
                             &mut index,
                             &key,
-                            &winner,
+                            (&winner, theirs.unwrap_or(&winner.vv)),
                             copy_key.as_deref(),
                             &mut changed,
                             &mut report,
@@ -2530,7 +2541,7 @@ impl DeviceSync {
         &self,
         index: &mut Index,
         key: &str,
-        winner: &Version,
+        (winner, theirs): (&Version, &VersionVector),
         copy_key: Option<&str>,
         changed: &mut Vec<String>,
         report: &mut PullReport,
@@ -2554,7 +2565,7 @@ impl DeviceSync {
                 // folder that takes the name leaves nothing to choose between.
                 let asked = match winner.is_dir {
                     true => None,
-                    false => Some(self.ask_which(key, &self.lp(copy)).map_err(later)?),
+                    false => Some(self.ask_which(key, &self.lp(copy), theirs).map_err(later)?),
                 };
                 // The copy's name is made here, not the peer's: if the disk refuses it, the peer's
                 // item is not at fault, so it waits like any other failed step.
@@ -2603,8 +2614,8 @@ impl DeviceSync {
     }
 
     /// Writes down that `key` was changed on two devices: the version that was here goes to `copy`, and
-    /// the other one gets the name. Returns the conflict's id.
-    fn ask_which(&self, key: &str, copy: &str) -> Result<String> {
+    /// the other one (`awaited`) gets the name. Returns the conflict's id.
+    fn ask_which(&self, key: &str, copy: &str, awaited: &VersionVector) -> Result<String> {
         let c = ConflictRecord {
             id: new_id(self.clock.as_ref()),
             pair_id: self.pair.id.clone(),
@@ -2622,7 +2633,8 @@ impl DeviceSync {
             between_devices: true,
             other_device: self.other_device.clone(),
         };
-        self.store.lock().add_conflict(&c)?;
+        let awaited = serde_json::to_string(awaited).map_err(|e| EngineError::Other(e.to_string()))?;
+        self.store.lock().add_device_conflict(&c, &awaited)?;
         Ok(c.id)
     }
 
@@ -3087,14 +3099,19 @@ fn live_copies<'a>(index: &Index, texts: &HashSet<&'a str>) -> HashMap<&'a str, 
     copies
 }
 
+/// Whether `a` has seen everything `b` has.
+fn covers(a: &VersionVector, b: &VersionVector) -> bool {
+    matches!(a.compare(b), Causality::Equal | Causality::Dominates)
+}
+
 /// Settles what nobody needs to be asked any more ([`Store::settle_device_conflicts`]): `index` says
-/// which files are here, `gone_there` which ones the device just read has deleted.
+/// which files are here, `gone_there` what was deleted elsewhere since.
 fn settle_conflicts(
     s: &Store,
     fs: &dyn LocalFs,
     pair_id: &str,
     index: &Index,
-    gone_there: &HashSet<String>,
+    gone_there: &HashMap<String, VersionVector>,
     now: i64,
 ) -> Result<()> {
     // Also asked of the disk: a name this disk can't hold is mapped, a file that a program has open or
@@ -3106,12 +3123,15 @@ fn settle_conflicts(
                 Ok(None | Some(wasl_fs::FsEntry { is_dir: true, .. }))
             )
     };
-    s.settle_device_conflicts(pair_id, now, |c| {
+    s.settle_device_conflicts(pair_id, now, |c, awaited| {
         let copy = c.local_copy_rel.as_deref().unwrap_or_default();
         wasl_store::ConflictFiles {
             original: here(&c.key, &local_path(fs, &c.key)),
             copy: here(copy, copy),
-            original_deleted: gone_there.contains(&c.key),
+            original_deleted: gone_there.get(&c.key).is_some_and(|gone| {
+                let awaited = awaited.and_then(|a| serde_json::from_str::<VersionVector>(a).ok());
+                awaited.is_some_and(|a| covers(gone, &a))
+            }),
         }
     })?;
     Ok(())
