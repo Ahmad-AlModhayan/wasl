@@ -202,4 +202,13 @@ async fn files_that_wait_for_an_answer_start_no_sync_after_sync() {
     })
     .await
     .unwrap();
+    // The answer starts a sync by itself, and the other device follows: no look is due by now.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let before = runs();
+    a.daemon.engine.approve_once("asked").unwrap();
+    within("the yes", Duration::from_secs(5), || files_in(&rb) == 41)
+        .await
+        .unwrap();
+    assert!(runs() > before);
+    assert_eq!(None, id());
 }

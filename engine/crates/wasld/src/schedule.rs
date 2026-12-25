@@ -184,6 +184,8 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
     let started: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let looks = Looks::default();
     let mut checks = Checks::default();
+    // Per folder, how many answers about deletions between devices have had a run started for them.
+    let mut answered: HashMap<String, usize> = HashMap::new();
     let mut watchers: HashMap<String, Watching> = HashMap::new();
     // Watchers on their way, each with the folder it is for.
     let mut starting: HashMap<String, (String, mpsc::Receiver<Option<Watching>>)> = HashMap::new();
@@ -296,7 +298,11 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
             // before it: not its interval, not a change. One that synced in part, with some of its
             // devices, still runs for a change: that is for the others.
             let retry = timing.retry.plan(&p.status).filter(|_| runs_on_its_own(p));
-            let trigger = if retry.is_some_and(|r| r.next_at.is_none_or(|at| now_ms >= at)) {
+            let answer = runs_on_its_own(p) && newly_answered(&mut answered, &p.id, answers(&daemon, p));
+            let trigger = if answer {
+                // The person is waiting for it, and nothing in the folder changes to start it.
+                Some(Trigger::Instant)
+            } else if retry.is_some_and(|r| r.next_at.is_none_or(|at| now_ms >= at)) {
                 Some(Trigger::Schedule)
             } else if runs_on_its_own(p) && daemon.drive_start_due(p) {
                 // Its sync with devices has ended, however that went: Drive's turn.
@@ -514,6 +520,26 @@ impl Looks {
         }
         known
     }
+}
+
+/// How many answers about deletions between devices wait in `p` for a run to carry them out.
+fn answers(daemon: &Daemon, p: &Pair) -> usize {
+    if p.route == wasl_core::Route::Drive {
+        return 0;
+    }
+    let holds = daemon.store.lock().device_holds(&p.id).unwrap_or_default();
+    let from = holds.from.values().filter(|r| r.answer.is_some()).count();
+    from + usize::from(holds.here_answer.is_some())
+}
+
+/// Whether there is an answer no run was started for. One about a device that is away stays until that
+/// is back, and starts no run after run.
+fn newly_answered(started: &mut HashMap<String, usize>, id: &str, answers: usize) -> bool {
+    if answers == 0 {
+        started.remove(id);
+        return false;
+    }
+    started.insert(id.to_owned(), answers).unwrap_or(0) < answers
 }
 
 /// When each watched folder is looked over for changes its watcher missed.
@@ -940,6 +966,15 @@ mod tests {
         assert_eq!(34, began[0], "half a minute after its last events");
         assert!((3..=6).contains(&began.len()), "{began:?}");
         assert!(*began.last().unwrap() < 1800, "{began:?}");
+    }
+
+    #[test]
+    fn an_answer_starts_one_run() {
+        let mut started = HashMap::new();
+        let mut each = |n| newly_answered(&mut started, "p", n);
+        // None, one that stays (its device is away), a second one, and later another.
+        let runs = [0, 1, 1, 2, 2, 1, 0, 1].map(&mut each);
+        assert_eq!([false, true, false, true, false, false, false, true], runs);
     }
 
     #[test]
