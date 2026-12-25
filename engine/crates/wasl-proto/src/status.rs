@@ -147,7 +147,8 @@ pub struct FolderStatus {
     /// One sentence for a folder whose chosen way leads to none of its devices now
     /// (`folder.none_at_home`, `folder.none_on_tailscale`, `folder.none_at_address`),
     /// or that one of them is kept from it by the way chosen on one side only
-    /// (`folder.asked_another_way`, `folder.refused_way`).
+    /// (`folder.asked_another_way`, `folder.refused_way`), or that this device was removed
+    /// (`folder.device_removed`, `folder.device_removed_add`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_note: Option<Rendered>,
 }
@@ -466,6 +467,13 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
             }
             return status;
         }
+        // A new name helps, trying again doesn't.
+        Some(RunStatus::Partial) if raw.and_then(words::names_clash).is_some() => {
+            status.state = FolderState::NeedsYou;
+            status.words = partial_words(&mut say, &values, partial_count, raw);
+            status.needs_you = vec![status.words.clone()];
+            return status;
+        }
         Some(RunStatus::Partial) => {
             // A Drive run in part has no kind of its own, so only a sync between devices gets here.
             let key = words::classify_for(platform, kind, raw.unwrap_or(""));
@@ -540,6 +548,9 @@ fn partial_words(
     count: Option<u64>,
     raw: Option<&str>,
 ) -> Rendered {
+    if let Some(names) = raw.and_then(words::names_clash) {
+        return say("folder.names_clash", &values.clone().file(names), raw);
+    }
     if let Some(n) = raw.and_then(words::files_open_count) {
         return say("run.file_open", &values.clone().count(n), raw);
     }
@@ -800,6 +811,54 @@ pub fn with_peers(
             status.short = Some(short_words(&status, lang));
         }
     }
+    status
+}
+
+/// Adds that this device was removed from its group: no device syncs the folder with it any more, and
+/// none will when it is back online. `restarted`: Wasl was restarted since, so this device can be added
+/// again as it is. A folder that syncs with Drive too goes on, with the sentence as its note.
+pub fn with_removal(
+    mut status: FolderStatus,
+    restarted: bool,
+    only_devices: bool,
+    lang: Lang,
+) -> FolderStatus {
+    if status.state == FolderState::Off || status.wait == Some(WaitReason::Paused) {
+        return status;
+    }
+    let key = match restarted {
+        true => "folder.device_removed_add",
+        false => "folder.device_removed",
+    };
+    let values = Values::default().folder(status.name.clone());
+    let note = words::render(key, &values, lang, None, &[], &mut |_| {});
+    if only_devices {
+        if status.state != FolderState::NeedsYou {
+            status.words = note.clone();
+            (status.state, status.wait, status.retry) = (FolderState::NeedsYou, None, None);
+            status.blocker = None;
+            status.needs_you.clear();
+        }
+        // First: nothing else helps the folder before this.
+        status.needs_you.insert(0, note.clone());
+        status.short = Some(short_words(&status, lang));
+    }
+    status.route_note = Some(note);
+    status
+}
+
+/// Says of a device that it removed this one, in place of when it was last seen.
+pub fn removed_this_device(mut status: DeviceStatus, lang: Lang) -> DeviceStatus {
+    let values = Values::default().device(status.name.clone());
+    status.words = words::render(
+        "device.removed_this_device",
+        &values,
+        lang,
+        None,
+        &[],
+        &mut |_| {},
+    );
+    status.state = DevicePresence::CantReach;
     status
 }
 

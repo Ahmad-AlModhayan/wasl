@@ -28,9 +28,10 @@ pub use devices::{
 };
 pub use engine::{
     AGENT_REVERT, ALREADY_RUNNING, ChangesetDetails, ConflictChoice, ConflictDetails, ConflictSide,
-    ConflictUndo, DeletionReview, FileVersions, HOLD_MESSAGE, INTERRUPTED, JournalReport, PendingDeletion,
-    Phase, Preview, Progress, RestoreFailure, RestoreResult, RevertReport, RunOutcome, SAVING_MESSAGE,
-    STALLED, STOPPED, Trigger, Version, VersionEntry, VersionRef, VersionSource,
+    ConflictUndo, DEVICE_REMOVED, DEVICE_REMOVED_ADD, DeletionReview, FileVersions, HOLD_MESSAGE,
+    INTERRUPTED, JournalReport, NO_PEER, PendingDeletion, Phase, Preview, Progress, RestoreFailure,
+    RestoreResult, RevertReport, RunOutcome, SAVING_MESSAGE, STALLED, STOPPED, Trigger, Version,
+    VersionEntry, VersionRef, VersionSource,
 };
 pub use model::{
     Action, BaselineEntry, BlockKind, BlockSide, ConflictPolicy, DocsFormat, FindBy, LocalEntry, PlanInput,
@@ -51,7 +52,7 @@ pub use run_items::{RunItem, fix_words, run_items};
 pub use status::{
     CANT_REACH_AFTER_MS, DeviceFacts, DevicePresence, DeviceStatus, Facts, FolderCounts, FolderPeer,
     FolderState, FolderStatus, LastRun, OtherWay, OverallState, OverallStatus, WaitReason, device_status,
-    folder_status, overall_status, with_other_way, with_peers, with_route,
+    folder_status, overall_status, removed_this_device, with_other_way, with_peers, with_removal, with_route,
 };
 pub use store::{
     AgentEntry, BinEntry, BinSide, Changeset, ChangesetStatus, ConflictRecord, DEFAULT_WATCH_IGNORES,

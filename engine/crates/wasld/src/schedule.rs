@@ -16,6 +16,14 @@
 //! (a new or resumed pair, a daemon that just started) and is not running runs once after the
 //! settle time, as if a change that named no path had been seen (issue #38).
 //!
+//! Some events never come: Windows drops those that don't fit its buffer and says nothing, and a watcher
+//! can end unseen. So a while after a folder's last events it is looked over once ([`Checks`]): names,
+//! sizes and times against what the last sync left, no file read (the Drive side only in modes that keep
+//! the folder in step with Drive; the others wait for the interval). Something that differs, while the
+//! watcher said nothing of it, starts the watcher afresh, and the pair runs as for any new watcher.
+//! The looks come further and further apart, and stop where the interval takes over: a folder in which
+//! nothing happens isn't looked over between its scheduled runs.
+//!
 //! A run that is skipped (its conditions, device sync off), fails, is blocked or is cancelled takes
 //! nothing, and the pair waits `Timing::skip_wait` before it tries again. A partial run takes what
 //! was seen before it and also waits, so its failed items are not retried on every tick (one between
@@ -61,6 +69,8 @@ pub struct Timing {
     pub settle: Duration,
     pub skip_wait: Duration,
     pub bin_purge_every: Duration,
+    /// How long after a folder's last events it is looked over for ones that never came.
+    pub check: Duration,
     /// How a failed run is retried: tries and the pause between them.
     pub retry: RetryPolicy,
 }
@@ -72,6 +82,7 @@ impl Default for Timing {
             settle: SETTLE,
             skip_wait: SKIP_WAIT,
             bin_purge_every: Duration::from_secs(6 * 3600),
+            check: Duration::from_secs(30),
             retry: RetryPolicy::DEFAULT,
         }
     }
@@ -171,6 +182,7 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
     // Pairs this loop started a run for, until that run's bookkeeping is done.
     let started: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let looks = Looks::default();
+    let mut checks = Checks::default();
     let mut watchers: HashMap<String, Watching> = HashMap::new();
     // Watchers on their way, each with the folder it is for.
     let mut starting: HashMap<String, (String, mpsc::Receiver<Option<Watching>>)> = HashMap::new();
@@ -224,6 +236,7 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
         // A pair that stopped syncing on change (paused, instant sync off) leaves its changes to
         // its interval; a moved folder starts afresh.
         starting.retain(|id, (root, _)| wanted.get(id.as_str()).is_some_and(|p| *root == p.local_root));
+        checks.0.retain(|id, _| wanted.contains_key(id.as_str()));
         lock(&changed).retain(|id, _| watchers.contains_key(id) || starting.contains_key(id));
         for (id, p) in &wanted {
             if watchers.contains_key(*id) {
@@ -298,6 +311,25 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
             } else {
                 None
             };
+            if watchers.contains_key(&p.id) {
+                let events = lock(&changed).get(&p.id).and_then(Seen::latest);
+                // A run at another device's word holds the pair's lock and changes files too.
+                let running =
+                    trigger.is_some() || retry.is_some() || daemon.engine.pair_locks().is_held(&p.id);
+                let now_there = match (events.is_some(), running) {
+                    (true, _) => Seeing::Events,
+                    (false, true) => Seeing::Run,
+                    _ => Seeing::Nothing,
+                };
+                let last = Duration::from_secs(60 * u64::from(interval_minutes(p, global)));
+                let (d, id) = (daemon.clone(), p.id.clone());
+                let look = move || d.engine.changed_since_last_sync(&id);
+                if checks.missed(p, now_there, now, timing.check, last, look) {
+                    // Its watcher missed something, so it isn't relied on any longer. The next one
+                    // runs the pair to catch up.
+                    watchers.remove(&p.id);
+                }
+            }
             if let Some(trigger) = trigger {
                 lock(&started).insert(p.id.clone());
                 let d = daemon.clone();
@@ -312,8 +344,11 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                     // The run's own record says whether the policy retries it.
                     // One in part that names its cause is a device's: that has a pause of its own.
                     let named = |k: ErrorKind| k != ErrorKind::Other;
-                    let in_part =
-                        outcome.status == RunStatus::Partial && outcome.error_kind.is_some_and(named);
+                    // Names that clash wait for a new name, not for time: the next change counts at once.
+                    let clash = |m: &str| wasl_proto::words::names_clash(m).is_some();
+                    let in_part = outcome.status == RunStatus::Partial
+                        && (outcome.error_kind.is_some_and(named)
+                            || outcome.message.as_deref().is_some_and(clash));
                     let retried = in_part
                         || outcome.status == RunStatus::Failed
                             && outcome.error_kind.is_some_and(ErrorKind::transient)
@@ -472,6 +507,104 @@ impl Looks {
             look.looking = thread.is_ok();
         }
         known
+    }
+}
+
+/// When each watched folder is looked over for changes its watcher missed.
+#[derive(Default)]
+struct Checks(HashMap<String, Check>);
+
+/// What goes on in a folder while its next look waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seeing {
+    /// Its watcher has given events: the looks start over.
+    Events,
+    /// A run is on or about to start. One that brings no events changed nothing here, so the looks go
+    /// on where they were.
+    Run,
+    Nothing,
+}
+
+struct Check {
+    next: Instant,
+    /// How long after this look the next one comes.
+    pause: Duration,
+    looking: Option<Looking>,
+    /// The differences a run was started for already. A run can leave some for good (a name that
+    /// clashes), and they are no reason to start another.
+    known: Option<u64>,
+}
+
+/// A look on its way, on a thread of its own: a slow place never holds up the schedule.
+struct Looking {
+    began: Instant,
+    answer: mpsc::Receiver<Option<u64>>,
+    /// Something went on in the folder meanwhile, so what the look finds says nothing. It is still
+    /// waited for: a place that hangs gets one look at a time.
+    stale: bool,
+}
+
+impl Checks {
+    /// Whether the last look at `p`'s folder found something its watcher missed. Starts the next look
+    /// when it is time: `first` after the last events, then twice as long after each, until `last`, when
+    /// the pair's interval does the same.
+    fn missed(
+        &mut self,
+        p: &Pair,
+        seeing: Seeing,
+        now: Instant,
+        first: Duration,
+        last: Duration,
+        look: impl FnOnce() -> Option<u64> + Send + 'static,
+    ) -> bool {
+        let check = self.0.entry(p.id.clone()).or_insert_with(|| Check {
+            next: now + first,
+            pause: first,
+            looking: None,
+            known: None,
+        });
+        if seeing != Seeing::Nothing {
+            check.next = check.next.max(now + first);
+            if let Some(l) = &mut check.looking {
+                l.stale = true;
+            }
+        }
+        if seeing == Seeing::Events {
+            (check.next, check.pause) = (now + first, first);
+        }
+        if let Some(l) = &check.looking {
+            let differs = match l.answer.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return false,
+                other => other.ok().flatten(),
+            };
+            // A folder that takes long to look over is left alone for much longer.
+            let long = now.saturating_duration_since(l.began) * 100;
+            let stale = l.stale;
+            check.looking = None;
+            if stale {
+                check.next = check.next.max(now + long);
+                return false;
+            }
+            check.pause = (check.pause * 2).max(long);
+            check.next = now + check.pause;
+            let new = differs.is_some() && differs != check.known;
+            check.known = differs;
+            return new;
+        }
+        if seeing == Seeing::Nothing && now >= check.next && check.pause < last {
+            let (tx, answer) = mpsc::channel();
+            let thread = std::thread::Builder::new().spawn(move || {
+                let _ = tx.send(look());
+            });
+            if thread.is_ok() {
+                check.looking = Some(Looking {
+                    began: now,
+                    answer,
+                    stale: false,
+                });
+            }
+        }
+        false
     }
 }
 
@@ -747,6 +880,93 @@ mod tests {
         let mut held = pair(5, None);
         held.status.hold_for_preview = true;
         assert!(!due(&held, None, now), "a new pair waits for its preview");
+    }
+
+    /// The looks a folder at rest gets: at which second each began, with `answers` as what they find, and
+    /// the seconds at which something was missed.
+    fn checked(p: &Pair, answers: &[Option<u64>], seconds: u64) -> (Vec<u64>, Vec<u64>) {
+        let (mut checks, t0) = (Checks::default(), Instant::now());
+        let (first, last) = (Duration::from_secs(30), Duration::from_secs(900));
+        let looked = Arc::new(AtomicUsize::new(0));
+        let (mut began, mut missed) = (Vec::new(), Vec::new());
+        for s in 0..seconds {
+            let now = t0 + Duration::from_secs(s);
+            let (n, all) = (looked.clone(), answers.to_vec());
+            let look = move || {
+                let i = n.fetch_add(1, Ordering::SeqCst);
+                all.get(i).copied().flatten()
+            };
+            // The first five seconds have the last run's events, and a scheduled run every 15 minutes
+            // finds nothing.
+            let seeing = match s {
+                0..5 => Seeing::Events,
+                _ if s % 900 < 3 => Seeing::Run,
+                _ => Seeing::Nothing,
+            };
+            if checks.missed(p, seeing, now, first, last, look) {
+                missed.push(s);
+            }
+            if let Some(l) = checks.0.get("p").and_then(|c| c.looking.as_ref())
+                && l.began == now
+            {
+                began.push(s);
+                while looked.load(Ordering::SeqCst) < began.len() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // The answer is sent right after.
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        (began, missed)
+    }
+
+    #[test]
+    fn a_quiet_folder_is_looked_over_a_few_times_and_then_left_to_its_interval() {
+        let (began, missed) = checked(&pair(15, Some(1)), &[], 4 * 3600);
+        assert_eq!(Vec::<u64>::new(), missed);
+        assert_eq!(34, began[0], "half a minute after its last events");
+        assert!((3..=6).contains(&began.len()), "{began:?}");
+        assert!(*began.last().unwrap() < 1800, "{began:?}");
+    }
+
+    #[test]
+    fn a_folder_that_hangs_gets_one_look_at_a_time() {
+        let (mut checks, t0, p) = (Checks::default(), Instant::now(), pair(15, Some(1)));
+        let (first, last) = (Duration::from_secs(30), Duration::from_secs(900));
+        let looks = Arc::new(AtomicUsize::new(0));
+        let (hold, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        for s in 0..600 {
+            // Events come and go while the first look hangs.
+            let seeing = if s % 100 < 5 {
+                Seeing::Events
+            } else {
+                Seeing::Nothing
+            };
+            let (n, h) = (looks.clone(), held.clone());
+            let look = move || {
+                n.fetch_add(1, Ordering::SeqCst);
+                let _ = lock(&h).recv();
+                Some(1)
+            };
+            assert!(!checks.missed(&p, seeing, t0 + Duration::from_secs(s), first, last, look));
+        }
+        while looks.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Time for a second one to show itself.
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(1, looks.load(Ordering::SeqCst));
+        drop(hold);
+    }
+
+    #[test]
+    fn what_the_watcher_missed_is_found_once() {
+        // Found at the second look; what a run can't settle is still there after it.
+        let (began, missed) = checked(&pair(15, Some(1)), &[None, Some(7), Some(7), Some(8)], 3600);
+        assert_eq!(2, missed.len(), "7 once, then 8: {missed:?} of {began:?}");
+        assert_eq!(began[1] + 1, missed[0]);
+        assert_eq!(began[3] + 1, missed[1]);
     }
 
     fn seen(paths: &[(&str, Instant)], unnamed: Option<Instant>) -> Seen {

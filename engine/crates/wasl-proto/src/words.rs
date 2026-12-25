@@ -569,6 +569,14 @@ pub const ENTRIES: &[Entry] = &[
         &[Device],
         "Status of a device that was never reached from here, or not for more than 30 days.",
     ),
+    e(
+        "device.removed_this_device",
+        Forms::single("Removed this device"),
+        Forms::single("أزال جهازك هذا من أجهزته"),
+        None,
+        &[Device],
+        "Status of another device that said this one was removed from its devices. This device can't connect to it any more.",
+    ),
     // ---- pairing a device
     e(
         "pair.bad_code",
@@ -850,6 +858,62 @@ pub const ENTRIES: &[Entry] = &[
         Some(Retry),
         &[Folder, Count],
         "Shown after a sync between devices that left files a program on this device has open. {count} is how many; Details names them. The rest of the folder synced.",
+    ),
+    e(
+        "folder.names_clash",
+        Forms::single(
+            "These names in {folder} clash: {file}. Your devices can't tell them apart, so they don't sync until you rename one.",
+        ),
+        Forms::single(
+            "هذه الأسماء في {folder} متعارضة: {file}. لا تميّز أجهزتك بينها، لذلك لن تتم مزامنتها حتى تغيّر أحدها.",
+        ),
+        Some(OpenToRename),
+        &[Folder, File],
+        "The headline and needs-you item of a folder synced between devices that has the same name twice, spelled in two ways (`Song.mp3` and `song.mp3`). {file} is up to five of the names, separated by commas. Trying again doesn't help; a new name does.",
+    ),
+    e(
+        "run.name_clash",
+        Forms::single(
+            "{file} wasn't synced, because another item in its folder has the same name in another spelling. Rename one of the two.",
+        ),
+        Forms::single(
+            "لم تتم مزامنة {file}، لأن عنصرًا آخر في مجلده يحمل الاسم نفسه بكتابة مختلفة. غيّر أحد الاسمين.",
+        ),
+        Some(OpenToRename),
+        &[File],
+        "A line in the report of a sync between devices, one for each name of a clash (`folder.names_clash`).",
+    ),
+    e(
+        "folder.device_removed",
+        Forms::single(
+            "This device was removed from your devices, so {folder} no longer syncs with them. Restart Wasl here, then add this device again.",
+        ),
+        Forms::single(
+            "أُزيل هذا الجهاز من أجهزتك، لذلك لم تعد {folder} تتزامن معها. أعد تشغيل وصل هنا، ثم أضِف هذا الجهاز من جديد.",
+        ),
+        None,
+        &[Folder],
+        "The headline and needs-you item of a folder on a device that another one of the group says was removed. The restart gives the device a new identity, which it needs to be added again.",
+    ),
+    e(
+        "folder.device_removed_add",
+        Forms::single(
+            "This device was removed from your devices, so {folder} no longer syncs with them. Add this device again to go on.",
+        ),
+        Forms::single(
+            "أُزيل هذا الجهاز من أجهزتك، لذلك لم تعد {folder} تتزامن معها. أضِف هذا الجهاز من جديد للمتابعة.",
+        ),
+        None,
+        &[Folder],
+        "`folder.device_removed` once Wasl has been restarted on the removed device.",
+    ),
+    e(
+        "folder.no_device_connected",
+        Forms::single("None of the devices {folder} syncs with is connected now."),
+        Forms::single("لا يوجد الآن أي جهاز متصل من الأجهزة التي تتزامن معها {folder}."),
+        None,
+        &[Folder],
+        "Why a sync asked for by hand did nothing: the folder syncs with devices only, and none that has it is connected.",
     ),
     e(
         "folder.device_retry",
@@ -3388,6 +3452,39 @@ pub fn files_open_message(names: &[String]) -> String {
     format!("{}{FILES_OPEN}{}", names.len(), names.join(", "))
 }
 
+/// What a sync between devices says about names that are one name to the devices, spelled in more than
+/// one way. [`names_clash`] reads them back.
+pub fn names_clash_message(names: &[String]) -> String {
+    format!("{NAMES_CLASH}{}", names.join(BETWEEN_NAMES))
+}
+
+/// Between two of those names: a comma can be part of one.
+const BETWEEN_NAMES: &str = " | ";
+
+const NAMES_CLASH: &str = "These names are the same name, so they don't sync until one is renamed: ";
+/// What such a sync says last: the devices it couldn't finish with.
+pub const NOT_WITH: &str = "; couldn't sync with ";
+
+/// Up to five of the names a run's message says clash ([`names_clash_message`]), separated by commas.
+pub fn names_clash(message: &str) -> Option<String> {
+    let (_, names) = message.split_once(NAMES_CLASH)?;
+    let names = names.split_once(NOT_WITH).map_or(names, |(n, _)| n);
+    let mut parts = names.split(BETWEEN_NAMES);
+    let some: Vec<&str> = parts.by_ref().take(5).collect();
+    let more = if parts.next().is_some() { ", …" } else { "" };
+    Some(format!("{}{more}", some.join(", ")))
+}
+
+/// Why a run between devices didn't start, for one that says so in a sentence of its own.
+pub fn not_started_key(message: &str) -> Option<&'static str> {
+    match message {
+        crate::engine::NO_PEER => Some("folder.no_device_connected"),
+        crate::engine::DEVICE_REMOVED => Some("folder.device_removed"),
+        crate::engine::DEVICE_REMOVED_ADD => Some("folder.device_removed_add"),
+        _ => None,
+    }
+}
+
 const FILES_OPEN: &str = " file(s) here are open in another program: ";
 
 /// How many files a run's message says are open in another program ([`files_open_message`]); None
@@ -3460,6 +3557,8 @@ impl SignInCause {
 pub const EVENT_FILE_GONE: &str = "FILE_GONE";
 /// The run-event code of an item whose name Drive or this device refuses.
 pub const EVENT_NAME_REFUSED: &str = "NAME_REFUSED";
+/// The action of a run event for a name left out because another item there has the same one.
+pub const EVENT_NAME_CLASH: &str = "NAME_CLASH";
 
 /// The entry that words a run event of this `action` code, for the codes that are failures people
 /// act on; `None` for the routine ones (`UPLOAD`, `SKIP`, …). Typed: the code is the engine's.
@@ -3467,6 +3566,7 @@ pub fn event_key(action: &str) -> Option<&'static str> {
     match action {
         EVENT_FILE_GONE => Some("error.file_gone"),
         EVENT_NAME_REFUSED => Some("error.name_refused"),
+        EVENT_NAME_CLASH => Some("run.name_clash"),
         _ => None,
     }
 }
@@ -4752,6 +4852,34 @@ mod tests {
             assert_eq!(None, files_open_count(&format!("{drive} Devices: {run}")));
         }
         assert_eq!(None, files_open_count("0 change(s) here"));
+    }
+
+    #[test]
+    fn names_that_clash_are_read_back_from_a_runs_message() {
+        let names = |n: usize| (0..n).map(|i| format!("{i}.mp3")).collect::<Vec<_>>();
+        let two = names_clash_message(&names(2));
+        let run = format!("1 change(s) here, 0 received from 2 device(s). {two}");
+        assert_eq!(Some("0.mp3, 1.mp3"), names_clash(&run).as_deref());
+        let commas = names_clash_message(&["A, B, C.mp3".into(), "a, b, c.mp3".into()]);
+        assert_eq!(Some("A, B, C.mp3, a, b, c.mp3"), names_clash(&commas).as_deref());
+        let failed = format!("{run}{NOT_WITH}Phone: no answer");
+        assert_eq!(Some("0.mp3, 1.mp3"), names_clash(&failed).as_deref());
+        let seven = names_clash(&names_clash_message(&names(7))).unwrap();
+        assert_eq!("0.mp3, 1.mp3, 2.mp3, 3.mp3, 4.mp3, …", seven);
+        assert_eq!(None, names_clash("0 change(s) here"));
+    }
+
+    #[test]
+    fn a_run_between_devices_that_found_nobody_says_why() {
+        for (said, key) in [
+            (crate::NO_PEER, "folder.no_device_connected"),
+            (crate::DEVICE_REMOVED, "folder.device_removed"),
+            (crate::DEVICE_REMOVED_ADD, "folder.device_removed_add"),
+        ] {
+            assert_eq!(Some(key), not_started_key(said));
+            assert!(entry(key).is_some());
+        }
+        assert_eq!(None, not_started_key("Already syncing"));
     }
 
     #[test]

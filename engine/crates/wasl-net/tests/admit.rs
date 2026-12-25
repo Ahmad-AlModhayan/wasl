@@ -51,7 +51,7 @@ fn device(n: u8, admit: Option<Admit>) -> Endpoint {
 
 fn device_at(at: SocketAddr, n: u8, admit: Option<Admit>) -> Endpoint {
     let key = DeviceKey::from_seed(&[n; 32]);
-    let e = Endpoint::bind_admitting(at, &key, Arc::new(|_| true), admit).unwrap();
+    let e = Endpoint::bind_admitting(at, &key, Arc::new(|_| true), Arc::new(|_| false), admit).unwrap();
     e.serve(Arc::<Echo>::default());
     e
 }
@@ -228,7 +228,7 @@ async fn closing_a_devices_connections_reaches_the_device_and_nobody_else() {
     let gone = two.connect(to, None).await.unwrap();
     let kept = three.connect(to, None).await.unwrap();
     let id = DeviceKey::from_seed(&[2; 32]).id();
-    server.close_accepted(|peer| *peer != id);
+    server.close_accepted(|peer| *peer != id, |_| false);
     tokio::time::timeout(Duration::from_secs(2), gone.closed())
         .await
         .expect("told at once");

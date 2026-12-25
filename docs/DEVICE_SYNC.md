@@ -73,6 +73,20 @@ research only. Each section names the crate that implements it.
   still lists could send it too, and the joiner would then start over with a new key (it loses
   nothing the group did not already hold). Joining another group clears the note.
 
+  **A removed device hears of it without pairing too (2026-12).** A member that refuses the key of a
+  device its group removed says so to that device: it lets the handshake finish, waits for the hello,
+  answers nothing and closes with code 5, where any other key is refused during the handshake as before.
+  A connection that is open at the removal is closed with the same code. The refusal of a key nobody
+  proved is the same for a member's, a removed one and an unknown one. The removed device believes the
+  close only once the other end has confirmed the handshake, because before that anyone on the way could
+  have sent it. Nothing else is said, and the group's operations are
+  not sent. The removed device believes it only from a member that proved its own key, and not from one
+  that turns out to be removed itself. Its folders then say `folder.device_removed`, the member that
+  said it `device.removed_this_device`, and at the next start it takes a new key as above; the folders
+  say `folder.device_removed_add` until it has a device again. A member that takes its calls after
+  all takes back what it said. A device from before this hears a plain refusal, as before, and so does
+  one that was added at the same moment as the device that added it was removed: it is on no list.
+
 ## 3. The group file (`wasl-net::group`)
 
 **As built (2026-10):** members exchange operations directly: on every link, after the Hello, each run and every minute, a device sends its heads (`Request::Group`) and receives the operations it lacks, parents first; `GroupChanged` asks a member to do it now. Trust updates at once, so a removed device is cut off by every member that has heard of the removal.
@@ -402,6 +416,7 @@ the CLI all return it with a stable key, the values and the words in the caller'
 | `syncing` | `device.syncing` | online, and a folder shared with it is running |
 | `last_seen` | `device.last_seen_now`, `_minutes`, `_hours`, `_days` | no open link; the time is in `values.count` and `last_seen_at` |
 | `cant_reach` | `device.cant_reach` | never reached from here, or not for 30 days |
+| `cant_reach` | `device.removed_this_device` | it said that it removed this device |
 
 "Last seen" is kept in `device_seen` when a link opens and closes, every minute while one is open (a device online now is read as seen now). A folder with route `devices` that is up to date, shared with a device that is
 offline, reads `waiting` with `folder.waiting_device` (or `folder.cant_reach_device`), naming the

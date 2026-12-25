@@ -111,6 +111,15 @@ pub const STALLED: &str = "Stopped after 15 minutes without progress. Trying aga
 /// A run the process or its caller stopped before it finished.
 pub const INTERRUPTED: &str = "Stopped before it finished. The next sync carries on.";
 
+/// A run that found no device to sync with: none connected that has this folder (#148).
+pub const NO_PEER: &str =
+    "No device that syncs this folder is connected. Add a device, or offer this folder to one.";
+/// [`NO_PEER`] on a device that another one of its group says was removed.
+pub const DEVICE_REMOVED: &str =
+    "This device was removed from your devices. Restart Wasl on it, then add it again.";
+/// [`DEVICE_REMOVED`] once Wasl was restarted there.
+pub const DEVICE_REMOVED_ADD: &str = "This device was removed from your devices. Add it again.";
+
 /// Where a run is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

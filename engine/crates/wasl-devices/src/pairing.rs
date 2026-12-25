@@ -308,8 +308,14 @@ impl Pairing {
     fn dialing_endpoint(&self, trust: Trust) -> Result<Endpoint, Stop> {
         let listen = self.devices.local_addr();
         let from = SocketAddr::new(listen.map_err(|_| Stop::Failed("pair.other"))?.ip(), 0);
-        Endpoint::bind_admitting(from, self.devices.key(), trust, Some(Arc::new(|_| false)))
-            .map_err(|_| Stop::Failed("pair.other"))
+        Endpoint::bind_admitting(
+            from,
+            self.devices.key(),
+            trust,
+            Arc::new(|_| false),
+            Some(Arc::new(|_| false)),
+        )
+        .map_err(|_| Stop::Failed("pair.other"))
     }
 
     async fn run_join(&self, plan: Plan, epoch: u64) -> Result<(), Stop> {
