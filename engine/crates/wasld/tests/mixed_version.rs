@@ -691,3 +691,85 @@ async fn progress_and_up_to_date_hold_with_the_previous_release() {
         .await;
     }
 }
+
+/// Waits for `c`'s pairing to fail and returns it.
+async fn failed(c: &wasl_ipc::Client, d: &Device) -> wasl_ipc::PairingStatus {
+    eventually(&format!("{} to show a failed pairing", d.name), &[d], || async {
+        let s = c.pairing_status().await.ok()?;
+        (s.stage == wasl_ipc::PairingStage::Failed).then_some(s)
+    })
+    .await
+}
+
+/// `joiner` joins `inviter` using a typed short code and confirms the matching four words.
+async fn join_with_short_code(inviter: &Device, joiner: &Device, code: &str) {
+    use wasl_ipc::PairingStage;
+    let (ci, cj) = (inviter.client().await, joiner.client().await);
+    let listen = ci.devices().await.unwrap().listen.expect("inviter listens");
+    cj.join_device_at(code, &[listen]).await.unwrap();
+    let wi = support::at_stage(&ci, inviter, PairingStage::Confirm).await.words;
+    let wj = support::at_stage(&cj, joiner, PairingStage::Confirm).await.words;
+    assert_eq!(wi, wj, "both screens show the same words");
+    ci.confirm_pairing(true).await.unwrap();
+    cj.confirm_pairing(true).await.unwrap();
+    support::at_stage(&ci, inviter, PairingStage::Paired).await;
+    support::at_stage(&cj, joiner, PairingStage::Paired).await;
+}
+
+/// One-way removal recovery works with the previous release in either role: the removed device
+/// learns of it, keeps the inviter's code open, restarts with a new key, pairs again with the
+/// same code, and syncs a shared folder both ways.
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_device_recovery_works_with_the_previous_release_on_either_side() {
+    use wasl_ipc::PairingStage;
+    for new_invites in [true, false] {
+        let (_root, mut old, mut new) = mixed().await;
+        let (inviter, joiner) = if new_invites {
+            (&new, &mut old)
+        } else {
+            (&old, &mut new)
+        };
+        pair(inviter, joiner).await;
+        let (ci, old_joiner) = (inviter.client().await, id_of(joiner).await);
+
+        joiner.stop();
+        ci.remove_device(&old_joiner).await.unwrap();
+        joiner.restart().await;
+        let cj = joiner.client().await;
+        assert_eq!(old_joiner, id_of(joiner).await);
+
+        let short = ci.invite_device().await.unwrap().short_code.unwrap();
+        let listen = ci.devices().await.unwrap().listen.unwrap();
+        cj.join_device_at(&short, std::slice::from_ref(&listen))
+            .await
+            .unwrap();
+        let refused = failed(&cj, joiner).await;
+        assert_eq!(
+            Some("pair.device_removed"),
+            refused.failure.as_deref(),
+            "new_invites={new_invites}: {refused:?}"
+        );
+        let still = ci.pairing_status().await.unwrap();
+        assert_eq!(PairingStage::Waiting, still.stage, "{still:?}");
+        assert_eq!(Some(short.clone()), still.short_code);
+
+        joiner.restart().await;
+        let new_joiner = id_of(joiner).await;
+        assert_ne!(old_joiner, new_joiner, "new_invites={new_invites}");
+        join_with_short_code(inviter, joiner, &short).await;
+
+        let cj = joiner.client().await;
+        let (li, lj) = (
+            ci.devices().await.unwrap().listen.unwrap(),
+            cj.devices().await.unwrap().listen.unwrap(),
+        );
+        ci.connect_device(&lj).await.unwrap();
+        cj.connect_device(&li).await.unwrap();
+        share_folder(inviter, joiner).await;
+        let both = [inviter, &*joiner];
+        std::fs::write(inviter.path("back-a.txt"), "welcome back").unwrap();
+        expect_file(joiner, &both, "back-a.txt", Some("welcome back")).await;
+        std::fs::write(joiner.path("back-b.txt"), "thanks").unwrap();
+        expect_file(inviter, &both, "back-b.txt", Some("thanks")).await;
+    }
+}

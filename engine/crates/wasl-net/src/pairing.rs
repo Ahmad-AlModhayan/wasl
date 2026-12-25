@@ -383,6 +383,7 @@ pub struct Invitation {
     created_at: u64,
     short_shown: bool,
     used: bool,
+    removed_checked: bool,
 }
 
 impl Invitation {
@@ -397,6 +398,7 @@ impl Invitation {
             created_at: now,
             short_shown: false,
             used: false,
+            removed_checked: false,
         })
     }
 
@@ -416,6 +418,36 @@ impl Invitation {
         self.created_at.saturating_add(CODE_TTL_SECS)
     }
 
+    /// Whether this invitation has already been used or burned.
+    pub fn is_used(&self) -> bool {
+        self.used
+    }
+
+    /// Burns this invitation without starting a session and wipes its secret.
+    pub fn burn(&mut self) {
+        self.used = true;
+        self.code.secret.zeroize();
+    }
+
+    /// Starts at most one separate proof-check session for a previously removed peer, without
+    /// consuming the invitation so a valid proof leaves it open for the replacement device.
+    /// Returns `Ok(None)` if this invitation already ran its one removed-peer check.
+    pub fn check_removed(&mut self, own_pk: [u8; 32], now: u64) -> Result<Option<Session>, PairError> {
+        if self.used {
+            return Err(PairError::Used);
+        }
+        if now >= self.expires_at() {
+            return Err(PairError::Expired);
+        }
+        if self.removed_checked {
+            return Ok(None);
+        }
+        let secret = Zeroizing::new(self.code.secret.to_vec());
+        let session = self.make_session(own_pk, secret, now)?;
+        self.removed_checked = true;
+        Ok(Some(session))
+    }
+
     /// Starts the one session this invitation allows, for an incoming connection. The
     /// invitation is used up even if the session then fails.
     pub fn start(&mut self, own_pk: [u8; 32], now: u64) -> Result<Session, PairError> {
@@ -429,12 +461,21 @@ impl Invitation {
         let secret = Zeroizing::new(self.code.secret.to_vec());
         // The secret now lives only in the session.
         self.code.secret.zeroize();
+        self.make_session(own_pk, secret, now)
+    }
+
+    fn make_session(
+        &self,
+        own_pk: [u8; 32],
+        secret: Zeroizing<Vec<u8>>,
+        now: u64,
+    ) -> Result<Session, PairError> {
         let kinds = if self.short_shown {
             &[CodeKind::Qr, CodeKind::Short][..]
         } else {
             &[CodeKind::Qr][..]
         };
-        let session = Session {
+        Ok(Session {
             role: Role::Inviter,
             accepted: kinds.to_vec(),
             kind: None,
@@ -448,8 +489,7 @@ impl Invitation {
             deadline: now.saturating_add(PROOF_TIMEOUT_SECS),
             words: None,
             state: State::AwaitingHello,
-        };
-        Ok(session)
+        })
     }
 }
 

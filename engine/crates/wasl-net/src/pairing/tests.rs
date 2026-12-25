@@ -236,6 +236,7 @@ fn a_replayed_proof_fails_in_a_new_session() {
         created_at: T0,
         short_shown: false,
         used: false,
+        removed_checked: false,
     };
 
     let mut inviter = first.start(inviter_key().public(), T0).unwrap();
@@ -419,4 +420,60 @@ fn words_are_symmetric_in_key_order() {
     let b = [2u8; 32];
     assert_eq!(confirmation_words(b"k", &a, &b), confirmation_words(b"k", &b, &a));
     assert_ne!(confirmation_words(b"k", &a, &b), confirmation_words(b"K", &a, &b));
+}
+
+#[test]
+fn removed_check_is_one_shot_and_leaves_invitation_open_for_start() {
+    let mut inv = invitation();
+    let code = JoinCode::Qr(inv.code().clone());
+
+    let mut checked = inv
+        .check_removed(inviter_key().public(), T0 + 1)
+        .unwrap()
+        .expect("first removed check starts a session");
+    assert!(!inv.is_used());
+    let (mut joiner, hello) = Session::join(&code, attacker_key().public(), T0 + 1).unwrap();
+    pump(&mut checked, &mut joiner, vec![hello], T0 + 1);
+    assert!(matches!(checked.state(), State::AwaitingConfirm { .. }));
+
+    // A second removed-peer check is refused without starting another session.
+    assert!(
+        inv.check_removed(inviter_key().public(), T0 + 2)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!inv.is_used());
+
+    // A new device can still start and pair on the same invitation.
+    let (mut inviter, mut real_joiner) = to_words(&mut inv, &code);
+    assert!(inv.is_used());
+    confirm_both(&mut inviter, &mut real_joiner);
+    assert_eq!(inviter.state(), State::Paired);
+    assert_eq!(real_joiner.state(), State::Paired);
+
+    // Once used, check_removed refuses with Used.
+    assert_eq!(
+        inv.check_removed(inviter_key().public(), T0 + 20).err(),
+        Some(PairError::Used)
+    );
+}
+
+#[test]
+fn burn_marks_invitation_used_and_expired_check_removed_fails() {
+    let mut inv = invitation();
+    inv.burn();
+    assert!(inv.is_used());
+    assert_eq!(inv.start(inviter_key().public(), T0).err(), Some(PairError::Used));
+    assert_eq!(
+        inv.check_removed(inviter_key().public(), T0).err(),
+        Some(PairError::Used)
+    );
+
+    let mut expired = invitation();
+    assert_eq!(
+        expired
+            .check_removed(inviter_key().public(), T0 + CODE_TTL_SECS)
+            .err(),
+        Some(PairError::Expired)
+    );
 }

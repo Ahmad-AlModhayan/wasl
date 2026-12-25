@@ -173,12 +173,15 @@ impl Pairing {
         let code = invitation.code().to_qr();
         let expires_at = invitation.expires_at();
         let host: Arc<dyn PeerService> = Arc::new(Host {
-            invitation: Mutex::new(Some(invitation)),
+            state: Mutex::new(HostState {
+                invitation: Some(invitation),
+                peer: None,
+                removed_check: None,
+            }),
             session: self.session.clone(),
             outbox: self.outbox.clone(),
             status: self.status.clone(),
             devices: self.devices.clone(),
-            peer: Mutex::new(None),
             on_change: self.on_change.clone(),
         });
         *self.session.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -437,7 +440,7 @@ impl Pairing {
         let Some(link) = link else {
             return Err(update.map(Stop::Update));
         };
-        let result = self.rounds(&link, epoch, budget, typed).await;
+        let result = self.rounds(&link, pinned, epoch, budget, typed).await;
         link.close();
         result.map_err(Some)
     }
@@ -447,6 +450,7 @@ impl Pairing {
     async fn rounds(
         &self,
         link: &wasl_net::QuicLink,
+        pinned: Option<DeviceId>,
         epoch: u64,
         budget: Option<Duration>,
         typed: bool,
@@ -454,6 +458,7 @@ impl Pairing {
         let inviter = link.peer();
         let deadline = now() + wasl_net::pairing::CODE_TTL_SECS;
         let started = tokio::time::Instant::now();
+        let mut code_proved = false;
         loop {
             if !self.current(epoch) {
                 return Err(Stop::Cancelled);
@@ -475,12 +480,17 @@ impl Pairing {
                 Ok(r) => r,
                 Err(e) => {
                     let key = remote_key(&e);
-                    if key == "pair.device_removed" && self.devices.members().iter().any(|m| m.id == inviter)
-                    {
-                        // A member of this device's own group says its key was removed: the
-                        // next start gives it a new key and a clean group.
-                        let _ = self.devices.note_removed();
-                    } else if key == "pair.device_removed" {
+                    if key == "pair.device_removed" {
+                        let trusted = code_proved
+                            || pinned == Some(inviter)
+                            || self.devices.members().iter().any(|m| m.id == inviter);
+                        if trusted {
+                            // A device that proved the pairing code, was pinned by a scanned QR
+                            // code, or is a member of this device's own group says its key was
+                            // removed: the next start gives it a new key and a clean group.
+                            let _ = self.devices.note_removed();
+                            return Err(Stop::Failed("pair.device_removed"));
+                        }
                         return Err(Stop::Failed("pair.other"));
                     }
                     return Err(Stop::Failed(key));
@@ -493,7 +503,7 @@ impl Pairing {
             if swapped {
                 return Err(Stop::Failed("pair.other"));
             }
-            let state = {
+            let (state, has_outgoing) = {
                 let mut guard = self.session.lock().unwrap_or_else(|p| p.into_inner());
                 let Some(s) = guard.as_mut() else {
                     return Err(Stop::Cancelled);
@@ -503,9 +513,22 @@ impl Pairing {
                     out.extend(s.handle(m, now()));
                 }
                 out.extend(s.tick(now()));
-                self.outbox.lock().unwrap_or_else(|p| p.into_inner()).extend(out);
-                self.show(s);
-                s.state()
+                if s.words().is_some() {
+                    code_proved = true;
+                }
+                let has_outgoing = {
+                    let mut outbox = self.outbox.lock().unwrap_or_else(|p| p.into_inner());
+                    outbox.extend(out);
+                    !outbox.is_empty()
+                };
+                let state = s.state();
+                // Hold off showing the four words until Proof_J has been sent and accepted, so a
+                // removed device never flashes words before pair.device_removed. Also avoid writing
+                // Failed on Aborted here so run_short can still try remaining candidates.
+                if !has_outgoing && !matches!(state, State::Aborted(_)) {
+                    self.show(s);
+                }
+                (state, has_outgoing)
             };
             match state {
                 State::Paired if !reply.ops.is_empty() => {
@@ -545,7 +568,9 @@ impl Pairing {
             if now() > deadline {
                 return Err(Stop::Failed("pair.code_expired"));
             }
-            tokio::time::sleep(POLL).await;
+            if !has_outgoing {
+                tokio::time::sleep(POLL).await;
+            }
         }
     }
 
@@ -702,16 +727,54 @@ fn abort_key(reason: wasl_net::pairing::AbortReason, inviting: bool) -> &'static
     }
 }
 
+struct HostState {
+    invitation: Option<Invitation>,
+    /// The joiner this attempt belongs to: the device of the first non-removed connection.
+    peer: Option<(DeviceId, Option<String>)>,
+    /// One-shot proof-check session for a previously removed peer, kept separate from `peer`,
+    /// `session`, and `status`.
+    removed_check: Option<(DeviceId, Session)>,
+}
+
 /// The inviter's side: answers pairing rounds on the pairing endpoint, nothing else.
 struct Host {
-    invitation: Mutex<Option<Invitation>>,
+    state: Mutex<HostState>,
     session: Arc<Mutex<Option<Session>>>,
     outbox: Arc<Mutex<Vec<wasl_net::pairing::Message>>>,
     status: Arc<Mutex<PairingStatus>>,
     devices: Arc<Devices>,
-    /// The joiner this attempt belongs to: the device of the first connection.
-    peer: Mutex<Option<(DeviceId, Option<String>)>>,
     on_change: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Host {
+    fn burn_removed_check(&self, reason: wasl_net::pairing::AbortReason) {
+        let burned = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.peer.is_some() {
+                false
+            } else {
+                state.removed_check = None;
+                if let Some(inv) = state.invitation.as_mut() {
+                    inv.burn();
+                }
+                let key = abort_key(reason, true);
+                let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(st.stage, PairingStage::Waiting | PairingStage::Confirm) {
+                    st.stage = PairingStage::Failed;
+                    st.code = None;
+                    st.short_code = None;
+                    st.words.clear();
+                    st.failure = Some(key.to_owned());
+                    st.message = Some(words_en(key));
+                }
+                true
+            }
+        };
+        if burned {
+            self.devices.close_pairing();
+            (self.on_change)();
+        }
+    }
 }
 
 #[async_trait]
@@ -741,7 +804,14 @@ impl PeerService for Host {
     async fn notify(&self, _: DeviceId, _: ShareId, _: u64) {}
 
     async fn pair(&self, peer: DeviceId, round: PairRound) -> PeerResult<PairReply> {
+        enum Action {
+            RemovedRound1(Session),
+            RemovedRound2(Session),
+            Normal(Option<Session>),
+        }
+
         let refuse = || PeerError::Protocol("this pairing belongs to another device".into());
+        let removed_err = || PeerError::Remote(format!("this {REMOVED} from the group"));
         // The key in the joiner's Hello must be the key it proved to TLS.
         let mut hello = false;
         for m in &round.msgs {
@@ -752,53 +822,155 @@ impl PeerService for Host {
                 hello = true;
             }
         }
-        {
-            let mut p = self.peer.lock().unwrap_or_else(|e| e.into_inner());
-            match p.as_ref() {
+        let action = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match state.peer.as_ref() {
+                Some((id, _)) if *id != peer => return Err(refuse()),
+                Some(_) => Action::Normal(None),
+                // A device the group removed never pairs on its old key. The first such attempt
+                // runs one proof check in a separate slot so it can learn the code matches before
+                // rotating its key, while keeping the invitation open if it proves the code.
+                None if self.devices.group_removed(&peer) => {
+                    if hello {
+                        let Some(inv) = state.invitation.as_mut() else {
+                            return Err(refuse());
+                        };
+                        match inv.check_removed(self.devices.public_key(), now()) {
+                            Ok(Some(s)) => Action::RemovedRound1(s),
+                            Ok(None) => {
+                                if state.removed_check.as_ref().is_some_and(|(id, _)| *id == peer) {
+                                    state.removed_check = None;
+                                }
+                                return Err(removed_err());
+                            }
+                            Err(e) => {
+                                drop(state);
+                                self.devices.close_pairing();
+                                return Err(PeerError::Remote(e.to_string()));
+                            }
+                        }
+                    } else if state.removed_check.as_ref().is_some_and(|(id, _)| *id == peer) {
+                        let Some((_, s)) = state.removed_check.take() else {
+                            return Err(refuse());
+                        };
+                        Action::RemovedRound2(s)
+                    } else {
+                        return Err(refuse());
+                    }
+                }
                 // The invitation goes to the first connection that opens with a proper Hello;
                 // anything else is refused without using it up.
                 None if !hello => return Err(refuse()),
-                // A device the group removed never pairs on its old key. Refused here, before the
-                // invitation is started, so the code stays good for the device it was made for;
-                // what the group already knows is all this uses, no new proof.
-                None if self.devices.group_removed(&peer) => {
-                    return Err(PeerError::Remote(format!("this {REMOVED} from the group")));
-                }
                 None => {
-                    // The joiner's name is the one in its first round, kept from then on: it
-                    // cannot change what the person here sees after the words are shown
-                    // (security review 2026-10).
-                    let name = round.name.as_deref().and_then(clean_name);
-                    *p = Some((peer, name.clone()));
-                    let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
-                    st.peer_id = Some(peer.to_string());
-                    st.peer_name = name;
-                }
-                Some((id, _)) if *id != peer => return Err(refuse()),
-                Some(_) => {}
-            }
-        }
-        let (msgs, paired, ended) = {
-            let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-            let s = match guard.as_mut() {
-                Some(s) => s,
-                None => {
-                    let mut inv = self.invitation.lock().unwrap_or_else(|e| e.into_inner());
-                    let started = match inv
+                    let started = match state
+                        .invitation
                         .as_mut()
                         .ok_or_else(refuse)?
                         .start(self.devices.public_key(), now())
                     {
                         Ok(s) => s,
                         Err(e) => {
-                            drop(inv);
-                            drop(guard);
+                            drop(state);
                             self.devices.close_pairing();
                             return Err(PeerError::Remote(e.to_string()));
                         }
                     };
-                    guard.insert(started)
+                    state.removed_check = None;
+                    // The joiner's name is the one in its first round, kept from then on: it
+                    // cannot change what the person here sees after the words are shown
+                    // (security review 2026-10).
+                    let name = round.name.as_deref().and_then(clean_name);
+                    state.peer = Some((peer, name.clone()));
+                    let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                    st.peer_id = Some(peer.to_string());
+                    st.peer_name = name;
+                    Action::Normal(Some(started))
                 }
+            }
+        };
+        let started = match action {
+            Action::RemovedRound1(mut s) => {
+                let mut out = Vec::new();
+                for m in &round.msgs {
+                    out.extend(s.handle(m, now()));
+                }
+                out.extend(s.tick(now()));
+                match s.state() {
+                    State::AwaitingProof => {
+                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.peer.is_none() && state.invitation.as_ref().is_some_and(|i| !i.is_used()) {
+                            state.removed_check = Some((peer, s));
+                            drop(state);
+                            return Ok(PairReply {
+                                msgs: out,
+                                ops: Vec::new(),
+                            });
+                        }
+                        return Err(refuse());
+                    }
+                    State::Aborted(reason) => {
+                        self.burn_removed_check(reason);
+                        return Ok(PairReply {
+                            msgs: out,
+                            ops: Vec::new(),
+                        });
+                    }
+                    _ => {
+                        self.burn_removed_check(wasl_net::pairing::AbortReason::Unexpected);
+                        return Ok(PairReply {
+                            msgs: out,
+                            ops: Vec::new(),
+                        });
+                    }
+                }
+            }
+            Action::RemovedRound2(mut s) => {
+                let mut out = Vec::new();
+                for m in &round.msgs {
+                    out.extend(s.handle(m, now()));
+                }
+                out.extend(s.tick(now()));
+                match s.state() {
+                    State::AwaitingConfirm { .. } => {
+                        // Proof_J checked out: keep the invitation open and refuse so the joiner
+                        // knows it was removed and can restart with a new key.
+                        return Err(removed_err());
+                    }
+                    State::AwaitingProof => {
+                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.peer.is_none() && state.invitation.as_ref().is_some_and(|i| !i.is_used()) {
+                            state.removed_check = Some((peer, s));
+                            drop(state);
+                            return Ok(PairReply {
+                                msgs: out,
+                                ops: Vec::new(),
+                            });
+                        }
+                        return Err(refuse());
+                    }
+                    State::Aborted(reason) => {
+                        self.burn_removed_check(reason);
+                        return Ok(PairReply {
+                            msgs: out,
+                            ops: Vec::new(),
+                        });
+                    }
+                    State::AwaitingHello | State::Paired => {
+                        self.burn_removed_check(wasl_net::pairing::AbortReason::Unexpected);
+                        return Ok(PairReply {
+                            msgs: out,
+                            ops: Vec::new(),
+                        });
+                    }
+                }
+            }
+            Action::Normal(started) => started,
+        };
+        let (msgs, paired, ended) = {
+            let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let s = match started {
+                Some(s) => guard.insert(s),
+                None => guard.as_mut().ok_or_else(refuse)?,
             };
             let mut out = std::mem::take(&mut *self.outbox.lock().unwrap_or_else(|e| e.into_inner()));
             for m in &round.msgs {
@@ -825,9 +997,10 @@ impl PeerService for Host {
         };
         // Both confirmed: add the joiner (once) and hand over the group.
         let name = self
-            .peer
+            .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .peer
             .as_ref()
             .and_then(|(_, n)| n.clone())
             .unwrap_or_else(|| "New device".into());

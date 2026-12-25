@@ -268,6 +268,161 @@ async fn a_removed_device_that_never_heard_of_it_pairs_again_as_a_new_one() {
     expect_file(&a, &both, "again-from-b.txt", Some("thanks")).await;
 }
 
+/// Pairs `a` and `b`, then removes each from the other's group while the other is offline so
+/// neither knows it was removed and neither lists the other. Returns `(old_a, old_b)`.
+async fn mutually_removed(a: &mut Device, b: &mut Device) -> (String, String) {
+    pair(a, b).await;
+    let (old_a, old_b) = (id_of(a).await, id_of(b).await);
+
+    b.stop();
+    a.client().await.remove_device(&old_b).await.unwrap();
+
+    a.stop();
+    b.restart().await;
+    b.client().await.remove_device(&old_a).await.unwrap();
+
+    a.restart().await;
+    assert_eq!(old_a, id_of(a).await, "A still holds its old key");
+    assert_eq!(old_b, id_of(b).await, "B still holds its old key");
+    assert_eq!(1, a.client().await.devices().await.unwrap().devices.len());
+    assert_eq!(1, b.client().await.devices().await.unwrap().devices.len());
+    (old_a, old_b)
+}
+
+/// `joiner` joins `inviter` using a scanned QR code and both confirm the matching words.
+async fn join_with_qr_code(inviter: &Device, joiner: &Device, qr: &str) {
+    let (ci, cj) = (inviter.client().await, joiner.client().await);
+    cj.join_device(qr).await.unwrap();
+    let wi = at_stage(&ci, inviter, PairingStage::Confirm).await.words;
+    let wj = at_stage(&cj, joiner, PairingStage::Confirm).await.words;
+    assert_eq!(wi, wj, "both screens show the same words");
+    ci.confirm_pairing(true).await.unwrap();
+    cj.confirm_pairing(true).await.unwrap();
+    at_stage(&ci, inviter, PairingStage::Paired).await;
+    at_stage(&cj, joiner, PairingStage::Paired).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_devices_that_removed_each_other_pair_again_with_a_short_code() {
+    for a_invites in [true, false] {
+        let (_root, mut a, mut b) = two().await;
+        let (old_a, old_b) = mutually_removed(&mut a, &mut b).await;
+        let (inviter, joiner, old_joiner) = if a_invites {
+            (&a, &mut b, old_b)
+        } else {
+            (&b, &mut a, old_a)
+        };
+        let (ci, cj) = (inviter.client().await, joiner.client().await);
+        let short = ci.invite_device().await.unwrap().short_code.unwrap();
+        let listen = ci.devices().await.unwrap().listen.unwrap();
+        cj.join_device_at(&short, std::slice::from_ref(&listen))
+            .await
+            .unwrap();
+        let refused = failed(&cj, joiner).await;
+        assert_eq!(
+            Some("pair.device_removed"),
+            refused.failure.as_deref(),
+            "a_invites={a_invites}: {refused:?}"
+        );
+        let still = ci.pairing_status().await.unwrap();
+        assert_eq!(PairingStage::Waiting, still.stage, "{still:?}");
+        assert_eq!(Some(short.clone()), still.short_code);
+
+        joiner.restart().await;
+        let new_joiner = id_of(joiner).await;
+        assert_ne!(old_joiner, new_joiner, "joiner took a new key");
+        let cj = joiner.client().await;
+        assert_eq!(1, cj.devices().await.unwrap().devices.len());
+
+        join_with_short_code(inviter, joiner, &short).await;
+        let inviter_ids: Vec<String> = ci
+            .devices()
+            .await
+            .unwrap()
+            .devices
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert!(inviter_ids.contains(&new_joiner), "{inviter_ids:?}");
+        assert!(!inviter_ids.contains(&old_joiner), "{inviter_ids:?}");
+        let inviter_id = id_of(inviter).await;
+        let joiner_ids: Vec<String> = cj
+            .devices()
+            .await
+            .unwrap()
+            .devices
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert!(joiner_ids.contains(&inviter_id), "{joiner_ids:?}");
+
+        let (li, lj) = (
+            ci.devices().await.unwrap().listen.unwrap(),
+            cj.devices().await.unwrap().listen.unwrap(),
+        );
+        ci.connect_device(&lj).await.unwrap();
+        cj.connect_device(&li).await.unwrap();
+        share_folder(inviter, joiner).await;
+        let both = [inviter, &*joiner];
+        std::fs::write(inviter.path("back-from-inviter.txt"), "hello again").unwrap();
+        expect_file(joiner, &both, "back-from-inviter.txt", Some("hello again")).await;
+        std::fs::write(joiner.path("back-from-joiner.txt"), "glad to be back").unwrap();
+        expect_file(inviter, &both, "back-from-joiner.txt", Some("glad to be back")).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_devices_that_removed_each_other_pair_again_with_a_qr_code() {
+    let (_root, mut a, mut b) = two().await;
+    let (_old_a, old_b) = mutually_removed(&mut a, &mut b).await;
+    let (ca, cb) = (a.client().await, b.client().await);
+    let invited = ca.invite_device().await.unwrap();
+    let qr = invited.code.unwrap();
+    let short = invited.short_code.unwrap();
+    cb.join_device(&qr).await.unwrap();
+    let refused = failed(&cb, &b).await;
+    assert_eq!(
+        Some("pair.device_removed"),
+        refused.failure.as_deref(),
+        "{refused:?}"
+    );
+    let still = ca.pairing_status().await.unwrap();
+    assert_eq!(PairingStage::Waiting, still.stage, "{still:?}");
+    assert_eq!(Some(qr.clone()), still.code);
+    assert_eq!(Some(short), still.short_code);
+
+    b.restart().await;
+    let new_b = id_of(&b).await;
+    assert_ne!(old_b, new_b, "B took a new key");
+    let cb = b.client().await;
+    assert_eq!(1, cb.devices().await.unwrap().devices.len());
+
+    join_with_qr_code(&a, &b, &qr).await;
+    let ids: Vec<String> = ca
+        .devices()
+        .await
+        .unwrap()
+        .devices
+        .into_iter()
+        .map(|d| d.id)
+        .collect();
+    assert!(ids.contains(&new_b), "A lists the new B: {ids:?}");
+    assert!(!ids.contains(&old_b), "A does not list the old B: {ids:?}");
+
+    let (la, lb) = (
+        ca.devices().await.unwrap().listen.unwrap(),
+        cb.devices().await.unwrap().listen.unwrap(),
+    );
+    ca.connect_device(&lb).await.unwrap();
+    cb.connect_device(&la).await.unwrap();
+    share_folder(&a, &b).await;
+    let both = [&a, &b];
+    std::fs::write(a.path("qr-from-a.txt"), "hello via qr").unwrap();
+    expect_file(&b, &both, "qr-from-a.txt", Some("hello via qr")).await;
+    std::fs::write(b.path("qr-from-b.txt"), "hi back via qr").unwrap();
+    expect_file(&a, &both, "qr-from-b.txt", Some("hi back via qr")).await;
+}
+
 /// `len` bytes that neither compress nor repeat (nor match another `seed`'s), so every one of
 /// them has to be sent.
 fn noise(seed: u64, len: usize) -> Vec<u8> {
