@@ -1352,6 +1352,14 @@ pub const ENTRIES: &[Entry] = &[
         "A command about a file that is outside every synced folder.",
     ),
     e(
+        "refused.stop_changed",
+        Forms::single("This changed while you were looking. Look again."),
+        Forms::single("تغيّر هذا وأنت تنظر إليه. انظر مرة أخرى."),
+        None,
+        &[],
+        "An answer to a question about deletions that is another question by now. Nothing was approved or restored.",
+    ),
+    e(
         "refused.devices_off",
         Forms::single("Device sync is off on this computer."),
         Forms::single("المزامنة بين الأجهزة متوقفة على هذا الحاسوب."),

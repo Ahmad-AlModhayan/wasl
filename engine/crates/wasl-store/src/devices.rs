@@ -85,10 +85,7 @@ impl Store {
                 .execute("UPDATE pairs SET pending_approval = 0 WHERE id = ?1", [pair_id])?;
             self.delete_blocked_plan(pair_id)?;
         }
-        self.conn
-            .execute("DELETE FROM device_holds WHERE pair_id = ?1", [pair_id])?;
-        self.conn
-            .execute("DELETE FROM device_held WHERE pair_id = ?1", [pair_id])?;
+        crate::device_holds::forget_all(&self.conn, pair_id)?;
         // Without devices beside it, a Drive side that waits is the whole folder waiting.
         crate::pairs::forget_drive_marks(&self.conn, pair_id)
     }
@@ -581,13 +578,6 @@ fn write_index(
 
 /// The device of the row in `device_news` that is for all of them.
 const EVERYONE: &str = "";
-
-impl Store {
-    /// Something changed here that the other devices are to be told.
-    pub(crate) fn note_news(&self, pair_id: &str) -> Result<()> {
-        put_news(&self.conn, pair_id, EVERYONE, false)
-    }
-}
 
 fn put_news(c: &Connection, pair_id: &str, device: &str, theirs: bool) -> Result<()> {
     c.execute(

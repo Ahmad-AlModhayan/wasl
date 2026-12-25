@@ -364,6 +364,19 @@ impl DeviceSync {
         let removed = self.finish_stopped_removals(&mut index)?;
         let (mut arrived, unused) = self.finish_stopped_pull(&mut index, now).await?;
         arrived.extend(removed);
+        // Restored after Drive's stop: newer than a deletion a device may still bring.
+        let restored_keys = self.store.lock().restored(&self.pair.id)?;
+        for k in &restored_keys {
+            if index
+                .entries
+                .get(k)
+                .is_some_and(|e| e.seq > 0 && !e.version.deleted)
+            {
+                index.count_on(k);
+                arrived.push(k.clone());
+            }
+        }
+        let renewed = !restored_keys.is_empty();
         let (pair, device) = (self.pair.clone(), self.me);
         let builder = crate::engine::rules_builder(&self.pair);
         // A name this disk maps (`a:b` on Windows) is found on disk under its local name and goes
@@ -561,7 +574,7 @@ impl DeviceSync {
                     let s = store.lock();
                     match s.device_holds(&pair_id)?.here_answer {
                         // Only for what the person was asked about; the rest is judged like any other.
-                        Some(a) => (Some(a), s.asked_about(&pair_id, &StopAt::Here)?),
+                        Some(a) => (Some(a), s.answered_about(&pair_id, &StopAt::Here)?),
                         None => (None, HashSet::new()),
                     }
                 }
@@ -652,6 +665,9 @@ impl DeviceSync {
                 s.remove_setting(&arriving_key(&pair_id))?;
                 s.remove_setting(&removing_key(&pair_id))?;
                 s.remove_setting(&renaming_key(&pair_id))?;
+                if renewed {
+                    s.end_restored(&pair_id)?;
+                }
             }
             if recut && report.unread_files.is_empty() {
                 store.lock().set_setting(&tier_key, CHUNK_TIER)?;
@@ -690,7 +706,7 @@ impl DeviceSync {
         let all = files(&keys);
         let s = self.store.lock();
         if s.device_holds(&self.pair.id)?.here_answer.is_some() {
-            let said = s.asked_about(&self.pair.id, &StopAt::Here)?;
+            let said = s.answered_about(&self.pair.id, &StopAt::Here)?;
             keys.retain(|k| !said.contains(k));
         }
         let left = files(&keys);
@@ -707,7 +723,7 @@ impl DeviceSync {
     fn noted(&self, peer: &str, answer: Option<Answer>) -> Result<(HashSet<String>, HashSet<String>)> {
         let s = self.store.lock();
         let said = match answer {
-            Some(_) => s.asked_about(&self.pair.id, &StopAt::Device(peer.to_owned()))?,
+            Some(_) => s.answered_about(&self.pair.id, &StopAt::Device(peer.to_owned()))?,
             None => HashSet::new(),
         };
         Ok((s.came(&self.pair.id, peer)?, said))
@@ -4242,7 +4258,10 @@ pub fn held_deletions(s: &Store, pair_id: &str) -> Result<Option<crate::Deletion
         blocked: true,
     };
     let size = |a: &Action| entry(a.key()).map_or(0, |e| e.local_size);
-    Ok(Some(crate::review(&plan, size, true)))
+    Ok(Some(crate::DeletionReview {
+        stop_id: s.shown_id(pair_id)?,
+        ..crate::review(&plan, size, true)
+    }))
 }
 
 /// Brings `pair`'s status and its stored stop in line with what is held between its devices, and
@@ -4281,8 +4300,9 @@ pub fn settle_stop(s: &Store, pair: &Pair, summary: &PlanSummary, now: i64) -> R
                 };
                 let json = serde_json::to_string(&plan).unwrap_or_default();
                 s.put_blocked_plan(&pair.id, &reason, &json, now)?;
-                let count = plan.blocked_count;
-                s.change_device_holds(&pair.id, |h| h.shown = Some(Shown { at, count }))?;
+                let id = s.stop_id_of(&pair.id, &at)?;
+                s.set_stop_id(&pair.id, &id)?;
+                s.change_device_holds(&pair.id, |h| h.shown = Some(Shown { at, id }))?;
                 st.pending_approval = true;
             }
         }

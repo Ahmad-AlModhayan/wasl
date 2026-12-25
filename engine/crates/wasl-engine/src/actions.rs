@@ -204,7 +204,15 @@ impl Engine {
                     .unwrap_or(0)
             }
         };
-        Ok(review(&p.plan, size_of, false))
+        let mut review = review(&p.plan, size_of, false);
+        let s = self.store.lock();
+        // What is looked at is what the answer is for: the stored stop follows it.
+        let waits = s.get_pair(pair_id)?.is_some_and(|p| p.status.pending_approval);
+        if waits && p.plan.blocked && s.device_holds(pair_id)?.shown.is_none() {
+            self.store_stop(&s, pair_id, &p.plan, false)?;
+        }
+        review.stop_id = s.shown_id(pair_id)?;
+        Ok(review)
     }
 
     /// "Restore": copies every file the stopped plan would delete back to the side that lost it,
@@ -283,12 +291,14 @@ impl Engine {
             summary: PlanSummary::default(),
             blocked: false,
         };
-        let stats = self.run_internal_plan(&pair, p, plan, "restore").await?;
-        {
-            // A device may still bring a deletion of these that is older than the person's choice.
-            let _hold = self.pair_locks().acquire_within(pair_id, RESTORE_WAIT).await;
-            self.store.lock().renew(pair_id, &back)?;
+        // Noted first: a device may still bring a deletion of these that is older than the person's choice,
+        // also when only some of them come back now.
+        if pair.route == wasl_core::Route::DriveAndDevices {
+            self.store.lock().restoring(pair_id, &back)?;
         }
+        // The files stay the ones the person was asked about until they are back: one that doesn't come now
+        // is not deleted by the next run.
+        let stats = self.run_internal_plan(&pair, p, plan, "restore").await?;
         {
             let s = self.store.lock();
             if let Some(mut st) = s.get_pair(pair_id)?.map(|p| p.status) {
@@ -821,9 +831,6 @@ impl Engine {
     }
 }
 
-/// How long restored files wait for a run with the devices to end before the devices hear of them.
-const RESTORE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
-
 /// What `plan` would delete, for the person to look at. `between_devices`: what is gone from here
 /// would be deleted on the other devices, not on Drive.
 pub fn review(plan: &SyncPlan, size_of: impl Fn(&Action) -> u64, between_devices: bool) -> DeletionReview {
@@ -879,5 +886,6 @@ pub fn review(plan: &SyncPlan, size_of: impl Fn(&Action) -> u64, between_devices
         bytes: files.iter().map(|f| size_of(f)).sum(),
         files_on_other_devices: if between_devices { away } else { 0 },
         items,
+        stop_id: None,
     }
 }

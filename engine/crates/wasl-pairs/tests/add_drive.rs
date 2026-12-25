@@ -1331,7 +1331,7 @@ impl Node {
     async fn restore(&self) -> u32 {
         let devices = Some(self.devices.as_ref());
         self.pairs
-            .restore_deletions(&self.engine, devices, "p")
+            .restore_deletions(&self.engine, devices, "p", None)
             .await
             .unwrap()
     }
@@ -1645,7 +1645,10 @@ async fn what_was_restored_with_drive_is_newer_than_a_late_deletion() {
     a.remove(100);
     a.stops().await;
     let near = Some(a.devices.as_ref());
-    a.pairs.restore_deletions(&a.engine, near, "p").await.unwrap();
+    a.pairs
+        .restore_deletions(&a.engine, near, "p", None)
+        .await
+        .unwrap();
     b.ok(Trigger::Manual).await;
     a.run(Trigger::Manual).await;
     settle(&a, &b).await;
@@ -1704,5 +1707,57 @@ async fn a_question_about_a_device_that_is_away_can_be_looked_at_and_answered() 
         }
         a.asks_nothing();
         assert_eq!(100, a.files().len(), "nothing goes before the device is back");
+    }
+}
+
+impl Node {
+    fn stop_id(&self) -> String {
+        self.store
+            .lock()
+            .shown_id("p")
+            .unwrap()
+            .expect("a stop has an id")
+    }
+    fn remove_from(&self, from: usize, to: usize) {
+        for i in from..to {
+            std::fs::remove_file(self.root.join(format!("f{i}.txt"))).unwrap();
+        }
+    }
+}
+
+/// An answer names the stop the person saw. If it is another one by now, nothing is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_to_a_stop_that_changed_is_refused() {
+    for with_drive in [false, true] {
+        let (a, b, drive) = two().await;
+        a.fill(204);
+        settle(&a, &b).await;
+        if with_drive {
+            a.add_drive(&drive).await.unwrap();
+            a.ok(Trigger::Preview).await;
+            settle(&a, &b).await;
+        }
+        a.remove(30);
+        a.stops().await;
+        let seen = a.stop_id();
+        assert_eq!(Some(&seen), a.review().await.stop_id.as_ref());
+        a.stops().await;
+        assert_eq!(seen, a.stop_id(), "the same files are the same stop");
+        a.remove_from(30, 60);
+        a.stops().await;
+        let changed = |e: wasl_engine::EngineError| matches!(e, wasl_engine::EngineError::Said { key, .. } if key == "refused.stop_changed");
+        assert!(changed(a.engine.approve_stop("p", Some(&seen)).unwrap_err()));
+        let devices = Some(a.devices.as_ref());
+        let back = a.pairs.restore_deletions(&a.engine, devices, "p", Some(&seen));
+        assert!(changed(back.await.unwrap_err()));
+        a.stops().await;
+        assert_eq!((144, 204), (a.files().len(), b.files().len()));
+        let now = a.review().await;
+        assert_eq!(60, now.items.len());
+        a.engine.approve_stop("p", now.stop_id.as_deref()).unwrap();
+        a.ok(Trigger::Manual).await;
+        a.asks_nothing();
+        b.ok(Trigger::Manual).await;
+        assert_eq!(144, b.files().len(), "{with_drive}");
     }
 }

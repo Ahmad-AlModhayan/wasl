@@ -8,12 +8,16 @@ CREATE TABLE device_holds (
     state   TEXT NOT NULL
 );
 
--- The names behind it, by device ('' for what is gone from here): what the person is asked about, and
--- (came) what arrived with a content that was here, each of which may be where a deleted file went.
+-- The names behind every stop, by device ('' for what is gone from here, 'drive' for Drive's own stop).
+-- what: 0 the person is asked about it; 1 it arrived with a content that was here, so it may be where a
+-- deleted file went; 2 the person answered; 3 it was restored, and is to be newer than any deletion.
 CREATE TABLE device_held (
     pair_id TEXT NOT NULL REFERENCES pairs (id) ON DELETE CASCADE,
     peer    TEXT NOT NULL,
     key     TEXT NOT NULL,
-    came    INTEGER NOT NULL,
-    PRIMARY KEY (pair_id, peer, came, key)
+    what    INTEGER NOT NULL,
+    PRIMARY KEY (pair_id, peer, what, key)
 ) WITHOUT ROWID;
+
+-- Which stop it is: an answer names the one the person saw. NULL for one from before.
+ALTER TABLE blocked_plans ADD COLUMN stop_id TEXT;

@@ -952,6 +952,14 @@ falling back to English.
 - English: {file} is not in a folder Wasl syncs.
 - Arabic: {file} ليس في مجلد يزامنه وصل.
 
+## `refused.stop_changed`
+
+- Note: An answer to a question about deletions that is another question by now. Nothing was approved or restored.
+- Values: none
+- Fix: none
+- English: This changed while you were looking. Look again.
+- Arabic: تغيّر هذا وأنت تنظر إليه. انظر مرة أخرى.
+
 ## `refused.devices_off`
 
 - Note: A device command while device sync is off.

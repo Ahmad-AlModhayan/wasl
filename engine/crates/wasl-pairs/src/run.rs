@@ -346,15 +346,20 @@ impl Pairs {
     }
 
     /// Takes back what a stopped run would delete: every file goes back to where it is missing.
-    /// Returns how many files came back.
+    /// Returns how many files came back. `stop_id`: the stop the person saw; if it is another one by now,
+    /// nothing is restored.
     pub async fn restore_deletions(
         &self,
         engine: &Engine,
         devices: Option<&Devices>,
         pair_id: &str,
+        stop_id: Option<&str>,
     ) -> wasl_engine::Result<u32> {
         let (pair, holds) = {
             let s = self.store.lock();
+            if stop_id.is_some() && s.shown_id(pair_id)?.as_deref() != stop_id {
+                return Err(EngineError::said("refused.stop_changed", Default::default()));
+            }
             (s.get_pair(pair_id)?, s.device_holds(pair_id)?)
         };
         let Some(pair) = pair.filter(|p| p.route != Route::Drive) else {
@@ -409,7 +414,7 @@ impl Pairs {
                 .ok()
                 .and_then(|h| h.shown);
             if shown.is_some_and(|s| devices.in_preview(pair, &s.at))
-                && let Err(e) = self.store.lock().approve_shown(&pair.id)
+                && let Err(e) = self.store.lock().approve_shown(&pair.id, None)
             {
                 return PairRun::devices(skipped(&e.to_string()));
             }

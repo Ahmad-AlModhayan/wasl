@@ -601,11 +601,57 @@ impl Engine {
     /// The user approved the stopped plan (or started from the preview): the next run goes ahead
     /// once (FR-F2, FR-F3).
     pub fn approve_once(&self, pair_id: &str) -> Result<()> {
+        self.approve_stop(pair_id, None)
+    }
+
+    /// [`Engine::approve_once`] for the stop the person saw. If it is another one by now, nothing is
+    /// approved.
+    pub fn approve_stop(&self, pair_id: &str, stop_id: Option<&str>) -> Result<()> {
         let s = self.store.lock();
         if s.get_pair(pair_id)?.is_none() {
             return Err(EngineError::NotFound(format!("pair {pair_id}")));
         }
-        Ok(s.approve_shown(pair_id)?)
+        match s.approve_shown(pair_id, stop_id)? {
+            true => Ok(()),
+            false => Err(EngineError::said("refused.stop_changed", Default::default())),
+        }
+    }
+
+    /// Stores what stops Drive's part of a folder, and the files it is about, for the person. `used`: the
+    /// run went by an approval, which is over with it.
+    pub(crate) fn store_stop(
+        &self,
+        s: &Store,
+        pair_id: &str,
+        plan: &wasl_core::SyncPlan,
+        used: bool,
+    ) -> Result<()> {
+        let summary = &plan.summary;
+        let reason = summary.blocked_reason.clone().unwrap_or_default();
+        let before = s.shown_id(pair_id)?;
+        s.put_blocked_plan(
+            pair_id,
+            &reason,
+            &serde_json::to_string(summary).unwrap_or_default(),
+            self.clock.now_ms(),
+        )?;
+        if let Some(id) = &before {
+            s.set_stop_id(pair_id, id)?;
+        }
+        let going: Vec<String> = plan
+            .actions
+            .iter()
+            .filter(|a| a.is_delete())
+            .map(|a| a.key().to_owned())
+            .collect();
+        let same = s.put_drive_stop(pair_id, &format!("{:?}", summary.blocked_kind), &going)?;
+        s.change_device_holds(pair_id, |h| h.shown = None)?;
+        let mut st = s.get_pair(pair_id)?.map(|p| p.status).unwrap_or_default();
+        st.pending_approval = true;
+        // A yes given while this was found out was for the stop before.
+        st.approve_once &= same && !used;
+        s.set_pair_status(pair_id, &st)?;
+        Ok(())
     }
 
     pub(crate) fn pair(&self, pair_id: &str) -> Result<Pair> {
@@ -917,19 +963,7 @@ impl Engine {
                 .blocked_reason
                 .clone()
                 .unwrap_or_else(|| "Stopped to ask before a risky change".into());
-            {
-                let s = self.store.lock();
-                s.put_blocked_plan(
-                    &pair.id,
-                    &reason,
-                    &serde_json::to_string(&summary).unwrap_or_default(),
-                    self.clock.now_ms(),
-                )?;
-                s.change_device_holds(&pair.id, |h| h.shown = None)?;
-                let mut st = s.get_pair(&pair.id)?.map(|p| p.status).unwrap_or_default();
-                st.pending_approval = true;
-                s.set_pair_status(&pair.id, &st)?;
-            }
+            self.store_stop(&self.store.lock(), &pair.id, &prepared.plan, approve)?;
             self.log(run_id, EventLevel::Warn, "BLOCKED", &reason);
             return Ok((
                 RunStatus::Blocked,

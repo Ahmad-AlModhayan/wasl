@@ -155,6 +155,8 @@ impl Dev {
     fn settle(&self) -> Option<PlanSummary> {
         let (here, _, keys) = self.sync.stop_here().unwrap();
         let s = self.store.lock();
+        s.drop_device_stops("p", |_| !self.pair.mass_delete_guard)
+            .unwrap();
         s.hold_here("p", here, &keys).unwrap();
         let open = settle_stop(&s, &self.pair, &PlanSummary::default(), 1).unwrap();
         let st = s.get_pair("p").unwrap().unwrap().status;
@@ -164,7 +166,7 @@ impl Dev {
     }
 
     fn approve(&self) {
-        self.store.lock().approve_shown("p").unwrap();
+        self.store.lock().approve_shown("p", None).unwrap();
     }
 
     fn restore(&self) {
@@ -805,6 +807,22 @@ async fn an_empty_folder_renamed_here_does_not_come_back_with_the_files() {
     b.run(&[&a]).await;
     assert_eq!(100, b.there(0..100));
     assert!(!b.root.join("empty").exists() && b.root.join("other").exists());
+}
+
+#[tokio::test]
+async fn a_question_about_files_that_are_gone_by_now_ends() {
+    let (a, b) = pair_of(204, true, false).await;
+    let c = dev(3, true);
+    assert_eq!(None, c.run(&[&a]).await);
+    c.remove(0..50);
+    c.run(&[]).await;
+    c.approve();
+    c.run(&[]).await;
+    b.remove(0..50);
+    b.run(&[]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 50);
+    assert_eq!(None, a.run(&[&c]).await, "agreed to on the third device");
+    assert_eq!(154, a.there(0..204));
 }
 
 /// Files leave a folder during device sync only in the places the guard was put before. One more
