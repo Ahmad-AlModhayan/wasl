@@ -1871,3 +1871,94 @@ async fn what_the_devices_hold_is_held_on_drive() {
     b.ok(Trigger::Manual).await;
     assert_eq!((97, 97), (on_drive(&drive).len(), b.files().len()));
 }
+
+/// `a` has `n` files, and so have `b` and Drive.
+async fn with_drive(n: usize) -> (Node, Node, Arc<MemoryRemote>) {
+    let (a, b, drive) = two().await;
+    a.fill(n);
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    assert_eq!(n, on_drive(&drive).len());
+    (a, b, drive)
+}
+
+/// A yes that no run could use ends when the person wants the files back instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_takes_an_unused_yes_back() {
+    let (a, b, drive) = with_drive(204).await;
+    a.remove(30);
+    a.stops().await;
+    a.approve();
+    assert!(a.pair().status.approve_once);
+    let devices = Some(a.devices.as_ref());
+    let back = a.pairs.restore_deletions(&a.engine, devices, "p", None).await;
+    assert_eq!(30, back.unwrap());
+    a.remove(100);
+    assert_eq!(100, a.stops().await.blocked_count);
+    b.run(Trigger::Manual).await;
+    assert_eq!((204, 204), (on_drive(&drive).len(), b.files().len()));
+    // A flag left over from anything else is a yes to nothing.
+    a.restore().await;
+    a.store.lock().set_approve_once("p").unwrap();
+    a.remove(100);
+    assert_eq!(100, a.stops().await.blocked_count);
+    assert_eq!(204, on_drive(&drive).len());
+}
+
+/// Files the person wants back wait for them on Drive too, until they are here.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_wanted_back_are_not_deleted_on_drive_meanwhile() {
+    let (a, b, drive) = with_drive(100).await;
+    *a.env.signed_out.lock().unwrap() = true;
+    a.remove(10);
+    a.run(Trigger::Manual).await;
+    for i in 3..10 {
+        a.write(&format!("f{i}.txt"), &format!("text of {i}"));
+    }
+    a.run(Trigger::Manual).await;
+    b.devices.close();
+    a.restore().await;
+    a.run(Trigger::Manual).await;
+    *a.env.signed_out.lock().unwrap() = false;
+    assert_eq!(3, a.stops().await.blocked_count);
+    assert_eq!(100, on_drive(&drive).len());
+    assert_eq!(3, a.restore().await);
+    a.run(Trigger::Manual).await;
+    assert_eq!((100, 100), (a.files().len(), on_drive(&drive).len()));
+}
+
+/// A question of the devices' part ends when the files are back, also while that part doesn't run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_about_files_that_are_back_does_not_come_again() {
+    let (a, _b, drive) = with_drive(204).await;
+    a.remove(30);
+    a.stops().await;
+    a.fill(30);
+    let alone = a.pairs.run(&a.engine, None, "p", Trigger::Manual).await;
+    assert_eq!(RunStatus::Success, alone.outcome.status);
+    a.remove(1);
+    let alone = a.pairs.run(&a.engine, None, "p", Trigger::Manual).await;
+    assert_eq!(RunStatus::Success, alone.outcome.status, "{:?}", alone.outcome);
+    assert_eq!(203, on_drive(&drive).len());
+}
+
+/// A start from the preview is a yes to the deletions the preview showed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_from_the_preview_covers_what_it_showed() {
+    let (a, _b, drive) = with_drive(204).await;
+    let preview = || a.pairs.preview(&a.engine, Some(&a.devices), "p");
+    a.remove(30);
+    assert!(preview().await.unwrap().plan.blocked);
+    a.remove_from(30, 60);
+    let r = a.run(Trigger::Preview).await;
+    assert_eq!(RunStatus::Blocked, r.status, "thirty more than it showed");
+    assert_eq!(204, on_drive(&drive).len());
+    a.restore().await;
+    a.ok(Trigger::Manual).await;
+    a.remove(30);
+    preview().await.unwrap();
+    a.ok(Trigger::Preview).await;
+    assert_eq!(174, on_drive(&drive).len());
+}

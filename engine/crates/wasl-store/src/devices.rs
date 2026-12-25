@@ -198,7 +198,14 @@ impl Store {
         if notes.news {
             put_news(&tx, pair_id, EVERYONE, false)?;
         }
-        crate::device_holds::put_scan(&tx, pair_id, notes.answered, notes.renewed, notes.unseen)?;
+        crate::device_holds::put_scan(
+            &tx,
+            pair_id,
+            notes.answered,
+            notes.renewed,
+            notes.unseen,
+            &notes.here,
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -494,7 +501,7 @@ impl Store {
 }
 
 /// What is saved together with the index of a scan ([`Store::save_scan`]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ScanNotes<'a> {
     /// The rules it went by: a setting, its key and value.
     pub rules: (&'a str, &'a str),
@@ -507,8 +514,10 @@ pub struct ScanNotes<'a> {
     pub answered: bool,
     /// Restored files ([`Store::restoring`]) that are newer now.
     pub renewed: &'a [String],
-    /// Files that wait for the person and could not be looked at.
+    /// Files that wait for the person: held by this scan, or not to be looked at.
     pub unseen: &'a [String],
+    /// The files it found.
+    pub here: std::collections::HashSet<&'a str>,
 }
 
 fn write_index(

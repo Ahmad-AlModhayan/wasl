@@ -47,6 +47,7 @@ const CAME: i64 = 1;
 const ANSWERED: i64 = 2;
 const RESTORED: i64 = 3;
 const UNSEEN: i64 = 4;
+const WANTED: i64 = 5;
 
 /// The stop between devices that the person sees.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +187,14 @@ impl Store {
         let mut holds = load(&tx, pair_id)?;
         holds.here = stop;
         put_asked_about(&tx, pair_id, HERE, keys)?;
+        // The scan kept them until now ([`put_scan`]). What is asked about or answered needs no second
+        // row, and neither does what another device's deletion settled.
+        tx.execute(
+            "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?3 AND (
+                key IN (SELECT key FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what IN (?4, ?5))
+                OR key IN (SELECT key FROM device_index WHERE pair_id = ?1 AND deleted = 1))",
+            params![pair_id, HERE, UNSEEN, ASKED, ANSWERED],
+        )?;
         save(&tx, pair_id, &holds)?;
         tx.commit()?;
         Ok(())
@@ -237,8 +246,8 @@ impl Store {
     pub fn waiting(&self, pair_id: &str) -> Result<HashSet<String>> {
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT key FROM device_held WHERE pair_id = ?1 AND what IN (?2, ?3)")?;
-        let rows = stmt.query_map(params![pair_id, ASKED, UNSEEN], |r| r.get(0))?;
+            .prepare_cached("SELECT key FROM device_held WHERE pair_id = ?1 AND what IN (?2, ?3, ?4)")?;
+        let rows = stmt.query_map(params![pair_id, ASKED, UNSEEN, WANTED], |r| r.get(0))?;
         let mut all = rows.collect::<rusqlite::Result<HashSet<String>>>()?;
         let holds = self.device_holds(pair_id)?;
         let from = holds.from.iter().map(|(p, r)| (p.as_str(), r.answer));
@@ -265,6 +274,12 @@ impl Store {
         Ok(same)
     }
 
+    /// The folder has no Drive part any more: nothing of it waits.
+    pub fn drop_drive_stop(&self, pair_id: &str) -> Result<()> {
+        forget(&self.conn, pair_id, DRIVE, ASKED)?;
+        forget(&self.conn, pair_id, DRIVE, UNSEEN)
+    }
+
     /// What Drive's own stop is about.
     pub fn drive_stop(&self, pair_id: &str) -> Result<HashSet<String>> {
         held(&self.conn, pair_id, DRIVE, ASKED)
@@ -272,8 +287,14 @@ impl Store {
 
     /// Drive's part looked at the folder again. The files it asked about before that aren't settled, as
     /// `settled` says, and aren't among the ones it asks about now, wait on without being shown: they
-    /// were out of its sight this time.
-    pub fn end_drive_stop(&self, pair_id: &str, settled: impl Fn(&str) -> bool) -> Result<()> {
+    /// were out of its sight this time. `back`: both sides have the file, so nothing is asked about it as
+    /// gone from here either.
+    pub fn end_drive_stop(
+        &self,
+        pair_id: &str,
+        settled: impl Fn(&str) -> bool,
+        back: impl Fn(&str) -> bool,
+    ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         turn(&tx, pair_id, DRIVE, ASKED, UNSEEN)?;
         for k in held(&tx, pair_id, DRIVE, UNSEEN)?.iter().filter(|k| settled(k)) {
@@ -281,6 +302,14 @@ impl Store {
                 "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?3 AND key = ?4",
             )?
             .execute(params![pair_id, DRIVE, UNSEEN, k])?;
+        }
+        for what in [ASKED, UNSEEN, WANTED] {
+            for k in held(&tx, pair_id, HERE, what)?.iter().filter(|k| back(k)) {
+                tx.prepare_cached(
+                    "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?3 AND key = ?4",
+                )?
+                .execute(params![pair_id, HERE, what, k])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -401,16 +430,30 @@ pub(crate) fn forget_all(conn: &Connection, pair_id: &str) -> Result<()> {
 }
 
 /// Part of saving a scan: it carried out the answer about what is gone from here (`answered`), made what
-/// was restored newer (`renewed`), and could not see these files that wait for the person (`unseen`).
+/// was restored newer (`renewed`), and holds these files or could not see them (`unseen`): they wait for
+/// the person from now on, however the run ends. Files the person wants back wait until they are in
+/// `here`, what the scan found.
 pub(crate) fn put_scan(
     conn: &Connection,
     pair_id: &str,
     answered: bool,
     renewed: &[String],
     unseen: &[String],
+    here: &HashSet<&str>,
 ) -> Result<()> {
+    for k in held(conn, pair_id, HERE, WANTED)? {
+        if here.contains(k.as_str()) {
+            conn.prepare_cached(
+                "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?3 AND key = ?4",
+            )?
+            .execute(params![pair_id, HERE, WANTED, k])?;
+        }
+    }
     if answered {
         let mut holds = load(conn, pair_id)?;
+        if holds.here_answer == Some(Answer::Restore) {
+            turn(conn, pair_id, HERE, ANSWERED, WANTED)?;
+        }
         (holds.here, holds.here_answer) = (None, None);
         save(conn, pair_id, &holds)?;
         forget(conn, pair_id, HERE, ANSWERED)?;

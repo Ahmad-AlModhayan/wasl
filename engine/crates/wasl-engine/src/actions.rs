@@ -306,6 +306,8 @@ impl Engine {
             let s = self.store.lock();
             if let Some(mut st) = s.get_pair(pair_id)?.map(|p| p.status) {
                 st.pending_approval = false;
+                // A yes given before is taken back by this.
+                st.approve_once = false;
                 s.set_pair_status(pair_id, &st)?;
             }
             s.delete_blocked_plan(pair_id)?;

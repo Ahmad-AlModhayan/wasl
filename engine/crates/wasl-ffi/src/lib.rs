@@ -1161,7 +1161,7 @@ impl WaslEngine {
 
     /// Forgets a stopped plan (the user dealt with it another way).
     pub fn clear_blocked_plan(&self, id: String) -> Result<(), WaslError> {
-        self.set_pair_flags(id.clone(), None, Some(false), None)?;
+        self.set_pair_flags(id.clone(), Some(false), Some(false), None)?;
         let gone = self.engine.store().lock().delete_blocked_plan(&id);
         self.touched();
         Ok(gone?)

@@ -583,7 +583,7 @@ impl DeviceSync {
             let (gone, mut gone_folders) = index.gone(&scanned);
             let (said, gone): (Vec<String>, Vec<String>) = gone.into_iter().partition(|k| said.contains(k));
             let asking = store.lock().waiting(&pair_id)?;
-            let unseen: Vec<String> = asking.intersection(&as_before).cloned().collect();
+            let mut unseen: Vec<String> = asking.intersection(&as_before).cloned().collect();
             let mut held: HashSet<String> = HashSet::new();
             let mut restored: Vec<String> = Vec::new();
             if !said.is_empty() && answer == Some(Answer::Restore) {
@@ -626,6 +626,11 @@ impl DeviceSync {
                     }));
                 }
             }
+            // Taken for there, but not seen: what is held, and what couldn't be looked at.
+            unseen.extend(held.iter().cloned());
+            let not_seen: HashSet<&str> = as_before.iter().chain(&held).map(String::as_str).collect();
+            let there = scanned.iter().map(|s| s.key.as_str());
+            let there: HashSet<&str> = there.filter(|k| !not_seen.contains(k)).collect();
             let changes = index.apply_scan(&scanned, now);
             if answer == Some(Answer::Approve) {
                 index.mark_asked(&said);
@@ -665,6 +670,7 @@ impl DeviceSync {
                         answered: answer.is_some(),
                         renewed: &renewed,
                         unseen: &unseen,
+                        here: there,
                     },
                 )?;
                 save_unused(&s, &pair_id, &unused, now)?;
@@ -4291,6 +4297,9 @@ pub fn settle_stop(s: &Store, pair: &Pair, summary: &PlanSummary, now: i64) -> R
     if pair.route == wasl_core::Route::Drive {
         // It syncs with no device any more.
         s.forget_device_stops(&pair.id)?;
+    }
+    if pair.route == wasl_core::Route::Devices {
+        s.drop_drive_stop(&pair.id)?;
     }
     let (before, holds) = (st.clone(), s.device_holds(&pair.id)?);
     let mut at = StopAt::Here;

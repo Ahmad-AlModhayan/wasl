@@ -1116,6 +1116,7 @@ impl Daemon {
                 if let Some(p) = s.get_pair(&id).map_err(store_err)? {
                     let mut st = p.status;
                     st.pending_approval = false;
+                    st.approve_once = false;
                     s.set_pair_status(&id, &st).map_err(store_err)?;
                 }
                 s.delete_blocked_plan(&id).map_err(store_err)?;

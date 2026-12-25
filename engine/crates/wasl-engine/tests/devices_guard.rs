@@ -942,6 +942,22 @@ async fn an_old_answer_does_not_widen_the_next_one() {
     assert_eq!((30, 0), (a.there(0..30), a.there(30..80)));
 }
 
+#[tokio::test]
+async fn a_run_cut_short_after_the_scan_still_holds_what_it_held() {
+    let (a, b) = pair_of(204, true, true).await;
+    b.remove(0..40);
+    b.sync.scan().await.unwrap();
+    b.fill(3..40);
+    asks(&b.run(&[&a]).await, BlockKind::Deletions, BlockSide::Devices, 3);
+    b.fill(0..3);
+    assert_eq!(None, b.run(&[&a]).await);
+    // Nothing is left of the question: one deletion later is none.
+    b.remove(0..1);
+    assert_eq!(None, b.run(&[&a]).await);
+    assert_eq!(None, a.run(&[&b]).await);
+    assert_eq!(203, a.there(0..204));
+}
+
 /// Files leave a folder during device sync only in the places the guard was put before. One more
 /// place has to be judged first, and then be counted here.
 #[test]
