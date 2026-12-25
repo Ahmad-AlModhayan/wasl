@@ -18,7 +18,8 @@
 //!
 //! Some events never come: Windows drops those that don't fit its buffer and says nothing, and a watcher
 //! can end unseen. So a while after a folder's last events it is looked over once ([`Checks`]): names,
-//! sizes and times against what the last sync left, no file read. Something that differs, while the
+//! sizes and times against what the last sync left, no file read (the Drive side only in modes that keep
+//! the folder in step with Drive; the others wait for the interval). Something that differs, while the
 //! watcher said nothing of it, starts the watcher afresh, and the pair runs as for any new watcher.
 //! The looks come further and further apart, and stop where the interval takes over: a folder in which
 //! nothing happens isn't looked over between its scheduled runs.

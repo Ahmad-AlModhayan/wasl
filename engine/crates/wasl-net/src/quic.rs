@@ -991,11 +991,13 @@ async fn serve_connection(
     // is either refused here or closed by [`Endpoint::close_accepted`].
     if !(who.trust)(&pk) {
         let removed = (who.removed)(&pk);
-        if removed {
-            // Its hello, which nothing answers, comes after it knows that this device is the one it
-            // dialed: a close before that isn't believed.
-            let _ = tokio::time::timeout(HELLO_TIMEOUT, conn.accept_bi()).await;
-        }
+        // Its hello, which nothing answers, comes after it knows that this device is the one it dialed:
+        // a close before that isn't believed. The streams are held until the close: dropped before it,
+        // they would end, and the caller could read that as an empty answer without a reason.
+        let _hello = match removed {
+            true => tokio::time::timeout(HELLO_TIMEOUT, conn.accept_bi()).await.ok(),
+            false => None,
+        };
         close_untrusted(&conn, removed);
         return;
     }

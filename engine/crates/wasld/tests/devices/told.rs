@@ -137,6 +137,33 @@ async fn a_removal_that_does_not_hold_is_taken_back() {
     assert_eq!(db.id(), again.devices.as_ref().unwrap().id());
 }
 
+/// While a code is open, a device answers whoever calls, a removed one too. That isn't being let in again:
+/// the removed device goes on saying what happened.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_code_does_not_take_a_removal_back() {
+    let (a, b) = pair_up().await;
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.remove_member(db.id()).unwrap();
+    until("B says it was removed", || {
+        folder(&b, Lang::En).words.key == "folder.device_removed"
+    })
+    .await;
+    a.daemon.pairing.as_ref().unwrap().invite().unwrap();
+    let _ = db.connect(da.local_addr().unwrap()).await;
+    assert!(
+        db.connected().contains(&da.id()),
+        "A answers while its code is open"
+    );
+    assert_eq!("folder.device_removed", folder(&b, Lang::En).words.key);
+    assert_eq!("device.removed_this_device", other_device(&b));
+    // The restart it asks for still gives it a new key.
+    let again = Daemon::open(config(restart_copy(&b, "again"), b.secrets.clone(), "Desktop")).unwrap();
+    assert_ne!(db.id(), again.devices.as_ref().unwrap().id());
+}
+
 /// Only the removed device is told. One that never was in the group is refused as before.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stranger_is_not_told_about_removals() {

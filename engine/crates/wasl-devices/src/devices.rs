@@ -1656,6 +1656,11 @@ impl Devices {
     pub async fn exchange_group(&self, link: &QuicLink) -> Result<bool, String> {
         let heads = self.group().heads();
         let ops = link.group_ops(heads).await.map_err(|e| e.to_string())?;
+        // Only a member gets that answer. A connection alone says nothing: while a code is open, any
+        // device gets one.
+        if link.is_open() {
+            self.withdraw_removal(link.peer());
+        }
         let changed = if ops.is_empty() {
             false
         } else {
@@ -2385,7 +2390,6 @@ impl Devices {
                 continue;
             }
             self.addresses.linked(id);
-            self.withdraw_removal(id);
             if let Some(old) = old.filter(|_| stays) {
                 self.keep_for_folders(link, path);
                 self.note_seen(&g, id);
