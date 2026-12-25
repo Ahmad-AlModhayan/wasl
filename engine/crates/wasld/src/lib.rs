@@ -135,6 +135,8 @@ pub async fn serve(paths: &Paths, cfg: DaemonConfig, timing: schedule::Timing) -
     }
     if let Some(d) = &daemon.devices {
         d.close();
+        // The other devices see this one go now, and not when their connections idle out.
+        d.endpoint().said_goodbye().await;
     }
     daemon.note("stop");
     Ok(())

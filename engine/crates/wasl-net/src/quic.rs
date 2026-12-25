@@ -606,6 +606,12 @@ impl Endpoint {
             socket.release();
         });
     }
+
+    /// After [`Endpoint::close`]: waits until the peers were told, a moment at most. A process that ends
+    /// before that leaves them with connections that look open.
+    pub async fn said_goodbye(&self) {
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.endpoint.wait_idle()).await;
+    }
 }
 
 impl fmt::Debug for Endpoint {
@@ -978,6 +984,8 @@ async fn serve_connection(
     slots: Arc<tokio::sync::Semaphore>,
     versions: VersionRange,
 ) {
+    // Proven by the handshake, which needs answers sent there. A later packet can name any other.
+    let from = plain(incoming.remote_address());
     let Ok(conn) = incoming.await else {
         return;
     };
@@ -1014,6 +1022,7 @@ async fn serve_connection(
             return;
         }
     }
+    service.connected(peer, from);
     let mut asked = false;
     while let Ok((send, recv)) = conn.accept_bi().await {
         if !(who.trust)(&pk) {

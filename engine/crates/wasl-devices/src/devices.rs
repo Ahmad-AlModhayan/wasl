@@ -188,6 +188,11 @@ const INTERNET_FRESH: Duration = Duration::from_secs(1);
 const INTERNET_STALE: Duration = Duration::from_secs(10);
 /// How often this device looks whether a pair may use the internet, to close what is open to it.
 const INTERNET_EVERY: Duration = Duration::from_secs(5);
+/// A device that finds this much time gone between two looks [`INTERNET_EVERY`] apart was asleep.
+const SLEPT: Duration = Duration::from_secs(15);
+/// After a sleep this long the devices that are away are looked for as after a start. Not after a
+/// shorter one: a phone in a pocket sleeps a little all day.
+const SLEPT_LONG: Duration = Duration::from_secs(300);
 /// The least time between two rounds of dialing saved addresses.
 const REDIAL_GAP: Duration = Duration::from_secs(1);
 /// How long a connection to a device that has just been reached again gets to show that it still
@@ -671,6 +676,7 @@ impl Devices {
         let saved = Arc::new(tokio::sync::watch::Sender::new(()));
         let (g, s) = (group.clone(), store.clone());
         let (looks, looked) = mpsc::unbounded_channel();
+        let (came, arrivals) = mpsc::unbounded_channel();
         let look = looks.clone();
         let service = DeviceService::new(
             store.clone(),
@@ -707,6 +713,7 @@ impl Devices {
             group: group.clone(),
             pairing: pairing.clone(),
             group_changed: group_tx,
+            came,
             store: store.clone(),
             default_name: default_name.to_owned(),
             on_change: on_change.clone(),
@@ -763,7 +770,8 @@ impl Devices {
         let redial = tokio::spawn(redial_saved(Arc::downgrade(&devices), devices.addresses.clone()));
         let internet = tokio::spawn(follow_internet(Arc::downgrade(&devices)));
         let news = tokio::spawn(news::follow_news(Arc::downgrade(&devices), looked));
-        devices.tasks().extend([exchange, redial, internet, news]);
+        let back = tokio::spawn(follow_arrivals(Arc::downgrade(&devices), arrivals));
+        devices.tasks().extend([exchange, redial, internet, news, back]);
         if cfg.discover {
             devices.clone().start_discovery();
         }
@@ -1882,7 +1890,7 @@ impl Devices {
         id: DeviceId,
         addrs: &[SocketAddr],
         internet: bool,
-    ) -> FuturesUnordered<impl Future<Output = Option<(SocketAddr, QuicLink)>> + Send + 'static> {
+    ) -> FuturesUnordered<impl Future<Output = Option<(SocketAddr, QuicLink)>> + Send + 'static + use<>> {
         let member = self.members_only();
         let only: Trust = Arc::new(move |pk: &[u8; 32]| DeviceId::from_public_key(pk) == id && member(pk));
         let (endpoint, nets) = (self.endpoint.clone(), self.nets.clone());
@@ -1898,6 +1906,26 @@ impl Devices {
                 Some((addr, link.ok()?.ok()?))
             }
         })
+    }
+
+    /// The open connections made here, to `only` or to every device.
+    fn made_here(&self, only: Option<DeviceId>) -> Vec<QuicLink> {
+        let mut links: Vec<QuicLink> = self.links().values().cloned().collect();
+        links.extend(self.routed().iter().map(|(l, _)| l.clone()));
+        links.retain(|l| l.is_open() && only.is_none_or(|id| l.peer() == id));
+        links
+    }
+
+    /// The dial back to `id`, which made a connection from `from`; `None` while there is one to it from
+    /// here, or when it may not be dialed for this.
+    fn dial_back(
+        &self,
+        id: DeviceId,
+        from: SocketAddr,
+    ) -> Option<FuturesUnordered<impl Future<Output = Option<(SocketAddr, QuicLink)>> + Send + 'static + use<>>>
+    {
+        let linked = self.links().get(&id).is_some_and(QuicLink::is_open);
+        (!linked && self.addresses.may_dial_back(id, from)).then(|| self.dials(id, &[from], false))
     }
 
     /// Keeps `link`, just made to a saved address, if its device is still a member.
@@ -1999,6 +2027,13 @@ impl Devices {
     pub fn ways_to(&self, id: &DeviceId) -> Vec<(String, bool)> {
         let ways = self.chosen_ways(&[*id]).into_iter();
         ways.map(|(_, by, far)| (by.as_str().to_owned(), far)).collect()
+    }
+
+    /// Tests only: where the usual connection to `id` leads, while it looks open.
+    #[doc(hidden)]
+    pub fn usual_way_to(&self, id: &DeviceId) -> Option<SocketAddr> {
+        let links = self.links();
+        links.get(id).filter(|l| l.is_open()).map(QuicLink::remote_addr)
     }
 
     /// Tests only: ends the usual connection to `id`, as a network that went away would.
@@ -2456,6 +2491,7 @@ impl Devices {
                 continue;
             }
             self.addresses.linked(id);
+            self.addresses.found(id);
             if let Some(old) = old.filter(|_| stays) {
                 self.keep_for_folders(link, path);
                 self.note_seen(&g, id);
@@ -2517,6 +2553,10 @@ impl Devices {
             }
             if !further && !d.links().contains_key(&id) {
                 d.service.runs().gone(id);
+                // One that removed this device is not waiting for it.
+                if !link.closed_as_removed() {
+                    d.addresses.lost(id);
+                }
             }
             d.changed();
         });
@@ -3869,6 +3909,8 @@ struct Gate {
     pairing: PairingHost,
     /// Members that said their group changed, to ask for the news.
     group_changed: mpsc::UnboundedSender<DeviceId>,
+    /// Members that made a connection to this device, and from where.
+    came: mpsc::UnboundedSender<(DeviceId, SocketAddr)>,
     store: SharedStore,
     default_name: String,
     on_change: Arc<Mutex<Option<OnChange>>>,
@@ -3899,6 +3941,12 @@ impl Gate {
 
 #[async_trait::async_trait]
 impl PeerService for Gate {
+    fn connected(&self, peer: DeviceId, remote: SocketAddr) {
+        if self.member(peer) {
+            let _ = self.came.send((peer, remote));
+        }
+    }
+
     fn disconnected(&self, peer: DeviceId) {
         self.addresses.linked(peer);
     }
@@ -4037,6 +4085,7 @@ impl PeerService for Gate {
             group: self.group.clone(),
             pairing: self.pairing.clone(),
             group_changed: self.group_changed.clone(),
+            came: self.came.clone(),
             store: self.store.clone(),
             default_name: self.default_name.clone(),
             on_change: self.on_change.clone(),
@@ -4068,6 +4117,72 @@ async fn exchange_groups(devices: Weak<Devices>, mut changed: mpsc::UnboundedRec
     }
 }
 
+/// Closes those of `links` whose other end shows no sign of life ([`QuicLink::answers`]).
+async fn end_silent(links: Vec<QuicLink>) {
+    let ask = links.iter().map(|link| async move {
+        if !link.answers(OLD_LINK_ANSWERS).await {
+            link.close();
+        }
+    });
+    futures_util::future::join_all(ask).await;
+}
+
+/// `id` made a connection to this device, from `from`. The one this device has to it may be from before
+/// it started again or lost its network, and would look open until it idles out: it is asked for a sign,
+/// and closed when there is none. The new connection only makes this device ask, so nobody can end one
+/// that works. With no connection to it left, it is dialed where it came from.
+///
+/// Holds the devices only between the waits: whoever lets go of them wants the port back.
+async fn look_back(devices: &Weak<Devices>, id: DeviceId, from: SocketAddr) {
+    let Some(links) = devices.upgrade().map(|d| d.made_here(Some(id))) else {
+        return;
+    };
+    end_silent(links).await;
+    let Some(mut dials) = devices.upgrade().and_then(|d| d.dial_back(id, from)) else {
+        return;
+    };
+    while let Some(dialed) = dials.next().await {
+        if let (Some((addr, link)), Some(d)) = (dialed, devices.upgrade()) {
+            d.keep_dialed(&link, addr).await;
+        }
+    }
+}
+
+/// Runs [`look_back`] for each member that makes a connection to this device, once at a time for each.
+/// Ends with the devices.
+async fn follow_arrivals(
+    devices: Weak<Devices>,
+    mut arrivals: mpsc::UnboundedReceiver<(DeviceId, SocketAddr)>,
+) {
+    // Those being looked at, with where one that connected again meanwhile came from.
+    let looking: Arc<Mutex<HashMap<DeviceId, Option<SocketAddr>>>> = Arc::default();
+    while let Some((id, mut from)) = arrivals.recv().await {
+        {
+            let mut looking = looking.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(again) = looking.get_mut(&id) {
+                *again = Some(from);
+                continue;
+            }
+            looking.insert(id, None);
+        }
+        let (devices, looking) = (devices.clone(), looking.clone());
+        tokio::spawn(async move {
+            loop {
+                look_back(&devices, id, from).await;
+                let mut looking = looking.lock().unwrap_or_else(|p| p.into_inner());
+                // It started once more meanwhile: what was found out may be old already.
+                match looking.get_mut(&id).and_then(Option::take) {
+                    Some(again) => from = again,
+                    None => {
+                        looking.remove(&id);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+}
+
 /// Dials the saved addresses of members this device has no link to ([`Devices::redial`]): at start,
 /// then when the next one is due, and at once when one is back or has new addresses, or a person asks. Ends
 /// with the devices.
@@ -4095,14 +4210,52 @@ async fn redial_saved(devices: Weak<Devices>, book: Arc<AddressBook>) {
     }
 }
 
+/// What to do after a look at this device's networks and its sleep.
+#[derive(Debug, PartialEq, Eq)]
+struct Awake {
+    /// Look for the devices that are not connected as after a start.
+    start_over: bool,
+    /// Ask the connections from before for a sign.
+    ask: bool,
+}
+
+/// This device is `on` a network, its networks changed (`moved`), and this much time went by since the
+/// last look, [`INTERNET_EVERY`] on a device that stays awake.
+fn awake(on: bool, moved: bool, gone: Duration) -> Awake {
+    Awake {
+        start_over: gone > SLEPT_LONG,
+        // With no network there is no sign to wait for, and the network may be back in a moment.
+        ask: on && (moved || gone > SLEPT),
+    }
+}
+
 /// Follows whether a pair may use the internet. While none may, not even a paused one, no
 /// connection to a public address stays open ([`Devices::close_beyond_home`]). Once one may, the
-/// devices that are not connected are looked for at once. Ends with the devices.
+/// devices that are not connected are looked for at once.
+///
+/// Follows this device's own networks and its sleep too. After a change of networks or a sleep the
+/// connections from before are asked for a sign, and after a change or a long sleep the devices that are
+/// not connected are looked for at once. Ends with the devices.
 async fn follow_internet(devices: Weak<Devices>) {
     let mut before = None;
     loop {
+        // The wall clock: on some systems the other one stops during sleep.
+        let looked = std::time::SystemTime::now();
         tokio::time::sleep(INTERNET_EVERY).await;
         let Some(d) = devices.upgrade() else { return };
+        let gone = looked.elapsed().unwrap_or_default();
+        let on = d.addresses.on_a_network();
+        let moved = d.addresses.moved();
+        let after = awake(on, moved, gone);
+        if after.start_over {
+            d.addresses.start_over();
+        } else if moved {
+            // The waits started over when the change was noticed.
+            d.addresses.news.notify_one();
+        }
+        if after.ask {
+            tokio::spawn(end_silent(d.made_here(None)));
+        }
         let (dials, open) = {
             let s = d.store.lock();
             let ask = |paused| crate::reach::ask_internet(&s, paused);
@@ -4291,6 +4444,7 @@ mod tests {
         let group = fresh_group(&key, "Phone", &dir.path().join("group.json")).unwrap();
         let book = Arc::new(AddressBook::new(store.clone(), Nets::system(), None));
         let no_folder = |_: &Pair| unreachable!("no folder is opened");
+        let (came, mut arrivals) = mpsc::unbounded_channel();
         let gate = Gate {
             inner: Arc::new(DeviceService::new(store.clone(), no_folder, |_, _, _| {})),
             addresses: book.clone(),
@@ -4298,11 +4452,15 @@ mod tests {
             group: Arc::new(Mutex::new(group)),
             pairing: Arc::default(),
             group_changed: mpsc::unbounded_channel().0,
+            came,
             store,
             default_name: "Phone".into(),
             on_change: Arc::default(),
         };
         let member = DeviceId::from_public_key(&[7; 32]);
+        // While a code is open a stranger gets as far as this: nothing is looked at for it.
+        gate.connected(member, "192.168.1.2:2222".parse().unwrap());
+        assert!(arrivals.try_recv().is_err());
         assert!(book.hear(member));
         assert_eq!(vec![member], book.take_heard());
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -4314,6 +4472,20 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert!(book.hear(member));
         assert_eq!(vec![member], book.take_heard());
+    }
+
+    #[test]
+    fn after_a_sleep_connections_are_asked_and_after_a_long_one_devices_are_looked_for() {
+        let look = |on, moved, secs| {
+            let a = awake(on, moved, Duration::from_secs(secs));
+            (a.start_over, a.ask)
+        };
+        assert_eq!((false, false), look(true, false, 5), "awake all the time");
+        assert_eq!((false, true), look(true, true, 5), "another network");
+        assert_eq!((false, true), look(true, false, 60), "a short sleep");
+        assert_eq!((true, true), look(true, false, 3600), "a long one");
+        assert_eq!((false, false), look(false, true, 60), "no network yet");
+        assert_eq!((true, false), look(false, false, 3600));
     }
 
     #[test]
