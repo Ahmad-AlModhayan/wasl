@@ -548,9 +548,9 @@ pub(crate) fn put_reading(conn: &Connection, pair_id: &str, peer: &str, note: Re
     }
     for k in &note.used {
         conn.prepare_cached(
-            "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND key = ?3 AND what = 1",
+            "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND key = ?3 AND what = ?4",
         )?
-        .execute(params![pair_id, peer, k])?;
+        .execute(params![pair_id, peer, k, CAME])?;
     }
     if let Some(ask) = &note.ask {
         put_asked_about(conn, pair_id, peer, ask)?;
@@ -566,8 +566,8 @@ pub(crate) fn put_reading(conn: &Connection, pair_id: &str, peer: &str, note: Re
         None => {
             holds.from.remove(peer);
             conn.execute(
-                "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND (came = 0 OR NOT ?3)",
-                params![pair_id, peer, note.unfinished],
+                "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND (what <> ?4 OR NOT ?3)",
+                params![pair_id, peer, note.unfinished, CAME],
             )?;
         }
     }

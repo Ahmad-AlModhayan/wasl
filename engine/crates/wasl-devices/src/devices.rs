@@ -56,7 +56,9 @@ use wasl_proto::{
     devices::{UNNAMED_DEVICE, fit_name},
 };
 use wasl_proto::{Note, RetryPolicy};
-use wasl_store::{Answer, LogValue, NewOffer, OfferState, Pair, RunStats, SharedStore, StopAt};
+use wasl_store::{
+    Answer, EventLevel, LogValue, NewOffer, OfferState, Pair, RunEvent, RunStats, SharedStore, StopAt,
+};
 
 use crate::addresses::AddressBook;
 use crate::status::{DeviceInfo, DevicePort, LinkPath, OfferInfo, OfferStatus, PairSharing};
@@ -75,13 +77,14 @@ pub const NOT_IN_GROUP: &str =
 const MAX_OF_A_NAME: usize = 8;
 
 /// Which of two failures at addresses of one name, each with its place in the list, a person is
-/// told: that a device is there but too old, or this one is, then that one was reset, else the
-/// later address's.
+/// told: that a device is there but too old, or this one is, then that one was reset or removed, else
+/// the later address's.
 fn telling(a: (usize, ConnectError), b: (usize, ConnectError)) -> (usize, ConnectError) {
     let weight = |(at, e): &(usize, ConnectError)| {
         let said = match e {
             ConnectError::NeedsUpdate(_) => 2,
             ConnectError::WasReset(_) => 1,
+            ConnectError::Removed(_) => 1,
             ConnectError::Failed(_) => 0,
         };
         (said, *at)
@@ -115,6 +118,8 @@ pub enum ConnectError {
     /// The key was refused, and the address or the key says why: one of the two devices was reset
     /// since they were paired. It only names the refusal; nothing is trusted or removed by it.
     WasReset(Box<DeviceWasReset>),
+    /// The device answered, and its group removed this one. In the engine's English.
+    Removed(String),
     /// Anything else, in the engine's English.
     Failed(String),
 }
@@ -124,7 +129,7 @@ impl std::fmt::Display for ConnectError {
         match self {
             ConnectError::NeedsUpdate(n) => f.write_str(&n.words.text),
             ConnectError::WasReset(r) => f.write_str(&r.words.text),
-            ConnectError::Failed(m) => f.write_str(m),
+            ConnectError::Removed(m) | ConnectError::Failed(m) => f.write_str(m),
         }
     }
 }
@@ -140,8 +145,20 @@ impl From<String> for ConnectError {
 /// A pair with no device share: nothing to sync, and nothing to preview.
 pub const NOT_SHARED: &str = "This pair isn't shared with any device yet.";
 /// A run that found no device to sync with: none connected that has this folder (#148).
-pub const NO_PEER: &str =
-    "No device that syncs this folder is connected. Add a device, or offer this folder to one.";
+pub const NO_PEER: &str = wasl_proto::NO_PEER;
+
+/// Most names of a clash that a run's report lists one by one.
+const MAX_CLASH_EVENTS: usize = 100;
+
+/// Whether a run that says `message` found no device to sync with.
+fn found_nobody(message: &str) -> bool {
+    [
+        NO_PEER,
+        wasl_proto::DEVICE_REMOVED,
+        wasl_proto::DEVICE_REMOVED_ADD,
+    ]
+    .contains(&message)
+}
 
 /// The UDP port a device listens on unless its person chose another: the same after every start,
 /// so an address another device saved, or a firewall rule, keeps working. Below the ports systems
@@ -331,11 +348,12 @@ fn bind(
     listen: SocketAddr,
     key: &DeviceKey,
     trust: &Trust,
+    removed: &Trust,
     admit: &Admit,
 ) -> Result<(Endpoint, bool), QuicError> {
     let start = std::time::Instant::now();
     loop {
-        match Endpoint::bind_admitting(listen, key, trust.clone(), Some(admit.clone())) {
+        match Endpoint::bind_admitting(listen, key, trust.clone(), removed.clone(), Some(admit.clone())) {
             // Windows answers "access denied" for a port another program holds alone or the
             // system set aside.
             Err(QuicError::Bind(e))
@@ -350,7 +368,8 @@ fn bind(
                     continue;
                 }
                 let any = SocketAddr::new(listen.ip(), 0);
-                return Endpoint::bind_admitting(any, key, trust.clone(), Some(admit.clone()))
+                let (trust, removed) = (trust.clone(), removed.clone());
+                return Endpoint::bind_admitting(any, key, trust, removed, Some(admit.clone()))
                     .map(|e| (e, true));
             }
             other => return other.map(|e| (e, false)),
@@ -443,6 +462,10 @@ struct Rest {
     more: bool,
     /// The last round left something a device has: it couldn't be fetched, or the run was stopped.
     lacks: bool,
+    /// The names the last round left out until a person renames one of them.
+    clashes: Vec<String>,
+    /// Those are all the last round left: every other file is as the devices have it.
+    only_clashes: bool,
 }
 
 impl Rest {
@@ -517,14 +540,28 @@ pub struct Devices {
     service: Arc<DeviceService>,
     /// Members that refuse this device a folder only for the way it asks, and the way it asked by.
     refused_by: Mutex<HashMap<(String, DeviceId), FindBy>>,
+    /// Members that said they removed this device ([`Devices::heard_removed`]).
+    removed_by: Mutex<HashSet<DeviceId>>,
     /// This device is on a metered network (mobile data): ask peers to compress harder.
     metered: AtomicBool,
     /// Told when arrivals, offers or names change (see [`Devices::on_change`]).
     on_change: Arc<Mutex<Option<OnChange>>>,
 }
 
-/// The store setting set when a member of the group refused this device's key as removed.
+/// The store setting set when a member of the group refused this device's key as removed: that
+/// member's ID, or `1` when it was said while a device was being added.
 const REMOVED_SETTING: &str = "device_removed";
+/// Set when the start after that gave this device a new key and a group of its own: its folders go on
+/// saying that it was removed until it has a device to sync with again.
+const WAS_REMOVED_SETTING: &str = "device_was_removed";
+
+/// Whether [`REMOVED_SETTING`] holds for a device with the group `g`. The word of a device that turned
+/// out to be a removed one itself doesn't: it could say so of any device that hadn't heard yet.
+fn removal_stands(setting: Option<String>, g: &GroupOps) -> bool {
+    setting
+        .filter(|v| !v.is_empty())
+        .is_some_and(|by| DeviceId::parse(&by).map_or(true, |id| !g.state().removed().contains(&id)))
+}
 
 /// The zstd level to ask a peer for over `path` (docs/COMPRESSION.md §2.3).
 pub fn compression_level(path: LinkPath, metered: bool) -> u8 {
@@ -561,12 +598,8 @@ impl Devices {
         // members. It can be invited again as a new device (wasl#13).
         // A device that was told it is removed (a peer refused its old key, see
         // [`Devices::note_removed`]) takes the same way out at its next start.
-        let told_removed = store
-            .lock()
-            .setting(REMOVED_SETTING)
-            .ok()
-            .flatten()
-            .is_some_and(|v| !v.is_empty());
+        let told = store.lock().setting(REMOVED_SETTING).ok().flatten();
+        let told_removed = removal_stands(told, &group);
         let removed = group.state().removed().contains(&key.id());
         let group = if group.state().trusts_key(&key.public()) && !told_removed {
             group
@@ -580,6 +613,10 @@ impl Devices {
                 store
                     .lock()
                     .forget_former_devices(None)
+                    .map_err(|e| e.to_string())?;
+                store
+                    .lock()
+                    .set_setting(WAS_REMOVED_SETTING, "1")
                     .map_err(|e| e.to_string())?;
             } else {
                 for d in group.state().devices() {
@@ -608,10 +645,16 @@ impl Devices {
                 && (g.lock().unwrap_or_else(|p| p.into_inner()).state().trusts_key(pk)
                     || open.lock().unwrap_or_else(|p| p.into_inner()).is_some())
         });
+        // Who is told that it was removed: only by a member, for the rest its word says nothing.
+        let g = group.clone();
+        let removed: Trust = Arc::new(move |pk: &[u8; 32]| {
+            let g = g.lock().unwrap_or_else(|p| p.into_inner());
+            g.state().trusts_key(&me) && g.state().removed().contains(&DeviceId::from_public_key(pk))
+        });
         let tried = chosen_port(&store).unwrap_or(cfg.listen.port());
         let listen = SocketAddr::new(cfg.listen.ip(), tried);
         let (endpoint, taken) =
-            bind(listen, &key, &trust, &admitting(&store, &cfg.nets)).map_err(|e| e.to_string())?;
+            bind(listen, &key, &trust, &removed, &admitting(&store, &cfg.nets)).map_err(|e| e.to_string())?;
         let port = StartPort {
             configured: cfg.listen.port(),
             tried,
@@ -702,6 +745,13 @@ impl Devices {
             tasks: Mutex::new(Vec::new()),
             metered: AtomicBool::new(false),
             on_change,
+            removed_by: Mutex::default(),
+        });
+        let me = Arc::downgrade(&devices);
+        devices.endpoint.on_removed(move |by| {
+            if let Some(d) = me.upgrade() {
+                d.heard_removed(by);
+            }
         });
         devices.note_members();
         devices.finish_stopped_join();
@@ -859,6 +909,53 @@ impl Devices {
             .map_err(|e| e.to_string())
     }
 
+    /// `by` proved its key and said that its group removed this device. Only a member's word counts.
+    fn heard_removed(&self, by: DeviceId) {
+        if by == self.key.id() || self.group().state().device(&by).is_none() {
+            return;
+        }
+        let new = self.removed_by().insert(by);
+        let _ = self.store.lock().set_setting(REMOVED_SETTING, &by.to_string());
+        if new {
+            self.changed();
+        }
+    }
+
+    /// `by` serves this device after all: what it said before doesn't hold.
+    fn withdraw_removal(&self, by: DeviceId) {
+        if !self.removed_by().remove(&by) {
+            return;
+        }
+        {
+            let s = self.store.lock();
+            let said = s.setting(REMOVED_SETTING).ok().flatten();
+            if said == Some(by.to_string()) {
+                let _ = s.set_setting(REMOVED_SETTING, "");
+            }
+        }
+        self.changed();
+    }
+
+    /// The members that said they removed this device, since it started.
+    fn removed_by(&self) -> std::sync::MutexGuard<'_, HashSet<DeviceId>> {
+        self.removed_by.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether this device was removed from its group and has no other yet: another member said so, or
+    /// the group's own news did. `Some(true)` once the restart after that gave it a new key, with
+    /// which it can be added again.
+    pub fn was_removed(&self) -> Option<bool> {
+        let g = self.group();
+        let s = self.store.lock();
+        let setting = |key| s.setting(key).ok().flatten();
+        if !g.state().trusts_key(&self.key.public()) || removal_stands(setting(REMOVED_SETTING), &g) {
+            return Some(false);
+        }
+        setting(WAS_REMOVED_SETTING)
+            .is_some_and(|v| !v.is_empty())
+            .then_some(true)
+    }
+
     /// Whether `host` is the one answering pairing rounds now.
     pub fn pairing_host_is(&self, host: &Arc<dyn PeerService>) -> bool {
         self.pairing
@@ -983,6 +1080,7 @@ impl Devices {
         save_group(&self.group_path, &g)?;
         self.know(&g, DeviceId::from_public_key(&pk))?;
         drop(g);
+        let _ = self.store.lock().set_setting(WAS_REMOVED_SETTING, "");
         self.announce_group(None);
         Ok(op)
     }
@@ -1111,11 +1209,12 @@ impl Devices {
             .into_iter()
             .collect();
         let syncing = self.syncing_devices();
+        let removed_by = self.removed_by().clone();
         self.members()
             .into_iter()
             .map(|m| {
                 let id = m.id.to_string();
-                device_status(
+                let status = device_status(
                     &DeviceFacts {
                         id: &id,
                         name: &m.name,
@@ -1126,7 +1225,12 @@ impl Devices {
                         now,
                     },
                     lang,
-                )
+                );
+                if removed_by.contains(&m.id) {
+                    wasl_proto::removed_this_device(status, lang)
+                } else {
+                    status
+                }
             })
             .collect()
     }
@@ -1161,6 +1265,7 @@ impl Devices {
     pub fn with_peers(&self, statuses: Vec<FolderStatus>, lang: Lang) -> Vec<FolderStatus> {
         let devices = self.device_statuses(lang);
         let there = self.connected();
+        let removed = self.was_removed();
         let known: HashSet<String> = {
             let notes: HashMap<String, bool> = self
                 .store
@@ -1214,6 +1319,9 @@ impl Devices {
                     Some(p) => wasl_proto::with_route(status, p.find_by, reached, only_devices, lang),
                     None => status,
                 };
+                if let Some(restarted) = removed {
+                    return wasl_proto::with_removal(status, restarted, only_devices, lang);
+                }
                 let status = match other_way {
                     Some((name, which)) => {
                         wasl_proto::with_other_way(status, &name, which, only_devices, lang)
@@ -1581,8 +1689,10 @@ impl Devices {
             self.close_untrusted(&g);
             // A device whose adding no longer counts, its adder being removed, is on no list of
             // removed devices, but was a member.
-            self.endpoint
-                .close_accepted(|id| before.device(id).is_none() || g.state().device(id).is_some());
+            self.endpoint.close_accepted(
+                |id| before.device(id).is_none() || g.state().device(id).is_some(),
+                |_| false,
+            );
         }
         if g.heads() != heads {
             // New operations, counting or waiting for their parents: kept across restarts.
@@ -1609,6 +1719,11 @@ impl Devices {
     pub async fn exchange_group(&self, link: &QuicLink) -> Result<bool, String> {
         let heads = self.group().heads();
         let ops = link.group_ops(heads).await.map_err(|e| e.to_string())?;
+        // Only a member gets that answer. A connection alone says nothing: while a code is open, any
+        // device gets one.
+        if link.is_open() {
+            self.withdraw_removal(link.peer());
+        }
         let changed = if ops.is_empty() {
             false
         } else {
@@ -1844,7 +1959,8 @@ impl Devices {
             *g = joined;
             self.close_untrusted(&g);
             // Members of the group this device left, which the new one never heard of.
-            self.endpoint.close_accepted(|id| g.state().device(id).is_some());
+            self.endpoint
+                .close_accepted(|id| g.state().device(id).is_some(), |_| false);
             (same, g.state().removed().to_vec())
         };
         self.forget_strangers_addresses();
@@ -1855,7 +1971,12 @@ impl Devices {
             }
         }
         // A new group makes an earlier "you were removed" note moot.
-        let _ = self.store.lock().set_setting(REMOVED_SETTING, "");
+        {
+            let s = self.store.lock();
+            let _ = s.set_setting(REMOVED_SETTING, "");
+            let _ = s.set_setting(WAS_REMOVED_SETTING, "");
+        }
+        self.removed_by().clear();
         if self.note_members() {
             self.changed();
         }
@@ -2018,23 +2139,33 @@ impl Devices {
         if !here {
             members.clear();
         }
+        // Said to those the group removed, by a member only.
+        let removed = g.state().removed();
+        let close = |link: &QuicLink| {
+            if here && removed.contains(&link.peer()) {
+                link.close_removed();
+            } else {
+                link.close();
+            }
+        };
         self.links().retain(|id, link| {
             let keep = members.contains(id);
             if !keep {
-                link.close();
+                close(link);
             }
             keep
         });
         self.routed().retain(|(link, _)| {
             let keep = members.contains(&link.peer());
             if !keep {
-                link.close();
+                close(link);
             }
             keep
         });
-        let removed = g.state().removed();
-        self.endpoint
-            .close_accepted(|id| here && (members.contains(id) || !removed.contains(id)));
+        self.endpoint.close_accepted(
+            |id| here && (members.contains(id) || !removed.contains(id)),
+            |id| here && removed.contains(id),
+        );
     }
 
     /// Whether `pk` belongs to a member of the group.
@@ -2256,6 +2387,7 @@ impl Devices {
                     Lang::En,
                 )))
             }
+            QuicError::Removed { .. } => ConnectError::Removed(said),
             _ => ConnectError::Failed(said),
         }
     }
@@ -2368,6 +2500,9 @@ impl Devices {
             let Some(d) = me.upgrade() else { return };
             d.note_seen(&d.group(), link.peer());
             d.note_refused_by_closing(&link);
+            if link.closed_as_removed() {
+                d.heard_removed(link.peer());
+            }
             d.addresses.linked(link.peer());
             d.links().retain(|_, l| l.is_open());
             let id = link.peer();
@@ -2607,7 +2742,7 @@ impl Devices {
             rest.waits = !planned && !run.is_stopped() && (rest.waits || cut);
         }
         if by_hand && !run.is_stopped() {
-            let alone = result.message.as_deref() == Some(NO_PEER);
+            let alone = result.message.as_deref().is_some_and(found_nobody);
             let broke_off = result.error_kind.is_some_and(ErrorKind::transient);
             place.unfinished = alone || broke_off || rest.waits || rest.more;
             // Not for a file that waits to be read: that can go on for good.
@@ -2638,7 +2773,7 @@ impl Devices {
             ],
         );
         if whole {
-            self.record(pair, &result, ignored, trigger);
+            self.record(pair, &result, &rest, ignored, trigger);
         }
         if dropped {
             // The round that was left out is due as soon as the conditions allow it.
@@ -2765,9 +2900,9 @@ impl Devices {
 
     /// A pair synced only with devices records its runs like a Drive pair (a Drive-and-devices
     /// pair's status comes from its Drive run).
-    fn record(&self, pair: &Pair, outcome: &RunOutcome, ignored: u32, trigger: Trigger) {
+    fn record(&self, pair: &Pair, outcome: &RunOutcome, rest: &Rest, ignored: u32, trigger: Trigger) {
         if outcome.status == RunStatus::Skipped {
-            if outcome.message.as_deref() == Some(NO_PEER) {
+            if outcome.message.as_deref().is_some_and(found_nobody) {
                 self.nobody_to_retry_with(pair, |k| k != ErrorKind::Other);
             }
             return;
@@ -2775,7 +2910,7 @@ impl Devices {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
-        let s = self.store.lock();
+        let mut s = self.store.lock();
         let Ok(Some(current)) = s.get_pair(&pair.id) else {
             return;
         };
@@ -2795,6 +2930,17 @@ impl Devices {
             });
         stats.ignored = ignored;
         if s.start_run(&run_id, &pair.id, trigger.as_str(), now).is_ok() {
+            let left_out = rest.clashes.iter().take(MAX_CLASH_EVENTS).map(|name| RunEvent {
+                at: now,
+                level: EventLevel::Warn,
+                action: wasl_proto::words::EVENT_NAME_CLASH.into(),
+                key: Some(name.clone()),
+                message: wasl_proto::words::names_clash_message(std::slice::from_ref(name)),
+                detail: None,
+                bytes: 0,
+                words: None,
+            });
+            let _ = s.append_events(&run_id, &left_out.collect::<Vec<_>>());
             let failure = outcome.error_kind.filter(|_| outcome.status == RunStatus::Failed);
             let _ = s.finish_run_with_kind(
                 &run_id,
@@ -2824,7 +2970,20 @@ impl Devices {
             st.last_error = None;
             st.last_error_kind = None;
             st.consecutive_failures = 0;
-        } else if outcome.status != RunStatus::Blocked {
+        } else if outcome.status == RunStatus::Blocked {
+            // The question is kept with the folder. Names that clash wait beside it.
+            let clash = |m: &String| wasl_proto::words::names_clash(m).is_some();
+            if !rest.clashes.is_empty() {
+                st.last_error = Some(wasl_engine::same_names_note(&rest.clashes));
+                st.last_error_kind = Some(ErrorKind::Other);
+            } else if st.last_error.as_ref().is_some_and(clash) {
+                (st.last_error, st.last_error_kind) = (None, None);
+            }
+        } else {
+            if rest.only_clashes {
+                // The other files are in step, and the folder says so.
+                st.last_success_at = Some(now);
+            }
             st.last_error = outcome.message.clone();
             st.last_error_kind = outcome.error_kind;
             st.consecutive_failures = match (early, same_sort) {
@@ -3157,6 +3316,7 @@ impl Devices {
     ) -> (RunOutcome, u32, bool) {
         let left = AtomicBool::new(false);
         (rest.waits, rest.more, rest.held, rest.lacks) = (false, false, false, false);
+        (rest.clashes, rest.only_clashes) = (Vec::new(), false);
         let (outcome, ignored) = self.sync_over_links(pair, &left, rest, run).await;
         (outcome, ignored, left.into_inner())
     }
@@ -3345,6 +3505,10 @@ impl Devices {
                 scan.ignored,
             );
         }
+        clashes.sort();
+        clashes.dedup();
+        // Kept for a run that stops to ask as well: they wait for the person at the same time.
+        rest.clashes.clone_from(&clashes);
         // What changed here since each device was last told, in this run or an earlier one. Waited for:
         // a phone may stop this app as soon as the run is over.
         self.tell_news(Some(&pair.id)).await;
@@ -3359,7 +3523,12 @@ impl Devices {
         }
         if rest.synced_with.is_empty() && rest.failed.is_empty() {
             // Nothing was synced: no device that has this folder is connected (#148).
-            return (outcome(RunStatus::Skipped, Some(NO_PEER.into())), scan.ignored);
+            let why = match self.was_removed() {
+                Some(false) => wasl_proto::DEVICE_REMOVED,
+                Some(true) => wasl_proto::DEVICE_REMOVED_ADD,
+                None => NO_PEER,
+            };
+            return (outcome(RunStatus::Skipped, Some(why.into())), scan.ignored);
         }
         // Nothing is uploaded: what changed here reaches the others when they pull from it.
         let mut message = format!(
@@ -3402,14 +3571,18 @@ impl Devices {
             message = format!("{message}. {}", note.text);
             summary.warn(note.clone());
         }
-        clashes.sort();
-        clashes.dedup();
         if !clashes.is_empty() {
             // ADR-0004 rule 2: named until one of them is renamed.
             let note = wasl_engine::same_names_note(&clashes);
             message = format!("{message}. {note}");
             summary.warn(Note::about("note.names_read_the_same", &clashes, note));
         }
+        rest.only_clashes = !clashes.is_empty()
+            && open_here.is_empty()
+            && unread.is_empty()
+            && rest.failed.is_empty()
+            && !rest.waits
+            && !rest.more;
         // The cause the person can do something about comes first.
         let kind = if !clashes.is_empty() {
             Some(ErrorKind::Other)
@@ -3432,7 +3605,8 @@ impl Devices {
                 .iter()
                 .map(|(id, (_, e))| format!("{}: {e}", name(id)));
             message = format!(
-                "{message}; couldn't sync with {}",
+                "{message}{}{}",
+                wasl_proto::words::NOT_WITH,
                 why.collect::<Vec<_>>().join("; ")
             );
         }
@@ -3976,11 +4150,8 @@ fn save_group(path: &Path, g: &GroupOps) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// The end of a removed device's connection, and an answer that was still on its way, can come
-    /// after the removal cleared what was kept about it. Neither writes a row again.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn what_ends_after_a_removal_writes_nothing_about_the_device() {
-        let dir = tempfile::tempdir().unwrap();
+    /// Two devices of one group on loopback, not connected yet.
+    fn two_members(dir: &Path) -> (Arc<Devices>, Arc<Devices>) {
         let open = |name: &str| {
             let cfg = DeviceConfig {
                 listen: "127.0.0.1:0".parse().unwrap(),
@@ -3989,17 +4160,56 @@ mod tests {
                 nets: Nets::new(Arc::new(|| Ok(Vec::new())), Arc::new(|_| None))
                     .with_loopback_as("192.168.1.3".parse().unwrap()),
             };
-            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+            std::fs::create_dir_all(dir.join(name)).unwrap();
             let no_folder = Arc::new(|_: &Pair| unreachable!("no folder is opened"));
             let store = SharedStore::new(wasl_store::Store::open_in_memory().unwrap());
             let keys = wasl_net::MemoryKeyStore::default();
-            Devices::open(&dir.path().join(name), &keys, store, no_folder, name, &cfg)
+            Devices::open(&dir.join(name), &keys, store, no_folder, name, &cfg)
                 .unwrap()
                 .0
         };
         let (a, b) = (open("Desktop"), open("Phone"));
         a.add_member(b.public_key(), "Phone", 1).unwrap();
         b.join(&a.group_ops(), &a.public_key()).unwrap();
+        (a, b)
+    }
+
+    /// A member that said it removed this device and then serves it after all: what it said is taken
+    /// back, also for the next start, and the apps hear of it. Not over the wire: this device calls back
+    /// by itself, so there the claim may stand for some milliseconds only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_that_does_not_hold_is_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = two_members(dir.path());
+        let noted = || {
+            b.store
+                .lock()
+                .setting(REMOVED_SETTING)
+                .unwrap()
+                .unwrap_or_default()
+        };
+        b.heard_removed(a.id());
+        assert_eq!(Some(false), b.was_removed());
+        assert_eq!(a.id().to_string(), noted());
+
+        let last_told = Arc::new(Mutex::new(None));
+        let (told, of) = (last_told.clone(), Arc::downgrade(&b));
+        b.on_change(Arc::new(move || {
+            let said = of.upgrade().map(|d| d.removed_by().len());
+            *told.lock().unwrap() = said;
+        }));
+        assert_eq!(a.id(), b.connect(a.local_addr().unwrap()).await.unwrap());
+        assert_eq!(None, b.was_removed());
+        assert_eq!("", noted());
+        assert_eq!(Some(0), *last_told.lock().unwrap(), "the apps hear of it");
+    }
+
+    /// The end of a removed device's connection, and an answer that was still on its way, can come
+    /// after the removal cleared what was kept about it. Neither writes a row again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_ends_after_a_removal_writes_nothing_about_the_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = two_members(dir.path());
         assert_eq!(b.id(), a.connect(b.local_addr().unwrap()).await.unwrap());
         let link = a.links()[&b.id()].clone();
         a.exchange_group(&link).await.unwrap();

@@ -52,7 +52,8 @@ it. It ends with one of these codes:
 `wasl agent run` is the exception: it ends with the code of the program it ran.
 
 `wasl problems` (and `wasl problems --json`) ends with 6 when it lists anything: a sign-in that
-ended, a folder that stopped or failed, a conflict, an agent's changes waiting for you, or a new device waiting to be kept. It ends
+ended, a folder that stopped, failed or needs a file renamed, this device having been removed from
+your devices, a conflict, an agent's changes waiting for you, or a new device waiting to be kept. It ends
 with 0 when it lists nothing, so a script can ask with the code alone:
 
 ```bash

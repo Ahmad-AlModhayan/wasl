@@ -323,6 +323,19 @@ impl Handler for Fake {
                         .map(|pair| {
                             let status = with_status.then(|| {
                                 let mut s = canned_status(&pair.id, &pair.name, words_lang);
+                                let said = pair.status.last_error.as_deref();
+                                if let Some(names) = said.and_then(wasl_proto::words::names_clash) {
+                                    let v = wasl_proto::Values::default().folder(&pair.name).file(names);
+                                    let key = "folder.names_clash";
+                                    s.needs_you = vec![wasl_proto::words::render(
+                                        key,
+                                        &v,
+                                        words_lang,
+                                        None,
+                                        &[],
+                                        &mut |_| {},
+                                    )];
+                                }
                                 // As the daemon does for a passing failure it is retrying.
                                 if pair.status.last_status == Some(RunStatus::Failed)
                                     && pair.status.last_error_kind.is_some_and(|k| k.transient())
@@ -1442,6 +1455,35 @@ async fn problems_leaves_out_a_failure_the_engine_is_retrying() {
         Some((RunStatus::Failed, wasl_proto::ErrorKind::NotFound, "gone".into()));
     let r = wasl(d.dir.path(), "en", &["problems", "--json"]).await;
     assert_eq!(vec!["failed"; 2], failed_pairs(&r.stdout), "{}", r.stdout);
+}
+
+/// Two names that clash ask for a new name: the sync's own line and `problems` say which.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_that_clash_are_a_problem_that_names_them() {
+    let d = start();
+    d.fake.all_kept.store(true, std::sync::atomic::Ordering::SeqCst);
+    d.fake
+        .with_status
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let clash = wasl_proto::words::names_clash_message(&["Song.mp3".into(), "song.mp3".into()]);
+    *d.fake.photos_run.lock().unwrap() = Some((
+        RunStatus::Partial,
+        wasl_proto::ErrorKind::Other,
+        format!("0 change(s) here, 5 received from 1 device(s). {clash}"),
+    ));
+    let r = wasl(d.dir.path(), "en", &["sync", "photos"]).await;
+    assert!(r.stdout.contains("Song.mp3, song.mp3"), "{}", r.stdout);
+    assert!(!r.stdout.contains("try again"), "{}", r.stdout);
+    for (lang, says) in [("en", "clash"), ("ar", "متعارضة")] {
+        let r = wasl(d.dir.path(), lang, &["problems"]).await;
+        assert!(r.stdout.contains(says), "{lang}: {}", r.stdout);
+        assert_eq!(6, r.code, "{}{}", r.stdout, r.stderr);
+        assert!(r.stdout.contains("Song.mp3, song.mp3"), "{}", r.stdout);
+    }
+    let r = wasl(d.dir.path(), "en", &["problems", "--json"]).await;
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!("needs_you", v["pairs"][0]["problem"]);
+    assert_eq!("folder.names_clash", v["pairs"][0]["words"]["key"]);
 }
 
 /// A run's cause stays out of the line but shows behind `--details`, redacted; a partial run says how

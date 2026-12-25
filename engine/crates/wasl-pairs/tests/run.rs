@@ -557,7 +557,7 @@ async fn both_sides_say_a_folder_is_syncing_while_a_file_comes() {
     peer.run(Trigger::Manual).await;
     let there = status(&peer);
     assert_eq!(FolderState::Waiting, there.state, "{there:?}");
-    assert_eq!("Phone doesn't have everything in Shared yet.", there.words.text);
+    assert_eq!("Shared isn't up to date on Phone yet.", there.words.text);
     a.run(Trigger::Manual).await;
     assert_eq!(FolderState::Synced, status(&peer).state);
 }
@@ -584,10 +584,7 @@ async fn a_stop_ends_what_comes_from_a_device_at_once() {
         assert_eq!(None, a.engine.progress("p"));
         if route == Route::Devices {
             let now = status(&a);
-            assert_eq!(
-                "Phone doesn't have everything in Shared yet.", now.words.text,
-                "{now:?}"
-            );
+            assert_eq!("Shared isn't up to date on Phone yet.", now.words.text, "{now:?}");
         }
         // "Sync now" gets it after all.
         a.store.lock().set_setting("speed_limit_down", "0").unwrap();
@@ -647,4 +644,233 @@ async fn a_start_that_was_stopped_agrees_to_no_later_deletions() {
     std::fs::remove_file(a.root.join("theirs.txt")).unwrap();
     let r = a.run(Trigger::Manual).await;
     assert_eq!(RunStatus::Blocked, r.outcome.status, "{r:?}");
+}
+
+// What is asked, what is on its way, and names that clash, all in one folder.
+
+/// Two devices with the same 100 files, `f0.txt` to `f99.txt`; both have run.
+async fn a_hundred(route: Route) -> (Arc<Node>, Node) {
+    let a = Arc::new(node("Phone", route));
+    for i in 0..100 {
+        std::fs::write(a.root.join(format!("f{i}.txt")), format!("file {i}")).unwrap();
+    }
+    a.run(Trigger::Manual).await;
+    let peer = with_a_peer(&a).await;
+    a.run(Trigger::Manual).await;
+    peer.run(Trigger::Manual).await;
+    assert_eq!((101, 101), (count(&a), count(&peer)));
+    (a, peer)
+}
+
+fn count(n: &Node) -> usize {
+    std::fs::read_dir(&n.root).unwrap().count()
+}
+
+impl Node {
+    fn remove(&self, files: std::ops::Range<usize>) {
+        for i in files {
+            std::fs::remove_file(self.root.join(format!("f{i}.txt"))).unwrap();
+        }
+    }
+    /// The words of what waits for the person here.
+    fn asks(&self) -> Vec<String> {
+        status(self).needs_you.into_iter().map(|w| w.key).collect()
+    }
+    fn stop_id(&self) -> Option<String> {
+        self.store.lock().shown_id("p").unwrap()
+    }
+    async fn restore(&self) -> u32 {
+        self.pairs
+            .restore_deletions(&self.engine, Some(&self.devices), "p", self.stop_id().as_deref())
+            .await
+            .unwrap()
+    }
+}
+
+const ASKS: &str = "folder.needs_approval";
+
+/// Files gone from here wait for the person while others arrive: the question stays in sight, what is on
+/// its way is counted without them, and a stop or a pause in the middle neither answers nor loses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_stays_while_files_arrive_and_through_a_stop() {
+    for pause in [false, true] {
+        let (a, peer) = a_hundred(Route::Devices).await;
+        a.remove(0..100);
+        assert_eq!(RunStatus::Blocked, a.run(Trigger::Schedule).await.outcome.status);
+        let (id, before) = (a.stop_id().unwrap(), status(&a));
+        assert_eq!(FolderState::NeedsYou, before.state);
+        // The other device has everything that is known here: nothing was deleted yet.
+        assert_eq!("folder.synced", status(&peer).words.key);
+
+        std::fs::write(peer.root.join("big.bin"), noise(2, 4 << 20)).unwrap();
+        peer.run(Trigger::Manual).await;
+        a.store.lock().set_setting("speed_limit_down", "1048576").unwrap();
+        let here = a.clone();
+        let run = tokio::spawn(async move { here.run(Trigger::Manual).await });
+        for _ in 0..400 {
+            if a.engine.progress("p").is_some_and(|p| p.bytes_done > 0) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let p = a.engine.progress("p").expect("the file is on its way");
+        assert_eq!((1, 4 << 20), (p.total_actions, p.bytes_total), "only what comes");
+        assert_eq!(
+            (FolderState::NeedsYou, vec![ASKS.to_owned()]),
+            (status(&a).state, a.asks())
+        );
+        assert_eq!("folder.sending", status(&peer).words.key);
+
+        if pause {
+            a.change(|p| p.paused = true);
+        }
+        a.engine.cancel("p");
+        let r = run.await.unwrap();
+        assert_eq!(RunStatus::Cancelled, r.outcome.status, "{r:?}");
+        assert_eq!(None, a.engine.progress("p"));
+        assert_eq!(
+            (Some(&id), vec![ASKS.to_owned()]),
+            (a.stop_id().as_ref(), a.asks())
+        );
+        assert!(!a.has("big.bin"));
+        assert_eq!(101, status_files(&peer), "nothing was deleted there");
+
+        // The yes that comes after it is for the same files, and the rest comes too.
+        a.change(|p| p.paused = false);
+        a.store.lock().set_setting("speed_limit_down", "0").unwrap();
+        a.engine.approve_once("p").unwrap();
+        let r = a.run(Trigger::Manual).await;
+        assert_eq!(RunStatus::Success, r.outcome.status, "{r:?}");
+        assert!(a.has("big.bin") && a.asks().is_empty());
+        assert_eq!("folder.device_behind", status(&a).words.key);
+        peer.run(Trigger::Manual).await;
+        assert_eq!((2, 2), (count(&a), count(&peer)));
+        for n in [&*a, &peer] {
+            assert_eq!("folder.synced", status(n).words.key);
+        }
+    }
+}
+
+/// The files `f*` a node has.
+fn status_files(n: &Node) -> usize {
+    count(n) - usize::from(n.has("big.bin"))
+}
+
+/// Deletions that arrive wait on the device that still has the files. The one that deleted them says that
+/// the folder isn't up to date there, and both are after either answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn neither_side_says_up_to_date_while_deletions_wait_where_they_arrive() {
+    for yes in [true, false] {
+        let (a, peer) = a_hundred(Route::Devices).await;
+        peer.change(|p| p.mass_delete_guard = false);
+        peer.remove(0..60);
+        assert_eq!(RunStatus::Success, peer.run(Trigger::Manual).await.outcome.status);
+        for _ in 0..2 {
+            assert_eq!(RunStatus::Blocked, a.run(Trigger::Schedule).await.outcome.status);
+            assert_eq!((101, vec![ASKS.to_owned()]), (count(&a), a.asks()));
+            let there = status(&peer);
+            assert_eq!(
+                (FolderState::Waiting, "Shared isn't up to date on Phone yet."),
+                (there.state, there.words.text.as_str())
+            );
+        }
+        // What is new there arrives all the same.
+        std::fs::write(peer.root.join("new.txt"), b"new").unwrap();
+        peer.run(Trigger::Manual).await;
+        a.run(Trigger::Schedule).await;
+        assert!(a.has("new.txt"));
+        // It never has everything while it holds some, so sending ends when it asks for nothing more.
+        for _ in 0..150 {
+            if status(&peer).words.key != "folder.sending" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!("folder.device_behind", status(&peer).words.key);
+
+        if yes {
+            a.engine.approve_once("p").unwrap();
+        } else {
+            assert_eq!(60, a.restore().await);
+        }
+        a.run(Trigger::Manual).await;
+        peer.run(Trigger::Manual).await;
+        a.run(Trigger::Manual).await;
+        let left = if yes { 42 } else { 102 };
+        assert_eq!((left, left), (count(&a), count(&peer)), "yes: {yes}");
+        for n in [&*a, &peer] {
+            assert_eq!("folder.synced", status(n).words.key, "yes: {yes}");
+        }
+    }
+}
+
+/// Two names that are one to the devices, and a question about deletions: both are said, and each goes
+/// with its own answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_that_clash_are_said_beside_a_question() {
+    let (a, peer) = a_hundred(Route::Devices).await;
+    std::fs::write(a.root.join("song.txt"), b"mine").unwrap();
+    std::fs::write(peer.root.join("Song.txt"), b"theirs").unwrap();
+    peer.run(Trigger::Manual).await;
+    a.remove(0..100);
+    for _ in 0..2 {
+        assert_eq!(RunStatus::Blocked, a.run(Trigger::Schedule).await.outcome.status);
+        assert_eq!(vec![ASKS, "folder.names_clash"], a.asks());
+        assert_eq!(FolderState::NeedsYou, status(&a).state);
+    }
+    assert_eq!(100, a.restore().await);
+    a.run(Trigger::Manual).await;
+    assert_eq!(vec!["folder.names_clash"], a.asks());
+    a.remove(0..100);
+    a.run(Trigger::Schedule).await;
+    std::fs::rename(a.root.join("song.txt"), a.root.join("my song.txt")).unwrap();
+    a.run(Trigger::Schedule).await;
+    assert_eq!(vec![ASKS], a.asks(), "the clash is over, the question isn't");
+    a.engine.approve_once("p").unwrap();
+    a.run(Trigger::Manual).await;
+    peer.run(Trigger::Manual).await;
+    assert_eq!((3, 3), (count(&a), count(&peer)));
+    for n in [&*a, &peer] {
+        assert_eq!("folder.synced", status(n).words.key);
+    }
+}
+
+/// A device is removed while there is a question. Where its deletions wait, nothing is left to ask and
+/// the files stay. The removed one says so first, and its own question deletes nothing anywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_device_leaves_no_question_that_does_something() {
+    // The other one's deletions wait here, and it is removed.
+    let (a, peer) = a_hundred(Route::Devices).await;
+    peer.change(|p| p.mass_delete_guard = false);
+    peer.remove(0..60);
+    peer.run(Trigger::Manual).await;
+    a.run(Trigger::Schedule).await;
+    assert_eq!(vec![ASKS], a.asks());
+    a.devices.remove_member(peer.devices.id()).unwrap();
+    a.run(Trigger::Schedule).await;
+    assert_eq!(
+        (101, Vec::<String>::new(), None),
+        (count(&a), a.asks(), a.stop_id())
+    );
+
+    // This one asks about its own, and is the one removed.
+    let (a, peer) = a_hundred(Route::Devices).await;
+    a.remove(0..100);
+    a.run(Trigger::Schedule).await;
+    assert_eq!(vec![ASKS], a.asks());
+    peer.devices.remove_member(a.devices.id()).unwrap();
+    for _ in 0..100 {
+        let _ = a.devices.connect(peer.devices.local_addr().unwrap()).await;
+        if a.devices.was_removed().is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(vec!["folder.device_removed", ASKS], a.asks());
+    assert_eq!(FolderState::NeedsYou, status(&a).state);
+    a.engine.approve_once("p").unwrap();
+    a.run(Trigger::Manual).await;
+    assert_eq!(vec!["folder.device_removed"], a.asks());
+    peer.run(Trigger::Manual).await;
+    assert_eq!(101, count(&peer));
 }

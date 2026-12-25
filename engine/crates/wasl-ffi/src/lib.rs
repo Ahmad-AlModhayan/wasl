@@ -1376,7 +1376,13 @@ pub fn outcome_is_quiet(outcome: &RunOutcome) -> bool {
 /// (`wasl_devices::NO_PEER`), so the app can word it in the person's language.
 #[uniffi::export]
 pub fn outcome_has_no_peer(outcome: &RunOutcome) -> bool {
-    outcome.status == RunStatus::Skipped && outcome.message.as_deref() == Some(wasl_devices::NO_PEER)
+    // Nor will one be there for a device that was removed: its folders' statuses say that.
+    let nobody = [
+        wasl_devices::NO_PEER,
+        wasl_proto::DEVICE_REMOVED,
+        wasl_proto::DEVICE_REMOVED_ADD,
+    ];
+    outcome.status == RunStatus::Skipped && outcome.message.as_deref().is_some_and(|m| nobody.contains(&m))
 }
 
 /// The phone's side of the pair rules: where it keeps its own data. Vaults are linked by the app

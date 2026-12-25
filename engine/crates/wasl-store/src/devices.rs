@@ -313,6 +313,22 @@ impl Store {
         Ok(())
     }
 
+    /// Whether this device's index of the pair has something at the local path `rel`. The index goes
+    /// by the names the devices share: a name this disk holds in another form (`a：b` for `a:b`) can't
+    /// be told from here, and counts as held.
+    pub fn index_may_hold(&self, pair_id: &str, rel: &str) -> Result<bool> {
+        let held: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM device_index WHERE pair_id = ?1 AND key = ?2 AND deleted = 0)",
+            params![pair_id, rel],
+            |r| r.get(0),
+        )?;
+        let another_form = || {
+            let keyed = self.index_seq(pair_id)?.is_some();
+            Ok::<_, StoreError>(keyed && wasl_core::names::may_stand_for_another(rel))
+        };
+        Ok(held || another_form()?)
+    }
+
     /// The number this device's index of the pair is at.
     pub fn index_seq(&self, pair_id: &str) -> Result<Option<u64>> {
         let seq: Option<i64> = self

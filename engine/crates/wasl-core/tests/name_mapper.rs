@@ -1,6 +1,8 @@
 //! Port of `core/NameMapperTest.kt` (Android 1.1.4). One Rust test per Kotlin test.
 
-use wasl_core::names::{conflict_name, needs_mapping, to_local_name};
+use wasl_core::names::{
+    NameRules, conflict_name, may_stand_for_another, needs_mapping, to_local_name, to_local_name_with,
+};
 
 // ---------------------------------------------------------------- needs_mapping
 
@@ -335,5 +337,35 @@ mod windows_rules {
         assert_eq!(Some(NameRefusal::TooLong), refusal(&"a".repeat(256), WIN));
         assert_eq!(Some(NameRefusal::Reserved), refusal("aux.txt", WIN));
         assert_eq!(None, refusal("aux.txt", NameRules::drive(false)));
+    }
+}
+
+/// Every name that is written in another form here is known for one by its local name alone.
+#[test]
+fn a_mapped_name_is_seen_to_stand_for_another() {
+    let long = format!("{}.txt", "x".repeat(300));
+    for name in [
+        "a:b",
+        "what?",
+        "a/b",
+        "CON",
+        "aux.txt",
+        "REPORT~1.DOC",
+        "dot.",
+        "space ",
+        "..",
+        "",
+        "\u{1}",
+        &long,
+    ] {
+        let local = to_local_name_with(name, NameRules::device(true));
+        assert_ne!(name, local);
+        assert!(
+            may_stand_for_another(&format!("dir/{local}")),
+            "{name:?} is {local:?} here"
+        );
+    }
+    for plain in ["song 007.mp3", "نصوص/ملف.txt", "Café/日本.txt", "a~b.txt"] {
+        assert!(!may_stand_for_another(plain), "{plain}");
     }
 }

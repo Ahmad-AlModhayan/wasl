@@ -2572,6 +2572,19 @@ fn retrying(ps: &wasl_ipc::PairState) -> bool {
     ps.status.as_ref().is_some_and(|s| s.retry.is_some())
 }
 
+/// What a folder whose last run didn't fail asks of the person all the same: a new name for one of two
+/// that clash, or to add this device again.
+fn asks_for(status: &wasl_proto::FolderStatus) -> Option<&wasl_proto::Rendered> {
+    const ITEMS: [&str; 3] = [
+        "folder.device_removed",
+        "folder.device_removed_add",
+        "folder.names_clash",
+    ];
+    // A folder that syncs with Drive too goes on, and says it beside its state.
+    let said = status.needs_you.iter().chain(&status.route_note);
+    said.into_iter().find(|w| ITEMS.contains(&w.key.as_str()))
+}
+
 async fn problems(json: bool) -> R<u8> {
     let c = connect().await?;
     let st = c.status().await?;
@@ -2590,6 +2603,15 @@ async fn problems(json: bool) -> R<u8> {
                 "blocked"
             } else if p.status.last_status == Some(RunStatus::Failed) && !retrying(ps) {
                 "failed"
+            } else if let Some(item) = ps.status.as_ref().and_then(asks_for) {
+                pairs.push(PairProblem {
+                    pair_id: p.id.clone(),
+                    name: p.name.clone(),
+                    problem: "needs_you",
+                    message: p.status.last_error.as_deref().map(words::plain),
+                    words: Some(item.in_lang(words::lang())),
+                });
+                continue;
             } else {
                 continue;
             };
@@ -2660,6 +2682,9 @@ async fn problems(json: bool) -> R<u8> {
     for p in &found.pairs {
         if p.problem == "blocked" {
             println!("{}", t!(ProblemBlocked, p.name));
+        } else if p.problem == "needs_you" {
+            let msg = p.words.as_ref().map(|w| w.text.clone()).unwrap_or_default();
+            println!("{}", out::clean(&msg));
         } else {
             let msg = p.words.as_ref().map(|w| w.text.clone()).unwrap_or_default();
             println!("{}", t!(ProblemFailed, p.name, msg).trim_end_matches([' ', ':']));

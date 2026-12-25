@@ -3352,10 +3352,7 @@ fn later<E: NameRefusal>(e: E) -> Deferred {
 /// The names in `clashes` for a person: each is one name spelled in more than one way.
 pub fn same_names_note<S: AsRef<str>>(clashes: impl IntoIterator<Item = S>) -> String {
     let names: Vec<String> = clashes.into_iter().map(|c| c.as_ref().to_owned()).collect();
-    format!(
-        "These names are the same name, so they don't sync until one is renamed: {}",
-        names.join(", ")
-    )
+    wasl_proto::words::names_clash_message(&names)
 }
 
 fn local_entry(rel: &str, v: &Version, size: u64, mtime: i64) -> LocalEntry {
@@ -3756,7 +3753,7 @@ fn remember_chunks(store: &SharedStore, pair_id: &str, key: &str, list: &ChunkLi
 
 /// The local path of an index key on `fs`: each part named as this disk accepts it (see
 /// [`NameRules::device`]). A disk that accepts every name a peer's disk did gets the key back.
-fn local_path(fs: &dyn LocalFs, key: &str) -> String {
+pub(crate) fn local_path(fs: &dyn LocalFs, key: &str) -> String {
     let rules = NameRules::device(fs.name_rules().windows);
     if !rules.windows {
         return key.to_owned();

@@ -102,6 +102,9 @@ pub fn run_cause(
 ) -> Rendered {
     let values = Values::default().folder(folder);
     if status_partial {
+        if let Some(names) = words::names_clash(raw) {
+            return say("folder.names_clash", &values.file(names), Some(raw));
+        }
         if let Some(n) = words::files_open_count(raw) {
             return say("run.file_open", &values.count(n), Some(raw));
         }
@@ -110,10 +113,10 @@ pub fn run_cause(
             None => say("run.partial_some", &values, Some(raw)),
         };
     }
-    let key = match kind {
+    let key = words::not_started_key(raw).unwrap_or(match kind {
         Some(kind) => words::classify(kind, raw),
         None => words::FALLBACK,
-    };
+    });
     say(
         key,
         &wasl_proto::plan_words::failure_values(&values, Some(raw)),

@@ -376,6 +376,17 @@ impl WaslDevices {
             Some(Err(wasl_devices::ConnectError::WasReset(r))) => Err(ConnectError::WasReset {
                 reset: r.in_lang(lang),
             }),
+            Some(Err(wasl_devices::ConnectError::Removed(_))) => Err(ConnectError::Failed {
+                detail: wasl_proto::words::render(
+                    "pair.device_removed",
+                    &wasl_proto::words::Values::default(),
+                    lang,
+                    None,
+                    &[],
+                    &mut |_| {},
+                )
+                .text,
+            }),
             Some(Err(e)) => Err(ConnectError::Failed {
                 detail: e.to_string(),
             }),
