@@ -152,6 +152,7 @@ impl Pairs {
                 }
             }
         }
+        let stop = engine.stop_pressed(pair_id);
         let mut drive = engine.sync(pair_id, trigger).await;
         let Some(devices) = devices else {
             return PairRun::drive(drive);
@@ -167,7 +168,6 @@ impl Pairs {
         else {
             return PairRun::drive(drive).after(before);
         };
-        let stop = engine.stop_pressed(pair_id);
         // A run that went through but for some items (a file a program holds open, one Drive refuses)
         // leaves those as they are, run after run: only what the devices change now counts below.
         let left = if drive.status == RunStatus::Partial {
@@ -175,6 +175,9 @@ impl Pairs {
         } else {
             HashMap::new()
         };
+        if stop.is_cancelled() {
+            return PairRun::drive(drive).after(before);
+        }
         let with_devices = devices.sync_pair(&pair, trigger).await;
         // What the devices deleted or replaced here reaches Drive in this same run. Left for the next
         // one, it would be undone by a device that starts with this Drive folder meanwhile, and the two

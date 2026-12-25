@@ -114,7 +114,7 @@ impl Device {
 
     /// One run: a scan, and a pull over each link.
     async fn run(&self, links: &[&Slow]) -> Vec<Result<PullReport, EngineError>> {
-        let run = Arc::new(self.runs().begin("p"));
+        let run = Arc::new(self.runs().begin("p", true));
         let sync = self.sync().in_run(run.clone());
         sync.scan().await.unwrap();
         let mut out = Vec::new();
@@ -328,7 +328,7 @@ async fn a_stop_while_a_list_is_read_changes_nothing() {
     let (a, b) = (Device::new(1), Device::new(2));
     a.write("a.txt", b"one");
     a.run(&[]).await;
-    let run = Arc::new(b.runs().begin("p"));
+    let run = Arc::new(b.runs().begin("p", true));
     b.runs().stop("p");
     let sync = b.sync().in_run(run);
     sync.scan().await.unwrap();
@@ -443,4 +443,57 @@ async fn what_the_others_have_outlives_a_restart_and_goes_with_the_folder() {
     assert_eq!(Standing::Behind, a.standing(&b));
     a.store.lock().delete_pair("p").unwrap();
     assert_eq!(Standing::Unknown, a.standing(&b));
+}
+
+#[tokio::test]
+async fn a_look_at_the_folder_or_a_first_word_from_a_device_is_no_reason_to_call_it_behind() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("a.txt", b"one");
+    a.run(&[]).await;
+    b.run(&[&b.link(&a)]).await;
+    assert_eq!(Standing::Has, a.standing(&b));
+    // Its person opens the preview: the whole list is read again.
+    let sync = b.sync();
+    sync.scan().await.unwrap();
+    sync.preview(&[&b.link(&a) as &dyn PeerLink]).await.unwrap();
+    assert_eq!(Standing::Has, a.standing(&b));
+
+    // From an earlier version on nothing is noted down about b. It has one file of two in common.
+    a.store
+        .lock()
+        .forget_progress_of("p", &b.key.id().to_string())
+        .unwrap();
+    a.write("0.txt", b"nobody has this yet");
+    a.run(&[]).await;
+    b.write("b.txt", b"two");
+    b.run(&[]).await;
+    a.store
+        .lock()
+        .forget_progress_of("p", &b.key.id().to_string())
+        .unwrap();
+    let c = Device::new(3);
+    c.write("x.txt", b"three");
+    c.run(&[]).await;
+    a.run(&[&a.link(&c)]).await;
+    assert_eq!(Standing::Unknown, a.standing(&b));
+}
+
+#[tokio::test]
+async fn a_device_that_goes_back_in_the_list_does_not_have_what_it_passed_over() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    let ask = async |since| {
+        let link = b.link(&a);
+        link.changes_since(SHARE, since, 100).await.unwrap().next_since
+    };
+    a.write("a.txt", b"one");
+    a.run(&[]).await;
+    let first = ask(0).await;
+    a.write("b.txt", b"two");
+    a.write("c.txt", b"three");
+    a.run(&[]).await;
+    let end = ask(first).await;
+    ask(end).await;
+    assert_eq!(Standing::Has, a.standing(&b));
+    ask(first).await;
+    assert_eq!(Standing::Behind, a.standing(&b));
 }

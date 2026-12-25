@@ -1155,6 +1155,14 @@ impl DeviceSync {
         for link in links {
             let mut asked = HashSet::new();
             let (remote, next, truncated, waits) = self.collect(*link, 0, &mut asked).await?;
+            // Reading from the start looks like beginning again there: how far this one is goes last.
+            let read = self
+                .store
+                .lock()
+                .peer_since(&self.pair.id, &link.peer().to_string())?;
+            if read > 0 {
+                let _ = link.changes_since(self.share, read, 1).await;
+            }
             // It gives no list to compare with, which is not the same as holding nothing.
             if waits {
                 waiting.push(link.peer());

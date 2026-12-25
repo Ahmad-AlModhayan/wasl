@@ -2369,7 +2369,6 @@ impl Devices {
             d.note_seen(&d.group(), link.peer());
             d.note_refused_by_closing(&link);
             d.addresses.linked(link.peer());
-            d.service.runs().gone(link.peer());
             d.links().retain(|_, l| l.is_open());
             let id = link.peer();
             d.routed().retain(|(l, _)| l.is_open());
@@ -2377,6 +2376,9 @@ impl Devices {
             if further && !d.links().contains_key(&id) {
                 // The automatic way first; then the other takes its place ([`Devices::redial`]).
                 d.addresses.lost_usual(id);
+            }
+            if !further && !d.links().contains_key(&id) {
+                d.service.runs().gone(id);
             }
             d.changed();
         });
@@ -2519,7 +2521,7 @@ impl Devices {
             id: &pair.id,
         };
         // From here on it can be stopped.
-        let run = Arc::new(self.service.runs().begin(&pair.id));
+        let run = Arc::new(self.service.runs().begin(&pair.id, trigger.manual()));
         // The pair's lock, shared with Drive sync: this run waits its turn behind a Drive run of
         // the same folder, and reports "already syncing" if that run outlasts the wait. Held
         // until the run ends, however it ends.
@@ -2528,7 +2530,7 @@ impl Devices {
             .unless_stopped(locks.acquire_within(&pair.id, LOCK_WAIT))
             .await
         else {
-            return outcome(RunStatus::Cancelled, Some(wasl_engine::STOPPED.into()));
+            return self.stopped(&pair.id);
         };
         let Some(_pair_lock) = turn else {
             place.unfinished = true;
@@ -2546,7 +2548,7 @@ impl Devices {
         }
         // News of the group first, so a device removed elsewhere gets nothing from this run.
         if run.unless_stopped(self.exchange_groups()).await.is_none() {
-            return outcome(RunStatus::Cancelled, Some(wasl_engine::STOPPED.into()));
+            return self.stopped(&pair.id);
         }
         let started = std::time::Instant::now();
         self.note("devices.start", &pair.id, &[]);
@@ -2568,9 +2570,7 @@ impl Devices {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&pair.id);
             if run.is_stopped() {
-                result.status = RunStatus::Cancelled;
-                result.message = Some(wasl_engine::STOPPED.into());
-                result.error_kind = None;
+                result = self.stopped(&pair.id);
                 result.summary = Some(rest.summary.clone());
                 // The person stopped it: nothing goes on by itself.
                 (rest.waits, rest.more, rest.held) = (false, false, false);
@@ -2690,6 +2690,13 @@ impl Devices {
                 let _ = run_pair.send(id);
             }
         });
+    }
+
+    /// A stopped run's outcome. What the person agreed to for that run ends with it: the next one asks.
+    fn stopped(&self, pair_id: &str) -> RunOutcome {
+        let s = self.store.lock();
+        let _ = s.change_device_holds(pair_id, |h| h.next_run = false);
+        outcome(RunStatus::Cancelled, Some(wasl_engine::STOPPED.into()))
     }
 
     /// `pair` as it is saved now: each round of a run starts from that.
@@ -3270,8 +3277,9 @@ impl Devices {
             if run.is_stopped() {
                 rest.lacks |= match pulled {
                     Ok(r) => {
+                        rest.synced_with.insert(peer);
                         rest.count(&r);
-                        r.stopped || r.deferred > r.held
+                        r.stopped || r.truncated || r.deferred > r.held
                     }
                     Err(_) => true,
                 };
@@ -3319,7 +3327,7 @@ impl Devices {
                     rest.open_here.insert(peer, r.open_here);
                     rest.moved |= moved;
                     rest.waits |= r.deferred > r.held;
-                    rest.lacks |= r.deferred > r.held;
+                    rest.lacks |= r.truncated || r.deferred > r.held;
                     rest.more |= r.truncated && r.deferred == 0;
                     deferred += r.deferred + usize::from(r.truncated);
                     clashes.extend(r.clashes);
@@ -3332,10 +3340,13 @@ impl Devices {
             }
         }
         if run.is_stopped() {
-            // Told by the task that follows the news: a stop doesn't wait for the other devices.
-            for link in &links {
-                let _ = self.looks.send(news::Look::Connected(link.peer()));
+            // A question that came up before the stop is asked all the same.
+            if let Err(e) = self.stopped_to_ask(&sync, pair, rest) {
+                return (failed(e), scan.ignored);
             }
+            // Told by the task that follows the news: a stop doesn't wait for the other devices. Only
+            // told: their own news would start the folder again.
+            let _ = self.looks.send(news::Look::Again);
             return (
                 outcome(RunStatus::Cancelled, Some(wasl_engine::STOPPED.into())),
                 scan.ignored,
@@ -3710,7 +3721,6 @@ impl Gate {
 impl PeerService for Gate {
     fn disconnected(&self, peer: DeviceId) {
         self.addresses.linked(peer);
-        self.inner.runs().gone(peer);
     }
 
     async fn shared(&self, peer: DeviceId) -> Vec<ShareId> {

@@ -616,3 +616,16 @@ async fn a_device_that_goes_away_leaves_nobody_syncing() {
         "today's words: {there:?}"
     );
 }
+
+/// What the person agreed to for a run ends when they stop it: the next one asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_takes_back_what_was_agreed_to_for_the_run() {
+    let (a, _peer, run) = fetching(Route::Devices).await;
+    a.store
+        .lock()
+        .change_device_holds("p", |h| h.next_run = true)
+        .unwrap();
+    a.engine.cancel("p");
+    run.await.unwrap();
+    assert!(!a.store.lock().device_holds("p").unwrap().next_run);
+}

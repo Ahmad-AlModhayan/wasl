@@ -67,6 +67,8 @@ struct Left {
 struct Peer {
     /// What it has above that.
     above: BTreeSet<u64>,
+    /// The last number it asked from, other than for a next page.
+    from: Option<u64>,
     /// Where the page after the last one it was given begins.
     next_page: Option<u64>,
     /// While it fetches: how many of its requests are open, and when the last one began or ended.
@@ -145,12 +147,16 @@ impl DeviceRuns {
         }
     }
 
-    /// A run of `pair_id` begins, or goes on with the next part of the last one. One at a time.
-    pub fn begin(&self, pair_id: &str) -> DeviceRun {
+    /// A run of `pair_id` begins, or goes on with the next part of the last one. One at a time. The next
+    /// part of a run that was stopped is stopped too, unless the person asks for it (`by_hand`).
+    pub fn begin(&self, pair_id: &str, by_hand: bool) -> DeviceRun {
         let mut runs = lock(&self.0.runs);
-        let before = runs.remove(pair_id).filter(|r| !r.stop.is_cancelled());
+        let before = runs.remove(pair_id);
+        let stopped = before.as_ref().filter(|r| r.stop.is_cancelled());
+        let stop = stopped.filter(|_| !by_hand).map(|r| r.stop.clone());
+        let before = before.filter(|r| !r.stop.is_cancelled());
         let run = Arc::new(Run {
-            stop: Arc::default(),
+            stop: stop.unwrap_or_default(),
             tracker: Mutex::new(before.as_ref().and_then(|r| lock(&r.tracker).clone())),
             left: Mutex::new(
                 before
@@ -211,13 +217,19 @@ impl DeviceRuns {
         self.learn(store, pair_id, peer, |p, has| {
             let next_page = p.next_page == Some(since);
             p.next_page = answer.1.then_some(answer.0);
+            if next_page {
+                return has;
+            }
+            // It went back: something it had passed over is not there after all. By one only, it makes
+            // sure this is still the index it was reading.
+            let back = p.from.replace(since).is_some_and(|from| since + 1 < from);
             match since {
-                _ if next_page => has,
                 // It begins again: what it had doesn't count.
                 0 => {
                     p.above.clear();
                     Some(0)
                 }
+                _ if back => Some(since),
                 _ => Some(has.map_or(since, |h| h.max(since))),
             }
         });
@@ -252,7 +264,7 @@ impl DeviceRuns {
                 p.above = p.above.split_off(&(from + 1));
                 if let Ok(up_to) = s.index_had_up_to(pair_id, from, &p.above) {
                     p.above = p.above.split_off(&(up_to + 1));
-                    has = Some(up_to);
+                    has = has.or((up_to > 0).then_some(0)).map(|_| up_to);
                 }
             }
             let Some(now) = has.filter(|_| has != before) else {
@@ -324,13 +336,12 @@ impl DeviceRuns {
         });
     }
 
-    /// The device went away.
+    /// The device went away: no connection to it is left.
     pub fn gone(&self, peer: DeviceId) {
         let mut was = false;
         for ((_, id), p) in lock(&self.0.peers).iter_mut() {
             if *id == peer {
                 was |= p.fetching.take().is_some();
-                p.next_page = None;
             }
         }
         if was {
@@ -530,7 +541,7 @@ mod tests {
     #[tokio::test]
     async fn a_run_that_fetches_nothing_says_nothing() {
         let (runs, changes, events) = heard();
-        let run = runs.begin("p");
+        let run = runs.begin("p", true);
         run.expect(&[]);
         run.have("a", 5);
         run.done("a", false);
@@ -542,7 +553,7 @@ mod tests {
     #[tokio::test]
     async fn a_file_left_for_another_device_is_counted_once() {
         let (runs, changes, _) = heard();
-        let run = runs.begin("p");
+        let run = runs.begin("p", true);
         run.expect(&[("a", 10), ("b", 20)]);
         run.have("a", 10);
         run.done("a", false);
@@ -571,7 +582,7 @@ mod tests {
     #[tokio::test]
     async fn the_next_part_goes_on_with_the_numbers_and_a_stop_ends_them_at_once() {
         let (runs, _, events) = heard();
-        let run = runs.begin("p");
+        let run = runs.begin("p", true);
         let names: Vec<String> = (0..1000).map(|i| format!("f{i}")).collect();
         let files: Vec<(&str, u64)> = names.iter().map(|k| (k.as_str(), 1)).collect();
         run.expect(&files);
@@ -579,7 +590,7 @@ mod tests {
         assert!(events.load(SeqCst) < 50, "told now and then");
         run.goes_on();
         assert_eq!(1000, runs.progress("p").unwrap().done_actions, "in between");
-        let run = runs.begin("p");
+        let run = runs.begin("p", true);
         run.expect(&[("x", 1)]);
         assert_eq!(1001, runs.progress("p").unwrap().total_actions);
         runs.stop("p");
@@ -587,8 +598,15 @@ mod tests {
         assert_eq!(None, runs.progress("p"), "before the run has ended");
         run.goes_on();
         assert_eq!(None, runs.progress("p"));
-        let run = runs.begin("p");
+        let run = runs.begin("p", true);
         assert!(!run.is_stopped());
         assert_eq!(None, runs.progress("p"), "a new run begins with nothing");
+        // Stopped between two parts: the next one, which comes by itself, doesn't go on.
+        run.expect(&[("y", 1)]);
+        run.goes_on();
+        runs.stop("p");
+        assert_eq!(None, runs.progress("p"));
+        assert!(runs.begin("p", false).is_stopped());
+        assert!(!runs.begin("p", false).is_stopped(), "only that one");
     }
 }
