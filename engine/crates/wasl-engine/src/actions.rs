@@ -449,11 +449,16 @@ impl Engine {
                     }
                     return Err(e);
                 }
-                undo(id, Some(copy), Some(original))
+                undo(id, Some(copy.clone()), Some(original))
             }
             ConflictChoice::KeepBoth => unreachable!("handled above"),
         };
-        self.store.lock().resolve_conflict(conflict_id, now)?;
+        let s = self.store.lock();
+        if pair.route != wasl_core::Route::Drive {
+            // The copy is gone by the person's own word: no other device is to ask about it.
+            s.chosen_away(&pair.id, &copy)?;
+        }
+        s.resolve_conflict(conflict_id, now)?;
         Ok(result)
     }
 

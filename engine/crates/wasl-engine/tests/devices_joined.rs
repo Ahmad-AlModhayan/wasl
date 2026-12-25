@@ -576,3 +576,205 @@ async fn both_devices_are_up_to_date_with_a_conflict_open() {
     let quiet = a.run_over(&a.link(&b)).await.unwrap().pulled.unwrap();
     assert_eq!((0, 0, 0), (quiet.taken, quiet.conflicts, quiet.deferred));
 }
+
+/// Both devices have changed `f.txt`, and A holds both versions and the question.
+async fn conflict_on(n: usize) -> (Dev, Dev) {
+    let (a, b) = pair_of(n, true, true).await;
+    a.write_at("f.txt", "from a", 100);
+    b.write_at("f.txt", "from b", 160);
+    b.run(&a).await;
+    a.run(&b).await;
+    b.run(&a).await;
+    assert_eq!(1, a.conflicts().len());
+    (a, b)
+}
+
+/// One of the two files of a conflict is deleted with many others, and the person wants them back: the
+/// conflict is as open as before.
+#[tokio::test]
+async fn files_wanted_back_leave_their_conflict_open() {
+    for the_copy in [true, false] {
+        let (a, b) = conflict_on(60).await;
+        let copy = a.conflicts()[0].local_copy_rel.clone().unwrap();
+        let file = if the_copy { copy.as_str() } else { "f.txt" };
+        std::fs::remove_file(a.root.join(file)).unwrap();
+        a.remove(0..30);
+        a.run(&b).await;
+        assert_eq!((Some(31), 1), (a.asked(), a.conflicts().len()));
+        a.answer(false);
+        for _ in 0..2 {
+            a.run(&b).await;
+            b.run(&a).await;
+        }
+        assert_eq!((60, None), (a.there(0..60), a.asked()));
+        assert_eq!(b"from a", &a.files()[&copy][..]);
+        assert_eq!(b"from b", &a.files()["f.txt"][..]);
+        assert_eq!(1, a.conflicts().len(), "the copy: {the_copy}");
+    }
+}
+
+/// The person says yes to deletions another device made, and the run ends before it has carried out all
+/// of them. A stop takes the rest of the yes back: the question is there again, about what is left, and
+/// a few that are left are not few enough to go unasked. Without a stop the yes goes on.
+#[tokio::test]
+async fn a_yes_that_was_carried_out_in_part_is_a_question_again_after_a_stop() {
+    for stop in [true, false] {
+        let (a, b) = pair_of(600, true, false).await;
+        b.remove(0..40);
+        for i in 0..3 {
+            b.write(&format!("new/{i}.bin"), &noise(i, 300_000));
+        }
+        b.run(&a).await;
+        a.run(&b).await;
+        assert_eq!(Some(40), a.asked());
+        b.write("last.bin", &noise(9, 300_000));
+        b.run(&a).await;
+        a.answer(true);
+        // Files come before others go: the folder is unplugged, or the run stopped, in between.
+        let mut link = a.link(&b);
+        if stop {
+            let runs = a.service.runs().clone();
+            link.on = Box::new(move |w| {
+                if w == "chunk" {
+                    runs.stop("p");
+                }
+            });
+        } else {
+            unplug_at(&mut link, &a, "chunk", 0);
+        }
+        a.run_over(&link).await.unwrap();
+        if stop {
+            // As the service does it when a run was stopped.
+            let s = a.store.lock();
+            assert!(s.take_answers_back("p").unwrap());
+            settle_stop(&s, &a.pair, &PlanSummary::default(), 1).unwrap();
+            drop(s);
+            assert_eq!((600, Some(40)), (a.there(0..600), a.asked()));
+            // Most of them go by hand meanwhile: the few that are left still wait.
+            a.remove(0..33);
+            a.run(&b).await;
+            assert_eq!((7, Some(7)), (a.there(0..40), a.asked()));
+            a.answer(true);
+        } else {
+            assert!(finds_no_folder(&a, &b).await);
+            a.plug_in();
+        }
+        a.run(&b).await;
+        assert_eq!((560, None), (a.there(0..600), a.asked()), "stop: {stop}");
+        b.run(&a).await;
+        assert_eq!(a.files(), b.files());
+    }
+}
+
+/// Wasl puts this device's version aside, and the other one is still to come: that is no file the person
+/// deleted, and it doesn't wait with those.
+#[tokio::test]
+async fn a_version_wasl_put_aside_is_not_among_the_deletions_asked_about() {
+    let (a, b) = pair_of(60, true, true).await;
+    a.remove(0..30);
+    a.run(&b).await;
+    assert_eq!(Some(30), a.asked());
+    a.write_at("f.txt", "from a", 100);
+    b.write_at("f.txt", "from b", 160);
+    b.run(&a).await;
+    let mut link = a.link(&b);
+    let runs = a.service.runs().clone();
+    link.on = Box::new(move |w| {
+        if w == "chunk" {
+            runs.stop("p");
+        }
+    });
+    a.run_over(&link).await.unwrap();
+    assert!(
+        !a.root.join("f.txt").exists(),
+        "put aside, and the other one didn't come"
+    );
+    a.run(&b).await;
+    assert_eq!((Some(30), 1), (a.asked(), a.conflicts().len()));
+    assert_eq!(b"from b", &a.files()["f.txt"][..], "it waits for no answer");
+}
+
+/// "Keep the other one" while a question is open: the copy that goes is the person's choice already, and
+/// "bring them back" is about the others.
+#[tokio::test]
+async fn a_copy_that_was_chosen_away_is_not_among_the_deletions_asked_about() {
+    for choice in [ConflictChoice::KeepDrive, ConflictChoice::KeepDevice] {
+        let (a, b) = conflict_on(100).await;
+        let open = a.conflicts().remove(0);
+        let copy = open.local_copy_rel.clone().unwrap();
+        a.remove(0..30);
+        a.run(&b).await;
+        a.engine.resolve_conflict(&open.id, choice).await.unwrap();
+        a.run(&b).await;
+        assert_eq!(Some(30), a.asked(), "{choice:?}");
+        b.run(&a).await;
+        assert!(!b.root.join(&copy).exists(), "the choice waits for no answer");
+        a.answer(false);
+        a.run(&b).await;
+        b.run(&a).await;
+        assert!(!a.root.join(&copy).exists() && a.conflicts().is_empty());
+        assert_eq!(100, a.there(0..100));
+        assert_eq!(a.files(), b.files());
+        // Undone in time, it is a file like any other: with 30 more it is asked about.
+        let (a, b) = conflict_on(100).await;
+        let open = a.conflicts().remove(0);
+        let copy = open.local_copy_rel.clone().unwrap();
+        let undo = a.engine.resolve_conflict(&open.id, choice).await.unwrap();
+        a.engine.undo_conflict(&undo).await.unwrap();
+        a.run(&b).await;
+        std::fs::remove_file(a.root.join(&copy)).unwrap();
+        a.remove(0..30);
+        a.run(&b).await;
+        assert_eq!(Some(31), a.asked(), "{choice:?}");
+    }
+}
+
+/// The same file is changed on both devices once more before the first conflict is settled, and the run
+/// ends before the other version came: both conflicts stay.
+#[tokio::test]
+async fn a_second_conflict_on_a_file_leaves_the_first_one_open() {
+    let (a, b) = conflict_on(5).await;
+    a.write_at("f.txt", "again from a", 200);
+    b.write_at("f.txt", "again from b", 260);
+    b.run(&a).await;
+    let mut link = a.link(&b);
+    let runs = a.service.runs().clone();
+    link.on = Box::new(move |w| {
+        if w == "chunk" {
+            runs.stop("p");
+        }
+    });
+    a.run_over(&link).await.unwrap();
+    assert_eq!(2, a.conflicts().len());
+    for _ in 0..2 {
+        a.run(&b).await;
+        b.run(&a).await;
+    }
+    assert_eq!(2, a.conflicts().len());
+    let texts: Vec<_> = a
+        .files()
+        .into_values()
+        .filter(|t| t.starts_with(b"from") || t.starts_with(b"again"))
+        .collect();
+    assert_eq!(3, texts.len(), "every version is there");
+    assert_eq!(a.files(), b.files());
+}
+
+/// An answer waits while the other device is away. A stop or a pause takes it back, though no run is on.
+#[tokio::test]
+async fn a_stop_with_no_run_on_takes_an_answer_back_too() {
+    let (a, b) = pair_of(60, true, false).await;
+    b.remove(0..30);
+    b.run(&a).await;
+    a.run(&b).await;
+    a.answer(true);
+    {
+        let s = a.store.lock();
+        settle_stop(&s, &a.pair, &PlanSummary::default(), 1).unwrap();
+    }
+    assert_eq!(None, a.asked(), "answered");
+    a.engine.cancel("p");
+    assert_eq!(Some(30), a.asked());
+    a.run(&b).await;
+    assert_eq!((60, Some(30)), (a.there(0..60), a.asked()));
+}

@@ -378,6 +378,13 @@ impl Store {
             "UPDATE conflicts SET awaited = ?2 WHERE id = ?1",
             [c.id.as_str(), awaited],
         )?;
+        // The version that has the name goes to a copy now: for an earlier conflict about the same file, too,
+        // the one that gets the name is on its way.
+        self.conn.execute(
+            "UPDATE conflicts SET both_here = 0
+             WHERE pair_id = ?1 AND key = ?2 AND between_devices = 1 AND resolved = 0",
+            [c.pair_id.as_str(), c.key.as_str()],
+        )?;
         Ok(())
     }
 
@@ -413,6 +420,17 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// The files whose version here was put aside for one that is still on its way, each with the name that
+    /// version has now.
+    pub fn put_aside(&self, pair_id: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT key, local_copy_rel FROM conflicts WHERE pair_id = ?1 AND between_devices = 1
+             AND resolved = 0 AND both_here = 0 AND local_copy_rel IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([pair_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Whether both files of a conflict between devices have been in the folder. Set back before a

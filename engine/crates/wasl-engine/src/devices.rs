@@ -420,6 +420,8 @@ impl DeviceSync {
             }
         }
         let renewed: Vec<String> = restored_keys.into_iter().collect();
+        // Before the folder is listed: a choice made meanwhile is the next scan's.
+        let chosen = self.store.lock().chosen(&self.pair.id)?;
         let (pair, device) = (self.pair.clone(), self.me);
         let builder = crate::engine::rules_builder(&self.pair);
         // A name this disk maps (`a:b` on Windows) is found on disk under its local name and goes
@@ -647,6 +649,19 @@ impl DeviceSync {
                 }
             };
             let (gone, mut gone_folders) = index.gone(&scanned);
+            // What Wasl took away itself is no deletion to ask about: a copy the person chose against, and a
+            // version put aside for another one that is still to come.
+            let aside_for: HashSet<String> = {
+                let there: HashSet<&str> = scanned.iter().map(|s| s.key.as_str()).collect();
+                let put = store.lock().put_aside(&pair_id)?.into_iter();
+                put.filter(|(_, copy)| there.contains(key_of(copy).as_str()))
+                    .map(|(k, _)| k)
+                    .collect()
+            };
+            let against: HashSet<String> = chosen.iter().map(|rel| key_of(rel)).collect();
+            let (own, gone): (Vec<String>, Vec<String>) = gone
+                .into_iter()
+                .partition(|k| aside_for.contains(k) || against.contains(k));
             let (said, gone): (Vec<String>, Vec<String>) = gone.into_iter().partition(|k| said.contains(k));
             let asking = store.lock().waiting(&pair_id)?;
             let mut unseen: Vec<String> = asking.intersection(&as_before).cloned().collect();
@@ -675,7 +690,7 @@ impl DeviceSync {
                 } else {
                     0
                 };
-                let before = live_files(&index).saturating_sub(count(agreed));
+                let before = live_files(&index).saturating_sub(count(agreed + own.len()));
                 if guards::gone_here(&cfg, before, count(there.count()), count(gone.len())).is_some() {
                     let holding: HashSet<&str> = gone.iter().flat_map(|k| above(k)).collect();
                     let folders = gone_folders.iter().filter(|k| holding.contains(k.as_str()));
@@ -701,6 +716,7 @@ impl DeviceSync {
             if answer == Some(Answer::Approve) {
                 index.mark_asked(&said);
             }
+            index.mark_asked(own.iter().filter(|k| against.contains(*k)));
             report.changed += changes.changed.len() + same.len();
             report.moves = changes.moves.len();
             let before = now - TOMBSTONE_RETENTION_MS;
@@ -741,6 +757,7 @@ impl DeviceSync {
                         renewed: &renewed,
                         unseen: &unseen,
                         here: there,
+                        chosen: &chosen,
                     },
                 )?;
                 save_unused(&s, &pair_id, &unused, now)?;
@@ -1667,7 +1684,7 @@ impl DeviceSync {
         // The guard was turned off: what it held is read again.
         if let Some(r) = before
             .as_ref()
-            .filter(|r| !guarded && (r.stop.is_some() || r.left_out))
+            .filter(|r| !guarded && (r.stop.is_some() || r.answered.is_some() || r.left_out))
         {
             start = start.min(r.begun);
         }
@@ -1735,8 +1752,12 @@ impl DeviceSync {
         }
         // The deletions a person agreed to: what is recorded of them says so.
         let mut agreed: HashSet<String> = asked;
+        let mut yes_to: Vec<String> = Vec::new();
         match answer {
-            Some(Answer::Approve) => agreed.extend(judged.said),
+            Some(Answer::Approve) => {
+                yes_to.clone_from(&judged.said);
+                agreed.extend(judged.said);
+            }
             Some(Answer::Restore) => {
                 let back: HashSet<&str> = judged.said.iter().map(String::as_str).collect();
                 let folders: HashSet<&str> = judged.said.iter().flat_map(|k| above(k)).collect();
@@ -2067,9 +2088,22 @@ impl DeviceSync {
         // With an answer to some of it, a reading in several parts first carries that out everywhere:
         // what else it holds is asked about when it begins again.
         let asked_later = answer.is_some() && (truncated || going_on.is_some());
+        // What the person said yes to and is still here: the run was stopped, the folder went, a program has
+        // one open. The yes stays for it, so it is neither lost nor taken for a small deletion later; a stop
+        // makes it a question again ([`Store::take_answers_back`]).
+        yes_to.retain(|k| report.deferred > 0 && index.get(k).is_some_and(|l| !l.deleted && !l.is_dir));
+        let yes = before.as_ref().filter(|_| answer.is_some());
+        let yes = yes.and_then(|r| r.answered.clone().or(r.stop.clone()));
+        // Beside a new question they are asked about once more, with the others.
+        let goes_on = !yes_to.is_empty() && (report.stop.is_none() || asked_later);
         let ask = match &report.stop {
             Some(_) if stopped.is_some() => None,
-            Some(_) => Some(judged.ask.into_iter().chain(waiting_folders).collect()),
+            Some(_) => Some(
+                (judged.ask.into_iter())
+                    .chain(waiting_folders)
+                    .chain(yes_to)
+                    .collect(),
+            ),
             None if truncated => None,
             None => Some(Vec::new()),
         };
@@ -2078,6 +2112,15 @@ impl DeviceSync {
                 begun,
                 stop: report.stop.clone(),
                 answer,
+                answered: yes,
+                left_out: again,
+            })
+        } else if goes_on {
+            Some(Reading {
+                begun,
+                stop: None,
+                answer,
+                answered: yes,
                 left_out: again,
             })
         } else {
@@ -3815,10 +3858,16 @@ fn settle_conflicts(
     gone_there: &HashMap<String, VersionVector>,
     now: i64,
 ) -> Result<()> {
+    // One the person wants back comes from another device: it is as good as here.
+    let waits: HashSet<String> = {
+        let waits = s.waiting(pair_id)?;
+        waits.iter().map(|k| local_path(fs, k)).collect()
+    };
     // Also asked of the disk: a name this disk can't hold is mapped, a file that a program has open or
     // is saving anew may not be in the index.
     let here = |key: &str, rel: &str| {
         index.get(key).is_some_and(|v| !v.deleted && !v.is_dir)
+            || waits.contains(rel)
             || !matches!(
                 fs.stat(rel),
                 Ok(None | Some(wasl_fs::FsEntry { is_dir: true, .. }))

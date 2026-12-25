@@ -198,7 +198,9 @@ fn news_stays_until_each_device_was_told_of_the_last_of_it() {
     s.set_share_id("p", "aa").unwrap();
     let mut idx = Index::new(1);
     idx.apply_scan(&[file("a.txt", "h", 1)], 1);
+    let none = std::collections::HashSet::new();
     let notes = |news| wasl_store::ScanNotes {
+        chosen: &none,
         rules: ("rules", "none"),
         read_again: false,
         news,

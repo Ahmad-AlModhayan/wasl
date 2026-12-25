@@ -205,6 +205,7 @@ impl Store {
             notes.renewed,
             notes.unseen,
             &notes.here,
+            notes.chosen,
         )?;
         tx.commit()?;
         Ok(())
@@ -571,6 +572,8 @@ pub struct ScanNotes<'a> {
     pub unseen: &'a [String],
     /// The files it found.
     pub here: std::collections::HashSet<&'a str>,
+    /// The files a choice had taken away ([`Store::chosen`]) when it began.
+    pub chosen: &'a std::collections::HashSet<String>,
 }
 
 fn write_index(
