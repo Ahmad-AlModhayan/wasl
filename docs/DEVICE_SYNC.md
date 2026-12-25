@@ -251,8 +251,14 @@ would empty a folder that was synced before, asks once before it does. The limit
 - **An answer is for the stop that was shown.** Wasl keeps the names of the files each stop is about, and
   which stop the person sees. **Yes** (`approve_once`) is for those files and no others: whatever went
   missing since is counted by itself and asked about if it is too much. With several stops, the next one is
-  shown after the first has its answer. An answer ends with the run it was given for. A stop that has
-  become another one meanwhile is shown again instead of answered.
+  shown after the first has its answer. An answer ends with the run it was given for.
+- **Which stop the person saw.** Each stop has an id made from its files (`stop_id`, on the review and on the
+  stored stop), and an app sends it back with the answer. If the stop is another one by now, nothing is
+  approved or restored, and the answer is `refused.stop_changed`. An app that sends none (0.5.0) answers the
+  stop there is.
+- **A held file stays held** until the person answers or it is back. That most of the files are back, or that
+  the folder grew, answers for nobody, here or in Drive's part: the rest is still a question, however few it
+  is about. A restore that ends early leaves what is still missing held too.
 - **Yes** records or carries out the deletions. **Restore** brings back what is gone from here, from a
   device that has it, and makes a version newer than the deletion of what is still here, so it goes back to
   the others. A device that is away does its part when it is back, and what it deleted can be looked at and
@@ -261,7 +267,8 @@ would empty a folder that was synced before, asks once before it does. The limit
   (`asked`: the positions of those entries, left out when there are none). A device that reads a marked
   deletion doesn't count it, and passes the mark on. A file that is back loses its mark.
 - **With Drive too.** The same files missing here are one question, Drive's: with its yes, the files Drive's
-  run deletes are the ones the devices are told of. A yes to a stop between devices is none for Drive's
+  run deletes are the ones the devices are told of. Drive's yes too is for the files it asked
+  about: if more went missing before the run, it asks again. A yes to a stop between devices is none for Drive's
   part of the folder, which leaves the marked deletions out of its own count, and only those. A mark counts
   for the file Drive synced last: one that somebody puts back on Drive is asked about again. Files restored
   after Drive's stop are newer than any deletion a device still brings.

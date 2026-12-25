@@ -1122,8 +1122,26 @@ impl<'a> Ctx<'a> {
             .iter()
             .filter(|a| matches!(a, Action::DeleteRemote { is_dir: false, key, .. } if !input.asked.contains(key)))
             .count() as u32;
+        let mut going = actions.iter().filter_map(|a| match a {
+            Action::DeleteLocal {
+                is_dir: false, key, ..
+            } => Some(key),
+            Action::DeleteRemote {
+                is_dir: false, key, ..
+            } => Some(key).filter(|k| !input.asked.contains(*k)),
+            _ => None,
+        });
+        // A yes is for the files it was asked about, and a file that was asked about waits for it.
+        let asks = match &input.approved {
+            Some(approved) if cfg.guards.approved_once => going.any(|k| !approved.contains(k)),
+            _ => !cfg.guards.approved_once && going.any(|k| input.held.contains(k)),
+        };
         let block = guards::evaluate(
-            &cfg.guards,
+            &if asks {
+                cfg.guards.still_asking()
+            } else {
+                cfg.guards
+            },
             &GuardInput {
                 baseline_files,
                 local_files,

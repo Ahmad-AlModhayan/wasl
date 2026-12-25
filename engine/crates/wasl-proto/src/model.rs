@@ -170,6 +170,13 @@ pub struct PlanInput {
     /// Keys whose deletion here a person agreed to when Wasl stopped to ask, on this device or
     /// another: the guard doesn't ask about them again.
     pub asked: std::collections::HashSet<String>,
+    /// Files the person was asked about, whose deletion waits for the answer.
+    #[serde(default)]
+    pub held: std::collections::HashSet<String>,
+    /// With an approval: the files it is for. `None` when nothing was asked, as for the start of a
+    /// folder from its preview.
+    #[serde(default)]
+    pub approved: Option<std::collections::HashSet<String>>,
 }
 
 impl PlanInput {

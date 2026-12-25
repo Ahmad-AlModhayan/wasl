@@ -810,6 +810,50 @@ async fn an_empty_folder_renamed_here_does_not_come_back_with_the_files() {
 }
 
 #[tokio::test]
+async fn a_question_does_not_turn_into_a_yes_when_fewer_files_are_missing() {
+    // Gone from here: most of them are put back.
+    let (a, b) = pair_of(204, true, true).await;
+    b.remove(0..40);
+    asks(&b.run(&[&a]).await, BlockKind::Deletions, BlockSide::Devices, 40);
+    b.fill(3..40);
+    for _ in 0..2 {
+        asks(&b.run(&[&a]).await, BlockKind::Deletions, BlockSide::Devices, 3);
+        assert_eq!(None, a.run(&[&b]).await);
+        assert_eq!(204, a.there(0..204));
+    }
+    b.approve();
+    assert_eq!(None, b.run(&[&a]).await);
+    assert_eq!(None, a.run(&[&b]).await);
+    assert_eq!(201, a.there(0..204));
+    // Deleted there: the folder grows.
+    let (a, b) = pair_of(150, true, false).await;
+    b.remove(0..10);
+    b.run(&[&a]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 10);
+    for i in 0..100 {
+        b.write(&format!("more/{i}.txt"), &format!("more {i}"));
+    }
+    b.run(&[&a]).await;
+    for _ in 0..2 {
+        asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 10);
+        assert_eq!(150, a.there(0..150));
+    }
+}
+
+#[tokio::test]
+async fn an_emptied_folder_that_gets_a_new_file_is_still_a_question() {
+    let (a, b) = pair_of(3, true, true).await;
+    b.remove(0..3);
+    a.write("new.txt", "made on a");
+    a.run(&[]).await;
+    for _ in 0..3 {
+        assert!(b.run(&[&a]).await.is_some());
+        assert_eq!(None, a.run(&[&b]).await);
+        assert_eq!(3, a.there(0..3));
+    }
+}
+
+#[tokio::test]
 async fn a_question_about_files_that_are_gone_by_now_ends() {
     let (a, b) = pair_of(204, true, false).await;
     let c = dev(3, true);

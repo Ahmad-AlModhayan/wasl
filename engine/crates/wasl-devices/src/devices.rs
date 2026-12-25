@@ -3324,7 +3324,6 @@ impl Devices {
         (done, scan.ignored)
     }
 
-    /// Stops discovery, the group exchange and the endpoint.
     /// After the pulls: whether the person has to be asked about deletions, or still has to answer.
     /// Returns what the run did, with the stop.
     fn stopped_to_ask(
@@ -3334,8 +3333,8 @@ impl Devices {
         rest: &mut Rest,
     ) -> wasl_engine::Result<Option<PlanSummary>> {
         let (stop, more, keys) = sync.stop_here()?;
-        // Another device deleted most of the same files: too few are left to ask about.
-        rest.more |= more && stop.is_none();
+        // Answered while this ran: the next round carries it out.
+        rest.more |= more;
         let s = self.store.lock();
         // A device that has the folder no more, or a guard that is off now: nothing is left to ask.
         s.drop_device_stops(&pair.id, |peer| {
@@ -3376,6 +3375,7 @@ impl Devices {
         Ok(back + run.summary.map_or(0, |s| s.downloads))
     }
 
+    /// Stops discovery, the group exchange and the endpoint.
     pub fn close(&self) {
         for t in self.tasks().drain(..) {
             t.abort();

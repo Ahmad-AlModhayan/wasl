@@ -581,6 +581,7 @@ impl DeviceSync {
             };
             let (gone, mut gone_folders) = index.gone(&scanned);
             let (said, gone): (Vec<String>, Vec<String>) = gone.into_iter().partition(|k| said.contains(k));
+            let asking = store.lock().asked_about(&pair_id, &StopAt::Here)?;
             let mut held: HashSet<String> = HashSet::new();
             let mut restored: Vec<String> = Vec::new();
             if !said.is_empty() && answer == Some(Answer::Restore) {
@@ -595,7 +596,11 @@ impl DeviceSync {
                 index.start_over(&restored, me);
             }
             if !gone.is_empty() {
-                let cfg = crate::engine::guard_config(&store.lock(), &pair)?;
+                let mut cfg = crate::engine::guard_config(&store.lock(), &pair)?;
+                // One the person was asked about waits for them, however few are left.
+                if gone.iter().any(|k| asking.contains(k)) {
+                    cfg = cfg.still_asking();
+                }
                 let there = scanned.iter().filter(|s| !s.is_dir && !index.is_aside(&s.key));
                 let agreed = if answer == Some(Answer::Approve) {
                     said.len()
@@ -687,7 +692,7 @@ impl DeviceSync {
 
     /// Whether what is gone from here still waits for the person: the stop, whether anything does, and
     /// what. Asked after the pulls: what another device deleted too needs no answer. What was agreed to
-    /// and not carried out yet needs none either.
+    /// and not carried out yet needs none either. All the rest that the scan held waits for the person.
     pub fn stop_here(&self) -> Result<(Option<Stop>, bool, Vec<String>)> {
         let gone = self.gone();
         if gone.is_empty() {
@@ -711,22 +716,28 @@ impl DeviceSync {
         }
         let left = files(&keys);
         let before = live_files(&index).saturating_sub(all - left);
-        let cfg = crate::engine::guard_config(&s, &self.pair)?;
+        let cfg = crate::engine::guard_config(&s, &self.pair)?.still_asking();
         let stop = guards::gone_here(&cfg, before, before.saturating_sub(left), left);
         if stop.is_none() {
             keys.clear();
         }
-        Ok((stop, all > 0, keys))
+        Ok((stop, all > left, keys))
     }
 
-    /// What came in the reading that is on from `peer`, and, with an answer to it, what that is about.
-    fn noted(&self, peer: &str, answer: Option<Answer>) -> Result<(HashSet<String>, HashSet<String>)> {
+    /// What came in the reading that is on from `peer`; with an answer to it, what that is about; and what
+    /// waits for one.
+    fn noted(&self, peer: &str, answer: Option<Answer>) -> Result<Noted> {
         let s = self.store.lock();
+        let at = StopAt::Device(peer.to_owned());
         let said = match answer {
-            Some(_) => s.answered_about(&self.pair.id, &StopAt::Device(peer.to_owned()))?,
+            Some(_) => s.answered_about(&self.pair.id, &at)?,
             None => HashSet::new(),
         };
-        Ok((s.came(&self.pair.id, peer)?, said))
+        Ok((
+            s.came(&self.pair.id, peer)?,
+            said,
+            s.asked_about(&self.pair.id, &at)?,
+        ))
     }
 
     /// The files here that `remote` would delete and nobody was asked about, and why the person is to
@@ -765,7 +776,9 @@ impl DeviceSync {
             }
             // One that was here already with that content is no other half of a rename, unless this very
             // reading brought it.
-            if read.came.contains(k) || mine.is_none_or(|l| l.is_dir || l.hash != v.hash) {
+            // Nor is an older one that this device's own version stands over.
+            let older = mine.is_some_and(|l| l.vv.compare(&v.vv) == Causality::Dominates);
+            if read.came.contains(k) || mine.is_none_or(|l| l.is_dir || l.hash != v.hash) && !older {
                 s.came.insert(k.to_owned(), v.hash.clone());
             }
         };
@@ -861,7 +874,11 @@ impl DeviceSync {
         if judged.ask.is_empty() {
             return Ok(judged);
         }
-        let cfg = crate::engine::guard_config(&self.store.lock(), &self.pair)?;
+        let mut cfg = crate::engine::guard_config(&self.store.lock(), &self.pair)?;
+        // One the person was asked about waits for them, however few are left.
+        if judged.ask.iter().any(|k| read.asking.contains(k)) {
+            cfg = cfg.still_asking();
+        }
         let said = out.keys().filter(|k| read.said.contains(*k)).count();
         let here = live_files(index).saturating_sub(count(gone.len() + said));
         // The other devices still have what is only gone from here.
@@ -1242,12 +1259,13 @@ impl DeviceSync {
             }
             let peer = link.peer().to_string();
             let answer = holds.from.get(&peer).and_then(|r| r.answer);
-            let (came, said) = self.noted(&peer, answer)?;
+            let (came, said, asking) = self.noted(&peer, answer)?;
             let read = PartRead {
                 remote: &remote,
                 asked: &asked,
                 came: &came,
                 said: &said,
+                asking: &asking,
                 next,
                 truncated,
             };
@@ -1606,7 +1624,7 @@ impl DeviceSync {
         let going_on = before.as_ref().filter(|r| start > r.begun);
         let begun = going_on.map_or(start, |r| r.begun);
         let stopped = going_on.and_then(|r| r.stop.clone());
-        let (_, said) = self.noted(&peer, answer)?;
+        let (_, said, asking) = self.noted(&peer, answer)?;
         let judged = self
             .judge(
                 link,
@@ -1616,6 +1634,7 @@ impl DeviceSync {
                     asked: &asked,
                     came: &came,
                     said: &said,
+                    asking: &asking,
                     next: since,
                     truncated,
                 },
@@ -1906,7 +1925,7 @@ impl DeviceSync {
         // what else it holds is asked about when it begins again.
         let asked_later = answer.is_some() && (truncated || going_on.is_some());
         let ask = match &report.stop {
-            Some(_) if asked_later || stopped.is_some() => None,
+            Some(_) if stopped.is_some() => None,
             Some(_) => Some(judged.ask.into_iter().chain(waiting_folders).collect()),
             None if truncated => None,
             None => Some(Vec::new()),
@@ -4151,6 +4170,8 @@ pub fn shares_by_id(store: &SharedStore) -> Result<HashMap<ShareId, String>> {
         .collect())
 }
 
+type Noted = (HashSet<String>, HashSet<String>, HashSet<String>);
+
 /// What a pull read of a peer's changes, for [`DeviceSync::judge`].
 struct PartRead<'a> {
     remote: &'a [(String, Version)],
@@ -4160,6 +4181,8 @@ struct PartRead<'a> {
     came: &'a HashSet<String>,
     /// What the person's answer is about, if there is one.
     said: &'a HashSet<String>,
+    /// What the person was asked about and didn't answer.
+    asking: &'a HashSet<String>,
     /// Where the next page is.
     next: u64,
     truncated: bool,
@@ -4273,12 +4296,7 @@ pub fn settle_stop(s: &Store, pair: &Pair, summary: &PlanSummary, now: i64) -> R
     };
     if pair.route == wasl_core::Route::Drive {
         // It syncs with no device any more.
-        s.change_device_holds(&pair.id, |h| {
-            *h = wasl_store::DeviceHolds {
-                shown: h.shown.take(),
-                ..Default::default()
-            }
-        })?;
+        s.forget_device_stops(&pair.id)?;
     }
     let (before, holds) = (st.clone(), s.device_holds(&pair.id)?);
     let mut at = StopAt::Here;

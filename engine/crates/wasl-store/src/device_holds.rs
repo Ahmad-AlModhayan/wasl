@@ -165,6 +165,14 @@ impl Store {
         Ok(true)
     }
 
+    /// The folder syncs with no device any more: nothing is held. Whether the stored stop was one of
+    /// theirs is still known, so it can be taken away.
+    pub fn forget_device_stops(&self, pair_id: &str) -> Result<()> {
+        let shown = self.device_holds(pair_id)?.shown;
+        forget_all(&self.conn, pair_id)?;
+        self.change_device_holds(pair_id, |h| h.shown = shown)
+    }
+
     /// Which stop one about these files is.
     pub fn stop_id_of(&self, pair_id: &str, at: &StopAt) -> Result<String> {
         Ok(name_stop(at.peer(), &self.asked_about(pair_id, at)?))

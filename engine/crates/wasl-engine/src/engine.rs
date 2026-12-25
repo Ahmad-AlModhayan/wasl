@@ -976,6 +976,8 @@ impl Engine {
         {
             // The plan may run: an approval is used up, and a stop that no longer applies clears itself.
             let s = self.store.lock();
+            let shown = s.drive_stop(&pair.id)?;
+            s.end_drive_stop(&pair.id)?;
             if let Some(mut st) = s.get_pair(&pair.id)?.map(|p| p.status)
                 && (st.approve_once || st.pending_approval || st.hold_for_preview)
             {
@@ -992,7 +994,7 @@ impl Engine {
                 })?;
                 crate::devices::settle_stop(&s, pair, &PlanSummary::default(), self.clock.now_ms())?;
             }
-            if approve && pair.route == wasl_core::Route::DriveAndDevices {
+            if approve && pair.route == wasl_core::Route::DriveAndDevices && !shown.is_empty() {
                 // The devices' part of this run asks nothing about the same files.
                 let agreed: Vec<String> = prepared
                     .plan
@@ -1006,6 +1008,7 @@ impl Engine {
                         )
                     })
                     .map(|a| a.key().to_owned())
+                    .filter(|k| shown.contains(k))
                     .collect();
                 if !agreed.is_empty() {
                     s.agreed_with_drive(&pair.id, &agreed)?;
@@ -1519,8 +1522,17 @@ impl Engine {
         // done with says nothing about a file somebody put back there.
         let mut asked = self.store.lock().asked_deletions(&pair.id, 0, i64::MAX as u64)?;
         asked.retain(|k| baseline.contains_key(k));
+        let (held, approved) = {
+            let s = self.store.lock();
+            let held = s.drive_stop(&pair.id)?;
+            let shown = s.shown_id(&pair.id)?.is_some();
+            let approved = (approve && shown).then(|| held.clone());
+            (held, approved)
+        };
         let mut input = PlanInput {
             baseline,
+            held,
+            approved,
             local: local_by_key,
             local_rel_by_key,
             remote: remote_by_key,

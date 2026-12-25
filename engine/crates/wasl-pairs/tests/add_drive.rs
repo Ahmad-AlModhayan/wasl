@@ -1761,3 +1761,86 @@ async fn an_answer_to_a_stop_that_changed_is_refused() {
         assert_eq!(144, b.files().len(), "{with_drive}");
     }
 }
+
+/// Drive's yes is for the files it asked about: more that went missing before the run is a new question.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_for_drive_covers_only_what_was_shown() {
+    let (a, b, drive) = two().await;
+    a.fill(204);
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    // Nothing is asked: there is nothing to say yes to.
+    a.approve();
+    assert!(!a.pair().status.approve_once);
+    a.remove(30);
+    a.stops().await;
+    a.approve();
+    a.remove_from(30, 90);
+    let s = a.stops().await;
+    assert_eq!(90, s.blocked_count);
+    a.stops().await;
+    assert_eq!(204, on_drive(&drive).len());
+    b.run(Trigger::Manual).await;
+    assert_eq!(204, b.files().len());
+    a.approve();
+    a.ok(Trigger::Manual).await;
+    a.asks_nothing();
+    assert_eq!(114, on_drive(&drive).len());
+}
+
+/// Files held for the person stay held on Drive too, however few are left of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_from_drive_does_not_turn_into_a_yes() {
+    let (a, b, drive) = two().await;
+    a.fill(204);
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    a.remove(40);
+    a.stops().await;
+    for i in 3..40 {
+        a.write(&format!("f{i}.txt"), &format!("text of {i}"));
+    }
+    assert_eq!(3, a.stops().await.blocked_count);
+    assert_eq!(3, a.stops().await.blocked_count);
+    assert_eq!(204, on_drive(&drive).len());
+    b.run(Trigger::Manual).await;
+    assert_eq!(204, b.files().len());
+    for i in 0..3 {
+        a.write(&format!("f{i}.txt"), &format!("text of {i}"));
+    }
+    a.ok(Trigger::Manual).await;
+    a.asks_nothing();
+}
+
+/// A restore that brings back only some of the files is not undone by the next run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_ends_early_is_not_undone() {
+    let (a, b, drive) = two().await;
+    a.fill(204);
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    a.remove(30);
+    a.stops().await;
+    drive.fail_next(
+        wasl_engine::Op::Download,
+        DriveError::Http {
+            code: 400,
+            reason: None,
+            message: "once".into(),
+        },
+    );
+    let devices = Some(a.devices.as_ref());
+    let _ = a.pairs.restore_deletions(&a.engine, devices, "p", None).await;
+    let back = a.files().len();
+    assert!(back < 204, "{back}");
+    a.run(Trigger::Schedule).await;
+    a.run(Trigger::Schedule).await;
+    b.run(Trigger::Manual).await;
+    assert_eq!((204, 204), (on_drive(&drive).len(), b.files().len()));
+}
