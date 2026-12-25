@@ -2599,8 +2599,9 @@ async fn problems(json: bool) -> R<u8> {
     for ps in &st.pairs {
         let p = &ps.pair;
         // Between devices only, a question ends without a run when nobody is there to run with.
-        let drive_blocked =
-            p.route != wasl_proto::Route::Devices && p.status.last_status == Some(RunStatus::Blocked);
+        let drive_blocked = p.route != wasl_proto::Route::Devices
+            && !p.status.only_drive_waits()
+            && p.status.last_status == Some(RunStatus::Blocked);
         let asks = ps.status.as_ref().and_then(asks_for);
         let problem = if ps.blocked || p.status.pending_approval || drive_blocked {
             "blocked"
@@ -2636,7 +2637,10 @@ async fn problems(json: bool) -> R<u8> {
             pair_id: p.id.clone(),
             name: p.name.clone(),
             problem,
-            message: p.status.last_error.as_deref().map(words::plain),
+            // A clash has an entry of its own.
+            message: (p.status.last_error.as_deref())
+                .filter(|m| problem != "blocked" || wasl_proto::words::names_clash(m).is_none())
+                .map(words::plain),
             words,
         });
         if let Some(item) = asks.filter(|_| problem == "blocked") {

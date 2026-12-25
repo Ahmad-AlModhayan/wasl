@@ -758,6 +758,27 @@ async fn a_yes_ends_with_the_run_that_is_stopped() {
     let (a, peer) = a_hundred(Route::Devices).await;
     a.remove(0..100);
     a.run(Trigger::Schedule).await;
+    stopped_after_a_yes(&a, &peer).await;
+    peer.run(Trigger::Schedule).await;
+    assert_eq!(102, count(&peer));
+    assert_eq!(100, a.restore().await);
+    assert_eq!(102, count(&a));
+
+    // The same for files deleted there, which are still here.
+    let (a, peer) = a_hundred(Route::Devices).await;
+    peer.change(|p| p.mass_delete_guard = false);
+    peer.remove(0..60);
+    peer.run(Trigger::Manual).await;
+    a.run(Trigger::Schedule).await;
+    stopped_after_a_yes(&a, &peer).await;
+    assert_eq!(102, count(&a), "all are still here");
+    a.engine.approve_once("p").unwrap();
+    a.run(Trigger::Manual).await;
+    assert_eq!(42, count(&a));
+}
+
+/// `a` asks and fetches a big file; the person says yes, and stops the run. The next one asks again.
+async fn stopped_after_a_yes(a: &Arc<Node>, peer: &Node) {
     let id = a.stop_id().unwrap();
     std::fs::write(peer.root.join("big.bin"), noise(3, 4 << 20)).unwrap();
     peer.run(Trigger::Manual).await;
@@ -776,10 +797,6 @@ async fn a_yes_ends_with_the_run_that_is_stopped() {
     assert_eq!((Some(id), vec![ASKS.to_owned()]), (a.stop_id(), a.asks()));
     a.store.lock().set_setting("speed_limit_down", "0").unwrap();
     assert_eq!(RunStatus::Blocked, a.run(Trigger::Schedule).await.outcome.status);
-    peer.run(Trigger::Schedule).await;
-    assert_eq!(102, count(&peer));
-    assert_eq!(100, a.restore().await);
-    assert_eq!(102, count(&a));
 }
 
 /// The files `f*` a node has.

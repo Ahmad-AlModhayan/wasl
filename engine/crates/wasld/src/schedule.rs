@@ -184,8 +184,8 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
     let started: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let looks = Looks::default();
     let mut checks = Checks::default();
-    // Per folder, how many answers about deletions between devices have had a run started for them.
-    let mut answered: HashMap<String, usize> = HashMap::new();
+    // Per folder, the answers about deletions between devices that have had a run started for them.
+    let mut answered: HashMap<String, HashSet<String>> = HashMap::new();
     let mut watchers: HashMap<String, Watching> = HashMap::new();
     // Watchers on their way, each with the folder it is for.
     let mut starting: HashMap<String, (String, mpsc::Receiver<Option<Watching>>)> = HashMap::new();
@@ -522,24 +522,33 @@ impl Looks {
     }
 }
 
-/// How many answers about deletions between devices wait in `p` for a run to carry them out.
-fn answers(daemon: &Daemon, p: &Pair) -> usize {
+/// The answers about deletions between devices that wait in `p` for a run to carry them out: the device
+/// each is about, or "" for files gone from here.
+fn answers(daemon: &Daemon, p: &Pair) -> HashSet<String> {
     if p.route == wasl_core::Route::Drive {
-        return 0;
+        return HashSet::new();
     }
     let holds = daemon.store.lock().device_holds(&p.id).unwrap_or_default();
-    let from = holds.from.values().filter(|r| r.answer.is_some()).count();
-    from + usize::from(holds.here_answer.is_some())
+    let from = holds.from.into_iter().filter(|(_, r)| r.answer.is_some());
+    let here = holds.here_answer.map(|_| String::new());
+    from.map(|(d, _)| d).chain(here).collect()
 }
 
 /// Whether there is an answer no run was started for. One about a device that is away stays until that
 /// is back, and starts no run after run.
-fn newly_answered(started: &mut HashMap<String, usize>, id: &str, answers: usize) -> bool {
-    if answers == 0 {
-        started.remove(id);
-        return false;
-    }
-    started.insert(id.to_owned(), answers).unwrap_or(0) < answers
+fn newly_answered(
+    started: &mut HashMap<String, HashSet<String>>,
+    id: &str,
+    answers: HashSet<String>,
+) -> bool {
+    let new = started
+        .get(id)
+        .map_or(!answers.is_empty(), |s| !answers.is_subset(s));
+    match answers.is_empty() {
+        true => started.remove(id),
+        false => started.insert(id.to_owned(), answers),
+    };
+    new
 }
 
 /// When each watched folder is looked over for changes its watcher missed.
@@ -971,10 +980,16 @@ mod tests {
     #[test]
     fn an_answer_starts_one_run() {
         let mut started = HashMap::new();
-        let mut each = |n| newly_answered(&mut started, "p", n);
-        // None, one that stays (its device is away), a second one, and later another.
-        let runs = [0, 1, 1, 2, 2, 1, 0, 1].map(&mut each);
-        assert_eq!([false, true, false, true, false, false, false, true], runs);
+        let mut each =
+            |a: &[&str]| newly_answered(&mut started, "p", a.iter().map(|d| (*d).to_owned()).collect());
+        assert!(!each(&[]));
+        assert!(each(&["away"]));
+        assert!(!each(&["away"]), "its device is away, and the answer stays");
+        assert!(each(&["away", ""]), "a second one");
+        assert!(!each(&["away"]));
+        assert!(each(&["other"]), "one went and another came between two looks");
+        assert!(!each(&[]));
+        assert!(each(&["other"]));
     }
 
     #[test]
