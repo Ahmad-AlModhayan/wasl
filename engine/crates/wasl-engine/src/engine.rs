@@ -695,6 +695,10 @@ impl Engine {
         s.change_device_holds(pair_id, |h| h.shown = None)?;
         let mut st = s.get_pair(pair_id)?.map(|p| p.status).unwrap_or_default();
         st.pending_approval = true;
+        if used {
+            // The start from the preview was this run: the next yes is to the stop.
+            self.previewed().remove(pair_id);
+        }
         // A yes given while this was found out was for the stop before.
         st.approve_once &= same && !used;
         s.set_pair_status(pair_id, &st)?;
@@ -845,9 +849,13 @@ impl Engine {
         if let Some(b) = blocker(&pair.conditions, &self.env.device_state(), trigger.manual()) {
             return skipped(CONDITIONS_MESSAGE, Some(b));
         }
-        if trigger != Trigger::Preview && !pair.status.hold_for_preview {
-            // Whatever a preview showed, this run doesn't start from it.
-            self.previewed().remove(pair_id);
+        if trigger != Trigger::Preview {
+            // Whatever a preview showed, this run doesn't start from it, but for a folder whose first sync
+            // was started by a yes. With a stop the yes is to that.
+            let stopped = !matches!(self.store.lock().blocked_plan(pair_id), Ok(None));
+            if stopped || !pair.status.hold_for_preview {
+                self.previewed().remove(pair_id);
+            }
         }
         if trigger == Trigger::Preview && !pair.status.approve_once {
             // Starting from the preview is the approval the first sync waits for.

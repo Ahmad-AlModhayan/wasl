@@ -1992,3 +1992,25 @@ async fn a_restore_that_fails_leaves_no_yes_behind() {
     drop(held);
     assert_eq!(30, restore.await.unwrap());
 }
+
+/// The first sync of a mirror asks about what its preview didn't show, and one yes is enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_after_a_start_from_an_old_preview_is_enough() {
+    let (a, _b, drive) = two().await;
+    a.write("mine.txt", "mine");
+    for i in 0..40 {
+        drive.put_file(&format!("Photos/old{i}.txt"), b"old");
+    }
+    a.add_drive(&drive).await.unwrap();
+    a.change(|p| p.method = SyncMode::UploadMirror);
+    a.engine.preview("p").await.unwrap();
+    drive.put_file("Photos/one more.txt", b"new");
+    let r = a.run(Trigger::Preview).await;
+    assert_eq!(RunStatus::Blocked, r.status, "{r:?}");
+    assert_eq!(41, on_drive(&drive).len());
+    a.approve();
+    let r = a.run(Trigger::Manual).await;
+    assert_eq!(RunStatus::Success, r.status, "{r:?}");
+    a.asks_nothing();
+    assert_eq!(1, on_drive(&drive).len());
+}
