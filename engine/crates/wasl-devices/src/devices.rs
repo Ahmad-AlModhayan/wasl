@@ -56,7 +56,7 @@ use wasl_proto::{
     devices::{UNNAMED_DEVICE, fit_name},
 };
 use wasl_proto::{Note, RetryPolicy};
-use wasl_store::{Answer, LogValue, NewOffer, OfferState, Pair, RunStats, SharedStore};
+use wasl_store::{Answer, LogValue, NewOffer, OfferState, Pair, RunStats, SharedStore, StopAt};
 
 use crate::addresses::AddressBook;
 use crate::status::{DeviceInfo, DevicePort, LinkPath, OfferInfo, OfferStatus, PairSharing};
@@ -484,9 +484,9 @@ pub struct Devices {
     again: Mutex<HashSet<String>>,
     /// Folders whose person asked for a run that isn't done yet, and when ([`ASKED_FOR`]).
     asked: Mutex<HashMap<String, tokio::time::Instant>>,
-    /// Folders whose last run left something, and when they run again for it.
     /// By folder: files another device deleted that its last run sent back, for the answer to a restore.
     sent_back: Mutex<HashMap<String, u32>>,
+    /// Folders whose last run left something, and when they run again for it.
     retries: Arc<Mutex<HashMap<String, Retry>>>,
     /// Says that a pair is to run, as another device's news does.
     run_pair: mpsc::UnboundedSender<String>,
@@ -3333,7 +3333,7 @@ impl Devices {
         pair: &Pair,
         rest: &mut Rest,
     ) -> wasl_engine::Result<Option<PlanSummary>> {
-        let (stop, more) = sync.stop_here()?;
+        let (stop, more, keys) = sync.stop_here()?;
         // Another device deleted most of the same files: too few are left to ask about.
         rest.more |= more && stop.is_none();
         let s = self.store.lock();
@@ -3341,53 +3341,23 @@ impl Devices {
         s.drop_device_stops(&pair.id, |peer| {
             !pair.mass_delete_guard || !s.share_allows(&pair.id, peer).unwrap_or(true)
         })?;
-        s.change_device_holds(&pair.id, |h| {
-            h.here = stop;
-            h.next_run &= rest.synced_with.is_empty();
-        })?;
+        s.hold_here(&pair.id, stop, &keys)?;
         wasl_engine::settle_stop(&s, pair, &rest.summary, SystemClock.now_ms())
     }
 
     /// What `pair`'s next run would delete here or on the other devices, for the person to look at.
     pub async fn deletion_review(&self, pair: &Pair) -> wasl_engine::Result<DeletionReview> {
-        let p = match self.preview(pair).await {
-            Ok(p) => p,
-            Err(e) => match self.gone_here(pair).await? {
-                Some(p) => p,
-                None => return Err(e),
-            },
-        };
+        let p = self.preview(pair).await?;
         let size = |a: &wasl_core::Action| p.sizes.get(a.key()).copied().unwrap_or(0);
         Ok(wasl_engine::review(&p.plan, size, true))
     }
 
-    /// What is gone from here and waits for an answer, without any other device; `None` when nothing is.
-    async fn gone_here(&self, pair: &Pair) -> wasl_engine::Result<Option<Preview>> {
-        let (share, holds) = {
-            let s = self.store.lock();
-            (s.share_id(&pair.id)?, s.device_holds(&pair.id)?)
-        };
-        let Some(share) = share.as_deref().and_then(ShareId::from_hex) else {
-            return Ok(None);
-        };
-        if holds.here.is_none() || holds.here_answer.is_some() {
-            return Ok(None);
+    /// Whether a preview of `pair` shows what a stop at `at` is about now.
+    pub fn in_preview(&self, pair: &Pair, at: &StopAt) -> bool {
+        match at {
+            StopAt::Here => true,
+            StopAt::Device(d) => self.links_for(pair).iter().any(|l| l.peer().to_string() == *d),
         }
-        let Some(lock) = self.pair_locks().acquire_within(&pair.id, LOCK_WAIT).await else {
-            return Ok(None);
-        };
-        let sync = DeviceSync::new(
-            self.store.clone(),
-            (self.open_folder)(pair)?,
-            pair.clone(),
-            share,
-            self.key.id(),
-            Arc::new(SystemClock),
-        );
-        let watch = PreviewWatch::new(&pair.id, Arc::default(), None);
-        sync.scan_watched(&watch, lock).await?;
-        let (preview, ..) = sync.preview(&[]).await?;
-        Ok(preview.plan.blocked.then_some(preview))
     }
 
     /// Takes back the deletions that wait for an answer in `pair`: what is gone from here comes back

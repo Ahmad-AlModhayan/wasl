@@ -31,7 +31,10 @@ use wasl_ignore::{FileKind, IgnoreRules};
 use wasl_net::{DeviceId, IndexPage, Offer, PeerError, PeerLink, PeerResult, PeerService, ShareId};
 use wasl_proto::words::{Lang, Values};
 use wasl_proto::{Note, PlanReason, ReasonWords};
-use wasl_store::{Answer, OLD_INDEX_LIMIT, OVERWRITTEN, Pair, Reading, ScanNotes, SharedStore, Store};
+use wasl_store::{
+    Answer, OLD_INDEX_LIMIT, OVERWRITTEN, Pair, Reading, ReadingNote, ScanNotes, SharedStore, Shown, StopAt,
+    Store,
+};
 
 use crate::apply::{Apply, remove_folder};
 use crate::engine::{Preview, PreviewWatch};
@@ -552,24 +555,42 @@ impl DeviceSync {
             // The mass-delete guard. This is the only place that records what is gone from here, so
             // nothing deleted here reaches another device without passing it. A preview only looks:
             // it leaves an answer to the run.
-            let answer = match &watch {
-                Some(_) => None,
-                None => store.lock().device_holds(&pair_id)?.here_answer,
+            let (answer, said) = match &watch {
+                Some(_) => (None, HashSet::new()),
+                None => {
+                    let s = store.lock();
+                    match s.device_holds(&pair_id)?.here_answer {
+                        // Only for what the person was asked about; the rest is judged like any other.
+                        Some(a) => (Some(a), s.asked_about(&pair_id, &StopAt::Here)?),
+                        None => (None, HashSet::new()),
+                    }
+                }
             };
-            let (gone, gone_folders) = index.gone(&scanned);
+            let (gone, mut gone_folders) = index.gone(&scanned);
+            let (said, gone): (Vec<String>, Vec<String>) = gone.into_iter().partition(|k| said.contains(k));
             let mut held: HashSet<String> = HashSet::new();
             let mut restored: Vec<String> = Vec::new();
-            if !gone.is_empty() && answer == Some(Answer::Restore) {
+            if !said.is_empty() && answer == Some(Answer::Restore) {
                 // It comes back from whoever has it, as what a rule left out does.
                 let (me, _) = new_participant(&store.lock(), device, now)?;
-                restored = gone.iter().chain(&gone_folders).cloned().collect();
+                let holding: HashSet<&str> = said.iter().flat_map(|k| above(k)).collect();
+                let (back, going) = gone_folders
+                    .into_iter()
+                    .partition(|k| holding.contains(k.as_str()));
+                gone_folders = going;
+                restored = said.iter().cloned().chain::<Vec<String>>(back).collect();
                 index.start_over(&restored, me);
-            } else if !gone.is_empty() && answer.is_none() {
+            }
+            if !gone.is_empty() {
                 let cfg = crate::engine::guard_config(&store.lock(), &pair)?;
                 let there = scanned.iter().filter(|s| !s.is_dir && !index.is_aside(&s.key));
-                if guards::gone_here(&cfg, live_files(&index), count(there.count()), count(gone.len()))
-                    .is_some()
-                {
+                let agreed = if answer == Some(Answer::Approve) {
+                    said.len()
+                } else {
+                    0
+                };
+                let before = live_files(&index).saturating_sub(count(agreed));
+                if guards::gone_here(&cfg, before, count(there.count()), count(gone.len())).is_some() {
                     let holding: HashSet<&str> = gone.iter().flat_map(|k| above(k)).collect();
                     let folders = gone_folders.iter().filter(|k| holding.contains(k.as_str()));
                     held = gone.iter().chain(folders).cloned().collect();
@@ -587,7 +608,7 @@ impl DeviceSync {
             }
             let changes = index.apply_scan(&scanned, now);
             if answer == Some(Answer::Approve) {
-                index.mark_asked(&gone);
+                index.mark_asked(&said);
             }
             report.changed += changes.changed.len() + same.len();
             report.moves = changes.moves.len();
@@ -614,7 +635,7 @@ impl DeviceSync {
                 let note = (rules_key.as_str(), rules_now.as_str());
                 if answer.is_some() {
                     // First: a stop in between asks once more, and never deletes unasked.
-                    s.change_device_holds(&pair_id, |h| (h.here, h.here_answer) = (None, None))?;
+                    s.answered_here(&pair_id)?;
                 }
                 s.save_scan(
                     &pair_id,
@@ -648,36 +669,62 @@ impl DeviceSync {
         self.gone.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    /// Whether what is gone from here still waits for the person: the stop, and whether anything does.
-    /// Asked after the pulls: what another device deleted too needs no answer.
-    pub fn stop_here(&self) -> Result<(Option<Stop>, bool)> {
+    /// Whether what is gone from here still waits for the person: the stop, whether anything does, and
+    /// what. Asked after the pulls: what another device deleted too needs no answer. What was agreed to
+    /// and not carried out yet needs none either.
+    pub fn stop_here(&self) -> Result<(Option<Stop>, bool, Vec<String>)> {
         let gone = self.gone();
         if gone.is_empty() {
-            return Ok((None, false));
+            return Ok((None, false, Vec::new()));
         }
         let index = self.load_index()?;
-        let files = gone
+        let mut keys: Vec<String> = gone
             .iter()
-            .filter(|k| index.get(k).is_some_and(|v| !v.deleted && !v.is_dir));
-        let (before, left) = (live_files(&index), count(files.count()));
-        let cfg = crate::engine::guard_config(&self.store.lock(), &self.pair)?;
+            .filter(|k| index.get(k).is_some_and(|v| !v.deleted))
+            .cloned()
+            .collect();
+        let files = |keys: &[String]| {
+            let files = keys.iter().filter(|k| index.get(k).is_some_and(|v| !v.is_dir));
+            count(files.count())
+        };
+        let all = files(&keys);
+        let s = self.store.lock();
+        if s.device_holds(&self.pair.id)?.here_answer.is_some() {
+            let said = s.asked_about(&self.pair.id, &StopAt::Here)?;
+            keys.retain(|k| !said.contains(k));
+        }
+        let left = files(&keys);
+        let before = live_files(&index).saturating_sub(all - left);
+        let cfg = crate::engine::guard_config(&s, &self.pair)?;
         let stop = guards::gone_here(&cfg, before, before.saturating_sub(left), left);
-        Ok((stop, left > 0))
+        if stop.is_none() {
+            keys.clear();
+        }
+        Ok((stop, all > 0, keys))
+    }
+
+    /// What came in the reading that is on from `peer`, and, with an answer to it, what that is about.
+    fn noted(&self, peer: &str, answer: Option<Answer>) -> Result<(HashSet<String>, HashSet<String>)> {
+        let s = self.store.lock();
+        let said = match answer {
+            Some(_) => s.asked_about(&self.pair.id, &StopAt::Device(peer.to_owned()))?,
+            None => HashSet::new(),
+        };
+        Ok((s.came(&self.pair.id, peer)?, said))
     }
 
     /// The files here that `remote` would delete and nobody was asked about, and why the person is to
     /// be asked first, if so. A file that only has another name there is not among them, and neither is
-    /// one that is gone from here already. When the reading takes several pulls (`truncated`, `begun`),
-    /// the rest is read too, only to count: the answer has to be about all of it.
-    async fn judge(
-        &self,
-        link: &dyn PeerLink,
-        index: &Index,
-        read: &PartRead<'_>,
-    ) -> Result<(Vec<String>, Option<Stop>)> {
+    /// one that is gone from here already. When the reading takes several pulls (`truncated`), the rest
+    /// is read too, only to count: the answer has to be about all of it.
+    async fn judge(&self, link: &dyn PeerLink, index: &Index, read: &PartRead<'_>) -> Result<Judged> {
         let gone = self.gone();
+        // A folder in the place of a file deletes the file as well.
         let doomed = |k: &str, v: &Version| -> Option<Option<String>> {
-            let e = index.entries.get(k).filter(|e| v.deleted && e.seq > 0)?;
+            let e = index
+                .entries
+                .get(k)
+                .filter(|e| (v.deleted || v.is_dir) && e.seq > 0)?;
             let mine = &e.version;
             let goes = !mine.deleted
                 && !mine.is_dir
@@ -685,116 +732,126 @@ impl DeviceSync {
                 && mine.vv.compare(&v.vv) == Causality::DominatedBy;
             goes.then(|| mine.hash.clone())
         };
-        // (key, hash, asked about already)
-        let mut out: Vec<(String, Option<String>, bool)> = read
-            .remote
-            .iter()
-            .filter_map(|(k, v)| Some((k.clone(), doomed(k, v)?, read.asked.contains(k))))
-            .collect();
-        if out.is_empty() {
-            return Ok((Vec::new(), None));
+        let note = |s: &mut Sorted, k: &str, v: &Version, asked: bool| {
+            // Its later word counts: a file that came and went is no place for another one.
+            s.out.remove(k);
+            s.came.remove(k);
+            s.new.remove(k);
+            if let Some(hash) = doomed(k, v) {
+                s.out.insert(k.to_owned(), (hash, asked));
+            }
+            if v.deleted || v.is_dir {
+                return;
+            }
+            let mine = index.get(k).filter(|l| !l.deleted);
+            if mine.is_none() {
+                s.new.insert(k.to_owned());
+            }
+            // One that was here already with that content is no other half of a rename, unless this very
+            // reading brought it.
+            if read.came.contains(k) || mine.is_none_or(|l| l.is_dir || l.hash != v.hash) {
+                s.came.insert(k.to_owned(), v.hash.clone());
+            }
+        };
+        let mut sorted = Sorted::default();
+        // What earlier parts of the reading brought is here now.
+        for k in read.came {
+            if let Some(v) = index.get(k).filter(|l| !l.deleted && !l.is_dir) {
+                note(&mut sorted, k, v, false);
+            }
         }
-        let here_now = out.len();
+        for (k, v) in read.remote {
+            note(&mut sorted, k, v, read.asked.contains(k));
+        }
+        let mut judged = Judged::default();
+        if sorted.came.is_empty() && sorted.out.is_empty() {
+            return Ok(judged);
+        }
         let known: HashSet<&str> = index
             .entries
             .values()
             .filter(|e| !e.version.deleted)
             .filter_map(|e| e.version.hash.as_deref())
             .collect();
-        let mut arrivals = Arrivals::default();
-        let mut came = |k: &str, v: &Version| {
-            if v.deleted || v.is_dir {
-                return;
-            }
-            let mine = index.get(k).filter(|l| !l.deleted);
-            arrivals.new += u32::from(mine.is_none());
-            // From the start of the index it is no news that a file here has the same content.
-            let old = read.begun == 0 && mine.is_some_and(|l| l.hash == v.hash);
-            if old {
-                return;
-            }
-            arrivals.names.insert(self.name(k), v.hash.clone());
-            if let Some(h) = v.hash.as_ref().filter(|h| known.contains(h.as_str())) {
-                *arrivals.texts.entry(h.clone()).or_default() += 1;
-            }
-        };
-        for (k, v) in read.remote {
-            came(k, v);
+        judged.came = sorted
+            .came
+            .iter()
+            .filter(|(k, h)| !read.came.contains(*k) && h.as_deref().is_some_and(|h| known.contains(h)))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let now: HashSet<String> = sorted.out.keys().cloned().collect();
+        if now.is_empty() {
+            return Ok(judged);
         }
         let mut at = read.next;
-        if read.truncated {
-            loop {
-                let page = link
-                    .changes_since(self.share, at, PAGE)
-                    .await
-                    .map_err(peer_error)?;
-                let asked = asked_on(&page);
-                for (k, v) in &page.entries {
-                    came(k, v);
-                    if let Some(hash) = doomed(k, v) {
-                        out.push((k.clone(), hash, asked.contains(k)));
+        let mut more = read.truncated;
+        while more {
+            let page = link
+                .changes_since(self.share, at, PAGE)
+                .await
+                .map_err(peer_error)?;
+            let asked = asked_on(&page);
+            for (k, v) in &page.entries {
+                note(&mut sorted, k, v, asked.contains(k));
+            }
+            more = page.more && page.next_since > at;
+            at = page.next_since;
+        }
+        let Sorted { out, came, new } = sorted;
+        let names: HashMap<String, &String> = came.keys().map(|k| (self.name(k), k)).collect();
+        let mut texts: HashMap<&str, Vec<&String>> = HashMap::new();
+        for (k, h) in &came {
+            if let Some(h) = h.as_deref().filter(|h| known.contains(h)) {
+                texts.entry(h).or_default().push(k);
+            }
+        }
+        let mut taken: HashSet<&String> = HashSet::new();
+        let mut by_text = |h: &Option<String>, taken: &mut HashSet<&String>| -> Option<String> {
+            let left = texts.get_mut(h.as_deref()?)?;
+            while let Some(k) = left.pop() {
+                if !taken.contains(k) {
+                    return Some(k.clone());
+                }
+            }
+            None
+        };
+        let unasked = |(_, (_, asked)): &(&String, &(Option<String>, bool))| !*asked;
+        // The ones with another spelling now come first: that is where they went, whatever is in them.
+        let mut rest: Vec<(&String, &Option<String>)> = Vec::new();
+        for (k, (hash, _)) in out.iter().filter(unasked) {
+            if read.said.contains(k) {
+                if now.contains(k) {
+                    judged.said.push(k.clone());
+                }
+                continue;
+            }
+            match names.get(&self.name(k)).filter(|to| **to != k) {
+                Some(to) if taken.insert(*to) => {
+                    if now.contains(k) {
+                        judged.renamed.push((k.clone(), (*to).clone()));
                     }
                 }
-                if !page.more || page.next_since <= at {
-                    break;
-                }
-                at = page.next_since;
+                _ => rest.push((k, hash)),
             }
+        }
+        for (k, hash) in rest {
+            match by_text(hash, &mut taken) {
+                Some(to) if now.contains(k) => judged.renamed.push((k.clone(), to)),
+                Some(_) => {}
+                None => judged.ask.push(k.clone()),
+            }
+        }
+        judged.unasked = judged.ask.iter().filter(|k| now.contains(*k)).cloned().collect();
+        if judged.ask.is_empty() {
+            return Ok(judged);
         }
         let cfg = crate::engine::guard_config(&self.store.lock(), &self.pair)?;
-        let here = live_files(index).saturating_sub(count(gone.len()));
-        let verdict = |a: &Arrivals| {
-            let mut texts = a.texts.clone();
-            let mut unasked: Vec<usize> = Vec::new();
-            for (i, (k, hash, asked)) in out.iter().enumerate() {
-                let mut take = |h: &Option<String>| {
-                    let n = h.as_ref().and_then(|h| texts.get_mut(h)).filter(|n| **n > 0);
-                    n.map(|n| *n -= 1).is_some()
-                };
-                if *asked {
-                    continue;
-                }
-                match a.names.get(&self.name(k)) {
-                    // Renamed by case or accents only; its content may have changed as well.
-                    Some(new) => {
-                        take(new);
-                    }
-                    None if take(hash) => {}
-                    None => unasked.push(i),
-                }
-            }
-            // The other devices still have what is only gone from here.
-            let left = (live_files(index) + a.new).saturating_sub(count(out.len()));
-            let stop = guards::arriving(&cfg, here, left, count(unasked.len()));
-            (unasked, stop)
-        };
-        let (mut unasked, mut stop) = verdict(&arrivals);
-        if stop.is_some() && read.start > read.begun {
-            // A renamed folder's new names come first: they may be in what an earlier pull took.
-            let mut earlier = Vec::new();
-            let mut at = read.begun;
-            while at < read.start {
-                let page = link
-                    .changes_since(self.share, at, PAGE)
-                    .await
-                    .map_err(peer_error)?;
-                earlier.extend(page.entries);
-                if !page.more || page.next_since <= at {
-                    break;
-                }
-                at = page.next_since;
-            }
-            let texts = &mut arrivals.texts;
-            for (k, v) in earlier.iter().filter(|(_, v)| !v.deleted && !v.is_dir) {
-                arrivals.names.insert(self.name(k), v.hash.clone());
-                if let Some(h) = v.hash.as_ref().filter(|h| known.contains(h.as_str())) {
-                    *texts.entry(h.clone()).or_default() += 1;
-                }
-            }
-            (unasked, stop) = verdict(&arrivals);
-        }
-        let mine = unasked.into_iter().filter(|i| *i < here_now);
-        Ok((mine.map(|i| out[i].0.clone()).collect(), stop))
+        let said = out.keys().filter(|k| read.said.contains(*k)).count();
+        let here = live_files(index).saturating_sub(count(gone.len() + said));
+        // The other devices still have what is only gone from here.
+        let left = (live_files(index) + count(new.len())).saturating_sub(count(out.len()));
+        judged.stop = guards::arriving(&cfg, here, left, count(judged.ask.len()));
+        Ok(judged)
     }
 
     /// What a stopped pull deleted here before it could save the index is recorded as the deletion the
@@ -1167,20 +1224,18 @@ impl DeviceSync {
             if !remote.iter().any(|(_, v)| file(v)) {
                 silent.push(link.peer());
             }
+            let peer = link.peer().to_string();
+            let answer = holds.from.get(&peer).and_then(|r| r.answer);
+            let (came, said) = self.noted(&peer, answer)?;
             let read = PartRead {
                 remote: &remote,
                 asked: &asked,
-                begun: 0,
-                start: 0,
+                came: &came,
+                said: &said,
                 next,
                 truncated,
             };
-            let (_, arriving) = self.judge(*link, &index, &read).await?;
-            let answered = holds
-                .from
-                .get(&link.peer().to_string())
-                .is_some_and(|r| r.answer.is_some());
-            stop = stop.or(arriving.filter(|_| !answered && !holds.next_run));
+            stop = stop.or(self.judge(*link, &index, &read).await?.stop);
             let steps = plan_with(&index, &remote, self.mode);
             let live: HashMap<&str, &Version> = remote.iter().map(|(k, v)| (k.as_str(), v)).collect();
             let mut clashing: BTreeSet<String> = BTreeSet::new();
@@ -1292,6 +1347,15 @@ impl DeviceSync {
                         reason: "deleted on the other device".into(),
                         why: Some(PlanReason::DeletedThere),
                     }
+                } else if version.is_dir && mine(&key).is_some_and(|e| !e.version.is_dir) {
+                    // A folder comes in the place of the file.
+                    Action::DeleteLocal {
+                        key: key.clone(),
+                        local_rel,
+                        is_dir: false,
+                        reason: "deleted on the other device".into(),
+                        why: Some(PlanReason::DeletedThere),
+                    }
                 } else if version.is_dir {
                     Action::MkdirLocal {
                         key: key.clone(),
@@ -1369,7 +1433,7 @@ impl DeviceSync {
         if !waiting.is_empty() {
             s.not_compared = s.local_files;
         }
-        if stop.is_none() && holds.here_answer.is_none() {
+        if stop.is_none() {
             stop = self.stop_here()?.0;
         }
         let blocked = stop.is_some();
@@ -1480,7 +1544,20 @@ impl DeviceSync {
         if cut(&arriving_key)? || cut(&removing_key)? {
             self.scan().await?; // An earlier pull was stopped: its note is dealt with first.
         }
-        let start = self.read_so_far(link).await?;
+        let guarded = self.pair.mass_delete_guard;
+        let (before, came) = {
+            let s = self.store.lock();
+            let before = s.device_holds(&self.pair.id)?.from.remove(&peer);
+            (before, s.came(&self.pair.id, &peer)?)
+        };
+        let mut start = self.read_so_far(link).await?;
+        // The guard was turned off: what it held is read again.
+        if let Some(r) = before
+            .as_ref()
+            .filter(|r| !guarded && (r.stop.is_some() || r.left_out))
+        {
+            start = start.min(r.begun);
+        }
         let mut asked = HashSet::new();
         let (mut remote, mut since, mut truncated, _) = self.collect(link, start, &mut asked).await?;
         let mut index = self.load_index()?;
@@ -1509,35 +1586,35 @@ impl DeviceSync {
         let read_at = index.seq;
         let mut changed: Vec<String> = Vec::new();
         // The mass-delete guard, before anything here changes.
-        let holds = self.store.lock().device_holds(&self.pair.id)?;
-        let before = holds.from.get(&peer);
-        let answer = before
-            .and_then(|r| r.answer)
-            .or(holds.next_run.then_some(Answer::Approve));
-        let going_on = before.filter(|r| start > r.begun);
+        let answer = before.as_ref().and_then(|r| r.answer);
+        let going_on = before.as_ref().filter(|r| start > r.begun);
         let begun = going_on.map_or(start, |r| r.begun);
-        let (unasked, stop) = self
+        let stopped = going_on.and_then(|r| r.stop.clone());
+        let (_, said) = self.noted(&peer, answer)?;
+        let judged = self
             .judge(
                 link,
                 &index,
                 &PartRead {
                     remote: &remote,
                     asked: &asked,
-                    begun,
-                    start,
+                    came: &came,
+                    said: &said,
                     next: since,
                     truncated,
                 },
             )
             .await?;
+        if !judged.came.is_empty() {
+            self.store.lock().note_came(&self.pair.id, &peer, &judged.came)?;
+        }
         // The deletions a person agreed to: what is recorded of them says so.
         let mut agreed: HashSet<String> = asked;
-        let mut held: HashSet<String> = HashSet::new();
         match answer {
-            Some(Answer::Approve) => agreed.extend(unasked),
+            Some(Answer::Approve) => agreed.extend(judged.said),
             Some(Answer::Restore) => {
-                let back: HashSet<&str> = unasked.iter().map(String::as_str).collect();
-                let folders: HashSet<&str> = unasked.iter().flat_map(|k| above(k)).collect();
+                let back: HashSet<&str> = judged.said.iter().map(String::as_str).collect();
+                let folders: HashSet<&str> = judged.said.iter().flat_map(|k| above(k)).collect();
                 remote.retain(|(k, v)| {
                     let wanted = back.contains(k.as_str()) || (v.deleted && folders.contains(k.as_str()));
                     if wanted && let Some(e) = index.entries.get(k).cloned() {
@@ -1553,25 +1630,23 @@ impl DeviceSync {
                     }
                     !wanted
                 });
-                report.restored = unasked.len();
+                report.restored = judged.said.len();
             }
-            // One answer is for all of a reading, so its later parts wait as the first did.
-            None => {
-                let on = going_on.and_then(|r| r.stop.clone());
-                let guarded = self.pair.mass_delete_guard;
-                report.stop = on.filter(|_| guarded && !unasked.is_empty()).or(stop);
-                if report.stop.is_some() {
-                    report.kept = unasked.len();
-                    held = unasked.into_iter().collect();
-                } else if guarded {
-                    report.stop = going_on.and_then(|r| r.stop.clone());
-                }
-            }
+            None => {}
         }
+        // One stop is for all of a reading, so its later parts wait as the first did.
+        report.stop = stopped.clone().filter(|_| guarded).or(judged.stop);
+        let mut held: HashSet<String> = HashSet::new();
+        let mut waiting_folders: Vec<String> = Vec::new();
         if report.stop.is_some() {
-            // A folder waits with what is in it.
+            // Nobody agreed to any of these yet. The ones that only have another name now wait too: the
+            // file that came for one of them can't stand for a second one in the next run then.
+            held.extend(judged.unasked);
+            held.extend(judged.renamed.iter().map(|(k, _)| k.clone()));
+            report.kept = held.len();
+            // A folder waits with what is in it, and so does what comes in the place of a file.
             remote.retain(|(k, v)| {
-                if held.contains(k) {
+                if held.contains(k) || above(k).any(|dir| held.contains(dir)) {
                     return false;
                 }
                 let under = format!("{k}/");
@@ -1582,6 +1657,9 @@ impl DeviceSync {
                         .range(under.clone()..)
                         .take_while(|(f, _)| f.starts_with(&under))
                         .any(|(_, e)| !e.version.deleted && !e.version.is_dir);
+                if holds_files {
+                    waiting_folders.push(k.clone());
+                }
                 !holds_files
             });
         }
@@ -1681,6 +1759,7 @@ impl DeviceSync {
         // A step that waits for something later in this same pull comes up once more at the end.
         let mut todo: VecDeque<(Step, bool)> = ordered.into_iter().map(|s| (s, false)).collect();
         let mut waited: Vec<Step> = Vec::new();
+        let mut both_agreed: Vec<String> = Vec::new();
         while let Some((step, last_try)) = todo.pop_front() {
             let key = step_key(&step).to_owned();
             let again = (!last_try).then(|| step.clone());
@@ -1692,6 +1771,10 @@ impl DeviceSync {
                     author,
                 } => {
                     if let Some(e) = index.entries.get(&key).cloned() {
+                        // Both sides' deletions of it were agreed to, so theirs together is too.
+                        if e.asked && e.version.deleted && agreed.contains(&key) {
+                            both_agreed.push(key.clone());
+                        }
                         let mut v = e.version.clone();
                         report.said_again += usize::from(v.vv == vv);
                         v.vv = vv;
@@ -1799,22 +1882,41 @@ impl DeviceSync {
             })
             .map(|(k, _)| k.clone())
             .collect();
-        index.mark_asked(&agreed);
-        let waits_for_answer = report.stop.is_some() || report.kept > 0;
+        index.mark_asked(agreed.iter().chain(&both_agreed));
         // Where something waits for an answer the reading begins again once it is through: each run
         // looks afresh, and the answer reaches all of it.
-        let reading = if waits_for_answer {
+        let again = report.stop.is_some() || report.kept > 0 || going_on.is_some_and(|r| r.left_out);
+        // With an answer to some of it, a reading in several parts first carries that out everywhere:
+        // what else it holds is asked about when it begins again.
+        let asked_later = answer.is_some() && (truncated || going_on.is_some());
+        let ask = match &report.stop {
+            Some(_) if asked_later || stopped.is_some() => None,
+            Some(_) => Some(judged.ask.into_iter().chain(waiting_folders).collect()),
+            None if truncated => None,
+            None => Some(Vec::new()),
+        };
+        let reading = if truncated {
             Some(Reading {
                 begun,
                 stop: report.stop.clone(),
-                answer: None,
+                answer,
+                left_out: again,
             })
         } else {
-            truncated.then_some(Reading {
+            again.then(|| Reading {
                 begun,
-                stop: None,
-                answer,
+                stop: report.stop.clone().filter(|_| !asked_later),
+                ..Reading::default()
             })
+        };
+        report.truncated |= asked_later && again;
+        let is_gone = |k: &String| index.get(k).is_none_or(|l| l.deleted || l.is_dir);
+        let used = judged.renamed.into_iter().filter(|(k, _)| is_gone(k));
+        let reading = ReadingNote {
+            reading,
+            ask,
+            used: used.map(|(_, to)| to).collect(),
+            went_by: answer,
         };
         let dropped: Vec<String> = changed
             .iter()
@@ -1824,9 +1926,9 @@ impl DeviceSync {
         {
             let mut s = self.store.lock();
             // Read again from the same point next time unless everything was applied.
-            let since = match report.deferred == 0 && (truncated || !waits_for_answer) {
+            let since = match report.deferred == 0 && (truncated || !again) {
                 true => Some(since),
-                false => waits_for_answer.then_some(begun),
+                false => again.then_some(begun),
             };
             let keys = (changed.as_slice(), dropped.as_slice());
             s.save_pull(&self.pair.id, &index, keys, &peer, since, report.news(), reading)?;
@@ -2052,7 +2154,7 @@ impl DeviceSync {
                 let any_of = |names: &HashSet<String>| {
                     names.contains(&nk) || above(&nk).any(|dir| names.contains(dir))
                 };
-                let held = any_of(&clashing) || any_of(&peer.held);
+                let held = any_of(&clashing);
                 let out = held || any_of(&waiting);
                 report.held += usize::from(held);
                 report.deferred += usize::from(out);
@@ -4038,22 +4140,41 @@ struct PartRead<'a> {
     remote: &'a [(String, Version)],
     /// The deletions the peer says a person agreed to.
     asked: &'a HashSet<String>,
-    /// Where the reading began, where this pull did, and where the next page is.
-    begun: u64,
-    start: u64,
+    /// Files the same reading brought before.
+    came: &'a HashSet<String>,
+    /// What the person's answer is about, if there is one.
+    said: &'a HashSet<String>,
+    /// Where the next page is.
     next: u64,
     truncated: bool,
 }
 
-/// The files that come with a reading: a deletion beside one of them may be half of a rename.
+/// The entries of a reading as [`DeviceSync::judge`] looks at them.
 #[derive(Default)]
-struct Arrivals {
-    /// Their names as this disk compares them, with the content each has.
-    names: HashMap<String, Option<String>>,
-    /// How many times each content that is here comes.
-    texts: HashMap<String, usize>,
+struct Sorted {
+    /// The files here that would go, with their content, and whether a person agreed to it already.
+    out: BTreeMap<String, (Option<String>, bool)>,
+    /// The files that come: a deletion beside one of them may be half of a rename.
+    came: BTreeMap<String, Option<String>>,
     /// The ones that are not here yet.
-    new: u32,
+    new: HashSet<String>,
+}
+
+/// What [`DeviceSync::judge`] finds.
+#[derive(Default)]
+struct Judged {
+    /// Why the person is to be asked first.
+    stop: Option<Stop>,
+    /// The files of all of the reading that would go here and nobody was asked about, and the ones
+    /// among them in this part.
+    ask: Vec<String>,
+    unasked: Vec<String>,
+    /// In this part: a file that only has another name there, and that name.
+    renamed: Vec<(String, String)>,
+    /// In this part: what the person's answer is about.
+    said: Vec<String>,
+    /// Files of this part whose content is here under another name.
+    came: Vec<String>,
 }
 
 /// The deletions on `page` that a person agreed to.
@@ -4082,6 +4203,48 @@ fn stopped_by(s: &mut PlanSummary, (block, words): Stop) {
     s.held = Some(words);
 }
 
+/// What the stop that is shown between devices is about, for the person to look at. It needs no other
+/// device near. `None`: none is shown.
+pub fn held_deletions(s: &Store, pair_id: &str) -> Result<Option<crate::DeletionReview>> {
+    let Some(shown) = s.device_holds(pair_id)?.shown else {
+        return Ok(None);
+    };
+    let summary = s
+        .blocked_plan(pair_id)?
+        .and_then(|(_, json, _)| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    let index = s.load_index(pair_id)?;
+    let entry = |k: &str| index.as_ref()?.entries.get(k).filter(|e| !e.version.deleted);
+    let mut keys: Vec<String> = s.asked_about(pair_id, &shown.at)?.into_iter().collect();
+    keys.sort();
+    let actions = keys.into_iter().filter_map(|key| {
+        let is_dir = entry(&key)?.version.is_dir;
+        Some(match shown.at {
+            StopAt::Here => Action::DeleteRemote {
+                key,
+                remote_id: String::new(),
+                is_dir,
+                reason: "deleted here".into(),
+                why: Some(PlanReason::DeletedHere),
+            },
+            StopAt::Device(_) => Action::DeleteLocal {
+                local_rel: key.clone(),
+                key,
+                is_dir,
+                reason: "deleted on the other device".into(),
+                why: Some(PlanReason::DeletedThere),
+            },
+        })
+    });
+    let plan = SyncPlan {
+        actions: actions.collect(),
+        summary,
+        blocked: true,
+    };
+    let size = |a: &Action| entry(a.key()).map_or(0, |e| e.local_size);
+    Ok(Some(crate::review(&plan, size, true)))
+}
+
 /// Brings `pair`'s status and its stored stop in line with what is held between its devices, and
 /// returns `summary` (what the run did) with the stop the person still has to answer. A stop of Drive's own stays as it is:
 /// one answer is for both.
@@ -4093,20 +4256,22 @@ pub fn settle_stop(s: &Store, pair: &Pair, summary: &PlanSummary, now: i64) -> R
         // It syncs with no device any more.
         s.change_device_holds(&pair.id, |h| {
             *h = wasl_store::DeviceHolds {
-                shown: h.shown,
+                shown: h.shown.take(),
                 ..Default::default()
             }
         })?;
     }
     let (before, holds) = (st.clone(), s.device_holds(&pair.id)?);
-    let open = holds.open().cloned().map(|stop| {
+    let mut at = StopAt::Here;
+    let open = holds.open().map(|(place, stop)| {
+        at = place;
         let mut summary = summary.clone();
-        stopped_by(&mut summary, stop);
+        stopped_by(&mut summary, stop.clone());
         summary
     });
     match &open {
         Some(summary) => {
-            if holds.shown || !st.pending_approval || s.blocked_plan(&pair.id)?.is_none() {
+            if holds.shown.is_some() || !st.pending_approval || s.blocked_plan(&pair.id)?.is_none() {
                 let reason = summary.blocked_reason.clone().unwrap_or_default();
                 // What is stored is what would be done, as for Drive; what is returned was done.
                 let mut plan = summary.clone();
@@ -4116,14 +4281,15 @@ pub fn settle_stop(s: &Store, pair: &Pair, summary: &PlanSummary, now: i64) -> R
                 };
                 let json = serde_json::to_string(&plan).unwrap_or_default();
                 s.put_blocked_plan(&pair.id, &reason, &json, now)?;
-                s.change_device_holds(&pair.id, |h| h.shown = true)?;
+                let count = plan.blocked_count;
+                s.change_device_holds(&pair.id, |h| h.shown = Some(Shown { at, count }))?;
                 st.pending_approval = true;
             }
         }
-        None if holds.shown || pair.route == wasl_core::Route::Devices => {
+        None if holds.shown.is_some() || pair.route == wasl_core::Route::Devices => {
             st.pending_approval = false;
             s.delete_blocked_plan(&pair.id)?;
-            s.change_device_holds(&pair.id, |h| h.shown = false)?;
+            s.change_device_holds(&pair.id, |h| h.shown = None)?;
         }
         None => {}
     }

@@ -279,6 +279,7 @@ impl Store {
                 "device_index",
                 "device_index_meta",
                 "device_holds",
+                "device_held",
                 "peer_progress",
                 "device_news",
                 "chunk_lists",
@@ -519,7 +520,24 @@ impl Store {
     pub fn set_approve_once(&self, pair_id: &str) -> Result<()> {
         self.conn
             .execute("UPDATE pairs SET approve_once = 1 WHERE id = ?1", [pair_id])?;
-        self.answer_device_holds(pair_id, crate::Answer::Approve)
+        Ok(())
+    }
+
+    /// The person's yes to the stop that is shown. One between devices is answered for its own files;
+    /// Drive's part of the folder gets no approval from that.
+    pub fn approve_shown(&self, pair_id: &str) -> Result<()> {
+        let between_devices = self.device_holds(pair_id)?.shown.is_some();
+        let answered = between_devices && self.answer_device_holds(pair_id, crate::Answer::Approve)?;
+        let with_drive = self.get_pair(pair_id)?.is_some_and(|p| p.route != Route::Devices);
+        if !(between_devices && with_drive) {
+            return self.set_approve_once(pair_id);
+        }
+        if answered {
+            self.conn
+                .execute("UPDATE pairs SET pending_approval = 0 WHERE id = ?1", [pair_id])?;
+            self.delete_blocked_plan(pair_id)?;
+        }
+        Ok(())
     }
 
     /// Takes back the start of a Drive side that waits for its turn

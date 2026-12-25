@@ -605,7 +605,7 @@ impl Engine {
         if s.get_pair(pair_id)?.is_none() {
             return Err(EngineError::NotFound(format!("pair {pair_id}")));
         }
-        Ok(s.set_approve_once(pair_id)?)
+        Ok(s.approve_shown(pair_id)?)
     }
 
     pub(crate) fn pair(&self, pair_id: &str) -> Result<Pair> {
@@ -925,7 +925,7 @@ impl Engine {
                     &serde_json::to_string(&summary).unwrap_or_default(),
                     self.clock.now_ms(),
                 )?;
-                s.change_device_holds(&pair.id, |h| h.shown = false)?;
+                s.change_device_holds(&pair.id, |h| h.shown = None)?;
                 let mut st = s.get_pair(&pair.id)?.map(|p| p.status).unwrap_or_default();
                 st.pending_approval = true;
                 s.set_pair_status(&pair.id, &st)?;
@@ -953,10 +953,29 @@ impl Engine {
                 // What another device wants deleted here still waits for its answer. What is gone from
                 // here is judged again by the devices part.
                 s.change_device_holds(&pair.id, |h| {
-                    h.shown = false;
+                    h.shown = None;
                     h.here = None;
                 })?;
                 crate::devices::settle_stop(&s, pair, &PlanSummary::default(), self.clock.now_ms())?;
+            }
+            if approve && pair.route == wasl_core::Route::DriveAndDevices {
+                // The devices' part of this run asks nothing about the same files.
+                let agreed: Vec<String> = prepared
+                    .plan
+                    .actions
+                    .iter()
+                    .filter(|a| {
+                        matches!(
+                            a,
+                            wasl_core::Action::DeleteLocal { is_dir: false, .. }
+                                | wasl_core::Action::DeleteRemote { is_dir: false, .. }
+                        )
+                    })
+                    .map(|a| a.key().to_owned())
+                    .collect();
+                if !agreed.is_empty() {
+                    s.agreed_with_drive(&pair.id, &agreed)?;
+                }
             }
         }
 
@@ -1462,13 +1481,17 @@ impl Engine {
             local_rel_by_key.insert(key.clone(), e.rel.clone());
             local_by_key.insert(key, e);
         }
+        // The mark of a deletion is for the file that was on Drive then: one that Drive's side of it is
+        // done with says nothing about a file somebody put back there.
+        let mut asked = self.store.lock().asked_deletions(&pair.id, 0, i64::MAX as u64)?;
+        asked.retain(|k| baseline.contains_key(k));
         let mut input = PlanInput {
             baseline,
             local: local_by_key,
             local_rel_by_key,
             remote: remote_by_key,
             taken,
-            asked: self.store.lock().asked_deletions(&pair.id, 0, i64::MAX as u64)?,
+            asked,
         };
         for k in input.remote.keys().cloned().collect::<Vec<_>>() {
             if !input.local_rel_by_key.contains_key(&k) {

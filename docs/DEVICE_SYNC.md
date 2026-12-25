@@ -240,19 +240,31 @@ would empty a folder that was synced before, asks once before it does. The limit
   delete and that nobody was asked about. If they are too many they stay, with the folders above them,
   and the rest is taken. The other device's changes are then read again from the same point at every run,
   so the answer reaches all of them, and a device that changed its mind needs none.
-- **What doesn't count.** A file that only has another name now: a renamed folder is no question. A file a
-  rule leaves out. A file that is gone on both sides already.
+  Files that only got another name there wait too, so one file that came can't stand for a second one that
+  went in the next run.
+- **What doesn't count.** A file that only has another name now: a renamed folder is no question. For that,
+  a file with its content has to come in the same reading; a copy that was here before is none. A file a
+  rule leaves out. A file that is gone on both sides already. A folder that comes in the place of a file
+  does count: the file goes.
 - **A pull in parts** reads on to the end first, only to count, as soon as one part would delete
   something. The answer is for the whole reading, also when a pull is stopped in the middle.
-- **Yes** (`approve_once`) records or carries out the deletions. **Restore** brings back what is gone from
-  here, from a device that has it, and makes a version newer than the deletion of what is still here, so
-  it goes back to the others. A device that is away does its part when it is back. Files put back by hand
-  end the question by themselves.
-- **One question.** Each deletion a person said yes to is marked, and the mark goes along on the index page
+- **An answer is for the stop that was shown.** Wasl keeps the names of the files each stop is about, and
+  which stop the person sees. **Yes** (`approve_once`) is for those files and no others: whatever went
+  missing since is counted by itself and asked about if it is too much. With several stops, the next one is
+  shown after the first has its answer. An answer ends with the run it was given for. A stop that has
+  become another one meanwhile is shown again instead of answered.
+- **Yes** records or carries out the deletions. **Restore** brings back what is gone from here, from a
+  device that has it, and makes a version newer than the deletion of what is still here, so it goes back to
+  the others. A device that is away does its part when it is back, and what it deleted can be looked at and
+  answered meanwhile. Files put back by hand end the question by themselves.
+- **The mark.** Each deletion a person said yes to is marked, and the mark goes along on the index page
   (`asked`: the positions of those entries, left out when there are none). A device that reads a marked
-  deletion doesn't count it, and passes the mark on. A file that is back loses its mark. A folder that also
-  syncs with Drive has one stop: the answer is for both, and Drive's guard leaves out marked deletions,
-  only those.
+  deletion doesn't count it, and passes the mark on. A file that is back loses its mark.
+- **With Drive too.** The same files missing here are one question, Drive's: with its yes, the files Drive's
+  run deletes are the ones the devices are told of. A yes to a stop between devices is none for Drive's
+  part of the folder, which leaves the marked deletions out of its own count, and only those. A mark counts
+  for the file Drive synced last: one that somebody puts back on Drive is asked about again. Files restored
+  after Drive's stop are newer than any deletion a device still brings.
 - **What is asked although it was small.** Each unmarked deletion counts where it arrives. Two deletions of
   15 files each ask nothing on the device that makes them, but a device that was away gets 30 at once and
   asks.
