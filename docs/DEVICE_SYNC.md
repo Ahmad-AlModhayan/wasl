@@ -190,8 +190,8 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
 - **Limits.** A device on a release before this rule doesn't announce again, so with one in the
   group two versions made at the same time can still stay different until one is edited. A deletion
   of more items than one pull reads (200,000) can bring a deleted folder back, empty.
-- **Safety** stays where it is: guards (FR-S*) run on the plan, every overwrite and delete goes
-  through the bin, mass-delete and first-merge holds apply.
+- **Safety:** every overwrite and delete goes through the bin, and many deletions at once are asked
+  about first (§4.1). What Drive would do is judged on its own plan (FR-S*).
 - The comparison is pure (no I/O) and property-tested: any interleaving of edits on 3 devices and
   Drive, delivered in any order, converges to one state; no change is lost except as a conflict
   copy; a delete is never undone by a stale peer.
@@ -239,6 +239,63 @@ participant with `wasl.vv` (above) replaces it later without changing the device
 baseline under another path, unchanged on the device since the last sync, with its new place free,
 is renamed locally and the baseline moves with it, so nothing is downloaded or binned. Android's
 folder picker renames only within one folder; a move there falls back to download and bin.
+
+### 4.1 Many deletions at once
+
+A sync that would delete more than 20 files, or at least 5 that are more than 5% of the folder, or that
+would empty a folder that was synced before, asks once before it does. The limits are the settings
+`mass_delete_min_files` and `mass_delete_threshold_percent`; a folder can turn the question off
+(`mass_delete_guard`). They are the same as for Drive (`wasl_core::guards`).
+
+- **Where the files went missing.** The scan finds them gone. If that is too many, it doesn't record it:
+  the index keeps them as they were, so no other device hears of it, and nothing fetches them back. The
+  rest of the scan counts as usual. The run ends as `BLOCKED`, and the folder needs the person.
+- **Where deletions arrive.** Before a pull changes anything, it counts the files here that it would
+  delete and that nobody was asked about. If they are too many they stay, with the folders above them,
+  and the rest is taken. The other device's changes are then read again from the same point at every run,
+  so the answer reaches all of them, and a device that changed its mind needs none.
+  Files that only got another name there wait too, so one file that came can't stand for a second one that
+  went in the next run.
+- **What doesn't count.** A file that only has another name now: a renamed folder is no question. For that,
+  a file with its content has to come in the same reading; a copy that was here before is none. A file a
+  rule leaves out. A file that is gone on both sides already. A folder that comes in the place of a file
+  does count: the file goes.
+- **A pull in parts** reads on to the end first, only to count, as soon as one part would delete
+  something. The answer is for the whole reading, also when a pull is stopped in the middle.
+- **An answer is for the stop that was shown.** Wasl keeps the names of the files each stop is about, and
+  which stop the person sees. **Yes** (`approve_once`) is for those files and no others: whatever went
+  missing since is counted by itself and asked about if it is too much. With several stops, the next one is
+  shown after the first has its answer. An answer ends with the run it was given for: a stop or
+  a pause before that run carried it out puts the question back.
+- **Which stop the person saw.** Each stop has an id made from its files (`stop_id`, on the review and on the
+  stored stop), and an app sends it back with the answer. If the stop is another one by now, nothing is
+  approved or restored, and the answer is `refused.stop_changed`. An app that sends none (0.5.0) answers the
+  stop there is.
+- **A held file stays held** until the person answers or it is back. That most of the files are back, or that
+  the folder grew, answers for nobody, here or in Drive's part: the rest is still a question, however few it
+  is about. A restore that ends early leaves what is still missing held too.
+- **Yes** records or carries out the deletions. **Restore** brings back what is gone from here, from a
+  device that has it, and makes a version newer than the deletion of what is still here, so it goes back to
+  the others. A device that is away does its part when it is back, and what it deleted can be looked at and
+  answered meanwhile (a stop or a pause of the folder before then puts that question back too). Files put back by hand end the question by themselves.
+- **The mark.** Each deletion a person said yes to is marked, and the mark goes along on the index page
+  (`asked`: the positions of those entries, left out when there are none). A device that reads a marked
+  deletion doesn't count it, and passes the mark on. A file that is back loses its mark.
+- **With Drive too.** The same files missing here are one question, Drive's: with its yes, the files Drive's
+  run deletes are the ones the devices are told of. Drive's yes too is for the files it asked
+  about: if more went missing before the run, it asks again. A yes to a stop between devices is none for Drive's
+  part of the folder, which leaves the marked deletions out of its own count, and only those. A mark counts
+  for the file Drive synced last: one that somebody puts back on Drive is asked about again. Files restored
+  after Drive's stop are newer than any deletion a device still brings.
+- **What is asked although it was small.** Each unmarked deletion counts where it arrives. Two deletions of
+  15 files each ask nothing on the device that makes them, but a device that was away gets 30 at once and
+  asks.
+- **Earlier releases** neither send nor read the mark. Deletions from one are judged where they arrive.
+  One that receives them deletes as it always did.
+- **What the mark doesn't protect against.** It is the word of a device in the person's own group. One that
+  marks deletions nobody agreed to can have them carried out here without a question, as it can already
+  replace the text of every file. The files go to this device's bin either way.
+- **Preview** judges in the same way and shows the same stop.
 
 ## 5. Chunked transfer (`wasl-chunk`)
 
@@ -421,6 +478,25 @@ the CLI all return it with a stable key, the values and the words in the caller'
 "Last seen" is kept in `device_seen` when a link opens and closes, every minute while one is open (a device online now is read as seen now). A folder with route `devices` that is up to date, shared with a device that is
 offline, reads `waiting` with `folder.waiting_device` (or `folder.cant_reach_device`), naming the
 device. A folder that also syncs through Drive stays up to date and lists the device in `peers`.
+
+**While files are copied** (`wasl-engine/src/device_runs.rs`):
+
+- *Here.* From the first file to fetch until the run ends the folder is `syncing`, with the same
+  progress as a Drive run (files and bytes done and in all, the current file). Files whose content is
+  here already don't count, so a run with nothing to fetch says nothing. The totals grow when more is
+  found and never fall; a file another device didn't finish is counted once.
+- *There.* While a connected device asks for parts of files the folder is `syncing` with
+  `folder.sending`, without numbers: how much of a file that device had already isn't known here. It
+  ends when that device has everything, goes away, or asks for nothing for 10 seconds.
+- *What a device has.* It asks for "what changed after N" only once it has everything up to N, except
+  for the next page of the same answer. After a pull it asks once more, so the sender knows at once. A
+  device of an older version doesn't; it is known to have an entry when its own index shows the same
+  version. N is kept in the store (`peer_has:<pair>:<device>`). A folder of route `devices` that would
+  read up to date reads `waiting` with `folder.device_behind` while a connected device doesn't have the
+  folder as it is here: it lacks something, or keeps files deleted here until its person answers (§4.1).
+  Before anything is known of a device nothing is said of it.
+- *A stop* (stop, pause, quit) ends the run between two files, gives up the file being fetched and
+  saves what is done; the state leaves `syncing` at once.
 
 ## 8. Phases
 

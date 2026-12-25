@@ -829,10 +829,12 @@ async fn a_folder_drive_has_but_does_not_list_yet_stays_with_one_question() {
     w.sync().await;
     let before = w.local_files();
 
+    w.engine.preview(&w.pair_id).await.unwrap();
+    let looked = w.drive.calls("Whereabouts");
     let run = w.sync_from_preview().await;
     assert_eq!(before, w.local_files(), "{:?}", run.message);
     assert_eq!((0, 0), (stats(&w, &run).deleted_local, stats(&w, &run).errors));
-    assert_eq!(1, w.drive.calls("Whereabouts"));
+    assert_eq!(1, w.drive.calls("Whereabouts") - looked);
 }
 
 /// Really deleted on Drive: a folder in the bin takes what was in it along, with one question.
@@ -846,6 +848,7 @@ async fn a_folder_deleted_on_drive_is_deleted_here_with_one_question() {
     w.sync().await;
     assert!(w.drive.trash_path("Sync/gone"));
 
+    w.engine.preview(&w.pair_id).await.unwrap();
     let run = w.sync_from_preview().await;
     assert_eq!(map(&[("keep.txt", "keep")]), w.local_files(), "{:?}", run.message);
     assert_eq!(14, stats(&w, &run).deleted_local);

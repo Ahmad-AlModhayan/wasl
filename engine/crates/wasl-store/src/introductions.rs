@@ -226,6 +226,7 @@ impl Store {
             [pair_id],
         )?;
         tx.execute("DELETE FROM blocked_plans WHERE pair_id = ?1", [pair_id])?;
+        crate::device_holds::forget_all(&tx, pair_id)?;
         // The devices side is what is new here, so it waits too.
         tx.execute(
             "DELETE FROM settings WHERE key = ?1",
@@ -509,6 +510,7 @@ impl Store {
             // The names members said they go by (`peer_name:<id>`).
             "DELETE FROM settings WHERE key >= 'peer_name:' AND key < 'peer_name;'",
             "DELETE FROM settings WHERE key GLOB 'device_addresses:*'",
+            "DELETE FROM settings WHERE key GLOB 'peer_has:*'",
             "DELETE FROM settings WHERE key = 'joining_device'",
         ] {
             tx.execute(sql, [])?;

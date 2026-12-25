@@ -38,8 +38,8 @@ use wasl_chunk::{ChunkList, Hash};
 use wasl_core::conditions::{DeviceState, blocker};
 use wasl_core::{ErrorKind, FindBy, PlanSummary, RunStatus};
 use wasl_engine::{
-    CONDITIONS_MESSAGE, DeviceService, DeviceSync, EngineError, Phase, Preview, PreviewWatch, RunOutcome,
-    SystemClock, Trigger,
+    CONDITIONS_MESSAGE, Clock, DeletionReview, DeviceService, DeviceSync, EngineError, Phase, Preview,
+    PreviewWatch, RunOutcome, Standing, SystemClock, Trigger,
 };
 use wasl_fs::LocalFs;
 use wasl_net::compress;
@@ -56,7 +56,9 @@ use wasl_proto::{
     devices::{UNNAMED_DEVICE, fit_name},
 };
 use wasl_proto::{Note, RetryPolicy};
-use wasl_store::{EventLevel, LogValue, NewOffer, OfferState, Pair, RunEvent, RunStats, SharedStore};
+use wasl_store::{
+    Answer, EventLevel, LogValue, NewOffer, OfferState, Pair, RunEvent, RunStats, SharedStore, StopAt,
+};
 
 use crate::addresses::AddressBook;
 use crate::status::{DeviceInfo, DevicePort, LinkPath, OfferInfo, OfferStatus, PairSharing};
@@ -458,10 +460,23 @@ struct Rest {
     waits: bool,
     /// A device has more than its last pull read.
     more: bool,
+    /// The last round left something a device has: it couldn't be fetched, or the run was stopped.
+    lacks: bool,
     /// The names the last round left out until a person renames one of them.
     clashes: Vec<String>,
     /// Those are all the last round left: every other file is as the devices have it.
     only_clashes: bool,
+}
+
+impl Rest {
+    /// Adds what a pull did.
+    fn count(&mut self, r: &wasl_engine::PullReport) {
+        self.taken += r.taken + r.conflicts;
+        self.summary.downloads += r.received as u32;
+        self.summary.download_bytes += r.bytes_fetched;
+        self.summary.delete_local += r.deleted as u32;
+        self.summary.conflicts += r.conflicts as u32;
+    }
 }
 
 /// This device in its group.
@@ -505,6 +520,8 @@ pub struct Devices {
     again: Mutex<HashSet<String>>,
     /// Folders whose person asked for a run that isn't done yet, and when ([`ASKED_FOR`]).
     asked: Mutex<HashMap<String, tokio::time::Instant>>,
+    /// By folder: files another device deleted that its last run sent back, for the answer to a restore.
+    sent_back: Mutex<HashMap<String, u32>>,
     /// Folders whose last run left something, and when they run again for it.
     retries: Arc<Mutex<HashMap<String, Retry>>>,
     /// Says that a pair is to run, as another device's news does.
@@ -671,6 +688,13 @@ impl Devices {
         .with_nets(cfg.nets.clone())
         .with_saves(saved.clone());
         let service = Arc::new(service);
+        let told = on_change.clone();
+        service.runs().on_change(Arc::new(move || {
+            let f = told.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(f) = f {
+                f();
+            }
+        }));
         let listening = endpoint.local_addr().ok();
         let addresses = Arc::new(AddressBook::new(store.clone(), cfg.nets.clone(), listening));
         endpoint.serve(Arc::new(Gate {
@@ -711,6 +735,7 @@ impl Devices {
             running: Mutex::new(HashSet::new()),
             again: Mutex::new(HashSet::new()),
             asked: Mutex::new(HashMap::new()),
+            sent_back: Mutex::default(),
             retries: Arc::default(),
             run_pair,
             looks,
@@ -765,6 +790,13 @@ impl Devices {
     /// run of the same pair and the other way round. Call before the first run.
     pub fn set_pair_locks(&self, locks: wasl_engine::PairLocks) {
         *self.pair_locks.lock().unwrap_or_else(|p| p.into_inner()) = locks;
+    }
+
+    /// Works with `engine`, which runs the folders' Drive side: one lock per folder for both, and the
+    /// engine's status, progress and stop are for the runs with devices too. Call before the first run.
+    pub fn work_with(&self, engine: &wasl_engine::Engine) {
+        self.set_pair_locks(engine.pair_locks());
+        engine.set_device_runs(self.service.runs().clone());
     }
 
     /// Takes what says where this device stands now (its network, charger and battery): an automatic
@@ -1232,6 +1264,7 @@ impl Devices {
     /// the phone's binding report folders through this, so an app and an agent get the same words.
     pub fn with_peers(&self, statuses: Vec<FolderStatus>, lang: Lang) -> Vec<FolderStatus> {
         let devices = self.device_statuses(lang);
+        let there = self.connected();
         let removed = self.was_removed();
         let known: HashSet<String> = {
             let notes: HashMap<String, bool> = self
@@ -1289,14 +1322,40 @@ impl Devices {
                 if let Some(restarted) = removed {
                     return wasl_proto::with_removal(status, restarted, only_devices, lang);
                 }
-                match other_way {
+                let status = match other_way {
                     Some((name, which)) => {
                         wasl_proto::with_other_way(status, &name, which, only_devices, lang)
                     }
                     None => status,
-                }
+                };
+                self.with_what_they_have(status, &there, only_devices, lang)
             })
             .collect()
+    }
+
+    /// Adds which of the devices that are `there` are fetching from this one, and which don't have
+    /// everything that is here.
+    fn with_what_they_have(
+        &self,
+        status: FolderStatus,
+        there: &[DeviceId],
+        only_devices: bool,
+        lang: Lang,
+    ) -> FolderStatus {
+        let (mut fetching, mut behind) = (Vec::new(), Vec::new());
+        for p in &status.peers {
+            let Some(id) = DeviceId::parse(&p.device_id).ok().filter(|id| there.contains(id)) else {
+                continue;
+            };
+            match self.service.runs().standing(&self.store, &status.pair_id, id) {
+                Standing::Fetching => fetching.push(p.device_id.clone()),
+                Standing::Behind => behind.push(p.device_id.clone()),
+                Standing::Has | Standing::Unknown => {}
+            }
+        }
+        let here = self.service.runs().lacks(&status.pair_id);
+        let here = here.then(|| self.name());
+        wasl_proto::with_what_they_have(status, &fetching, here.as_deref(), &behind, only_devices, lang)
     }
 
     /// The first of `peers` that is there but kept from `pair`, or keeps it from this device, only
@@ -2453,6 +2512,9 @@ impl Devices {
                 // The automatic way first; then the other takes its place ([`Devices::redial`]).
                 d.addresses.lost_usual(id);
             }
+            if !further && !d.links().contains_key(&id) {
+                d.service.runs().gone(id);
+            }
             d.changed();
         });
     }
@@ -2593,10 +2655,19 @@ impl Devices {
             unfinished: false,
             id: &pair.id,
         };
+        // From here on it can be stopped.
+        let run = Arc::new(self.service.runs().begin(&pair.id, trigger.manual()));
         // The pair's lock, shared with Drive sync: this run waits its turn behind a Drive run of
         // the same folder, and reports "already syncing" if that run outlasts the wait. Held
         // until the run ends, however it ends.
-        let Some(_pair_lock) = self.pair_locks().acquire_within(&pair.id, LOCK_WAIT).await else {
+        let locks = self.pair_locks();
+        let Some(turn) = run
+            .unless_stopped(locks.acquire_within(&pair.id, LOCK_WAIT))
+            .await
+        else {
+            return self.stopped(pair);
+        };
+        let Some(_pair_lock) = turn else {
             place.unfinished = true;
             return outcome(RunStatus::Skipped, Some("Already syncing".into()));
         };
@@ -2611,7 +2682,9 @@ impl Devices {
             return held;
         }
         // News of the group first, so a device removed elsewhere gets nothing from this run.
-        self.exchange_groups().await;
+        if run.unless_stopped(self.exchange_groups()).await.is_none() {
+            return self.stopped(pair);
+        }
         let started = std::time::Instant::now();
         self.note("devices.start", &pair.id, &[]);
         let mut result = outcome(RunStatus::Skipped, None);
@@ -2620,7 +2693,7 @@ impl Devices {
         let mut now = self.as_saved(pair);
         let mut dropped = false;
         loop {
-            let round = self.sync_once(&now, &mut rest).await;
+            let round = self.sync_once(&now, &mut rest, &run).await;
             (ignored, left) = (round.1, round.2);
             // A round with nobody to sync with takes nothing back from those before it.
             if round.0.status != RunStatus::Skipped || result.status == RunStatus::Skipped {
@@ -2631,6 +2704,13 @@ impl Devices {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&pair.id);
+            if run.is_stopped() {
+                result = self.stopped(pair);
+                result.summary = Some(rest.summary.clone());
+                // The person stopped it: nothing goes on by itself.
+                (rest.waits, rest.more, rest.held) = (false, false, false);
+                break;
+            }
             if !more && !left {
                 break;
             }
@@ -2659,9 +2739,9 @@ impl Devices {
             let planned =
                 result.status == RunStatus::Partial && result.error_kind.is_some_and(ErrorKind::transient);
             let cut = rest.failed.values().any(|(kind, _)| kind.transient());
-            rest.waits = !planned && (rest.waits || cut);
+            rest.waits = !planned && !run.is_stopped() && (rest.waits || cut);
         }
-        if by_hand {
+        if by_hand && !run.is_stopped() {
             let alone = result.message.as_deref().is_some_and(found_nobody);
             let broke_off = result.error_kind.is_some_and(ErrorKind::transient);
             place.unfinished = alone || broke_off || rest.waits || rest.more;
@@ -2670,9 +2750,17 @@ impl Devices {
                 self.note_asked(&pair.id);
             }
         }
+        if rest.lacks || !rest.synced_with.is_empty() {
+            self.service.runs().note_lacking(&pair.id, rest.lacks);
+        }
         // Drive isn't asked on and on for a file a device has.
         rest.held &= whole;
         self.run_again_for(&pair.id, &rest);
+        if rest.more
+            && let Some(run) = Arc::into_inner(run)
+        {
+            run.goes_on();
+        }
         // Also when no device answered: the scan alone may have changed what the folder holds.
         let _ = self.store.lock().store_folder_bytes(&pair.id);
         let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -2697,6 +2785,16 @@ impl Devices {
             }
         }
         result
+    }
+
+    /// A stopped run's outcome. An answer it didn't come to ends with it: the question is there again, and
+    /// no later run deletes anything for a yes the person took back.
+    fn stopped(&self, pair: &Pair) -> RunOutcome {
+        let s = self.store.lock();
+        if s.take_answers_back(&pair.id).unwrap_or(false) {
+            let _ = wasl_engine::settle_stop(&s, pair, &PlanSummary::default(), SystemClock.now_ms());
+        }
+        outcome(RunStatus::Cancelled, Some(wasl_engine::STOPPED.into()))
     }
 
     /// What a run left goes on by itself: at once when a device had more than one pull reads, else
@@ -2882,6 +2980,19 @@ impl Devices {
             st.last_error = None;
             st.last_error_kind = None;
             st.consecutive_failures = 0;
+        } else if outcome.status == RunStatus::Blocked {
+            // The question is kept with the folder. Names that clash wait beside it.
+            let clash = |m: &String| wasl_proto::words::names_clash(m).is_some();
+            if !rest.clashes.is_empty() {
+                st.last_error = Some(wasl_engine::same_names_note(&rest.clashes));
+                st.last_error_kind = Some(ErrorKind::Other);
+            } else if !rest.synced_with.is_empty()
+                && rest.failed.is_empty()
+                && st.last_error.as_ref().is_some_and(clash)
+            {
+                // Only a run that saw the other device's names can tell that it is over.
+                (st.last_error, st.last_error_kind) = (None, None);
+            }
         } else {
             if rest.only_clashes {
                 // The other files are in step, and the folder says so.
@@ -3211,15 +3322,26 @@ impl Devices {
     }
 
     /// Also returns whether a connection was left because the person chose another way meanwhile.
-    async fn sync_once(&self, pair: &Pair, rest: &mut Rest) -> (RunOutcome, u32, bool) {
+    async fn sync_once(
+        &self,
+        pair: &Pair,
+        rest: &mut Rest,
+        run: &Arc<wasl_engine::DeviceRun>,
+    ) -> (RunOutcome, u32, bool) {
         let left = AtomicBool::new(false);
-        (rest.waits, rest.more, rest.held) = (false, false, false);
+        (rest.waits, rest.more, rest.held, rest.lacks) = (false, false, false, false);
         (rest.clashes, rest.only_clashes) = (Vec::new(), false);
-        let (outcome, ignored) = self.sync_over_links(pair, &left, rest).await;
+        let (outcome, ignored) = self.sync_over_links(pair, &left, rest, run).await;
         (outcome, ignored, left.into_inner())
     }
 
-    async fn sync_over_links(&self, pair: &Pair, left: &AtomicBool, rest: &mut Rest) -> (RunOutcome, u32) {
+    async fn sync_over_links(
+        &self,
+        pair: &Pair,
+        left: &AtomicBool,
+        rest: &mut Rest,
+        run: &Arc<wasl_engine::DeviceRun>,
+    ) -> (RunOutcome, u32) {
         let stored = self.store.lock().share_id(&pair.id);
         let share = match stored {
             Ok(Some(s)) => match ShareId::from_hex(&s) {
@@ -3250,7 +3372,8 @@ impl Devices {
             share,
             self.key.id(),
             Arc::new(SystemClock),
-        );
+        )
+        .in_run(run.clone());
         let scan = match sync.scan().await {
             Ok(s) => s,
             Err(e) => return (failed(e), 0),
@@ -3277,7 +3400,10 @@ impl Devices {
                     let _ = self.store.lock().news_read(id, &from, *n);
                 }
             };
-            match link.shared().await {
+            let Some(shared) = run.unless_stopped(link.shared()).await else {
+                break;
+            };
+            match shared {
                 Ok(shared) if shared.contains(&share) => {
                     self.refused_by().remove(&(pair.id.clone(), peer));
                 }
@@ -3315,6 +3441,17 @@ impl Devices {
                 }
             }
             let pulled = sync.pull(link).await;
+            if run.is_stopped() {
+                rest.lacks |= match pulled {
+                    Ok(r) => {
+                        rest.synced_with.insert(peer);
+                        rest.count(&r);
+                        r.stopped || r.truncated || r.deferred > r.held
+                    }
+                    Err(_) => true,
+                };
+                break;
+            }
             // Names that clash wait for a person, and don't run the folder at every connection.
             if matches!(&pulled, Ok(r) if !r.truncated && r.deferred == r.held) {
                 read();
@@ -3344,21 +3481,22 @@ impl Devices {
                 Ok(mut r) => {
                     rest.synced_with.insert(peer);
                     rest.failed.remove(&peer);
-                    let moved = r.taken + r.renamed + r.conflicts > 0;
+                    let moved = r.taken + r.renamed + r.conflicts + r.restored > 0;
+                    if r.restored > 0 {
+                        let mut back = self.sent_back.lock().unwrap_or_else(|p| p.into_inner());
+                        *back.entry(pair.id.clone()).or_default() += r.restored as u32;
+                    }
                     if cut {
                         (r.deferred, r.held) = (0, 0);
                         r.open_here.clear();
                     }
+                    rest.count(&r);
                     rest.open_here.insert(peer, r.open_here);
                     rest.moved |= moved;
                     rest.waits |= r.deferred > r.held;
+                    rest.lacks |= r.truncated || r.deferred > r.held;
                     rest.more |= r.truncated && r.deferred == 0;
-                    rest.taken += r.taken + r.conflicts;
                     deferred += r.deferred + usize::from(r.truncated);
-                    rest.summary.downloads += r.received as u32;
-                    rest.summary.download_bytes += r.bytes_fetched;
-                    rest.summary.delete_local += r.deleted as u32;
-                    rest.summary.conflicts += r.conflicts as u32;
                     clashes.extend(r.clashes);
                     changed_since_planned.extend(r.changed_since_planned);
                 }
@@ -3368,9 +3506,37 @@ impl Devices {
                 }
             }
         }
+        if run.is_stopped() {
+            // A question that came up before the stop is asked all the same, also one with an answer this
+            // run didn't come to ([`Devices::stopped`]).
+            let _ = self.store.lock().take_answers_back(&pair.id);
+            if let Err(e) = self.stopped_to_ask(&sync, pair, rest) {
+                return (failed(e), scan.ignored);
+            }
+            // Told by the task that follows the news: a stop doesn't wait for the other devices. Only
+            // told: their own news would start the folder again.
+            let _ = self.looks.send(news::Look::Again);
+            return (
+                outcome(RunStatus::Cancelled, Some(wasl_engine::STOPPED.into())),
+                scan.ignored,
+            );
+        }
+        clashes.sort();
+        clashes.dedup();
+        // Kept for a run that stops to ask as well: they wait for the person at the same time.
+        rest.clashes.clone_from(&clashes);
         // What changed here since each device was last told, in this run or an earlier one. Waited for:
         // a phone may stop this app as soon as the run is over.
         self.tell_news(Some(&pair.id)).await;
+        let stop = match self.stopped_to_ask(&sync, pair, rest) {
+            Ok(stop) => stop,
+            Err(e) => return (failed(e), scan.ignored),
+        };
+        if let Some(summary) = stop {
+            let mut held = outcome(RunStatus::Blocked, summary.blocked_reason.clone());
+            held.summary = Some(summary);
+            return (held, scan.ignored);
+        }
         if rest.synced_with.is_empty() && rest.failed.is_empty() {
             // Nothing was synced: no device that has this folder is connected (#148).
             let why = match self.was_removed() {
@@ -3421,8 +3587,6 @@ impl Devices {
             message = format!("{message}. {}", note.text);
             summary.warn(note.clone());
         }
-        clashes.sort();
-        clashes.dedup();
         if !clashes.is_empty() {
             // ADR-0004 rule 2: named until one of them is renamed.
             let note = wasl_engine::same_names_note(&clashes);
@@ -3462,12 +3626,65 @@ impl Devices {
                 why.collect::<Vec<_>>().join("; ")
             );
         }
-        rest.clashes = clashes;
         let status = kind.map_or(RunStatus::Success, |_| RunStatus::Partial);
         let mut done = outcome(status, Some(message));
         done.error_kind = kind;
         done.summary = Some(summary);
         (done, scan.ignored)
+    }
+
+    /// After the pulls: whether the person has to be asked about deletions, or still has to answer.
+    /// Returns what the run did, with the stop.
+    fn stopped_to_ask(
+        &self,
+        sync: &DeviceSync,
+        pair: &Pair,
+        rest: &mut Rest,
+    ) -> wasl_engine::Result<Option<PlanSummary>> {
+        let (stop, more, keys) = sync.stop_here()?;
+        // Answered while this ran: the next round carries it out.
+        rest.more |= more;
+        let s = self.store.lock();
+        // A device that has the folder no more, or a guard that is off now: nothing is left to ask.
+        s.drop_device_stops(&pair.id, |peer| {
+            !pair.mass_delete_guard || !s.share_allows(&pair.id, peer).unwrap_or(true)
+        })?;
+        s.hold_here(&pair.id, stop, &keys)?;
+        wasl_engine::settle_stop(&s, pair, &rest.summary, SystemClock.now_ms())
+    }
+
+    /// What `pair`'s next run would delete here or on the other devices, for the person to look at.
+    pub async fn deletion_review(&self, pair: &Pair) -> wasl_engine::Result<DeletionReview> {
+        let p = self.preview(pair).await?;
+        let size = |a: &wasl_core::Action| p.sizes.get(a.key()).copied().unwrap_or(0);
+        Ok(wasl_engine::review(&p.plan, size, true))
+    }
+
+    /// Whether a preview of `pair` shows what a stop at `at` is about now.
+    pub fn in_preview(&self, pair: &Pair, at: &StopAt) -> bool {
+        match at {
+            StopAt::Here => true,
+            StopAt::Device(d) => self.links_for(pair).iter().any(|l| l.peer().to_string() == *d),
+        }
+    }
+
+    /// Takes back the deletions that wait for an answer in `pair`: what is gone from here comes back
+    /// from a device that has it, and what another device deleted goes back to it. A device that is
+    /// away does its part when it is back. Returns how many files are back now.
+    pub async fn restore_deletions(&self, pair: &Pair) -> wasl_engine::Result<u32> {
+        {
+            let s = self.store.lock();
+            let answered = s.answer_device_holds(&pair.id, Answer::Restore)?;
+            if !answered && s.device_holds(&pair.id)?.shown.is_some() {
+                return Err(EngineError::said("refused.stop_changed", Default::default()));
+            }
+            wasl_engine::settle_stop(&s, pair, &PlanSummary::default(), SystemClock.now_ms())?;
+        }
+        let kept = || self.sent_back.lock().unwrap_or_else(|p| p.into_inner());
+        kept().remove(&pair.id);
+        let run = self.sync_pair(pair, Trigger::Manual).await;
+        let back = kept().remove(&pair.id).unwrap_or(0);
+        Ok(back + run.summary.map_or(0, |s| s.downloads))
     }
 
     /// Stops discovery, the group exchange and the endpoint.

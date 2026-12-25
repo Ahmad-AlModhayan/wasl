@@ -287,7 +287,7 @@ impl Pairs {
             return Err(Problem::AgentChanges.into());
         }
         if moved {
-            if engine.is_running(&pair.id) {
+            if engine.is_syncing(&pair.id) {
                 return Err(Problem::Syncing { pair: pair.name }.into());
             }
             self.env.link_vault(&mut pair).await.map_err(PairError::Vault)?;

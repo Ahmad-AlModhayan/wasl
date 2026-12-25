@@ -78,6 +78,13 @@ async fn deletions_soon_after_the_first_sync_are_noticed_each_of_twenty_times() 
         folders.spawn(async move {
             let id = format!("f{i}");
             let (ra, rb) = fresh_folder(&a, &b, &id, 100 + i);
+            for n in [&a, &b] {
+                // Every deletion counts here, however many there are.
+                let s = n.daemon.store.lock();
+                let mut pair = s.get_pair(&id).unwrap().unwrap();
+                pair.mass_delete_guard = false;
+                s.update_pair(&pair).unwrap();
+            }
             within(&format!("{id} on both"), Duration::from_secs(60), || {
                 files_in(&rb) == 100 && known(&a, &id) == 100
             })
@@ -139,7 +146,8 @@ async fn a_change_without_an_event_is_found_by_a_look_at_the_folder() {
     );
     assert_eq!(1, changed.unwrap());
     assert!(a.daemon.engine.changed_since_last_sync("quiet").is_some());
-    within("the look starts a sync", Duration::from_secs(15), || {
+    // Looks come 2, 4, 8 and 16 seconds apart, and the folder may have been at rest for a while.
+    within("the look starts a sync", Duration::from_secs(40), || {
         runs() > before
     })
     .await
@@ -149,4 +157,58 @@ async fn a_change_without_an_event_is_found_by_a_look_at_the_folder() {
     })
     .await
     .unwrap();
+}
+
+/// Files gone from here that wait for an answer differ from the last sync at every look. That starts one
+/// more sync at most, not one after each look, and the question stays the one it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_wait_for_an_answer_start_no_sync_after_sync() {
+    let (a, b) = pair_up().await;
+    let timing = wasld::schedule::Timing {
+        settle: Duration::from_millis(500),
+        tick: Duration::from_millis(100),
+        check: Duration::from_secs(1),
+        ..Default::default()
+    };
+    alive(&a, timing);
+    alive(&b, timing);
+    let (ra, rb) = fresh_folder(&a, &b, "asked", 78);
+    within("asked on both", Duration::from_secs(30), || files_in(&rb) == 100)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for n in 0..60 {
+        std::fs::remove_file(ra.join(format!("song {n:03}.mp3"))).unwrap();
+    }
+    let id = || a.daemon.store.lock().shown_id("asked").unwrap();
+    within("the question", Duration::from_secs(15), || id().is_some())
+        .await
+        .unwrap();
+    // A last sync for the events that were still coming.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let runs = || a.daemon.store.lock().runs(Some("asked"), 100).unwrap().len();
+    let differs = || a.daemon.engine.changed_since_last_sync("asked");
+    let (asked, before, look) = (id(), runs(), differs());
+    assert!(look.is_some());
+    // Looks after 1, 2, 4 and 8 seconds.
+    tokio::time::sleep(Duration::from_secs(18)).await;
+    assert!(runs() <= before + 1, "{before} syncs, then {}", runs());
+    assert_eq!((asked, look), (id(), differs()));
+    assert_eq!((40, 100), (files_in(&ra), files_in(&rb)));
+    // Meanwhile the folder goes on as any other: what is new here is there soon.
+    std::fs::write(ra.join("new.mp3"), "new").unwrap();
+    within("a new file", Duration::from_secs(10), || {
+        rb.join("new.mp3").exists()
+    })
+    .await
+    .unwrap();
+    // The answer starts a sync by itself, and the other device follows: no look is due by now.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let before = runs();
+    a.daemon.engine.approve_once("asked").unwrap();
+    within("the yes", Duration::from_secs(5), || files_in(&rb) == 41)
+        .await
+        .unwrap();
+    assert!(runs() > before);
+    assert_eq!(None, id());
 }

@@ -249,7 +249,7 @@ impl Daemon {
         );
         // One lock per pair for Drive and device runs alike (wasl#20).
         if let Some(d) = &devices {
-            d.set_pair_locks(engine.pair_locks());
+            d.work_with(&engine);
         }
         engine.recover().map_err(|e| e.to_string())?;
         // Not fatal: the copy is tried again at the next start, and the agent tables, which sync
@@ -674,7 +674,7 @@ impl Daemon {
                 )
             };
             states.push(PairState {
-                running: self.engine.is_running(&pair.id),
+                running: self.engine.is_syncing(&pair.id),
                 progress: self.engine.progress(&pair.id),
                 blocked: pair.status.pending_approval,
                 open_conflicts,
@@ -1091,18 +1091,23 @@ impl Daemon {
                 e.cancel(&id);
                 ok(())
             }
-            Request::ApproveOnce { id } => {
-                e.approve_once(&id).map_err(engine_err)?;
+            Request::ApproveOnce { id, stop_id } => {
+                e.approve_stop(&id, stop_id.as_deref()).map_err(engine_err)?;
                 self.emit(Event::Changed);
                 ok(())
             }
-            Request::BlockedPlan { id } => {
-                let plan = self.store.lock().blocked_plan(&id).map_err(store_err)?;
+            Request::BlockedPlan { id: pair } => {
+                let (plan, stop_id) = {
+                    let s = self.store.lock();
+                    let id = s.shown_id(&pair).map_err(store_err)?;
+                    (s.blocked_plan(&pair).map_err(store_err)?, id)
+                };
                 ok(plan.map(|(reason, json, at)| {
                     serde_json::json!({
                         "reason": reason,
                         "summary": held_summary(&json),
                         "created_at": at,
+                        "stop_id": stop_id,
                     })
                 }))
             }
@@ -1111,6 +1116,7 @@ impl Daemon {
                 if let Some(p) = s.get_pair(&id).map_err(store_err)? {
                     let mut st = p.status;
                     st.pending_approval = false;
+                    st.approve_once = false;
                     s.set_pair_status(&id, &st).map_err(store_err)?;
                 }
                 s.delete_blocked_plan(&id).map_err(store_err)?;
@@ -1148,10 +1154,14 @@ impl Daemon {
                 ok(())
             }
             Request::DeletionReview { pair_id } => {
-                ok(e.deletion_review(&pair_id).await.map_err(engine_err)?)
+                let review = self.pairs.deletion_review(e, self.devices.as_deref(), &pair_id);
+                ok(review.await.map_err(engine_err)?)
             }
-            Request::RestoreDeletions { pair_id } => {
-                let n = e.restore_deletions(&pair_id).await.map_err(engine_err)?;
+            Request::RestoreDeletions { pair_id, stop_id } => {
+                let restored =
+                    self.pairs
+                        .restore_deletions(e, self.devices.as_deref(), &pair_id, stop_id.as_deref());
+                let n = restored.await.map_err(engine_err)?;
                 self.emit(Event::Changed);
                 ok(n)
             }

@@ -53,6 +53,7 @@ pub use status::{
     CANT_REACH_AFTER_MS, DeviceFacts, DevicePresence, DeviceStatus, Facts, FolderCounts, FolderPeer,
     FolderState, FolderStatus, LastRun, OtherWay, OverallState, OverallStatus, WaitReason, device_status,
     folder_status, overall_status, removed_this_device, with_other_way, with_peers, with_removal, with_route,
+    with_what_they_have,
 };
 pub use store::{
     AgentEntry, BinEntry, BinSide, Changeset, ChangesetStatus, ConflictRecord, DEFAULT_WATCH_IGNORES,

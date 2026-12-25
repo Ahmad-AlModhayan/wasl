@@ -227,6 +227,10 @@ async fn two_phones_pair_share_and_sync_through_the_binding() {
         b"pixels".to_vec(),
         std::fs::read(b.root.join("photo.jpg")).unwrap()
     );
+    // A folder with no Drive says how much is in it too.
+    assert_eq!(1, b.engine.baseline_file_count("p".into()).unwrap());
+    assert_eq!(Some(6), b.engine.folder_bytes("p".into()).unwrap());
+    assert!(!b.engine.is_running("p".into()) && b.engine.progress("p".into()).is_none());
 
     a.devices.shutdown();
     b.devices.shutdown();

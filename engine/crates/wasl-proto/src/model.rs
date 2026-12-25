@@ -167,6 +167,20 @@ pub struct PlanInput {
     /// there: a device file a rule ignores, a name left out as a clash, a synced file held back.
     #[serde(default)]
     pub taken: std::collections::BTreeSet<String>,
+    /// Keys whose deletion here a person agreed to when Wasl stopped to ask, on this device or
+    /// another: the guard doesn't ask about them again.
+    pub asked: std::collections::HashSet<String>,
+    /// Files the person was asked about, whose deletion waits for the answer.
+    #[serde(default)]
+    pub held: std::collections::HashSet<String>,
+    /// With an approval: the files it is for. `None` when nothing was asked, as for the start of a
+    /// folder from its preview.
+    #[serde(default)]
+    pub approved: Option<std::collections::HashSet<String>>,
+    /// The person started the folder, and nothing is known of what they saw then: a yes to the first
+    /// sync of two folders that both have files, if it deletes none.
+    #[serde(default)]
+    pub started: bool,
 }
 
 impl PlanInput {
@@ -374,6 +388,9 @@ pub enum BlockSide {
     /// The local folder (1.1.4 stored it as "phone").
     #[serde(rename = "phone")]
     Device,
+    /// The person's other devices: the files are gone from this one.
+    #[serde(rename = "devices")]
+    Devices,
 }
 
 /// Counts and samples for the preview and the run history. Serialised like 1.1.4's `PlanSummary`.

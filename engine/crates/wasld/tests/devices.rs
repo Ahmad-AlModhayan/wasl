@@ -4920,6 +4920,7 @@ impl wasl_net::PeerService for Lists {
                 next_since: since,
                 more: true,
                 waits_for_preview: false,
+                asked: Vec::new(),
             });
         }
         if left.len() > 1 { left.remove(0) } else { left[0] }
@@ -4928,6 +4929,7 @@ impl wasl_net::PeerService for Lists {
                 next_since: since,
                 more: false,
                 waits_for_preview: false,
+                asked: Vec::new(),
             })
             .ok_or(wasl_net::PeerError::Remote("busy".into()))
     }

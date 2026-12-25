@@ -168,7 +168,7 @@ impl WaslDevices {
         .map_err(other)?
         .map_err(other)?;
         // The phone's Drive call and device call take one lock per pair (wasl#20).
-        devices.set_pair_locks(engine.engine.pair_locks());
+        devices.work_with(&engine.engine);
         let env = engine.env.clone();
         devices.set_device_state(move || {
             use wasl_engine::Environment as _;

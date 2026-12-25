@@ -278,6 +278,8 @@ impl Store {
             &[
                 "device_index",
                 "device_index_meta",
+                "device_holds",
+                "device_held",
                 "peer_progress",
                 "device_news",
                 "chunk_lists",
@@ -293,6 +295,7 @@ impl Store {
             [&p.id],
         )?;
         tx.execute("DELETE FROM settings WHERE key = ?1", [folder_bytes_key(&p.id)])?;
+        crate::devices::forget_what_peers_have(&tx, &p.id)?;
         tx.commit()?;
         Ok(true)
     }
@@ -493,6 +496,7 @@ impl Store {
             self.decline_offers_of(&share)?;
         }
         self.remove_setting(&folder_bytes_key(pair_id))?;
+        crate::devices::forget_what_peers_have(&self.conn, pair_id)?;
         forget_drive_marks(&self.conn, pair_id)
     }
 
@@ -519,6 +523,34 @@ impl Store {
         self.conn
             .execute("UPDATE pairs SET approve_once = 1 WHERE id = ?1", [pair_id])?;
         Ok(())
+    }
+
+    /// The person's yes to the stop that is shown; `stop`: which one they saw ([`Store::shown_id`]). Returns
+    /// whether that is still the one, otherwise nothing is approved. One between devices is answered for
+    /// its own files; Drive's part of the folder gets no approval from that. Without a stop there is
+    /// nothing to say yes to but the start of a folder that waits for its preview.
+    pub fn approve_shown(&self, pair_id: &str, stop: Option<&str>) -> Result<bool> {
+        if stop.is_some() && self.shown_id(pair_id)?.as_deref() != stop {
+            return Ok(false);
+        }
+        let Some(pair) = self.get_pair(pair_id)? else {
+            return Ok(true);
+        };
+        if self.device_holds(pair_id)?.shown.is_some() {
+            if !self.answer_device_holds(pair_id, crate::Answer::Approve)? {
+                return Ok(stop.is_none());
+            }
+            if pair.route == Route::Devices {
+                self.set_approve_once(pair_id)?;
+            } else {
+                self.conn
+                    .execute("UPDATE pairs SET pending_approval = 0 WHERE id = ?1", [pair_id])?;
+                self.delete_blocked_plan(pair_id)?;
+            }
+        } else if pair.status.hold_for_preview || self.blocked_plan(pair_id)?.is_some() {
+            self.set_approve_once(pair_id)?;
+        }
+        Ok(true)
     }
 
     /// Takes back the start of a Drive side that waits for its turn
