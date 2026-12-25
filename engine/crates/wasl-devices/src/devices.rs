@@ -3949,11 +3949,8 @@ fn save_group(path: &Path, g: &GroupOps) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// The end of a removed device's connection, and an answer that was still on its way, can come
-    /// after the removal cleared what was kept about it. Neither writes a row again.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn what_ends_after_a_removal_writes_nothing_about_the_device() {
-        let dir = tempfile::tempdir().unwrap();
+    /// Two devices of one group on loopback, not connected yet.
+    fn two_members(dir: &Path) -> (Arc<Devices>, Arc<Devices>) {
         let open = |name: &str| {
             let cfg = DeviceConfig {
                 listen: "127.0.0.1:0".parse().unwrap(),
@@ -3962,17 +3959,56 @@ mod tests {
                 nets: Nets::new(Arc::new(|| Ok(Vec::new())), Arc::new(|_| None))
                     .with_loopback_as("192.168.1.3".parse().unwrap()),
             };
-            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+            std::fs::create_dir_all(dir.join(name)).unwrap();
             let no_folder = Arc::new(|_: &Pair| unreachable!("no folder is opened"));
             let store = SharedStore::new(wasl_store::Store::open_in_memory().unwrap());
             let keys = wasl_net::MemoryKeyStore::default();
-            Devices::open(&dir.path().join(name), &keys, store, no_folder, name, &cfg)
+            Devices::open(&dir.join(name), &keys, store, no_folder, name, &cfg)
                 .unwrap()
                 .0
         };
         let (a, b) = (open("Desktop"), open("Phone"));
         a.add_member(b.public_key(), "Phone", 1).unwrap();
         b.join(&a.group_ops(), &a.public_key()).unwrap();
+        (a, b)
+    }
+
+    /// A member that said it removed this device and then serves it after all: what it said is taken
+    /// back, also for the next start, and the apps hear of it. Not over the wire: this device calls back
+    /// by itself, so there the claim may stand for some milliseconds only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_that_does_not_hold_is_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = two_members(dir.path());
+        let noted = || {
+            b.store
+                .lock()
+                .setting(REMOVED_SETTING)
+                .unwrap()
+                .unwrap_or_default()
+        };
+        b.heard_removed(a.id());
+        assert_eq!(Some(false), b.was_removed());
+        assert_eq!(a.id().to_string(), noted());
+
+        let last_told = Arc::new(Mutex::new(None));
+        let (told, of) = (last_told.clone(), Arc::downgrade(&b));
+        b.on_change(Arc::new(move || {
+            let said = of.upgrade().map(|d| d.removed_by().len());
+            *told.lock().unwrap() = said;
+        }));
+        assert_eq!(a.id(), b.connect(a.local_addr().unwrap()).await.unwrap());
+        assert_eq!(None, b.was_removed());
+        assert_eq!("", noted());
+        assert_eq!(Some(0), *last_told.lock().unwrap(), "the apps hear of it");
+    }
+
+    /// The end of a removed device's connection, and an answer that was still on its way, can come
+    /// after the removal cleared what was kept about it. Neither writes a row again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_ends_after_a_removal_writes_nothing_about_the_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = two_members(dir.path());
         assert_eq!(b.id(), a.connect(b.local_addr().unwrap()).await.unwrap());
         let link = a.links()[&b.id()].clone();
         a.exchange_group(&link).await.unwrap();
