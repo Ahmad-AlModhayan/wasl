@@ -891,13 +891,17 @@ impl Devices {
 
     /// `by` serves this device after all: what it said before doesn't hold.
     fn withdraw_removal(&self, by: DeviceId) {
-        if self.removed_by().remove(&by) {
+        if !self.removed_by().remove(&by) {
+            return;
+        }
+        {
             let s = self.store.lock();
             let said = s.setting(REMOVED_SETTING).ok().flatten();
             if said == Some(by.to_string()) {
                 let _ = s.set_setting(REMOVED_SETTING, "");
             }
         }
+        self.changed();
     }
 
     /// The members that said they removed this device, since it started.
