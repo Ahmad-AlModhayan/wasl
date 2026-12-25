@@ -447,3 +447,96 @@ async fn both_devices_say_syncing_until_a_file_is_there_and_a_pause_ends_it() {
     }
     assert!(!b.path("bigger.bin").exists());
 }
+
+/// Whether `d` says that it is connected to its one other device.
+async fn says_connected(d: &Device) -> bool {
+    let known = d.client().await.devices().await.unwrap().devices;
+    known.iter().any(|x| !x.this_device && x.connected)
+}
+
+/// Both say they are connected and a new file made on each reaches the other one, nobody doing
+/// anything. It takes about 6 seconds, as on devices that were never apart (wasl#184: a minute, or
+/// never); more is left for a slow machine.
+async fn in_touch_again(a: &Device, b: &Device, when: &str) {
+    let start = std::time::Instant::now();
+    let name = |d: &Device| format!("{} {when}.txt", d.name);
+    for d in [a, b] {
+        std::fs::write(d.path(&name(d)), "new").unwrap();
+    }
+    loop {
+        let here = (a.path(&name(b)).exists(), b.path(&name(a)).exists());
+        let say = (says_connected(a).await, says_connected(b).await);
+        if here == (true, true) && say == (true, true) {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{when}: files here {here:?}, connected {say:?}\n{}\n{}",
+            a.logs(),
+            b.logs()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Each of the two is killed and started again in turn. `same_port`: as an installed one; otherwise
+/// it is somewhere else after each start, as when another program holds its port.
+async fn each_starts_again(first: &str, same_port: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let (mut a, mut b) = if same_port {
+        (
+            Device::start_with_a_port(CURRENT, root.path(), "A").await,
+            Device::start_with_a_port(CURRENT, root.path(), "B").await,
+        )
+    } else {
+        (
+            Device::start(CURRENT, root.path(), "A").await,
+            Device::start(CURRENT, root.path(), "B").await,
+        )
+    };
+    pair(&a, &b).await;
+    share_folder(&a, &b).await;
+    in_touch_again(&a, &b, "at first").await;
+    for n in 0..2 {
+        let d = if (first == "A") == (n == 0) {
+            &mut a
+        } else {
+            &mut b
+        };
+        d.restart().await;
+        let when = format!("after {} started again", d.name);
+        in_touch_again(&a, &b, &when).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_goes_each_way_after_the_inviting_and_then_the_joined_device_was_killed() {
+    each_starts_again("A", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_goes_each_way_after_the_joined_and_then_the_inviting_device_was_killed() {
+    each_starts_again("B", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_goes_each_way_after_each_device_was_killed_and_came_back_at_another_port() {
+    each_starts_again("B", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_quits_is_shown_as_gone_and_a_file_goes_each_way_when_it_is_back() {
+    let root = tempfile::tempdir().unwrap();
+    let a = Device::start_with_a_port(CURRENT, root.path(), "A").await;
+    let mut b = Device::start_with_a_port(CURRENT, root.path(), "B").await;
+    pair(&a, &b).await;
+    share_folder(&a, &b).await;
+    b.client().await.shutdown().await.unwrap();
+    let quit = std::time::Instant::now();
+    while says_connected(&a).await {
+        assert!(quit.elapsed() < Duration::from_secs(10), "{}", a.logs());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    b.restart().await;
+    in_touch_again(&a, &b, "after it was back").await;
+}

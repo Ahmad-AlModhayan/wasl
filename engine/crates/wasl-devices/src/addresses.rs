@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -72,7 +73,9 @@ pub(crate) struct AddressBook {
     /// Those with such news since the last round.
     back: Mutex<HashSet<DeviceId>>,
     /// This device's addresses at the last round.
-    joined: Mutex<Vec<IpAddr>>,
+    joined: Mutex<Option<Vec<IpAddr>>>,
+    /// They changed since [`AddressBook::moved`] was last asked.
+    moved: AtomicBool,
     /// Told when there may be a device to dial before the next minute.
     pub(crate) news: Notify,
 }
@@ -109,6 +112,7 @@ impl AddressBook {
             sent: Mutex::default(),
             back: Mutex::default(),
             joined: Mutex::default(),
+            moved: AtomicBool::new(false),
             news: Notify::new(),
         }
     }
@@ -323,6 +327,27 @@ impl AddressBook {
         self.rounds().values_mut().for_each(|r| r.linked(id));
     }
 
+    /// The connection to `id` was lost and there is no other: it is looked for now.
+    pub(crate) fn lost(&self, id: DeviceId) {
+        let now = Instant::now();
+        self.rounds().values_mut().for_each(|r| r.lost(id, now));
+        self.news.notify_one();
+    }
+
+    /// There is a connection to `id`.
+    pub(crate) fn found(&self, id: DeviceId) {
+        self.rounds().values_mut().for_each(|r| r.found(id));
+    }
+
+    /// Whether `id`, which just made a connection of its own, may be dialed for that. It counts as one
+    /// of its messages does.
+    pub(crate) fn may_dial_back(&self, id: DeviceId) -> bool {
+        let mut all = self.rounds();
+        all.entry(FindBy::Automatic)
+            .or_default()
+            .answer(id, Instant::now())
+    }
+
     /// All that are not connected are dialed now, and the waits start over.
     pub(crate) fn start_over(&self) {
         self.rounds().values_mut().for_each(Rounds::restart);
@@ -353,18 +378,26 @@ impl AddressBook {
         self.nets.expect(saved.flat_map(Saved::ips));
     }
 
-    /// Whether this device is on any network. One it was not on before starts every wait over.
+    /// Whether this device is on any network. Others than before start every wait over.
     pub(crate) fn on_a_network(&self) -> bool {
         let Some(now) = self.nets.joined() else {
             return true;
         };
         let on = !now.is_empty();
         let mut before = self.joined.lock().unwrap_or_else(|p| p.into_inner());
-        if *before != now {
-            *before = now;
+        if before.as_ref() != Some(&now) {
+            // The first look finds no change.
+            if before.replace(now).is_some() {
+                self.moved.store(true, Ordering::Relaxed);
+            }
             self.rounds().values_mut().for_each(Rounds::restart);
         }
         on
+    }
+
+    /// Whether this device's networks changed since this was last asked.
+    pub(crate) fn moved(&self) -> bool {
+        self.moved.swap(false, Ordering::Relaxed)
     }
 
     /// When the next round for any of `ids`, each looked for one way, is due, a minute from now at

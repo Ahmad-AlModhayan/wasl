@@ -25,10 +25,11 @@ pub struct Device {
     pub log: PathBuf,
     bin: String,
     drive: Option<String>,
+    listen: Option<String>,
     child: Child,
 }
 
-fn spawn(bin: &str, home: &Path, log: &Path, name: &str, drive: Option<&str>) -> Child {
+fn spawn(bin: &str, home: &Path, log: &Path, name: &str, drive: Option<&str>, listen: Option<&str>) -> Child {
     // Appended, so a restarted device keeps the log of its first run.
     let out = std::fs::OpenOptions::new()
         .create(true)
@@ -41,11 +42,14 @@ fn spawn(bin: &str, home: &Path, log: &Path, name: &str, drive: Option<&str>) ->
         Some(url) => command.env("WASL_MIQYAS_DRIVE_URL", url),
         None => command.env_remove("WASL_MIQYAS_DRIVE_URL"),
     };
+    match listen {
+        Some(at) => command.env("WASL_MIQYAS_LISTEN", at),
+        None => command.env_remove("WASL_MIQYAS_LISTEN"),
+    };
     command
         .arg("--home")
         .arg(home)
         .env("WASL_MIQYAS_NAME", name)
-        .env_remove("WASL_MIQYAS_LISTEN")
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err)
@@ -56,17 +60,36 @@ fn spawn(bin: &str, home: &Path, log: &Path, name: &str, drive: Option<&str>) ->
 impl Device {
     /// Starts the daemon `bin` for `name` under `root`, and waits until it answers.
     pub async fn start(bin: &str, root: &Path, name: &str) -> Device {
-        Self::start_with_drive(bin, root, name, None).await
+        Self::start_with(bin, root, name, None, None).await
+    }
+
+    /// As [`Device::start`], at a port of its own that it keeps when it starts again, as an installed
+    /// one does. Without it each start listens at another one.
+    pub async fn start_with_a_port(bin: &str, root: &Path, name: &str) -> Device {
+        let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = free.local_addr().unwrap().to_string();
+        drop(free);
+        Self::start_with(bin, root, name, None, Some(at)).await
     }
 
     /// As [`Device::start`], with a fake Drive at `drive`.
     pub async fn start_with_drive(bin: &str, root: &Path, name: &str, drive: Option<String>) -> Device {
+        Self::start_with(bin, root, name, drive, None).await
+    }
+
+    async fn start_with(
+        bin: &str,
+        root: &Path,
+        name: &str,
+        drive: Option<String>,
+        listen: Option<String>,
+    ) -> Device {
         let dir = root.join(name);
         let (home, folder, log) = (dir.join("home"), dir.join("folder"), dir.join("wasld.log"));
         for d in [&home, &folder] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let child = spawn(bin, &home, &log, name, drive.as_deref());
+        let child = spawn(bin, &home, &log, name, drive.as_deref(), listen.as_deref());
         let mut device = Device {
             name: name.into(),
             home,
@@ -74,6 +97,7 @@ impl Device {
             log,
             bin: bin.into(),
             drive,
+            listen,
             child,
         };
         device.wait_ready().await;
@@ -95,6 +119,7 @@ impl Device {
             &self.log,
             &self.name,
             self.drive.as_deref(),
+            self.listen.as_deref(),
         );
         self.wait_ready().await;
     }

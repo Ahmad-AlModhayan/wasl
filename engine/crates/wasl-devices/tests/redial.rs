@@ -107,7 +107,7 @@ async fn an_absent_device_is_dialed_less_and_less_until_something_changes() {
     assert_eq!(vec![0, 1, 3, 8, 23, 38, 53], l.dialed(60).await);
     // Another network: at once, then as from the start.
     *l.on.lock().unwrap() = wifi("10.0.0.4");
-    assert_eq!(vec![1, 2, 4, 9, 24], l.dialed(26).await);
+    assert_eq!(vec![0, 1, 3, 8, 23], l.dialed(26).await);
     // A person opens the app.
     l.devices.look_for_devices();
     assert_eq!(vec![0, 1, 3, 8, 23], l.dialed(26).await);
@@ -136,7 +136,7 @@ async fn nobody_is_dialed_without_a_network() {
     assert!(l.dialed(30).await.is_empty());
     // The network is back: no wait has grown meanwhile.
     *l.on.lock().unwrap() = wifi("192.168.1.4");
-    assert_eq!(vec![1, 2, 4], l.dialed(6).await);
+    assert_eq!(vec![0, 1, 3], l.dialed(6).await);
 }
 
 #[tokio::test(start_paused = true)]

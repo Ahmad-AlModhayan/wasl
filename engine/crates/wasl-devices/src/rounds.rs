@@ -25,6 +25,14 @@ const WAITS: [Duration; 4] = [
 const ASKED_EVERY: Duration = Duration::from_secs(10);
 /// A connected device sends something every minute, so one silent for this long was away.
 const AWAY: Duration = MINUTE.saturating_mul(2);
+/// How often a device is dialed in the first [`SOON_FOR`] after the connection to it was lost: it
+/// may only be starting again, or the network may be gone for a moment.
+const SOON_EVERY: Duration = Duration::from_secs(5);
+const SOON_FOR: Duration = MINUTE;
+/// Most such rounds in [`SOON_PER`]: a member that ends every connection to it makes this device dial
+/// no more often than that (docs/SECURITY.md S2-5).
+const MAX_SOON: usize = 12;
+const SOON_PER: Duration = MINUTE.saturating_mul(5);
 /// Most rounds one member's messages start in a minute (docs/SECURITY.md S2-5), as for hole
 /// punching (S2-3).
 const MAX_ANSWERS_PER_MINUTE: usize = 4;
@@ -39,8 +47,22 @@ struct Round {
     heard: Option<Instant>,
     /// It was away before that, and its addresses were not looked at yet.
     back: bool,
+    /// When the connection to it was lost, until there is another.
+    lost: Option<Instant>,
+    /// When rounds started because of that, the last [`MAX_SOON`] of them.
+    soon: VecDeque<Instant>,
     /// When messages of the device's own started a round, in the last minute.
     answered: VecDeque<Instant>,
+}
+
+impl Round {
+    /// When the next round is due because the connection was lost, while that still counts.
+    fn soon(&self) -> Option<Instant> {
+        let lost = self.lost?;
+        let next = self.last.map_or(lost, |t| lost.max(t + SOON_EVERY));
+        let many = self.soon.len() == MAX_SOON && self.soon.front().is_some_and(|t| next < *t + SOON_PER);
+        (next < lost + SOON_FOR && !many).then_some(next)
+    }
 }
 
 /// The rounds of every device.
@@ -51,6 +73,9 @@ impl Rounds {
     /// When to look for `id` next; `None` is at once.
     pub(crate) fn next(&self, id: DeviceId) -> Option<Instant> {
         let r = self.0.get(&id)?;
+        if let Some(soon) = r.soon() {
+            return Some(soon);
+        }
         Some(r.last? + WAITS[r.failed.saturating_sub(1).min(WAITS.len() - 1)])
     }
 
@@ -62,8 +87,16 @@ impl Rounds {
     /// A round for `id` starts. It counts as failed until there is a link.
     pub(crate) fn started(&mut self, id: DeviceId, now: Instant) {
         let r = self.0.entry(id).or_default();
+        if r.soon().is_some_and(|t| now >= t) {
+            if r.soon.len() == MAX_SOON {
+                r.soon.pop_front();
+            }
+            r.soon.push_back(now);
+        } else {
+            // The longer waits begin after those.
+            r.failed += 1;
+        }
         r.last = Some(now);
-        r.failed += 1;
     }
 
     /// `id` sent something at `now`. If it was away, the waits start again from one minute. One that
@@ -94,6 +127,20 @@ impl Rounds {
     pub(crate) fn linked(&mut self, id: DeviceId) {
         if let Some(r) = self.0.get_mut(&id) {
             (r.failed, r.heard) = (0, None);
+        }
+    }
+
+    /// The connection to `id` was lost at `now`, and there is no other: it is looked for at once, and
+    /// for a while more often than one that stays away.
+    pub(crate) fn lost(&mut self, id: DeviceId, now: Instant) {
+        let r = self.0.entry(id).or_default();
+        (r.failed, r.heard, r.lost) = (0, None, Some(now));
+    }
+
+    /// There is a connection to `id`.
+    pub(crate) fn found(&mut self, id: DeviceId) {
+        if let Some(r) = self.0.get_mut(&id) {
+            r.lost = None;
         }
     }
 
@@ -170,6 +217,55 @@ mod tests {
         assert!(!r.due(id(), t + Duration::from_secs(1)));
         r.asked(t + ASKED_EVERY);
         assert!(r.due(id(), t + ASKED_EVERY));
+    }
+
+    /// The seconds after `from` in which rounds start, asked every second for `seconds`.
+    fn seconds(r: &mut Rounds, from: Instant, seconds: u64) -> Vec<u64> {
+        (0..seconds)
+            .filter(|s| {
+                let now = from + Duration::from_secs(*s);
+                let due = r.due(id(), now);
+                if due {
+                    r.started(id(), now);
+                }
+                due
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_device_whose_connection_was_lost_is_looked_for_every_five_seconds_for_a_minute() {
+        let (mut r, t) = (Rounds::default(), Instant::now());
+        r.started(id(), t);
+        let t = t + MINUTE * 60;
+        r.lost(id(), t);
+        let mut expected: Vec<u64> = (0..12).map(|n| n * 5).collect();
+        // Then a minute later, and from there as after a first round: one minute, two, five.
+        expected.extend([115, 175, 295, 595]);
+        assert_eq!(expected, seconds(&mut r, t, 600));
+        // Once there is a connection nothing is due soon.
+        let t = t + MINUTE * 60;
+        r.lost(id(), t);
+        r.started(id(), t);
+        r.found(id());
+        assert!(!r.due(id(), t + SOON_EVERY));
+    }
+
+    #[test]
+    fn a_device_that_ends_every_connection_is_not_dialed_all_the_time() {
+        let (mut r, t) = (Rounds::default(), Instant::now());
+        let mut rounds = 0;
+        for s in 0..300 {
+            let now = t + Duration::from_secs(s);
+            r.lost(id(), now);
+            if r.due(id(), now) {
+                r.started(id(), now);
+                r.found(id());
+                rounds += 1;
+            }
+        }
+        // Those, and one a minute as for any device.
+        assert!((MAX_SOON..=MAX_SOON + 5).contains(&rounds), "{rounds}");
     }
 
     #[test]
