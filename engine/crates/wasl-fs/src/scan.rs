@@ -22,6 +22,9 @@ pub struct ScanOutcome {
     /// Entries the rules left out. A left-out folder counts once: it is never entered, so what is
     /// in it isn't known. Wasl's own working files aren't counted.
     pub ignored: u32,
+    /// Working files and folders of Wasl's own that were met on the way ([`crate::PART_SUFFIX`]): what a
+    /// transfer that was cut off left, or one that goes on now.
+    pub parts: Vec<LocalEntry>,
 }
 
 /// Largest rule file read; anything bigger is not a hand-written ignore file.
@@ -77,6 +80,7 @@ pub fn scan_under(
             rules,
             rule_files,
             ignored: 0,
+            parts: Vec::new(),
         });
     }
     walk(fs, builder, key_of, under.to_owned(), rule_files, cancelled)
@@ -118,13 +122,22 @@ fn walk(
     let mut entries = Vec::new();
     let mut unreadable = Vec::new();
     let mut ignored = 0u32;
+    let mut parts = Vec::new();
     let mut queue: VecDeque<String> = VecDeque::from([start.clone()]);
 
     while let Some(dir) = queue.pop_front() {
         if cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
         }
-        let children = match fs.list(&dir) {
+        let mut own = Vec::new();
+        let listed = fs.list_with_parts(&dir, &mut own);
+        parts.extend(own.into_iter().map(|p| LocalEntry {
+            rel: join(&dir, &p.name),
+            is_dir: p.is_dir,
+            size: p.size,
+            mtime: p.mtime_ms,
+        }));
+        let children = match listed {
             Ok(c) => c,
             Err(e) if dir == start => return Err(e),
             Err(_) => {
@@ -163,6 +176,7 @@ fn walk(
         rules,
         rule_files,
         ignored,
+        parts,
     })
 }
 

@@ -476,6 +476,10 @@ fn flush_dir(dir: &Path) {
 
 impl LocalFs for StdFs {
     fn list(&self, dir: &str) -> io::Result<Vec<FsEntry>> {
+        self.list_with_parts(dir, &mut Vec::new())
+    }
+
+    fn list_with_parts(&self, dir: &str, parts: &mut Vec<FsEntry>) -> io::Result<Vec<FsEntry>> {
         let mut out = Vec::new();
         for item in fs::read_dir(self.path(dir)?)? {
             let item = item?;
@@ -483,6 +487,12 @@ impl LocalFs for StdFs {
                 continue;
             }; // not UTF-8: cannot be synced
             if is_internal_name(&name) {
+                if name.ends_with(PART_SUFFIX)
+                    && let Ok(meta) = item.metadata()
+                    && (meta.is_dir() || meta.is_file())
+                {
+                    parts.push(entry(name, &meta));
+                }
                 continue;
             }
             // Symlinks are not followed: a link could lead outside the pair folder.

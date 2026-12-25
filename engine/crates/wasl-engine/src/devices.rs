@@ -390,6 +390,24 @@ impl DeviceSync {
             }
             // A folder that is gone is said as that, not as a file that can't be read.
             let scan = scan.map_err(|e| crate::support::root_gone(fs.as_ref()).unwrap_or(e))?;
+            // Found in passing: this costs no look of its own.
+            let root = Path::new(&pair.local_root);
+            // A file beside the one it was for, which Wasl knows. Any other could be a person's.
+            let known = |rel: &str| {
+                index.entries.keys().any(|k| {
+                    let of = local_path(fs.as_ref(), k);
+                    parent_of(&of) == parent_of(rel)
+                        && wasl_fs::own_name(name_of(&of), wasl_fs::PART_SUFFIX) == name_of(rel)
+                })
+            };
+            let here = scan.parts.iter().filter(|p| p.is_dir || known(&p.rel));
+            let mut left: Vec<(PathBuf, bool, i64)> = here
+                .map(|p| (root.join(&p.rel), p.is_dir, p.mtime))
+                .chain(staged_elsewhere(fs.as_ref(), root))
+                .collect();
+            // Drive's part of the pair puts its files together under such names too.
+            left.retain(|(_, is_dir, _)| *is_dir || pair.route == wasl_core::Route::Devices);
+            remove_left_behind(&left, SystemClock.now_ms());
             // One that is gone by now is no trouble: the next scan says so.
             let there = |rel: &String| !matches!(fs.stat(rel), Ok(None));
             let mut report = ScanReport {
@@ -2371,6 +2389,7 @@ impl DeviceSync {
         let spool = spool_dir(&staged, &new_id(self.clock.as_ref()));
         // Exclusive: never reuse (or later delete) a folder this pull did not make.
         std::fs::create_dir(&spool).ok()?;
+        let pieces = Pieces(spool.clone());
         // Fetch what is not here, checked as it arrives; then assemble without the network. A
         // local chunk that turns out stale is fetched and the assembly runs again.
         let mut wanted: Vec<Hash> = plan.to_fetch().iter().map(|c| c.hash).collect();
@@ -2446,7 +2465,7 @@ impl DeviceSync {
                 Err(_) => break,
             }
         }
-        let _ = std::fs::remove_dir_all(&spool);
+        drop(pieces);
         if made && result.is_none() {
             let _ = std::fs::remove_file(&staged);
         }
@@ -3111,6 +3130,91 @@ fn spool_dir(staged: &Path, id: &str) -> PathBuf {
         &name,
         &format!(".{id}{}", wasl_fs::PART_SUFFIX),
     ))
+}
+
+/// The pieces of one file on its way, gone when it is here and also when its pull is stopped.
+struct Pieces(PathBuf);
+
+impl Drop for Pieces {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// How long a file that is being put together may lie untouched before it counts as left behind. What
+/// a person restores is put together outside a sync, so a scan can meet one that goes on.
+const LEFT_BEHIND_MS: i64 = 60 * 60 * 1000;
+
+/// Whether `name` is one [`spool_dir`] gives: `<staged>.<id>.wasl-part`, where the staging file's own
+/// name ends as [`wasl_fs::own_name`] made it, or was cut and ends with a hash.
+fn is_spool_name(name: &str) -> bool {
+    let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let Some((staged, id)) = name
+        .strip_suffix(wasl_fs::PART_SUFFIX)
+        .and_then(|n| n.rsplit_once('.'))
+    else {
+        return false;
+    };
+    let cut = |(_, hash): (&str, &str)| hash.len() == 16 && hex(hash);
+    id.split_once('-').is_some_and(|(at, n)| hex(at) && hex(n))
+        && (staged.ends_with(wasl_fs::PART_SUFFIX) || staged.rsplit_once('.').is_some_and(cut))
+}
+
+/// Removes what a transfer that was cut off left. Every pull fetches into a folder of its own, so no
+/// later one uses the pieces: they only take up room, as much as the file. The caller holds the pair's
+/// lock, so none of `parts` belongs to a pull that goes on.
+///
+/// Only what Wasl made goes: a folder needs the name and nothing in it but pieces, each named by its
+/// hash. Whatever else is in there stays, and keeps the folder.
+fn remove_left_behind(parts: &[(PathBuf, bool, i64)], now: i64) {
+    for (path, is_dir, mtime) in parts {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if !is_dir {
+            if now - mtime > LEFT_BEHIND_MS {
+                let _ = std::fs::remove_file(path);
+            }
+            continue;
+        }
+        if !is_spool_name(&name) {
+            continue;
+        }
+        let Ok(inside) = std::fs::read_dir(path).and_then(|d| d.collect::<io::Result<Vec<_>>>()) else {
+            continue;
+        };
+        let piece = |e: &std::fs::DirEntry| {
+            e.file_type().is_ok_and(|t| t.is_file())
+                && e.file_name().to_str().is_some_and(|n| parse_hash(n).is_some())
+        };
+        if inside.iter().all(piece) {
+            for e in inside {
+                let _ = std::fs::remove_file(e.path());
+            }
+            let _ = std::fs::remove_dir(path);
+        }
+    }
+}
+
+/// [`remove_left_behind`] for a folder that isn't put together in place (one from Android's folder
+/// picker): what lies where its files are.
+fn staged_elsewhere(fs: &dyn LocalFs, root: &Path) -> Vec<(PathBuf, bool, i64)> {
+    let Some(dir) = fs
+        .staging_path("x")
+        .ok()
+        .and_then(|p| Some(p.parent()?.to_owned()))
+    else {
+        return Vec::new();
+    };
+    if dir == root {
+        return Vec::new();
+    }
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let own = entries.filter(|e| e.file_name().to_string_lossy().ends_with(wasl_fs::PART_SUFFIX));
+    own.filter_map(|e| {
+        let m = e.metadata().ok()?;
+        let at = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some((e.path(), m.is_dir(), at.as_millis() as i64))
+    })
+    .collect()
 }
 
 fn remember_chunks(store: &SharedStore, pair_id: &str, key: &str, list: &ChunkList) -> Result<()> {
