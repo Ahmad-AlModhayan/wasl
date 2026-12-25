@@ -267,6 +267,11 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
             if daemon.engine.is_running(&p.id) || lock(&started).contains(&p.id) {
                 continue;
             }
+            // The person is waiting for what they answered: no wait holds it back.
+            let answer = runs_on_its_own(p) && newly_answered(&mut answered, &p.id, answers(&daemon, p));
+            if answer {
+                lock(&retry_at).remove(&p.id);
+            }
             let mut back = false;
             {
                 let mut waiting = lock(&retry_at);
@@ -298,9 +303,8 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
             // before it: not its interval, not a change. One that synced in part, with some of its
             // devices, still runs for a change: that is for the others.
             let retry = timing.retry.plan(&p.status).filter(|_| runs_on_its_own(p));
-            let answer = runs_on_its_own(p) && newly_answered(&mut answered, &p.id, answers(&daemon, p));
             let trigger = if answer {
-                // The person is waiting for it, and nothing in the folder changes to start it.
+                // Nothing in the folder changes to start it.
                 Some(Trigger::Instant)
             } else if retry.is_some_and(|r| r.next_at.is_none_or(|at| now_ms >= at)) {
                 Some(Trigger::Schedule)

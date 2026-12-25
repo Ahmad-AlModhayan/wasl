@@ -777,6 +777,30 @@ async fn a_yes_ends_with_the_run_that_is_stopped() {
     assert_eq!(42, count(&a));
 }
 
+/// A yes about files another device deleted, and a stop while Drive's part is on: it ends there too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_ends_with_a_run_that_is_stopped_in_drives_part() {
+    let (a, peer) = a_hundred(Route::DriveAndDevices).await;
+    peer.change(|p| p.mass_delete_guard = false);
+    peer.remove(0..60);
+    peer.run(Trigger::Manual).await;
+    a.run(Trigger::Schedule).await;
+    assert_eq!(vec![ASKS], a.asks());
+    let id = a.stop_id().unwrap();
+    a.engine.approve_once("p").unwrap();
+    let engine = a.engine.clone();
+    *a.env.during_drive.lock().unwrap() = Some(Box::new(move || {
+        engine.cancel("p");
+    }));
+    assert_eq!(
+        RunStatus::Cancelled,
+        a.run(Trigger::Schedule).await.outcome.status
+    );
+    assert_eq!((Some(id), vec![ASKS.to_owned()]), (a.stop_id(), a.asks()));
+    a.run(Trigger::Schedule).await;
+    assert_eq!((101, vec![ASKS.to_owned()]), (count(&a), a.asks()));
+}
+
 /// `a` asks and fetches a big file; the person says yes, and stops the run. The next one asks again.
 async fn stopped_after_a_yes(a: &Arc<Node>, peer: &Node) {
     let id = a.stop_id().unwrap();

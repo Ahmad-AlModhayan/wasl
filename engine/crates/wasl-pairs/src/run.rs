@@ -120,7 +120,16 @@ impl Pairs {
         let done = self.run_parts(engine, devices, pair_id, trigger).await;
         // A start that takes its turn after a run of the devices still has its run to come.
         let waits = done.outcome.message.as_deref() == Some(DRIVE_STARTS_NEXT);
-        if (done.devices.is_none() || done.waits_for_devices) && !waits {
+        if done.outcome.status == RunStatus::Cancelled {
+            // Whichever part was on: the devices part takes its own back ([`Devices::sync_pair`]).
+            let s = self.store.lock();
+            if let Ok(Some(pair)) = s.get_pair(pair_id)
+                && s.take_answers_back(pair_id).unwrap_or(false)
+            {
+                let nothing = wasl_core::PlanSummary::default();
+                let _ = wasl_engine::settle_stop(&s, &pair, &nothing, SystemClock.now_ms());
+            }
+        } else if (done.devices.is_none() || done.waits_for_devices) && !waits {
             let pair = self.store.lock().get_pair(pair_id);
             if let Ok(Some(pair)) = pair {
                 self.end_answer(&pair);

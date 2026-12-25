@@ -277,7 +277,7 @@ would empty a folder that was synced before, asks once before it does. The limit
 - **Yes** records or carries out the deletions. **Restore** brings back what is gone from here, from a
   device that has it, and makes a version newer than the deletion of what is still here, so it goes back to
   the others. A device that is away does its part when it is back, and what it deleted can be looked at and
-  answered meanwhile. Files put back by hand end the question by themselves.
+  answered meanwhile (a stop or a pause of the folder before then puts that question back too). Files put back by hand end the question by themselves.
 - **The mark.** Each deletion a person said yes to is marked, and the mark goes along on the index page
   (`asked`: the positions of those entries, left out when there are none). A device that reads a marked
   deletion doesn't count it, and passes the mark on. A file that is back loses its mark.
