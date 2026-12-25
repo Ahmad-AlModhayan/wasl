@@ -646,6 +646,10 @@ impl Engine {
         if !s.get_pair(pair_id)?.is_some_and(|p| p.status.approve_once) {
             return Ok(None);
         }
+        // Only a start from the preview still has one here.
+        if let Some(seen) = self.previewed().get(pair_id) {
+            return Ok(Some(Approval(Some(seen.clone()))));
+        }
         if s.device_holds(pair_id)?.shown.is_none() {
             if s.shown_id(pair_id)?.is_some() {
                 return Ok(Some(Approval(Some(s.drive_stop(pair_id)?))));
@@ -654,9 +658,6 @@ impl Engine {
             if s.blocked_plan(pair_id)?.is_some() {
                 return Ok(Some(Approval(None)));
             }
-        }
-        if let Some(seen) = self.previewed().get(pair_id) {
-            return Ok(Some(Approval(Some(seen.clone()))));
         }
         // The first sync of a folder. Any other yes that is left over is one to nothing.
         let first = s.get_pair(pair_id)?.is_some_and(|p| p.status.hold_for_preview);

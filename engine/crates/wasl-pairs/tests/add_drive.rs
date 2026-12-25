@@ -1962,3 +1962,33 @@ async fn a_start_from_the_preview_covers_what_it_showed() {
     a.ok(Trigger::Preview).await;
     assert_eq!(174, on_drive(&drive).len());
 }
+
+/// Wanting the files back is the last word, also when they can't come now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_fails_leaves_no_yes_behind() {
+    let (a, b, drive) = with_drive(204).await;
+    a.remove(30);
+    a.stops().await;
+    a.approve();
+    *a.env.signed_out.lock().unwrap() = true;
+    let devices = Some(a.devices.as_ref());
+    let back = a.pairs.restore_deletions(&a.engine, devices, "p", None).await;
+    assert!(back.is_err());
+    *a.env.signed_out.lock().unwrap() = false;
+    assert_eq!(30, a.stops().await.blocked_count);
+    b.run(Trigger::Manual).await;
+    assert_eq!((204, 204), (on_drive(&drive).len(), b.files().len()));
+    // Nor does one run beside it.
+    let locks = a.engine.pair_locks().clone();
+    let held = locks
+        .acquire_within("p", std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    let waits = std::time::Duration::from_millis(300);
+    let restore = a.pairs.restore_deletions(&a.engine, devices, "p", None);
+    let mut restore = std::pin::pin!(restore);
+    assert!(tokio::time::timeout(waits, &mut restore).await.is_err());
+    assert_eq!(174, a.files().len());
+    drop(held);
+    assert_eq!(30, restore.await.unwrap());
+}

@@ -219,6 +219,24 @@ impl Engine {
     /// then clears the stop. Returns how many files came back.
     pub async fn restore_deletions(&self, pair_id: &str) -> Result<u32> {
         let pair = self.pair(pair_id)?;
+        {
+            // This is the person's last word: a yes that no run has used yet is taken back, whatever
+            // becomes of the restore.
+            let s = self.store.lock();
+            if let Some(mut st) = s
+                .get_pair(pair_id)?
+                .map(|p| p.status)
+                .filter(|st| st.approve_once)
+            {
+                st.approve_once = false;
+                s.set_pair_status(pair_id, &st)?;
+            }
+        }
+        // No run beside it: one that began with the yes would delete what isn't back yet.
+        let Some(_alone) = self.pair_locks().acquire_within(pair_id, RESTORE_WAIT).await else {
+            let folder = wasl_proto::words::Values::default().folder(&pair.name);
+            return Err(EngineError::said("wait.already_syncing", folder));
+        };
         let tracker = Arc::new(Tracker::new(pair_id, "", None));
         let p = self
             .prepare(&pair, None, &tracker, &Arc::new(CancelToken::default()), false)
@@ -306,8 +324,6 @@ impl Engine {
             let s = self.store.lock();
             if let Some(mut st) = s.get_pair(pair_id)?.map(|p| p.status) {
                 st.pending_approval = false;
-                // A yes given before is taken back by this.
-                st.approve_once = false;
                 s.set_pair_status(pair_id, &st)?;
             }
             s.delete_blocked_plan(pair_id)?;
@@ -835,6 +851,9 @@ impl Engine {
         conflict_name(name, &self.config.device_name, &self.clock.stamp())
     }
 }
+
+/// How long a restore waits for a run of the folder to end.
+const RESTORE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// What `plan` would delete, for the person to look at. `between_devices`: what is gone from here
 /// would be deleted on the other devices, not on Drive.
