@@ -266,6 +266,11 @@ pub struct Engine {
 }
 
 /// Everything a plan was built from.
+/// A person's yes to a run of Drive's part, as it was when the run began: the files it is for, or `None`
+/// when no files were asked about, as for a start from the preview.
+#[derive(Clone)]
+pub(crate) struct Approval(Option<HashSet<String>>);
+
 pub(crate) struct Prepared {
     pub(crate) plan: SyncPlan,
     pub(crate) notes: Vec<Note>,
@@ -289,6 +294,15 @@ pub(crate) struct Prepared {
     pub(crate) unreadable: Vec<String>,
     /// Entries of this device's folder the ignore rules left out ([`RunStats::ignored`]).
     pub(crate) ignored: u32,
+}
+
+impl Prepared {
+    /// Whether nothing is left to ask about a file: both sides have it, or the plan deletes it.
+    fn settles(&self) -> impl Fn(&str) -> bool + '_ {
+        let deleted = self.plan.actions.iter().filter(|a| a.is_delete());
+        let deleted: HashSet<&str> = deleted.map(|a| a.key()).collect();
+        move |k| deleted.contains(k) || self.input.local.contains_key(k) && self.input.remote.contains_key(k)
+    }
 }
 
 /// The planner's result: the plan, how many files it hashed, the files it couldn't read and the
@@ -617,15 +631,23 @@ impl Engine {
         }
     }
 
+    /// The yes that waits for `pair_id`'s next run, with the files it is for.
+    pub(crate) fn approval(&self, pair_id: &str) -> Result<Option<Approval>> {
+        let s = self.store.lock();
+        if !s.get_pair(pair_id)?.is_some_and(|p| p.status.approve_once) {
+            return Ok(None);
+        }
+        let asked = s.shown_id(pair_id)?.is_some() && s.device_holds(pair_id)?.shown.is_none();
+        Ok(Some(Approval(match asked {
+            true => Some(s.drive_stop(pair_id)?),
+            false => None,
+        })))
+    }
+
     /// Stores what stops Drive's part of a folder, and the files it is about, for the person. `used`: the
     /// run went by an approval, which is over with it.
-    pub(crate) fn store_stop(
-        &self,
-        s: &Store,
-        pair_id: &str,
-        plan: &wasl_core::SyncPlan,
-        used: bool,
-    ) -> Result<()> {
+    pub(crate) fn store_stop(&self, s: &Store, pair_id: &str, prepared: &Prepared, used: bool) -> Result<()> {
+        let plan = &prepared.plan;
         let summary = &plan.summary;
         let reason = summary.blocked_reason.clone().unwrap_or_default();
         let before = s.shown_id(pair_id)?;
@@ -644,6 +666,7 @@ impl Engine {
             .filter(|a| a.is_delete())
             .map(|a| a.key().to_owned())
             .collect();
+        s.end_drive_stop(pair_id, prepared.settles())?;
         let same = s.put_drive_stop(pair_id, &format!("{:?}", summary.blocked_kind), &going)?;
         s.change_device_holds(pair_id, |h| h.shown = None)?;
         let mut st = s.get_pair(pair_id)?.map(|p| p.status).unwrap_or_default();
@@ -690,7 +713,7 @@ impl Engine {
         // Like a run's Stop: ends the preview whatever step it is in (a Drive listing never looks
         // at the flag).
         let p = tokio::select! {
-            r = self.prepare(&pair, pair.status.approve_once, tracker, cancel, false) => r?,
+            r = self.prepare(&pair, self.approval(pair_id)?, tracker, cancel, false) => r?,
             () = cancel.cancelled() => return Err(EngineError::Cancelled),
         };
         let mut sizes = HashMap::new();
@@ -942,9 +965,10 @@ impl Engine {
         Option<ErrorKind>,
         RunStats,
     )> {
-        let approve = pair.status.approve_once;
+        let approval = self.approval(&pair.id)?;
+        let approve = approval.is_some();
         let prepared = self
-            .prepare(pair, approve, &active.tracker, &active.cancel, true)
+            .prepare(pair, approval.clone(), &active.tracker, &active.cancel, true)
             .await?;
         let summary = prepared.plan.summary.clone();
         for (key, message) in &prepared.vanished {
@@ -963,7 +987,7 @@ impl Engine {
                 .blocked_reason
                 .clone()
                 .unwrap_or_else(|| "Stopped to ask before a risky change".into());
-            self.store_stop(&self.store.lock(), &pair.id, &prepared.plan, approve)?;
+            self.store_stop(&self.store.lock(), &pair.id, &prepared, approve)?;
             self.log(run_id, EventLevel::Warn, "BLOCKED", &reason);
             return Ok((
                 RunStatus::Blocked,
@@ -976,8 +1000,8 @@ impl Engine {
         {
             // The plan may run: an approval is used up, and a stop that no longer applies clears itself.
             let s = self.store.lock();
-            let shown = s.drive_stop(&pair.id)?;
-            s.end_drive_stop(&pair.id)?;
+            let shown = approval.and_then(|a| a.0).unwrap_or_default();
+            s.end_drive_stop(&pair.id, prepared.settles())?;
             if let Some(mut st) = s.get_pair(&pair.id)?.map(|p| p.status)
                 && (st.approve_once || st.pending_approval || st.hold_for_preview)
             {
@@ -1250,11 +1274,12 @@ impl Engine {
     pub(crate) async fn prepare(
         &self,
         pair: &Pair,
-        approve: bool,
+        approval: Option<Approval>,
         tracker: &Arc<Tracker>,
         cancel: &Arc<CancelToken>,
         follow_renames: bool,
     ) -> Result<Prepared> {
+        let approve = approval.is_some();
         let local = self.env.local_fs(pair)?;
         let remote = self.env.remote(pair)?;
         let mut notes = Vec::new();
@@ -1522,13 +1547,8 @@ impl Engine {
         // done with says nothing about a file somebody put back there.
         let mut asked = self.store.lock().asked_deletions(&pair.id, 0, i64::MAX as u64)?;
         asked.retain(|k| baseline.contains_key(k));
-        let (held, approved) = {
-            let s = self.store.lock();
-            let held = s.drive_stop(&pair.id)?;
-            let shown = s.shown_id(&pair.id)?.is_some();
-            let approved = (approve && shown).then(|| held.clone());
-            (held, approved)
-        };
+        let held = self.store.lock().waiting(&pair.id)?;
+        let approved = approval.and_then(|a| a.0);
         let mut input = PlanInput {
             baseline,
             held,

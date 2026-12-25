@@ -10,7 +10,8 @@ CREATE TABLE device_holds (
 
 -- The names behind every stop, by device ('' for what is gone from here, 'drive' for Drive's own stop).
 -- what: 0 the person is asked about it; 1 it arrived with a content that was here, so it may be where a
--- deleted file went; 2 the person answered; 3 it was restored, and is to be newer than any deletion.
+-- deleted file went; 2 the person answered; 3 it was restored, and is to be newer than any deletion;
+-- 4 the person was asked, and it could not be looked at since.
 CREATE TABLE device_held (
     pair_id TEXT NOT NULL REFERENCES pairs (id) ON DELETE CASCADE,
     peer    TEXT NOT NULL,

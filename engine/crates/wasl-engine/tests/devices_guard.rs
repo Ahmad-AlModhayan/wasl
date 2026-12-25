@@ -869,6 +869,79 @@ async fn a_question_about_files_that_are_gone_by_now_ends() {
     assert_eq!(154, a.there(0..204));
 }
 
+#[tokio::test]
+async fn a_held_file_is_held_against_every_device() {
+    let (a, d) = pair_of(400, true, false).await;
+    let e = dev(3, false);
+    assert_eq!(None, e.run(&[&a]).await);
+    d.remove(0..15);
+    d.run(&[]).await;
+    e.run(&[&d]).await;
+    d.remove(15..25);
+    d.run(&[]).await;
+    asks(&a.run(&[&d]).await, BlockKind::Deletions, BlockSide::Device, 25);
+    assert!(a.run(&[&e]).await.is_some());
+    assert_eq!(400, a.there(0..400));
+}
+
+#[tokio::test]
+async fn a_restore_asked_for_while_the_changes_are_read_is_kept() {
+    let (a, b) = pair_of(150, true, false).await;
+    b.remove(0..10);
+    b.run(&[&a]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 10);
+    for i in 0..100 {
+        a.write(&format!("more/{i}.txt"), &format!("more {i}"));
+    }
+    a.sync.scan().await.unwrap();
+    let link = Meanwhile {
+        link: a.link(&b),
+        at: AtomicI64::new(1),
+        then: Box::new(|| a.restore()),
+    };
+    a.sync.pull(&link).await.unwrap();
+    assert_eq!(150, a.there(0..150));
+    a.run(&[&b]).await;
+    b.run(&[&a]).await;
+    assert_eq!((150, 150), (a.there(0..150), b.there(0..150)));
+
+    // Gone from here, and a preview looks before the run that brings them back.
+    let (a, b) = pair_of(150, true, true).await;
+    b.remove(0..10);
+    assert!(b.run(&[&a]).await.is_some());
+    for i in 0..100 {
+        b.write(&format!("more/{i}.txt"), &format!("more {i}"));
+    }
+    assert!(b.run(&[&a]).await.is_some());
+    b.restore();
+    let watch = wasl_engine::PreviewWatch::new("p", Arc::default(), None);
+    b.sync.scan_watched(&watch, ()).await.unwrap();
+    b.run(&[&a]).await;
+    assert_eq!(150, b.there(0..150));
+}
+
+#[tokio::test]
+async fn an_old_answer_does_not_widen_the_next_one() {
+    let (a, b) = pair_of(204, true, false).await;
+    b.remove(0..30);
+    b.run(&[&a]).await;
+    assert!(a.run(&[&b]).await.is_some());
+    a.approve();
+    b.remove(30..80);
+    b.run(&[&a]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 50);
+    // The first thirty come back, and go again after the second question.
+    b.fill(0..30);
+    b.run(&[&a]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 50);
+    assert_eq!(30, a.there(0..30));
+    b.remove(0..30);
+    b.run(&[]).await;
+    a.approve();
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 30);
+    assert_eq!((30, 0), (a.there(0..30), a.there(30..80)));
+}
+
 /// Files leave a folder during device sync only in the places the guard was put before. One more
 /// place has to be judged first, and then be counted here.
 #[test]

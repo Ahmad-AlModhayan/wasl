@@ -3365,7 +3365,10 @@ impl Devices {
     pub async fn restore_deletions(&self, pair: &Pair) -> wasl_engine::Result<u32> {
         {
             let s = self.store.lock();
-            s.answer_device_holds(&pair.id, Answer::Restore)?;
+            let answered = s.answer_device_holds(&pair.id, Answer::Restore)?;
+            if !answered && s.device_holds(&pair.id)?.shown.is_some() {
+                return Err(EngineError::said("refused.stop_changed", Default::default()));
+            }
             wasl_engine::settle_stop(&s, pair, &PlanSummary::default(), SystemClock.now_ms())?;
         }
         let kept = || self.sent_back.lock().unwrap_or_else(|p| p.into_inner());

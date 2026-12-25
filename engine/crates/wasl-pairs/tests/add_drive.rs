@@ -1844,3 +1844,30 @@ async fn a_restore_that_ends_early_is_not_undone() {
     b.run(Trigger::Manual).await;
     assert_eq!((204, 204), (on_drive(&drive).len(), b.files().len()));
 }
+
+/// What waits between the devices waits on Drive too, and is not deleted there as a few files.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_devices_hold_is_held_on_drive() {
+    let (a, b, drive) = two().await;
+    a.fill(100);
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    *a.env.signed_out.lock().unwrap() = true;
+    a.remove(10);
+    a.run(Trigger::Manual).await;
+    assert!(a.pair().status.pending_approval, "the devices part asks");
+    for i in 3..10 {
+        a.write(&format!("f{i}.txt"), &format!("text of {i}"));
+    }
+    *a.env.signed_out.lock().unwrap() = false;
+    assert_eq!(3, a.stops().await.blocked_count);
+    b.run(Trigger::Manual).await;
+    assert_eq!((100, 100), (on_drive(&drive).len(), b.files().len()));
+    a.approve();
+    a.ok(Trigger::Manual).await;
+    a.asks_nothing();
+    b.ok(Trigger::Manual).await;
+    assert_eq!((97, 97), (on_drive(&drive).len(), b.files().len()));
+}

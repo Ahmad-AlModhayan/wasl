@@ -198,6 +198,7 @@ impl Store {
         if notes.news {
             put_news(&tx, pair_id, EVERYONE, false)?;
         }
+        crate::device_holds::put_scan(&tx, pair_id, notes.answered, notes.renewed, notes.unseen)?;
         tx.commit()?;
         Ok(())
     }
@@ -502,6 +503,12 @@ pub struct ScanNotes<'a> {
     /// Every device the folder is shared with is to be told ([`Store::device_news`]), however this
     /// run ends.
     pub news: bool,
+    /// It carried out the answer about what is gone from here.
+    pub answered: bool,
+    /// Restored files ([`Store::restoring`]) that are newer now.
+    pub renewed: &'a [String],
+    /// Files that wait for the person and could not be looked at.
+    pub unseen: &'a [String],
 }
 
 fn write_index(

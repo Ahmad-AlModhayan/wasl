@@ -183,7 +183,7 @@ impl Engine {
         let pair = self.pair(pair_id)?;
         let tracker = Arc::new(Tracker::new(pair_id, "", None));
         let p = self
-            .prepare(&pair, false, &tracker, &Arc::new(CancelToken::default()), false)
+            .prepare(&pair, None, &tracker, &Arc::new(CancelToken::default()), false)
             .await?;
         let size_of = |a: &Action| -> u64 {
             let k = a.key();
@@ -209,7 +209,7 @@ impl Engine {
         // What is looked at is what the answer is for: the stored stop follows it.
         let waits = s.get_pair(pair_id)?.is_some_and(|p| p.status.pending_approval);
         if waits && p.plan.blocked && s.device_holds(pair_id)?.shown.is_none() {
-            self.store_stop(&s, pair_id, &p.plan, false)?;
+            self.store_stop(&s, pair_id, &p, false)?;
         }
         review.stop_id = s.shown_id(pair_id)?;
         Ok(review)
@@ -221,10 +221,13 @@ impl Engine {
         let pair = self.pair(pair_id)?;
         let tracker = Arc::new(Tracker::new(pair_id, "", None));
         let p = self
-            .prepare(&pair, false, &tracker, &Arc::new(CancelToken::default()), false)
+            .prepare(&pair, None, &tracker, &Arc::new(CancelToken::default()), false)
             .await?;
         let mut actions = Vec::new();
-        for a in &p.plan.actions {
+        // The files the person was asked about; what went missing since is a question of its own.
+        let asked = self.store.lock().drive_stop(pair_id)?;
+        let wanted = p.plan.actions.iter();
+        for a in wanted.filter(|a| asked.is_empty() || asked.contains(a.key())) {
             match a {
                 // Gone from the device, still on Drive: bring it back down.
                 Action::DeleteRemote {

@@ -376,7 +376,7 @@ impl DeviceSync {
                 arrived.push(k.clone());
             }
         }
-        let renewed = !restored_keys.is_empty();
+        let renewed: Vec<String> = restored_keys.into_iter().collect();
         let (pair, device) = (self.pair.clone(), self.me);
         let builder = crate::engine::rules_builder(&self.pair);
         // A name this disk maps (`a:b` on Windows) is found on disk under its local name and goes
@@ -523,6 +523,7 @@ impl DeviceSync {
                 let as_named = v.is_dir == s.is_dir && (s.hash.is_none() || s.hash == v.hash);
                 if as_named { &mut same } else { &mut fresh }.push(s.key.clone());
             }
+            let as_before: HashSet<String> = held_seen.iter().map(|s| s.key.clone()).collect();
             scanned.append(&mut held_seen);
             // What a rule leaves out isn't in the scan, and must not read as deleted: the others
             // would delete their copies (SRS FR-G5). Its entry stays as it is, told to no one.
@@ -581,7 +582,8 @@ impl DeviceSync {
             };
             let (gone, mut gone_folders) = index.gone(&scanned);
             let (said, gone): (Vec<String>, Vec<String>) = gone.into_iter().partition(|k| said.contains(k));
-            let asking = store.lock().asked_about(&pair_id, &StopAt::Here)?;
+            let asking = store.lock().waiting(&pair_id)?;
+            let unseen: Vec<String> = asking.intersection(&as_before).cloned().collect();
             let mut held: HashSet<String> = HashSet::new();
             let mut restored: Vec<String> = Vec::new();
             if !said.is_empty() && answer == Some(Answer::Restore) {
@@ -651,10 +653,6 @@ impl DeviceSync {
                 let before = s.setting(&rules_key)?;
                 let read_again = back || restoring || before.is_some_and(|b| b != rules_now);
                 let note = (rules_key.as_str(), rules_now.as_str());
-                if answer.is_some() {
-                    // First: a stop in between asks once more, and never deletes unasked.
-                    s.answered_here(&pair_id)?;
-                }
                 s.save_scan(
                     &pair_id,
                     &index,
@@ -664,15 +662,15 @@ impl DeviceSync {
                         rules: note,
                         read_again,
                         news: report.changed > 0,
+                        answered: answer.is_some(),
+                        renewed: &renewed,
+                        unseen: &unseen,
                     },
                 )?;
                 save_unused(&s, &pair_id, &unused, now)?;
                 s.remove_setting(&arriving_key(&pair_id))?;
                 s.remove_setting(&removing_key(&pair_id))?;
                 s.remove_setting(&renaming_key(&pair_id))?;
-                if renewed {
-                    s.end_restored(&pair_id)?;
-                }
             }
             if recut && report.unread_files.is_empty() {
                 store.lock().set_setting(&tier_key, CHUNK_TIER)?;
@@ -733,11 +731,7 @@ impl DeviceSync {
             Some(_) => s.answered_about(&self.pair.id, &at)?,
             None => HashSet::new(),
         };
-        Ok((
-            s.came(&self.pair.id, peer)?,
-            said,
-            s.asked_about(&self.pair.id, &at)?,
-        ))
+        Ok((s.came(&self.pair.id, peer)?, said, s.waiting(&self.pair.id)?))
     }
 
     /// The files here that `remote` would delete and nobody was asked about, and why the person is to
@@ -4181,7 +4175,7 @@ struct PartRead<'a> {
     came: &'a HashSet<String>,
     /// What the person's answer is about, if there is one.
     said: &'a HashSet<String>,
-    /// What the person was asked about and didn't answer.
+    /// Everything in the folder that waits for the person.
     asking: &'a HashSet<String>,
     /// Where the next page is.
     next: u64,
