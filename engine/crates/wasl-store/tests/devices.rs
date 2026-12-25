@@ -152,10 +152,11 @@ fn deleting_a_pair_clears_its_device_state() {
     s.put_chunk_list("p", "a.txt", &[1; 32], b"l", &[([1; 32], 0, 3)])
         .unwrap();
     s.note_news_from("p", "WASL-X").unwrap();
-    s.answer_device_holds("p", wasl_store::Answer::Approve).unwrap();
+    s.agreed_with_drive("p", &["a.txt".into()]).unwrap();
     s.delete_pair("p").unwrap();
     for table in [
         "device_holds",
+        "device_held",
         "pair_shares",
         "device_index",
         "device_index_meta",
@@ -198,7 +199,7 @@ fn news_stays_until_each_device_was_told_of_the_last_of_it() {
     assert!(s.device_news(Some("q")).unwrap().is_empty());
 
     // Something more comes up while X is being told.
-    s.save_pull("p", &idx, (&[], &[]), "Y", Some(4), true, None)
+    s.save_pull("p", &idx, (&[], &[]), "Y", Some(4), true, Default::default())
         .unwrap();
     assert_eq!(4, s.peer_since("p", "Y").unwrap());
     s.spread_device_news(None, &members).unwrap();

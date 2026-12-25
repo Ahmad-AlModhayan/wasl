@@ -73,7 +73,7 @@ fn runs_stored_before_the_migration_read_with_no_kind_and_the_store_opens() {
              ALTER TABLE drive_nodes DROP COLUMN other_parents_json;
              DROP INDEX device_index_asked;
              ALTER TABLE device_index DROP COLUMN asked;
-             DROP TABLE device_holds;",
+             DROP TABLE device_holds; DROP TABLE device_held;",
         )
         .unwrap();
         conn.pragma_update(None, "user_version", 13).unwrap();

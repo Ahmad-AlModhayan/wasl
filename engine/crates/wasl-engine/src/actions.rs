@@ -271,6 +271,11 @@ impl Engine {
                 _ => {}
             }
         }
+        let back: Vec<String> = actions
+            .iter()
+            .filter(|a| !a.is_mkdir())
+            .map(|a| a.key().to_owned())
+            .collect();
         // Folders shallow first, as the executor expects.
         actions.sort_by_key(|a| (!a.is_mkdir(), wasl_core::paths::depth(a.key())));
         let plan = SyncPlan {
@@ -280,13 +285,20 @@ impl Engine {
         };
         let stats = self.run_internal_plan(&pair, p, plan, "restore").await?;
         {
+            // A device may still bring a deletion of these that is older than the person's choice.
+            let _hold = self.pair_locks().acquire_within(pair_id, RESTORE_WAIT).await;
+            self.store.lock().renew(pair_id, &back)?;
+        }
+        {
             let s = self.store.lock();
             if let Some(mut st) = s.get_pair(pair_id)?.map(|p| p.status) {
                 st.pending_approval = false;
                 s.set_pair_status(pair_id, &st)?;
             }
             s.delete_blocked_plan(pair_id)?;
-            s.change_device_holds(pair_id, |h| (h.here, h.shown) = (None, false))?;
+            s.change_device_holds(pair_id, |h| (h.here, h.shown) = (None, None))?;
+            // A device's own question comes after Drive's.
+            crate::devices::settle_stop(&s, &pair, &PlanSummary::default(), self.clock.now_ms())?;
         }
         Ok(stats.uploaded + stats.downloaded)
     }
@@ -808,6 +820,9 @@ impl Engine {
         conflict_name(name, &self.config.device_name, &self.clock.stamp())
     }
 }
+
+/// How long restored files wait for a run with the devices to end before the devices hear of them.
+const RESTORE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What `plan` would delete, for the person to look at. `between_devices`: what is gone from here
 /// would be deleted on the other devices, not on Drive.

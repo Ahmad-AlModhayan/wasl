@@ -411,9 +411,9 @@ impl DeviceRun {
     }
 
     /// The next part comes at once as a run of its own: the folder goes on syncing until then, and the
-    /// numbers go on from here.
+    /// numbers go on from here. A stop that came at the very end is for that part too.
     pub fn goes_on(mut self) {
-        self.goes_on = !self.is_stopped() && lock(&self.run.tracker).is_some();
+        self.goes_on = self.is_stopped() || lock(&self.run.tracker).is_some();
     }
 
     /// Tells which other device has the entries here with these sequence numbers.

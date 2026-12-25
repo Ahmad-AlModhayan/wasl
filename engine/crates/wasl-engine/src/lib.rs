@@ -46,7 +46,7 @@ pub use apply::{BIN_RETENTION_MS, CHANGED_SINCE_PLANNED, CHANGED_SINCE_PLANNED_M
 pub use device_runs::{DeviceRun, DeviceRuns, Standing};
 pub use devices::{
     DeviceService, DeviceSync, MAX_PULL_BYTES, MAX_PULL_ENTRIES, PullReport, ScanReport,
-    TOMBSTONE_RETENTION_MS, same_names_note, settle_stop, shares_by_id,
+    TOMBSTONE_RETENTION_MS, held_deletions, same_names_note, settle_stop, shares_by_id,
 };
 pub use drive_remote::DriveRemote;
 pub use engine::{

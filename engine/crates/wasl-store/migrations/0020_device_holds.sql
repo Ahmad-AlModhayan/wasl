@@ -7,3 +7,13 @@ CREATE TABLE device_holds (
     pair_id TEXT PRIMARY KEY REFERENCES pairs (id) ON DELETE CASCADE,
     state   TEXT NOT NULL
 );
+
+-- The names behind it, by device ('' for what is gone from here): what the person is asked about, and
+-- (came) what arrived with a content that was here, each of which may be where a deleted file went.
+CREATE TABLE device_held (
+    pair_id TEXT NOT NULL REFERENCES pairs (id) ON DELETE CASCADE,
+    peer    TEXT NOT NULL,
+    key     TEXT NOT NULL,
+    came    INTEGER NOT NULL,
+    PRIMARY KEY (pair_id, peer, came, key)
+) WITHOUT ROWID;

@@ -5,11 +5,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use wasl_chunk::{ChunkList, Hash};
 use wasl_core::{Action, BlockKind, BlockSide, PlanSummary, Route};
 use wasl_engine::fault::FaultPlan;
 use wasl_engine::{Clock, DeviceService, DeviceSync, PullReport, settle_stop};
 use wasl_fs::{LocalFs, StdFs};
-use wasl_net::{DeviceId, DeviceKey, LocalLink, PeerLink, PeerService, ShareId};
+use wasl_net::{DeviceId, DeviceKey, IndexPage, LocalLink, PeerLink, PeerResult, PeerService, ShareId};
 use wasl_store::{Answer, Pair, SharedStore, Store};
 
 const SHARE: ShareId = ShareId([7; 16]);
@@ -148,17 +149,13 @@ impl Dev {
                 }
             }
         }
-        self.settle(!others.is_empty())
+        self.settle()
     }
 
-    fn settle(&self, pulled: bool) -> Option<PlanSummary> {
-        let (here, _) = self.sync.stop_here().unwrap();
+    fn settle(&self) -> Option<PlanSummary> {
+        let (here, _, keys) = self.sync.stop_here().unwrap();
         let s = self.store.lock();
-        s.change_device_holds("p", |h| {
-            h.here = here;
-            h.next_run &= !pulled;
-        })
-        .unwrap();
+        s.hold_here("p", here, &keys).unwrap();
         let open = settle_stop(&s, &self.pair, &PlanSummary::default(), 1).unwrap();
         let st = s.get_pair("p").unwrap().unwrap().status;
         assert_eq!(open.is_some(), st.pending_approval);
@@ -167,7 +164,7 @@ impl Dev {
     }
 
     fn approve(&self) {
-        self.store.lock().set_approve_once("p").unwrap();
+        self.store.lock().approve_shown("p").unwrap();
     }
 
     fn restore(&self) {
@@ -528,6 +525,286 @@ async fn a_file_changed_there_while_its_deletion_waits_comes_back() {
     a.run(&[&b]).await;
     b.run(&[&a]).await;
     assert_eq!((1, 1), (a.there(0..100), b.there(0..100)));
+}
+
+/// A link to another device where something happens here while its changes are read.
+struct Meanwhile<'a> {
+    link: LocalLink,
+    /// At which question for changes, and what.
+    at: AtomicI64,
+    then: Box<dyn Fn() + Send + Sync + 'a>,
+}
+
+#[async_trait::async_trait]
+impl PeerLink for Meanwhile<'_> {
+    fn peer(&self) -> DeviceId {
+        self.link.peer()
+    }
+    async fn shared(&self) -> PeerResult<Vec<ShareId>> {
+        self.link.shared().await
+    }
+    async fn changes_since(&self, pair: ShareId, since: u64, limit: usize) -> PeerResult<IndexPage> {
+        if self.at.fetch_sub(1, Ordering::SeqCst) == 1 {
+            (self.then)();
+        }
+        self.link.changes_since(pair, since, limit).await
+    }
+    async fn chunk_list(&self, pair: ShareId, key: &str, blake3: Hash) -> PeerResult<ChunkList> {
+        self.link.chunk_list(pair, key, blake3).await
+    }
+    async fn chunk(&self, pair: ShareId, hash: Hash) -> PeerResult<Vec<u8>> {
+        self.link.chunk(pair, hash).await
+    }
+    async fn notify(&self, pair: ShareId, seq: u64) -> PeerResult<()> {
+        self.link.notify(pair, seq).await
+    }
+    async fn pair(&self, round: wasl_net::PairRound) -> PeerResult<wasl_net::PairReply> {
+        self.link.pair(round).await
+    }
+    async fn group_ops(&self, heads: Vec<wasl_net::OpId>) -> PeerResult<Vec<wasl_net::GroupOp>> {
+        self.link.group_ops(heads).await
+    }
+    async fn group_changed(&self) -> PeerResult<()> {
+        self.link.group_changed().await
+    }
+    async fn offers(&self) -> PeerResult<Vec<wasl_net::Offer>> {
+        self.link.offers().await
+    }
+    async fn addresses(&self, ours: Vec<std::net::SocketAddr>) -> PeerResult<Vec<std::net::SocketAddr>> {
+        self.link.addresses(ours).await
+    }
+    async fn about(&self) -> PeerResult<wasl_net::peer::About> {
+        self.link.about().await
+    }
+}
+
+#[tokio::test]
+async fn an_answer_to_nothing_is_no_answer_to_what_goes_missing_later() {
+    let (a, b) = pair_of(100, true, true).await;
+    b.approve();
+    b.remove(0..100);
+    asks(&b.run(&[&a]).await, BlockKind::Wipe, BlockSide::Devices, 100);
+    assert_eq!(None, a.run(&[&b]).await);
+    assert_eq!(100, a.there(0..100));
+}
+
+#[tokio::test]
+async fn an_answer_is_for_the_files_that_were_shown() {
+    // Gone from here.
+    let (a, b) = pair_of(204, true, true).await;
+    b.remove(0..30);
+    asks(&b.run(&[&a]).await, BlockKind::Deletions, BlockSide::Devices, 30);
+    b.approve();
+    b.remove(30..100);
+    asks(&b.run(&[&a]).await, BlockKind::Deletions, BlockSide::Devices, 70);
+    assert_eq!(None, a.run(&[&b]).await, "the first thirty were agreed to");
+    assert_eq!(174, a.there(0..204));
+    // Deleted there.
+    let (a, b) = pair_of(204, true, false).await;
+    b.remove(0..30);
+    b.run(&[&a]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 30);
+    a.approve();
+    b.remove(30..100);
+    b.run(&[&a]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 70);
+    assert_eq!(174, a.there(0..204));
+}
+
+#[tokio::test]
+async fn an_answer_about_one_device_is_not_one_about_another() {
+    let (a, b) = pair_of(204, true, false).await;
+    let c = dev(3, false);
+    assert_eq!(None, c.run(&[&a]).await);
+    b.remove(0..50);
+    c.remove(50..110);
+    b.run(&[]).await;
+    c.run(&[]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 50);
+    a.approve();
+    asks(
+        &a.run(&[&c, &b]).await,
+        BlockKind::Deletions,
+        BlockSide::Device,
+        60,
+    );
+    assert_eq!((0, 60), (a.there(0..50), a.there(50..110)));
+    // Two at once: one after the other.
+    let (a, b) = pair_of(204, true, false).await;
+    let c = dev(3, false);
+    assert_eq!(None, c.run(&[&a]).await);
+    b.remove(0..50);
+    c.remove(50..110);
+    b.run(&[]).await;
+    c.run(&[]).await;
+    let first = a.run(&[&b, &c]).await.unwrap().blocked_count;
+    a.approve();
+    let second = a.run(&[&b, &c]).await.unwrap().blocked_count;
+    assert_eq!(110, first + second);
+    assert_eq!(204 - first as usize, a.there(0..204));
+    a.approve();
+    assert_eq!(None, a.run(&[&b, &c]).await);
+    assert_eq!(94, a.there(0..204));
+}
+
+#[tokio::test]
+async fn files_with_one_content_do_not_go_in_batches() {
+    let (a, b) = pair_of(100, true, false).await;
+    for i in 0..100 {
+        b.write(&format!("same/{i}.txt"), "one text");
+    }
+    b.run(&[&a]).await;
+    a.run(&[&b]).await;
+    b.run(&[&a]).await;
+    for i in 0..100 {
+        std::fs::remove_file(b.root.join(format!("same/{i}.txt"))).unwrap();
+    }
+    for i in 0..30 {
+        b.write(&format!("again/{i}.txt"), "one text");
+    }
+    b.run(&[&a]).await;
+    let old = || std::fs::read_dir(a.root.join("same")).unwrap().count();
+    for _ in 0..3 {
+        asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 70);
+        assert_eq!(100, old());
+    }
+    a.approve();
+    assert_eq!(None, a.run(&[&b]).await);
+    assert_eq!(0, old());
+    assert_eq!(30, std::fs::read_dir(a.root.join("again")).unwrap().count());
+}
+
+#[tokio::test]
+async fn copies_this_device_sent_are_not_where_deleted_files_went() {
+    let (a, b) = pair_of(100, true, false).await;
+    for i in 0..60 {
+        a.write(&format!("same/{i}.txt"), "one text");
+    }
+    a.run(&[&b]).await;
+    b.run(&[&a]).await;
+    a.run(&[&b]).await;
+    for i in 0..60 {
+        a.write(&format!("copy/{i}.txt"), "one text");
+    }
+    a.run(&[&b]).await;
+    b.run(&[&a]).await;
+    for i in 0..60 {
+        std::fs::remove_file(b.root.join(format!("same/{i}.txt"))).unwrap();
+    }
+    b.run(&[&a]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 60);
+}
+
+/// One pull of a reading that takes several.
+async fn one_part(a: &mut Dev, b: &Dev) {
+    a.limit = Some(8);
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    let r = a.sync.pull(&a.link(b)).await.unwrap();
+    assert!(r.truncated);
+}
+
+#[tokio::test]
+async fn a_guard_turned_off_between_two_parts_leaves_nothing_out() {
+    let (mut a, b) = pair_of(1500, true, false).await;
+    b.remove(0..1400);
+    b.run(&[&a]).await;
+    one_part(&mut a, &b).await;
+    assert_eq!(1500, a.there(0..1500));
+    a.pair.mass_delete_guard = false;
+    a.restart(None);
+    assert_eq!(None, a.run(&[&b]).await);
+    assert_eq!(100, a.there(0..1500));
+}
+
+#[tokio::test]
+async fn a_newer_version_in_the_first_part_is_not_left_behind() {
+    let (a, mut b) = pair_of(100, true, true).await;
+    b.remove(0..100);
+    assert!(b.run(&[&a]).await.is_some());
+    a.write(&name(5), "changed on a since then");
+    a.run(&[]).await;
+    for i in 0..1400 {
+        a.write(&format!("more/{i}.txt"), &format!("more {i}"));
+    }
+    a.run(&[]).await;
+    b.limit = Some(8);
+    b.restart(None);
+    assert!(b.run(&[&a]).await.is_some());
+    // Put back by hand: nothing is left to ask, and the newer version still comes.
+    b.fill(0..100);
+    b.run(&[&a]).await;
+    b.run(&[&a]).await;
+    let text = std::fs::read_to_string(b.root.join(name(5))).unwrap();
+    let both = std::fs::read_dir(b.root.join("d1")).unwrap().count();
+    assert!(text == "changed on a since then" || both == 26, "{text} {both}");
+}
+
+#[tokio::test]
+async fn an_answer_given_while_the_changes_are_read_is_kept() {
+    let (mut a, b) = pair_of(1500, true, false).await;
+    b.remove(0..1400);
+    b.run(&[&a]).await;
+    a.limit = Some(8);
+    a.restart(None);
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 1400);
+    a.sync.scan().await.unwrap();
+    let link = Meanwhile {
+        link: a.link(&b),
+        at: AtomicI64::new(2),
+        then: Box::new(|| a.approve()),
+    };
+    a.sync.pull(&link).await.unwrap();
+    assert_eq!(None, a.run(&[&b]).await, "asked once");
+    assert_eq!(100, a.there(0..1500));
+}
+
+#[tokio::test]
+async fn a_folder_in_the_place_of_a_file_deletes_the_file() {
+    let (a, b) = pair_of(100, true, false).await;
+    b.remove(0..60);
+    for i in 0..60 {
+        b.write(&format!("{}/new.txt", name(i)), &format!("inside {i}"));
+    }
+    b.run(&[&a]).await;
+    for _ in 0..2 {
+        asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 60);
+    }
+    assert!((0..60).all(|i| a.root.join(name(i)).is_file()));
+    a.approve();
+    assert_eq!(None, a.run(&[&b]).await);
+    assert!((0..60).all(|i| a.root.join(name(i)).join("new.txt").is_file()));
+}
+
+#[tokio::test]
+async fn deletions_both_sides_agreed_to_stay_agreed() {
+    let (a, b) = pair_of(100, true, true).await;
+    a.remove(0..100);
+    b.remove(0..100);
+    assert!(a.run(&[]).await.is_some());
+    assert!(b.run(&[]).await.is_some());
+    a.approve();
+    b.approve();
+    assert_eq!(None, a.run(&[]).await);
+    assert_eq!(None, b.run(&[]).await);
+    assert_eq!(None, a.run(&[&b]).await);
+    let marked = a.store.lock().asked_deletions("p", 0, u64::MAX >> 1).unwrap();
+    assert_eq!(100, marked.len());
+}
+
+#[tokio::test]
+async fn an_empty_folder_renamed_here_does_not_come_back_with_the_files() {
+    let (a, b) = pair_of(100, true, true).await;
+    std::fs::create_dir(a.root.join("empty")).unwrap();
+    a.run(&[&b]).await;
+    b.run(&[&a]).await;
+    b.remove(0..100);
+    assert!(b.run(&[&a]).await.is_some());
+    std::fs::rename(b.root.join("empty"), b.root.join("other")).unwrap();
+    b.restore();
+    b.run(&[&a]).await;
+    assert_eq!(100, b.there(0..100));
+    assert!(!b.root.join("empty").exists() && b.root.join("other").exists());
 }
 
 /// Files leave a folder during device sync only in the places the guard was put before. One more

@@ -617,15 +617,34 @@ async fn a_device_that_goes_away_leaves_nobody_syncing() {
     );
 }
 
-/// What the person agreed to for a run ends when they stop it: the next one asks again.
+/// The next run after a stop asks about what is deleted by then, whatever the stopped one was started for.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stop_takes_back_what_was_agreed_to_for_the_run() {
-    let (a, _peer, run) = fetching(Route::Devices).await;
-    a.store
-        .lock()
-        .change_device_holds("p", |h| h.next_run = true)
-        .unwrap();
+async fn a_start_that_was_stopped_agrees_to_no_later_deletions() {
+    let a = Arc::new(node("Phone", Route::Devices));
+    let peer = with_a_peer(&a).await;
+    for i in 0..60 {
+        std::fs::write(peer.root.join(format!("many-{i}.txt")), format!("text of {i}")).unwrap();
+    }
+    peer.run(Trigger::Manual).await;
+    a.run(Trigger::Manual).await;
+    std::fs::write(peer.root.join("big.bin"), noise(1, 4 << 20)).unwrap();
+    peer.run(Trigger::Manual).await;
+    a.store.lock().set_setting("speed_limit_down", "1048576").unwrap();
+    let here = a.clone();
+    let run = tokio::spawn(async move { here.run(Trigger::Preview).await });
+    for _ in 0..400 {
+        if a.engine.is_syncing("p") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     a.engine.cancel("p");
-    run.await.unwrap();
-    assert!(!a.store.lock().device_holds("p").unwrap().next_run);
+    assert_eq!(RunStatus::Cancelled, run.await.unwrap().outcome.status);
+    a.store.lock().set_setting("speed_limit_down", "0").unwrap();
+    for i in 0..60 {
+        std::fs::remove_file(a.root.join(format!("many-{i}.txt"))).unwrap();
+    }
+    std::fs::remove_file(a.root.join("theirs.txt")).unwrap();
+    let r = a.run(Trigger::Manual).await;
+    assert_eq!(RunStatus::Blocked, r.outcome.status, "{r:?}");
 }

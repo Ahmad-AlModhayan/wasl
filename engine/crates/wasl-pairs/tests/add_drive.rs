@@ -1562,3 +1562,147 @@ async fn a_question_about_this_device_can_be_looked_at_alone() {
     );
     assert!(review.bytes > 0);
 }
+
+/// With Drive, the answer to its question is none to a device's, which is asked next, and the other
+/// way round.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_answer_is_for_the_question_that_was_shown() {
+    let (a, b, drive) = two().await;
+    a.fill(204);
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    let remove = |from: usize, to: usize| {
+        for i in from..to {
+            std::fs::remove_file(a.root.join(format!("f{i}.txt"))).unwrap();
+        }
+    };
+    remove(100, 150);
+    let s = a.stops().await;
+    assert_eq!(
+        (Some(wasl_core::BlockSide::Drive), 50),
+        (s.blocked_side, s.blocked_count)
+    );
+    b.change(|p| p.mass_delete_guard = false);
+    b.remove(60);
+    b.ok(Trigger::Manual).await;
+    a.approve();
+    a.run(Trigger::Manual).await;
+    assert_eq!((154, 154), (a.files().len(), on_drive(&drive).len()));
+    let s = a.stops().await;
+    assert_eq!(
+        (Some(wasl_core::BlockSide::Device), 60),
+        (s.blocked_side, s.blocked_count)
+    );
+    // Drive's next question is not answered with the device's.
+    remove(150, 200);
+    a.approve();
+    a.run(Trigger::Manual).await;
+    assert_eq!(44, a.files().len());
+    let s = a.stops().await;
+    assert_eq!(
+        (Some(wasl_core::BlockSide::Drive), 50),
+        (s.blocked_side, s.blocked_count)
+    );
+    assert_eq!(154, on_drive(&drive).len());
+    a.approve();
+    a.ok(Trigger::Manual).await;
+    a.asks_nothing();
+    assert_eq!(44, on_drive(&drive).len());
+}
+
+/// An answer for a run the devices had no part in is none for what goes missing later.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_ends_with_the_run_it_was_for() {
+    let (a, b, drive) = two().await;
+    a.fill(100);
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    a.approve();
+    a.pairs.run(&a.engine, None, "p", Trigger::Manual).await;
+    a.change(|p| p.propagate_deletions = false);
+    a.remove(100);
+    a.run(Trigger::Manual).await;
+    b.run(Trigger::Manual).await;
+    assert_eq!(100, b.files().len());
+}
+
+/// A deletion that arrives late does not undo a restore after Drive's stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_restored_with_drive_is_newer_than_a_late_deletion() {
+    let (a, b, drive) = two().await;
+    a.fill(100);
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    b.remove(100);
+    b.stops().await;
+    b.approve();
+    a.remove(100);
+    a.stops().await;
+    let near = Some(a.devices.as_ref());
+    a.pairs.restore_deletions(&a.engine, near, "p").await.unwrap();
+    b.ok(Trigger::Manual).await;
+    a.run(Trigger::Manual).await;
+    settle(&a, &b).await;
+    assert_eq!((100, 100), (a.files().len(), on_drive(&drive).len()));
+    assert_eq!(100, b.files().len());
+}
+
+/// A mark is for one deletion: files somebody puts back on Drive are asked about again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agreed_deletion_is_not_agreed_to_twice_on_drive() {
+    let (a, b, drive) = two().await;
+    a.fill(100);
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.change(|p| p.method = SyncMode::UploadMirror);
+    a.ok(Trigger::Preview).await;
+    a.ok(Trigger::Manual).await;
+    a.remove(80);
+    a.stops().await;
+    a.approve();
+    a.ok(Trigger::Manual).await;
+    a.ok(Trigger::Manual).await;
+    assert_eq!(20, on_drive(&drive).len());
+    for i in 0..80 {
+        drive.put_file(&format!("Photos/f{i}.txt"), format!("text of {i}").as_bytes());
+    }
+    let s = a.stops().await;
+    assert_eq!(
+        (Some(wasl_core::BlockSide::Drive), 80),
+        (s.blocked_side, s.blocked_count)
+    );
+    assert_eq!(100, on_drive(&drive).len());
+}
+
+/// What another device deleted can be looked at and answered while it is away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_about_a_device_that_is_away_can_be_looked_at_and_answered() {
+    for back in [false, true] {
+        let (a, b, _) = two().await;
+        a.fill(100);
+        settle(&a, &b).await;
+        b.change(|p| p.mass_delete_guard = false);
+        b.remove(80);
+        b.ok(Trigger::Manual).await;
+        a.stops().await;
+        b.devices.close();
+        let review = a.review().await;
+        assert_eq!((80, 80), (review.files_on_device, review.items.len()));
+        assert!(review.items.iter().any(|i| i.key == "f7.txt"));
+        assert!(review.bytes > 0);
+        if back {
+            assert_eq!(0, a.restore().await);
+        } else {
+            a.approve();
+            a.run(Trigger::Manual).await;
+        }
+        a.asks_nothing();
+        assert_eq!(100, a.files().len(), "nothing goes before the device is back");
+    }
+}

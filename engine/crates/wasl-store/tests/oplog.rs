@@ -299,7 +299,12 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
     assert_eq!(1, s.device_notes().unwrap().len());
     assert!(s.device_kinds().unwrap().is_empty());
     // Schema v20 adds device_index.asked and device_holds, both empty for a folder from before.
-    for name in ["device_index", "device_index_asked", "device_holds"] {
+    for name in [
+        "device_index",
+        "device_index_asked",
+        "device_holds",
+        "device_held",
+    ] {
         let (was, is) = (before.remove(name), after.remove(name));
         assert_eq!(
             was.map_or(0, |t| t.1.len()),
