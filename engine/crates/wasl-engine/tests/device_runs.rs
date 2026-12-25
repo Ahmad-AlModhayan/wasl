@@ -497,3 +497,37 @@ async fn a_device_that_goes_back_in_the_list_does_not_have_what_it_passed_over()
     ask(first).await;
     assert_eq!(Standing::Behind, a.standing(&b));
 }
+
+/// The deletions of a rename come last. Stopped before them, the next run must not take them for
+/// deletions of their own and ask about them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_in_the_middle_of_a_rename_is_followed_by_no_question() {
+    let (a, mut b) = (Device::new(1), Device::new(2));
+    b.pair.mass_delete_guard = true;
+    b.store.lock().update_pair(&b.pair).unwrap();
+    std::fs::create_dir(a.root.join("old")).unwrap();
+    for i in 0..100 {
+        a.write(&format!("old/f{i}.txt"), format!("text of {i}").as_bytes());
+    }
+    a.run(&[]).await;
+    b.run(&[&b.link(&a)]).await;
+    std::fs::rename(a.root.join("old"), a.root.join("new")).unwrap();
+    a.run(&[]).await;
+
+    let (runs, new) = (b.runs(), b.root.join("new"));
+    let count = |dir: &std::path::Path| std::fs::read_dir(dir).map_or(0, |d| d.count());
+    let stopper = std::thread::spawn(move || {
+        while count(&new) < 40 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        runs.stop("p");
+    });
+    let r = b.run(&[&b.link(&a)]).await.remove(0).unwrap();
+    stopper.join().unwrap();
+    assert!(r.stopped, "{r:?}");
+    assert!(count(&b.root.join("new")) < 100);
+    let r = b.run(&[&b.link(&a)]).await.remove(0).unwrap();
+    assert_eq!((None, 0), (r.stop, r.kept), "nothing to ask");
+    assert_eq!(100, count(&b.root.join("new")));
+    assert!(!b.root.join("old").exists());
+}

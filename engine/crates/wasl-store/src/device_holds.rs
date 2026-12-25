@@ -73,6 +73,9 @@ pub struct ReadingNote {
     pub used: Vec<String>,
     /// The answer the pull went by.
     pub went_by: Option<Answer>,
+    /// Some of it wasn't done (the run was stopped, say) and is read again: what came is remembered, as
+    /// its old names may go only then.
+    pub unfinished: bool,
 }
 
 /// One folder's stops between devices.
@@ -354,8 +357,8 @@ pub(crate) fn put_reading(conn: &Connection, pair_id: &str, peer: &str, note: Re
         None => {
             holds.from.remove(peer);
             conn.execute(
-                "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2",
-                [pair_id, peer],
+                "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND (came = 0 OR NOT ?3)",
+                params![pair_id, peer, note.unfinished],
             )?;
         }
     }

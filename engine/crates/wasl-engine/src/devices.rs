@@ -1997,6 +1997,7 @@ impl DeviceSync {
             ask,
             used: used.map(|(_, to)| to).collect(),
             went_by: answer,
+            unfinished: report.deferred > 0,
         };
         let dropped: Vec<String> = changed
             .iter()
