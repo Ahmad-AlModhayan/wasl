@@ -167,3 +167,18 @@ async fn a_pipe_name_another_user_took_first_is_refused_clearly() {
         drop(theirs);
     }
 }
+
+#[test]
+fn the_version_says_it_is_the_engines() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_wasld"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    let said = String::from_utf8(out.stdout).unwrap();
+    let start = format!("wasld {} (", env!("CARGO_PKG_VERSION"));
+    assert!(said.starts_with(&start), "{said}");
+    assert!(
+        said.contains("sync engine") || said.contains("test build"),
+        "{said}"
+    );
+}

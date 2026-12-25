@@ -28,7 +28,10 @@ fn main() {
                 #[cfg(feature = "miqyas")]
                 println!("wasld {} ({})", env!("CARGO_PKG_VERSION"), wasld::miqyas::BUILD);
                 #[cfg(not(feature = "miqyas"))]
-                println!("wasld {}", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "wasld {} (the sync engine; the Wasl apps have a version of their own)",
+                    env!("CARGO_PKG_VERSION")
+                );
                 return;
             }
             "--home" => match args.next() {

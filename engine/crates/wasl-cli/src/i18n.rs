@@ -211,7 +211,7 @@ messages! {
     StateFailed => "Failed: {0}", "فشلت: {0}";
     StateNeverSynced => "Not synced yet", "لم تتم المزامنة بعد";
 
-    StatusHeader => "Wasl (wasld {0}): {1}", "وصل (wasld {0}): {1}";
+    StatusHeader => "Wasl (sync engine {0}): {1}", "وصل (محرك المزامنة {0}): {1}";
     AccountNeedsSignIn => "Account {0} must sign in again: wasl account add",
         "الحساب {0} يحتاج إلى تسجيل الدخول مجددًا: wasl account add";
     NoPairs => "No folder pairs yet. Add one with: wasl pair add <folder> <Drive path>",

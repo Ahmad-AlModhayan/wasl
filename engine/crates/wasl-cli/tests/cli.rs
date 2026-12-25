@@ -888,7 +888,11 @@ async fn status_shows_the_daemon_and_each_pair() {
     let d = start();
     let r = wasl(d.dir.path(), "en", &["status"]).await;
     assert_eq!(0, r.code, "{}", r.stderr);
-    assert!(r.stdout.contains("Wasl (wasld test): Synced"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("Wasl (sync engine test): Synced"),
+        "{}",
+        r.stdout
+    );
     let photos = r.stdout.lines().find(|l| l.starts_with("Photos")).unwrap();
     assert!(photos.contains("/home/me/Photos ↔ My Drive/Photos"), "{photos}");
     assert!(photos.contains("Synced"), "{photos}");
@@ -917,7 +921,11 @@ async fn status_draws_what_the_daemon_decided_in_the_clis_language() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let r = wasl(d.dir.path(), "en", &["status"]).await;
     assert_eq!(0, r.code, "{}", r.stderr);
-    assert!(r.stdout.contains("Wasl (wasld test): Needs you"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("Wasl (sync engine test): Needs you"),
+        "{}",
+        r.stdout
+    );
     let photos = r.stdout.lines().find(|l| l.starts_with("Photos")).unwrap();
     assert!(
         photos.contains("Look over what Wasl will do in Photos"),
@@ -1979,7 +1987,7 @@ async fn arabic_output() {
     let r = wasl(d.dir.path(), "ar", &["status"]).await;
     assert_eq!(0, r.code, "{}", r.stderr);
     assert!(
-        r.stdout.contains("وصل (wasld test): تمت المزامنة"),
+        r.stdout.contains("وصل (محرك المزامنة test): تمت المزامنة"),
         "{}",
         r.stdout
     );
@@ -3445,4 +3453,21 @@ async fn help_says_folders_sync_between_devices_too() {
         "{}",
         r.stdout
     );
+}
+
+/// The desktop app 1.0.0 brought a `wasl` that said 0.5.0, and nothing said that it is another number.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_says_it_is_the_engines() {
+    let d = start();
+    for (lang, args, says) in [
+        ("en", "--version", "the sync engine"),
+        ("en", "status", "Wasl (sync engine test)"),
+        ("ar", "status", "محرك المزامنة test"),
+    ] {
+        let r = wasl(d.dir.path(), lang, &[args]).await;
+        assert!(r.stdout.contains(says), "{lang} {args}: {}", r.stdout);
+    }
+    let r = wasl(d.dir.path(), "en", &["--version"]).await;
+    let start = format!("wasl {} ", env!("CARGO_PKG_VERSION"));
+    assert!(r.stdout.starts_with(&start), "{}", r.stdout);
 }
