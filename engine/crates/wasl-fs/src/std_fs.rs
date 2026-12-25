@@ -88,6 +88,13 @@ impl StdFs {
         }
     }
 
+    /// Makes a folder in the pair's folder, and never that one itself: moved away, or its drive unplugged,
+    /// it would be here again with next to nothing in it, and the rest would read as deleted.
+    fn make_dirs(&self, dir: &Path) -> io::Result<()> {
+        fs::metadata(&self.root)?;
+        fs::create_dir_all(dir)
+    }
+
     /// [`exchange`], asked for once in a folder whose disk doesn't offer it.
     fn exchange(&self, staged: &Path, target: &Path) -> io::Result<PathBuf> {
         let refused = || self.no_exchange.lock().unwrap_or_else(|p| p.into_inner());
@@ -108,7 +115,7 @@ impl StdFs {
     fn ready(&self, staged: &Path, rel: &str, mtime_ms: Option<i64>) -> io::Result<(PathBuf, FsEntry)> {
         let target = self.path(rel)?;
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+            self.make_dirs(parent)?;
         }
         if let Some(ms) = mtime_ms.filter(|ms| *ms > 0) {
             filetime::set_file_mtime(
@@ -632,12 +639,10 @@ impl LocalFs for StdFs {
 
     fn mkdir(&self, rel: &str) -> io::Result<()> {
         let path = self.path(rel)?;
-        // Never the pair's own folder on the way: one that was moved, or whose drive is unplugged, would
-        // be here again with next to nothing in it, and the rest would read as deleted.
-        if !rel.is_empty() {
-            fs::metadata(&self.root)?;
+        match rel.is_empty() {
+            true => fs::create_dir_all(path),
+            false => self.make_dirs(&path),
         }
-        fs::create_dir_all(path)
     }
 
     fn remove_file(&self, rel: &str) -> io::Result<()> {
@@ -807,7 +812,7 @@ impl LocalFs for StdFs {
     fn restore_from_bin(&self, location: &str, rel: &str) -> io::Result<()> {
         let target = self.path(rel)?;
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+            self.make_dirs(parent)?;
         }
         let binned = self.bin_path(location)?;
         match move_own(&binned, &target) {

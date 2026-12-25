@@ -1600,6 +1600,14 @@ falling back to English.
 - English: That device no longer offers this folder. Ask on that device to share it with this one again.
 - Arabic: لم يعد ذلك الجهاز يعرض هذا المجلد. اطلب منه أن يشاركه مع هذا الجهاز من جديد.
 
+## `refused.other_version_not_here`
+
+- Note: Refused choice for a file changed on two devices: the person wants to keep the other device's version, which is still on its way. Nothing was changed.
+- Values: file
+- Fix: none
+- English: The other version of {file} hasn't arrived on this device yet. Choose again after the next sync.
+- Arabic: لم تصل النسخة الأخرى من {file} إلى هذا الجهاز بعد. اختر من جديد بعد المزامنة التالية.
+
 ## `refused.not_shared`
 
 - Note: A sharing command on a folder that is shared with no device.

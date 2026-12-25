@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use wasl_core::Route;
 use wasl_core::conditions::DeviceState;
+use wasl_engine::fault::{FaultPlan, Point};
 use wasl_engine::{ConflictChoice, DeviceService, DeviceSync, Engine, EngineConfig, Environment, Remote};
 use wasl_fs::{LocalFs, StdFs};
 use wasl_net::{DeviceKey, LocalLink, PeerService, ShareId};
@@ -34,6 +35,7 @@ struct Device {
     sync: DeviceSync,
     service: Arc<DeviceService>,
     engine: Engine,
+    fs: Arc<dyn LocalFs>,
     _dir: tempfile::TempDir,
 }
 
@@ -77,8 +79,27 @@ impl Device {
             sync,
             service,
             engine,
+            fs,
             _dir: dir,
         }
+    }
+
+    /// The app was closed and starts again, and is closed once more where `fault` says.
+    fn restart(&mut self, fault: Option<Arc<FaultPlan>>) {
+        let pair = self.store.lock().get_pair("p").unwrap().unwrap();
+        let clock = Arc::new(wasl_engine::SystemClock);
+        let sync = DeviceSync::new(
+            self.store.clone(),
+            self.fs.clone(),
+            pair,
+            SHARE,
+            self.key.id(),
+            clock,
+        );
+        self.sync = match fault {
+            Some(fault) => sync.with_fault(fault),
+            None => sync,
+        };
     }
 
     /// Writes `f.txt` with a fixed time, so which edit wins is known.
@@ -220,8 +241,8 @@ async fn a_conflict_between_devices_goes_when_one_of_the_two_files_does() {
     }
 }
 
-/// The app is closed between keeping A's own version aside and the arrival of the other: the person is
-/// still asked, also after looks at the folder that find only the copy.
+/// The other version can't come yet: the person is still asked, also after looks at the folder that find
+/// only the copy.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_conflict_whose_other_version_is_still_on_its_way_stays() {
     let (a, b) = (Device::new(1), Device::new(2));
@@ -261,4 +282,115 @@ async fn a_folder_that_took_a_files_name_asks_nothing() {
     b.pull(&a).await;
     a.pull(&b).await;
     assert!(a.open().is_empty() && b.open().is_empty());
+}
+
+/// A and B have changed `f.txt`, B later, and B's version can't be read now: A has put its own aside and
+/// waits for it.
+async fn a_waits_for_the_other_version(a: &Device, b: &Device) {
+    a.write("base", 0);
+    a.sync.scan().await.unwrap();
+    b.pull(a).await;
+    a.write("from a", 100);
+    b.write("from b", 160);
+    b.sync.scan().await.unwrap();
+    std::fs::rename(b.root.join("f.txt"), b.root.join("away")).unwrap();
+    a.pull(b).await;
+    assert_eq!((1, 1), (a.files().len(), a.open().len()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conflict_whose_other_version_was_deleted_before_it_came_goes() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a_waits_for_the_other_version(&a, &b).await;
+    std::fs::remove_file(b.root.join("away")).unwrap();
+    b.sync.scan().await.unwrap();
+    a.pull(&b).await;
+    assert_eq!(1, a.files().len());
+    assert!(a.open().is_empty(), "there is one file and nothing to choose");
+}
+
+/// Keeping the other version would put the only one that is here into the bin.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_other_version_can_be_chosen_only_once_it_is_here() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a_waits_for_the_other_version(&a, &b).await;
+    let id = a.open()[0].id.clone();
+    let e = a.engine.resolve_conflict(&id, ConflictChoice::KeepDrive).await;
+    assert!(e.unwrap_err().to_string().contains("hasn't arrived"));
+    assert_eq!((1, 1), (a.files().len(), a.open().len()));
+    std::fs::rename(b.root.join("away"), b.root.join("f.txt")).unwrap();
+    a.pull(&b).await;
+    let e = a.engine.resolve_conflict(&id, ConflictChoice::KeepDrive).await;
+    e.unwrap();
+    assert_eq!(vec![("f.txt".to_owned(), "from b".to_owned())], a.files());
+}
+
+/// The app is closed at every moment of the sync that makes the copy: both versions are here at the end,
+/// and the person is asked once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conflict_is_asked_once_wherever_the_app_is_closed() {
+    let mut closed_after_the_copy = false;
+    for at in 0..40 {
+        let (mut a, b) = (Device::new(1), Device::new(2));
+        a.write("base", 0);
+        a.sync.scan().await.unwrap();
+        b.pull(&a).await;
+        a.write("from a", 100);
+        b.write("from b", 160);
+        b.sync.scan().await.unwrap();
+        a.sync.scan().await.unwrap();
+        let plan = FaultPlan::stop_at(at);
+        a.restart(Some(plan.clone()));
+        a.sync.scan().await.unwrap();
+        let link = LocalLink::new(a.key.id(), b.key.id(), b.service.clone() as Arc<dyn PeerService>);
+        let ended = a.sync.pull(&link).await.is_ok();
+        closed_after_the_copy |= plan.stopped_at() == Some(Point::AfterRename);
+        a.restart(None);
+        a.pull(&b).await;
+        a.pull(&b).await;
+        let mut texts: Vec<String> = a.files().into_iter().map(|(_, t)| t).collect();
+        texts.sort();
+        assert_eq!(
+            vec!["from a", "from b"],
+            texts,
+            "closed at {:?}",
+            plan.stopped_at()
+        );
+        assert_eq!(1, a.open().len(), "closed at {:?}", plan.stopped_at());
+        if ended {
+            assert!(closed_after_the_copy);
+            return;
+        }
+    }
+    panic!("the sync never ended");
+}
+
+/// The copy is open in a program that lets nobody move it: the choice fails, both files are where they
+/// were, and the question stays.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_choice_that_fails_leaves_both_files_and_the_question() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (a, b) = (Device::new(1), Device::new(2));
+    two_edits(&a, &b).await;
+    let (before, open) = (a.files(), a.open());
+    let program = std::fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(a.root.join(copy(&open[0])))
+        .unwrap();
+    let r = a
+        .engine
+        .resolve_conflict(&open[0].id, ConflictChoice::KeepDevice)
+        .await;
+    assert!(r.is_err());
+    a.sync.scan().await.unwrap();
+    assert_eq!((&before, &open), (&a.files(), &a.open()));
+    drop(program);
+    let r = a
+        .engine
+        .resolve_conflict(&open[0].id, ConflictChoice::KeepDevice)
+        .await;
+    r.unwrap();
+    assert_eq!(vec![("f.txt".to_owned(), "from a".to_owned())], a.files());
 }

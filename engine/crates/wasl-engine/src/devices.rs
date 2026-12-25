@@ -583,6 +583,10 @@ impl DeviceSync {
             // What the others changed under a rule was read and turned down. With other rules, or once
             // a file isn't left out any more, they are read from the start again.
             let rules_key = format!("rules:{pair_id}");
+            // Gone since it was listed: what couldn't be read then would be saved as deleted.
+            if let Some(e) = crate::support::root_gone(fs.as_ref()) {
+                return Err(e.into());
+            }
             {
                 let mut s = store.lock();
                 let before = s.setting(&rules_key)?;
@@ -600,7 +604,7 @@ impl DeviceSync {
                     },
                 )?;
                 save_unused(&s, &pair_id, &unused, now)?;
-                settle_conflicts(&s, fs.as_ref(), &pair_id, &index, now)?;
+                settle_conflicts(&s, fs.as_ref(), &pair_id, &index, &HashSet::new(), now)?;
                 s.remove_setting(&arriving_key(&pair_id))?;
                 s.remove_setting(&renaming_key(&pair_id))?;
             }
@@ -1243,6 +1247,10 @@ impl DeviceSync {
             ..PullReport::default()
         };
         let remote = self.allowed(remote, &mut report)?;
+        // Without a text: a device that has put its own version aside and waits for another says it has
+        // none too, but with the text it had.
+        let gone = remote.iter().filter(|(_, v)| v.deleted && v.hash.is_none());
+        let gone_there: HashSet<String> = gone.map(|(k, _)| k.clone()).collect();
         let read_at = index.seq;
         let mut changed: Vec<String> = Vec::new();
         // Every key not dealt with yet, and in the end the ones left for a later pull: a folder
@@ -1431,7 +1439,8 @@ impl DeviceSync {
             let since = (report.deferred == 0).then_some(since);
             let keys = (changed.as_slice(), dropped.as_slice());
             s.save_pull(&self.pair.id, &index, keys, &peer, since, report.news())?;
-            settle_conflicts(&s, self.fs.as_ref(), &self.pair.id, &index, self.clock.now_ms())?;
+            let now = self.clock.now_ms();
+            settle_conflicts(&s, self.fs.as_ref(), &self.pair.id, &index, &gone_there, now)?;
             if !made_again.is_empty() || !moved.is_empty() {
                 let now = self.clock.now_ms();
                 unused.extend(load_unused(&s, &self.pair.id, now)?);
@@ -2541,21 +2550,23 @@ impl DeviceSync {
             (Some(copy), Some(d)) if !d.is_dir => {
                 let copy = self.free_copy_name(index, copy)?;
                 let copy = copy.as_str();
+                // Before the rename: after a stop in between, the copy would be a file like any other. A
+                // folder that takes the name leaves nothing to choose between.
+                let asked = match winner.is_dir {
+                    true => None,
+                    false => Some(self.ask_which(key, &self.lp(copy)).map_err(later)?),
+                };
                 // The copy's name is made here, not the peer's: if the disk refuses it, the peer's
                 // item is not at fault, so it waits like any other failed step.
-                if !apply
-                    .rename(&self.lp(key), &self.lp(copy))
-                    .await
-                    .map_err(|_| Deferred::Later)?
-                {
+                let renamed = apply.rename(&self.lp(key), &self.lp(copy)).await;
+                if !matches!(renamed, Ok(true)) {
+                    if let Some(id) = asked.filter(|_| !self.killed()) {
+                        let forgotten = self.store.lock().forget_conflict(&id);
+                        forgotten.map_err(|_| Deferred::Later)?;
+                    }
                     return Err(Deferred::Later);
                 }
                 report.kept_both.push(key.to_owned());
-                // Before anything else can stop this pull: by the next one, the copy is a file like
-                // any other. A folder that takes the name leaves nothing to choose between.
-                if !winner.is_dir {
-                    self.ask_which(key, &self.lp(copy)).map_err(later)?;
-                }
                 // The copy is a new file here, with the losing content. Its vector descends from
                 // whatever the index held at that name (an earlier copy's tombstone), so no old
                 // deletion of that name can bin it (#141).
@@ -2591,10 +2602,9 @@ impl DeviceSync {
         Ok(true)
     }
 
-    /// Writes down that `key` was changed here and on another device: this device's version is now at
-    /// `copy`, and the other one gets the name.
-    fn ask_which(&self, key: &str, copy: &str) -> Result<()> {
-        let theirs = self.other_device.as_deref().unwrap_or("another device");
+    /// Writes down that `key` was changed on two devices: the version that was here goes to `copy`, and
+    /// the other one gets the name. Returns the conflict's id.
+    fn ask_which(&self, key: &str, copy: &str) -> Result<String> {
         let c = ConflictRecord {
             id: new_id(self.clock.as_ref()),
             pair_id: self.pair.id.clone(),
@@ -2604,7 +2614,7 @@ impl DeviceSync {
             local_copy_rel: Some(copy.to_owned()),
             remote_file_id: None,
             message: format!(
-                "Changed here and on {theirs}. This device's version is kept as \"{}\"; the other one has the original name.",
+                "Changed on two devices. The version that was here is kept as \"{}\"; the other one has the original name.",
                 name_of(copy)
             ),
             resolved: false,
@@ -2613,7 +2623,7 @@ impl DeviceSync {
             other_device: self.other_device.clone(),
         };
         self.store.lock().add_conflict(&c)?;
-        Ok(())
+        Ok(c.id)
     }
 
     /// `copy`, or `copy` numbered (`f (conflict 1a2b 9f3c07d2 2).txt`) when something already holds
@@ -3078,15 +3088,31 @@ fn live_copies<'a>(index: &Index, texts: &HashSet<&'a str>) -> HashMap<&'a str, 
 }
 
 /// Settles what nobody needs to be asked any more ([`Store::settle_device_conflicts`]): `index` says
-/// which files are here.
-fn settle_conflicts(s: &Store, fs: &dyn LocalFs, pair_id: &str, index: &Index, now: i64) -> Result<()> {
-    let live = |key: &str| index.get(key).is_some_and(|v| !v.deleted);
+/// which files are here, `gone_there` which ones the device just read has deleted.
+fn settle_conflicts(
+    s: &Store,
+    fs: &dyn LocalFs,
+    pair_id: &str,
+    index: &Index,
+    gone_there: &HashSet<String>,
+    now: i64,
+) -> Result<()> {
+    // Also asked of the disk: a name this disk can't hold is mapped, a file that a program has open or
+    // is saving anew may not be in the index.
+    let here = |key: &str, rel: &str| {
+        index.get(key).is_some_and(|v| !v.deleted && !v.is_dir)
+            || !matches!(
+                fs.stat(rel),
+                Ok(None | Some(wasl_fs::FsEntry { is_dir: true, .. }))
+            )
+    };
     s.settle_device_conflicts(pair_id, now, |c| {
         let copy = c.local_copy_rel.as_deref().unwrap_or_default();
-        // Asked of the disk when the index has no such key: a name this disk can't hold is mapped, and a
-        // copy that a program has open isn't in the index yet.
-        let there = live(copy) || !matches!(fs.stat(copy), Ok(None));
-        (live(&c.key), there)
+        wasl_store::ConflictFiles {
+            original: here(&c.key, &local_path(fs, &c.key)),
+            copy: here(copy, copy),
+            original_deleted: gone_there.contains(&c.key),
+        }
     })?;
     Ok(())
 }

@@ -2102,6 +2102,16 @@ pub const ENTRIES: &[Entry] = &[
         "Accepting or declining an offer that is gone.",
     ),
     e(
+        "refused.other_version_not_here",
+        Forms::single(
+            "The other version of {file} hasn't arrived on this device yet. Choose again after the next sync.",
+        ),
+        Forms::single("لم تصل النسخة الأخرى من {file} إلى هذا الجهاز بعد. اختر من جديد بعد المزامنة التالية."),
+        None,
+        &[File],
+        "Refused choice for a file changed on two devices: the person wants to keep the other device's version, which is still on its way. Nothing was changed.",
+    ),
+    e(
         "refused.not_shared",
         Forms::single("This folder isn't shared with any device yet."),
         Forms::single("هذا المجلد غير مشارك مع أي جهاز بعد."),

@@ -5090,6 +5090,29 @@ async fn a_folder_that_goes_during_a_sync_is_not_made_again() {
     assert_eq!((2, a.files()), (b.files().len(), b.files()));
 }
 
+/// The folder goes while its files are being read: the ones not read yet aren't deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_goes_while_it_is_read_deletes_nothing() {
+    let copies = tempfile::tempdir().unwrap();
+    let opens = common::SlowOpens::copying(copies.path());
+    let a = Device::build(1, None, Disk::Saved(opens.clone()));
+    let b = Device::new(2);
+    for name in ["1.txt", "2.txt", "3.txt"] {
+        a.write(name, b"first");
+    }
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    for name in ["1.txt", "2.txt", "3.txt"] {
+        a.write(name, b"the second");
+    }
+    let (root, away) = (a.root.clone(), a.root.with_file_name("moved"));
+    *opens.after_copy.lock().unwrap() = Some(Box::new(move || std::fs::rename(root, away).unwrap()));
+    let e = a.sync.scan().await.unwrap_err();
+    assert_eq!(wasl_core::ErrorKind::FolderMissing, e.kind(), "{e}");
+    b.pull_from(&a).await;
+    assert_eq!((3, 0), (b.files().len(), b.bin_count()));
+}
+
 /// The names in the folder of `d`, folders too, that are Wasl's own.
 fn own_names(d: &Device) -> Vec<String> {
     let mut found = Vec::new();

@@ -6,6 +6,15 @@ use wasl_core::{ConflictPolicy, ErrorKind, RunStatus};
 
 pub use wasl_proto::store::{ConflictRecord, EventLevel, RunEvent, RunRecord, RunStats};
 
+/// Which files of a conflict between devices are in the folder.
+#[derive(Debug, Clone, Copy)]
+pub struct ConflictFiles {
+    pub original: bool,
+    pub copy: bool,
+    /// The other device has deleted the original.
+    pub original_deleted: bool,
+}
+
 fn run_from_row(r: &Row<'_>) -> rusqlite::Result<RunRecord> {
     let status: String = r.get(3)?;
     let stats: String = r.get(4)?;
@@ -362,34 +371,46 @@ impl Store {
     }
 
     /// Settles the pair's open conflicts between devices of which one file is gone by now, deleted or
-    /// renamed here or elsewhere. `there` says whether the conflict's file and its copy are in the
-    /// folder. The other version may still be on its way: only a file seen there since counts as gone.
+    /// renamed here or elsewhere. The other version may still be on its way: an original counts as gone
+    /// once it has been here, or when the other device deleted it before it came.
     pub fn settle_device_conflicts(
         &self,
         pair_id: &str,
         at: i64,
-        there: impl Fn(&ConflictRecord) -> (bool, bool),
+        files: impl Fn(&ConflictRecord) -> ConflictFiles,
     ) -> Result<()> {
         for c in self.open_conflicts(Some(pair_id))? {
             if !c.between_devices {
                 continue;
             }
-            match there(&c) {
-                (true, true) => {
-                    self.conn.execute(
-                        "UPDATE conflicts SET both_here = 1 WHERE id = ?1 AND both_here = 0",
-                        [&c.id],
-                    )?;
-                }
-                (_, false) => self.resolve_conflict(&c.id, at)?,
-                (false, true) => {
-                    self.conn.execute(
-                        "UPDATE conflicts SET resolved = 1, resolved_at = ?2 WHERE id = ?1 AND both_here = 1",
-                        params![c.id, at],
-                    )?;
-                }
+            let f = files(&c);
+            if f.original && f.copy {
+                self.set_both_here(&c.id, true)?;
+            } else if !f.copy || f.original_deleted {
+                self.resolve_conflict(&c.id, at)?;
+            } else {
+                self.conn.execute(
+                    "UPDATE conflicts SET resolved = 1, resolved_at = ?2 WHERE id = ?1 AND both_here = 1",
+                    params![c.id, at],
+                )?;
             }
         }
+        Ok(())
+    }
+
+    /// Whether both files of a conflict between devices have been in the folder. Set back before a
+    /// choice moves one of them, so a choice that is cut short leaves the question open.
+    pub fn set_both_here(&self, id: &str, both: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE conflicts SET both_here = ?2 WHERE id = ?1 AND both_here <> ?2",
+            params![id, both],
+        )?;
+        Ok(())
+    }
+
+    /// Takes back a conflict that didn't come to be.
+    pub fn forget_conflict(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM conflicts WHERE id = ?1", [id])?;
         Ok(())
     }
 

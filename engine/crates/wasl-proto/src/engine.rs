@@ -203,7 +203,7 @@ pub struct ConflictDetails {
 #[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum ConflictChoice {
     KeepBoth,
-    /// This device's version.
+    /// This device's version: the copy.
     KeepDevice,
     /// The other side's version: Drive's, or the other device's.
     KeepDrive,
