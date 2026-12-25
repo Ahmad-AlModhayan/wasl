@@ -356,7 +356,7 @@ impl AddressBook {
 
     /// All that are not connected are dialed now, and the waits start over.
     pub(crate) fn start_over(&self) {
-        self.rounds().values_mut().for_each(|r| r.restart(Instant::now()));
+        self.rounds().values_mut().for_each(Rounds::restart);
         self.news.notify_one();
     }
 
@@ -396,7 +396,8 @@ impl AddressBook {
             if before.replace(now).is_some() {
                 self.moved.store(true, Ordering::Relaxed);
             }
-            self.rounds().values_mut().for_each(|r| r.restart(Instant::now()));
+            let now = Instant::now();
+            self.rounds().values_mut().for_each(|r| r.other_networks(now));
         }
         on
     }

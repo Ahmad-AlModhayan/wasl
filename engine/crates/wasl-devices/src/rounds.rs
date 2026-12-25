@@ -29,6 +29,9 @@ const AWAY: Duration = MINUTE.saturating_mul(2);
 /// may only be starting again, or the network may be gone for a moment.
 const SOON_EVERY: Duration = Duration::from_secs(5);
 const SOON_FOR: Duration = MINUTE;
+/// The same for a device that is still away when this one joins another network: three rounds, since
+/// the first may come before the network carries anything.
+const SOON_AFTER_MOVE: Duration = Duration::from_secs(15);
 /// Most such rounds in [`SOON_PER`]: a member that ends every connection to it makes this device dial
 /// no more often than that (docs/SECURITY.md S2-5).
 const MAX_SOON: usize = 12;
@@ -47,8 +50,9 @@ struct Round {
     heard: Option<Instant>,
     /// It was away before that, and its addresses were not looked at yet.
     back: bool,
-    /// When the connection to it was lost, until there is another.
-    lost: Option<Instant>,
+    /// Between when it is dialed often, from when the connection to it was lost. Kept until there is
+    /// another.
+    lost: Option<(Instant, Instant)>,
     /// When rounds started because of that, the last [`MAX_SOON`] of them.
     soon: VecDeque<Instant>,
     /// When messages of the device's own started a round, in the last minute.
@@ -58,10 +62,10 @@ struct Round {
 impl Round {
     /// When the next round is due because the connection was lost, while that still counts.
     fn soon(&self) -> Option<Instant> {
-        let lost = self.lost?;
-        let next = self.last.map_or(lost, |t| lost.max(t + SOON_EVERY));
+        let (from, until) = self.lost?;
+        let next = self.last.map_or(from, |t| from.max(t + SOON_EVERY));
         let many = self.soon.len() == MAX_SOON && self.soon.front().is_some_and(|t| next < *t + SOON_PER);
-        (next < lost + SOON_FOR && !many).then_some(next)
+        (next < until && !many).then_some(next)
     }
 }
 
@@ -134,7 +138,7 @@ impl Rounds {
     /// for a while more often than one that stays away.
     pub(crate) fn lost(&mut self, id: DeviceId, now: Instant) {
         let r = self.0.entry(id).or_default();
-        (r.failed, r.heard, r.lost) = (0, None, Some(now));
+        (r.failed, r.heard, r.lost) = (0, None, Some((now, now + SOON_FOR)));
     }
 
     /// There is a connection to `id`.
@@ -156,12 +160,18 @@ impl Rounds {
     }
 
     /// Everything starts over, with a round now: this device's networks changed, or what they cost.
-    /// One that was connected before is looked for as if it was lost now: the first round may come before
-    /// the network carries anything.
-    pub(crate) fn restart(&mut self, now: Instant) {
+    pub(crate) fn restart(&mut self) {
         for r in self.0.values_mut() {
             (r.last, r.failed) = (None, 0);
-            r.lost = r.lost.map(|_| now);
+        }
+    }
+
+    /// This device is on other networks: everything starts over, and one that was connected before is
+    /// looked for a few times ([`SOON_AFTER_MOVE`]).
+    pub(crate) fn other_networks(&mut self, now: Instant) {
+        self.restart();
+        for r in self.0.values_mut() {
+            r.lost = r.lost.map(|_| (now, now + SOON_AFTER_MOVE));
         }
     }
 
@@ -212,7 +222,7 @@ mod tests {
         assert_eq!(vec![0, 1, 3, 8, 23], minutes(&mut r, t, 25));
         let t = t + MINUTE * 25;
         assert!(!r.due(id(), t));
-        r.restart(t);
+        r.restart();
         assert!(r.due(id(), t));
         r.started(id(), t);
         // Asked for twice in a row by a person: one round.
@@ -255,16 +265,20 @@ mod tests {
     }
 
     #[test]
-    fn a_network_that_was_away_for_long_brings_the_quick_rounds_back() {
+    fn a_device_that_is_long_gone_is_dialed_three_times_on_another_network_and_once_after_a_sleep() {
         let (mut r, t) = (Rounds::default(), Instant::now());
-        // One that was never connected is dialed once, one that was every five seconds again.
+        // One that was never connected: once.
         r.started(id(), t);
-        r.restart(t + MINUTE);
+        r.other_networks(t + MINUTE);
         assert_eq!(vec![0], seconds(&mut r, t + MINUTE, 59));
         r.lost(id(), t + MINUTE * 2);
-        let back = t + MINUTE * 30;
-        r.restart(back);
-        assert_eq!(vec![0, 5, 10, 15, 20], seconds(&mut r, back, 21));
+        seconds(&mut r, t + MINUTE * 2, 1800);
+        let back = t + MINUTE * 60;
+        r.other_networks(back);
+        assert_eq!(vec![0, 5, 10], seconds(&mut r, back, 69));
+        let woke = t + MINUTE * 120;
+        r.restart();
+        assert_eq!(vec![0], seconds(&mut r, woke, 59));
     }
 
     #[test]
