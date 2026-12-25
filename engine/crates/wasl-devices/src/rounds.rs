@@ -159,7 +159,7 @@ impl Rounds {
         may
     }
 
-    /// Everything starts over, with a round now: this device's networks changed, or what they cost.
+    /// Everything starts over, with a round now: the network costs something else, or this device slept.
     pub(crate) fn restart(&mut self) {
         for r in self.0.values_mut() {
             (r.last, r.failed) = (None, 0);
