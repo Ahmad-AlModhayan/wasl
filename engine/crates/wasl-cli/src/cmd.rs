@@ -2580,7 +2580,9 @@ fn asks_for(status: &wasl_proto::FolderStatus) -> Option<&wasl_proto::Rendered> 
         "folder.device_removed_add",
         "folder.names_clash",
     ];
-    status.needs_you.iter().find(|w| ITEMS.contains(&w.key.as_str()))
+    // A folder that syncs with Drive too goes on, and says it beside its state.
+    let said = status.needs_you.iter().chain(&status.route_note);
+    said.into_iter().find(|w| ITEMS.contains(&w.key.as_str()))
 }
 
 async fn problems(json: bool) -> R<u8> {

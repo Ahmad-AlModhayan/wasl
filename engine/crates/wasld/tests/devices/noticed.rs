@@ -113,7 +113,7 @@ async fn deletions_soon_after_the_first_sync_are_noticed_each_of_twenty_times() 
 }
 
 /// An event the watcher never gave: the folder is looked over a while after its last events, and what
-/// differs from the last sync starts one. A second look at the same difference starts nothing.
+/// differs from the last sync starts one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_without_an_event_is_found_by_a_look_at_the_folder() {
     let (a, b) = pair_up().await;

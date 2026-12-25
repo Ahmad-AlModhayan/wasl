@@ -116,6 +116,27 @@ async fn a_removed_device_goes_on_saying_so_until_it_is_added_again() {
     assert_eq!(da.id(), d.connect(da.local_addr().unwrap()).await.unwrap());
 }
 
+/// A member that said so and then takes this device's calls after all: what it said is taken back, and a
+/// restart keeps the key and the group.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_that_does_not_hold_is_taken_back() {
+    let (a, b) = pair_up().await;
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    da.endpoint().close_accepted(|_| false, |_| true);
+    until("B says it was removed", || {
+        folder(&b, Lang::En).words.key == "folder.device_removed"
+    })
+    .await;
+    assert_eq!(da.id(), db.connect(da.local_addr().unwrap()).await.unwrap());
+    assert_ne!("folder.device_removed", folder(&b, Lang::En).words.key);
+    assert_ne!("device.removed_this_device", other_device(&b));
+    let again = Daemon::open(config(restart_copy(&b, "again"), b.secrets.clone(), "Desktop")).unwrap();
+    assert_eq!(db.id(), again.devices.as_ref().unwrap().id());
+}
+
 /// Only the removed device is told. One that never was in the group is refused as before.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stranger_is_not_told_about_removals() {

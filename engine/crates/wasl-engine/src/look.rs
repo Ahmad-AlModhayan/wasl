@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use wasl_core::Route;
 use wasl_core::nway::Index;
+use wasl_core::{Route, SyncMode};
 
 use crate::Engine;
 
@@ -39,7 +39,13 @@ impl Engine {
             {
                 sides.push(index_side(fs.as_ref(), index, &mut keys));
             }
-            if pair.route != Route::Devices && !pair.status.only_drive_waits() {
+            // Of a folder whose changes here don't stay in step with Drive (it only downloads, or files
+            // leave it once they are uploaded) every one would be a difference for good.
+            let in_step = matches!(
+                pair.method,
+                SyncMode::TwoWay | SyncMode::UploadOnly | SyncMode::UploadMirror
+            );
+            if pair.route != Route::Devices && in_step && !pair.status.only_drive_waits() {
                 let base = s.load_baseline(pair_id).ok()?;
                 sides.push(
                     base.into_values()

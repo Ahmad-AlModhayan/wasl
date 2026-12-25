@@ -889,6 +889,17 @@ impl Devices {
         }
     }
 
+    /// `by` serves this device after all: what it said before doesn't hold.
+    fn withdraw_removal(&self, by: DeviceId) {
+        if self.removed_by().remove(&by) {
+            let s = self.store.lock();
+            let said = s.setting(REMOVED_SETTING).ok().flatten();
+            if said == Some(by.to_string()) {
+                let _ = s.set_setting(REMOVED_SETTING, "");
+            }
+        }
+    }
+
     /// The members that said they removed this device, since it started.
     fn removed_by(&self) -> std::sync::MutexGuard<'_, HashSet<DeviceId>> {
         self.removed_by.lock().unwrap_or_else(|p| p.into_inner())
@@ -2374,6 +2385,7 @@ impl Devices {
                 continue;
             }
             self.addresses.linked(id);
+            self.withdraw_removal(id);
             if let Some(old) = old.filter(|_| stays) {
                 self.keep_for_folders(link, path);
                 self.note_seen(&g, id);
@@ -2421,6 +2433,9 @@ impl Devices {
             let Some(d) = me.upgrade() else { return };
             d.note_seen(&d.group(), link.peer());
             d.note_refused_by_closing(&link);
+            if link.closed_as_removed() {
+                d.heard_removed(link.peer());
+            }
             d.addresses.linked(link.peer());
             d.links().retain(|_, l| l.is_open());
             let id = link.peer();

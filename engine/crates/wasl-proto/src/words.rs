@@ -572,7 +572,7 @@ pub const ENTRIES: &[Entry] = &[
     e(
         "device.removed_this_device",
         Forms::single("Removed this device"),
-        Forms::single("أزال هذا الجهاز"),
+        Forms::single("أزال جهازك هذا من أجهزته"),
         None,
         &[Device],
         "Status of another device that said this one was removed from its devices. This device can't connect to it any more.",
@@ -3455,8 +3455,11 @@ pub fn files_open_message(names: &[String]) -> String {
 /// What a sync between devices says about names that are one name to the devices, spelled in more than
 /// one way. [`names_clash`] reads them back.
 pub fn names_clash_message(names: &[String]) -> String {
-    format!("{NAMES_CLASH}{}", names.join(", "))
+    format!("{NAMES_CLASH}{}", names.join(BETWEEN_NAMES))
 }
+
+/// Between two of those names: a comma can be part of one.
+const BETWEEN_NAMES: &str = " | ";
 
 const NAMES_CLASH: &str = "These names are the same name, so they don't sync until one is renamed: ";
 /// What such a sync says last: the devices it couldn't finish with.
@@ -3466,7 +3469,7 @@ pub const NOT_WITH: &str = "; couldn't sync with ";
 pub fn names_clash(message: &str) -> Option<String> {
     let (_, names) = message.split_once(NAMES_CLASH)?;
     let names = names.split_once(NOT_WITH).map_or(names, |(n, _)| n);
-    let mut parts = names.split(", ");
+    let mut parts = names.split(BETWEEN_NAMES);
     let some: Vec<&str> = parts.by_ref().take(5).collect();
     let more = if parts.next().is_some() { ", …" } else { "" };
     Some(format!("{}{more}", some.join(", ")))
@@ -4857,6 +4860,8 @@ mod tests {
         let two = names_clash_message(&names(2));
         let run = format!("1 change(s) here, 0 received from 2 device(s). {two}");
         assert_eq!(Some("0.mp3, 1.mp3"), names_clash(&run).as_deref());
+        let commas = names_clash_message(&["A, B, C.mp3".into(), "a, b, c.mp3".into()]);
+        assert_eq!(Some("A, B, C.mp3, a, b, c.mp3"), names_clash(&commas).as_deref());
         let failed = format!("{run}{NOT_WITH}Phone: no answer");
         assert_eq!(Some("0.mp3, 1.mp3"), names_clash(&failed).as_deref());
         let seven = names_clash(&names_clash_message(&names(7))).unwrap();

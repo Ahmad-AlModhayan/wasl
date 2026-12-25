@@ -292,7 +292,7 @@ falling back to English.
 - Values: device
 - Fix: none
 - English: Removed this device
-- Arabic: أزال هذا الجهاز
+- Arabic: أزال جهازك هذا من أجهزته
 
 ## `pair.bad_code`
 

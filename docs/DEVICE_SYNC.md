@@ -74,15 +74,18 @@ research only. Each section names the crate that implements it.
   nothing the group did not already hold). Joining another group clears the note.
 
   **A removed device hears of it without pairing too (2026-12).** A member that refuses the key of a
-  device its group removed says so to that device: TLS's `certificate_revoked` where any other key
-  gets `access_denied`, and close code 5 on a connection that is open at that moment. It is said only
-  once the device has proved that it holds the key; the refusal of a key nobody proved is the same for
-  a member's, a removed one and an unknown one. Nothing else is said, and the group's operations are
+  device its group removed says so to that device: it lets the handshake finish, waits for the hello,
+  answers nothing and closes with code 5, where any other key is refused during the handshake as before.
+  A connection that is open at the removal is closed with the same code. The refusal of a key nobody
+  proved is the same for a member's, a removed one and an unknown one. The removed device believes the
+  close only once the other end has confirmed the handshake, because before that anyone on the way could
+  have sent it. Nothing else is said, and the group's operations are
   not sent. The removed device believes it only from a member that proved its own key, and not from one
   that turns out to be removed itself. Its folders then say `folder.device_removed`, the member that
   said it `device.removed_this_device`, and at the next start it takes a new key as above; the folders
-  say `folder.device_removed_add` until it has a device again. A device from before this hears a plain
-  refusal, as before.
+  say `folder.device_removed_add` until it has a device again. A member that takes its calls after
+  all takes back what it said. A device from before this hears a plain refusal, as before, and so does
+  one that was added at the same moment as the device that added it was removed: it is on no list.
 
 ## 3. The group file (`wasl-net::group`)
 

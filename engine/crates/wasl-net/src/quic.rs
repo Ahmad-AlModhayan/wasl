@@ -135,22 +135,21 @@ fn close_untrusted(conn: &Connection, removed: bool) {
     conn.close(VarInt::from_u32(code), b"no longer trusted");
 }
 
-/// TLS's "certificate revoked" (RFC 8446 section 6.2), which a device the group removed gets instead of
-/// the "access denied" of every other key ([`Verifier::proven`]).
-const ALERT_REVOKED: u8 = 44;
-
 /// Whether the other end closed `conn` because its group removed this device. Only for a connection
-/// whose handshake is complete here: before that anyone on the way could have said it.
+/// that is confirmed ([`confirmed`]): before that anyone on the way could have said it.
 fn says_removed(conn: &Connection) -> bool {
-    match conn.close_reason() {
-        Some(quinn::ConnectionError::ApplicationClosed(end)) => {
-            end.error_code == VarInt::from_u32(CLOSE_REMOVED)
-        }
-        Some(quinn::ConnectionError::ConnectionClosed(end)) => {
-            end.error_code == quinn::TransportErrorCode::crypto(ALERT_REVOKED)
-        }
-        _ => false,
-    }
+    matches!(
+        conn.close_reason(),
+        Some(quinn::ConnectionError::ApplicationClosed(end))
+            if end.error_code == VarInt::from_u32(CLOSE_REMOVED)
+    )
+}
+
+/// Whether the device `conn` was dialed to has confirmed the handshake, which only it can do (RFC 9001
+/// section 4.1.2). A handshake that is complete here isn't enough: until this end has sent its last part,
+/// packets protected by nothing but the connection's ID, which anyone on the way can read, still count.
+fn confirmed(conn: &Connection) -> bool {
+    conn.stats().frame_rx.handshake_done > 0
 }
 
 /// Called with a device that said its group removed this one.
@@ -366,7 +365,8 @@ impl Endpoint {
     /// goes on, with the endpoint locked: it must not wait for another lock that can be held for long.
     ///
     /// A key `trust` refuses is told that it was `removed` if it was, once its device has proved that it
-    /// holds it. Every other key is refused as before, with nothing said about why.
+    /// holds it: its connection is made and closed at once, with nothing answered. Every other key is
+    /// refused during the handshake as before, with nothing said about why.
     pub fn bind_admitting(
         addr: SocketAddr,
         key: &DeviceKey,
@@ -408,8 +408,9 @@ impl Endpoint {
         })
     }
 
-    /// `f` hears of each device that says its group removed this one, whichever of the two made the
-    /// connection. It proved its key; whether it is a member of this device's group is for `f` to ask.
+    /// `f` hears of each device that says its group removed this one: when it is dialed, and when it ends
+    /// a connection it made. One that ends a link says so there ([`QuicLink::closed_as_removed`]). It
+    /// proved its key; whether it is a member of this device's group is for `f` to ask.
     pub fn on_removed(&self, f: impl Fn(DeviceId) + Send + Sync + 'static) {
         *self.on_removed.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(f));
     }
@@ -558,24 +559,15 @@ impl Endpoint {
             });
         }
         match tokio::time::timeout(HELLO_TIMEOUT, hello(&conn, self.versions, peer)).await {
-            Ok(Ok(version)) => {
-                let (open, told) = (conn.clone(), self.on_removed.clone());
-                tokio::spawn(async move {
-                    open.closed().await;
-                    if says_removed(&open) {
-                        tell_removed(&told, peer);
-                    }
-                });
-                Ok(QuicLink {
-                    conn,
-                    peer,
-                    version,
-                    _dialing: Arc::new(dialing),
-                    level: Arc::new(AtomicU8::new(compress::LEVEL_INTERNET)),
-                    stats: Arc::new(WireStats::default()),
-                })
-            }
-            Ok(Err(_)) if says_removed(&conn) => {
+            Ok(Ok(version)) => Ok(QuicLink {
+                conn,
+                peer,
+                version,
+                _dialing: Arc::new(dialing),
+                level: Arc::new(AtomicU8::new(compress::LEVEL_INTERNET)),
+                stats: Arc::new(WireStats::default()),
+            }),
+            Ok(Err(_)) if confirmed(&conn) && says_removed(&conn) => {
                 tell_removed(&self.on_removed, peer);
                 Err(QuicError::Removed { by: peer })
             }
@@ -715,6 +707,12 @@ impl QuicLink {
     /// Closes the connection.
     pub fn close(&self) {
         self.conn.close(VarInt::from_u32(0), b"closing");
+    }
+
+    /// Whether the peer closed the connection because its group removed this device. A link had its hello
+    /// answered, so it is confirmed.
+    pub fn closed_as_removed(&self) -> bool {
+        says_removed(&self.conn)
     }
 
     /// Closes the connection to a device the group removed, and says so.
@@ -992,7 +990,13 @@ async fn serve_connection(
     // Asked once more now that the connection can be found: a device removed during its handshake
     // is either refused here or closed by [`Endpoint::close_accepted`].
     if !(who.trust)(&pk) {
-        close_untrusted(&conn, (who.removed)(&pk));
+        let removed = (who.removed)(&pk);
+        if removed {
+            // Its hello, which nothing answers, comes after it knows that this device is the one it
+            // dialed: a close before that isn't believed.
+            let _ = tokio::time::timeout(HELLO_TIMEOUT, conn.accept_bi()).await;
+        }
+        close_untrusted(&conn, removed);
         return;
     }
     match tokio::time::timeout(HELLO_TIMEOUT, answer_hello(&conn, versions)).await {
@@ -1312,8 +1316,8 @@ impl Verifier {
     }
 
     /// The verifier of a device that answers. A key it refuses is refused only once the device at the
-    /// other end has proved that it holds it, and one that was `removed` is told so then: whoever only
-    /// knows a key learns nothing about it.
+    /// other end has proved that it holds it, and one that was `removed` is let in then to be told so:
+    /// whoever only knows a key learns nothing about it.
     fn telling(trust: Trust, removed: Trust) -> Arc<Self> {
         Self::with(trust, Some(removed))
     }
@@ -1360,15 +1364,13 @@ impl Verifier {
     fn proven(&self, cert: &CertificateDer<'_>) -> Result<(), rustls::Error> {
         let pk =
             certificate_key(cert).ok_or(rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
-        if (self.trust)(&pk) {
+        // A removed one gets no further than hearing that ([`serve_connection`]).
+        if (self.trust)(&pk) || self.removed.as_ref().is_some_and(|r| r(&pk)) {
             return Ok(());
         }
-        let removed = self.removed.as_ref().is_some_and(|r| r(&pk));
-        Err(rustls::Error::InvalidCertificate(if removed {
-            CertificateError::Revoked
-        } else {
-            CertificateError::ApplicationVerificationFailure
-        }))
+        Err(rustls::Error::InvalidCertificate(
+            CertificateError::ApplicationVerificationFailure,
+        ))
     }
 }
 
@@ -1853,13 +1855,10 @@ mod tests {
             let (cert, _) = certificate(key).unwrap();
             assert!(v.verify_client_cert(&cert, &[], UnixTime::now()).is_ok());
         }
-        // Once the key is proved, only the member is let in and only the removed one told.
+        // Once the key is proved, an unknown one goes no further. The removed one is told, and nothing
+        // is answered (the test above).
         let answers = [&member, &gone, &unknown].map(|key| v.proven(&certificate(key).unwrap().0));
-        assert!(matches!(answers[0], Ok(())));
-        assert!(matches!(
-            answers[1],
-            Err(rustls::Error::InvalidCertificate(CertificateError::Revoked))
-        ));
+        assert!(answers[0].is_ok() && answers[1].is_ok());
         assert!(matches!(
             answers[2],
             Err(rustls::Error::InvalidCertificate(
