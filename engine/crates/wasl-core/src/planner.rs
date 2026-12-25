@@ -1136,12 +1136,16 @@ impl<'a> Ctx<'a> {
             Some(approved) if cfg.guards.approved_once => going.any(|k| !approved.contains(k)),
             _ => !cfg.guards.approved_once && going.any(|k| input.held.contains(k)),
         };
+        let mut guards = if asks {
+            cfg.guards.still_asking()
+        } else {
+            cfg.guards
+        };
+        if input.started && !actions.iter().any(Action::is_delete) {
+            guards.first_merge_guard = false;
+        }
         let block = guards::evaluate(
-            &if asks {
-                cfg.guards.still_asking()
-            } else {
-                cfg.guards
-            },
+            &guards,
             &GuardInput {
                 baseline_files,
                 local_files,

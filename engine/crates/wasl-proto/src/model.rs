@@ -177,6 +177,10 @@ pub struct PlanInput {
     /// folder from its preview.
     #[serde(default)]
     pub approved: Option<std::collections::HashSet<String>>,
+    /// The person started the folder, and nothing is known of what they saw then: a yes to the first
+    /// sync of two folders that both have files, if it deletes none.
+    #[serde(default)]
+    pub started: bool,
 }
 
 impl PlanInput {

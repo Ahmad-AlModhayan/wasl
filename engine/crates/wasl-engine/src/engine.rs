@@ -268,10 +268,25 @@ pub struct Engine {
 }
 
 /// Everything a plan was built from.
-/// A person's yes to a run of Drive's part, as it was when the run began: the files it is for, or `None`
-/// when no files were asked about, as for a start from the preview.
+/// A person's yes to a run of Drive's part, as it was when the run began.
 #[derive(Clone)]
-pub(crate) struct Approval(Option<HashSet<String>>);
+pub(crate) enum Approval {
+    /// To these files, which a stop or a preview showed.
+    Files(HashSet<String>),
+    /// To whatever the run does: a folder's first sync, and a stop from an earlier release.
+    All,
+    /// To the start alone. What was seen then isn't known.
+    Start,
+}
+
+impl Approval {
+    fn files(self) -> Option<HashSet<String>> {
+        match self {
+            Approval::Files(files) => Some(files),
+            _ => None,
+        }
+    }
+}
 
 pub(crate) struct Prepared {
     pub(crate) plan: SyncPlan,
@@ -648,20 +663,20 @@ impl Engine {
         }
         // Only a start from the preview still has one here.
         if let Some(seen) = self.previewed().get(pair_id) {
-            return Ok(Some(Approval(Some(seen.clone()))));
+            return Ok(Some(Approval::Files(seen.clone())));
         }
         if s.device_holds(pair_id)?.shown.is_none() {
             if s.shown_id(pair_id)?.is_some() {
-                return Ok(Some(Approval(Some(s.drive_stop(pair_id)?))));
+                return Ok(Some(Approval::Files(s.drive_stop(pair_id)?)));
             }
             // A stop from an earlier release doesn't say what it is about.
             if s.blocked_plan(pair_id)?.is_some() {
-                return Ok(Some(Approval(None)));
+                return Ok(Some(Approval::All));
             }
         }
-        // The first sync of a folder. Any other yes that is left over is one to nothing.
+        // Any yes that is left over is one to nothing that deletes a file.
         let first = s.get_pair(pair_id)?.is_some_and(|p| p.status.hold_for_preview);
-        Ok(first.then_some(Approval(None)))
+        Ok(Some(if first { Approval::All } else { Approval::Start }))
     }
 
     fn previewed(&self) -> std::sync::MutexGuard<'_, HashMap<String, HashSet<String>>> {
@@ -1039,7 +1054,7 @@ impl Engine {
         {
             // The plan may run: an approval is used up, and a stop that no longer applies clears itself.
             let s = self.store.lock();
-            let shown = approval.and_then(|a| a.0).unwrap_or_default();
+            let shown = approval.and_then(Approval::files).unwrap_or_default();
             self.previewed().remove(&pair.id);
             s.end_drive_stop(&pair.id, prepared.settles(), prepared.back())?;
             if let Some(mut st) = s.get_pair(&pair.id)?.map(|p| p.status)
@@ -1319,7 +1334,8 @@ impl Engine {
         cancel: &Arc<CancelToken>,
         follow_renames: bool,
     ) -> Result<Prepared> {
-        let approve = approval.is_some();
+        let only_started = matches!(approval, Some(Approval::Start));
+        let approve = approval.is_some() && !only_started;
         let local = self.env.local_fs(pair)?;
         let remote = self.env.remote(pair)?;
         let mut notes = Vec::new();
@@ -1588,11 +1604,12 @@ impl Engine {
         let mut asked = self.store.lock().asked_deletions(&pair.id, 0, i64::MAX as u64)?;
         asked.retain(|k| baseline.contains_key(k));
         let held = self.store.lock().waiting(&pair.id)?;
-        let approved = approval.and_then(|a| a.0);
+        let approved = approval.and_then(Approval::files);
         let mut input = PlanInput {
             baseline,
             held,
             approved,
+            started: only_started,
             local: local_by_key,
             local_rel_by_key,
             remote: remote_by_key,
