@@ -353,11 +353,11 @@ async fn many_deletions_on_one_device_wait_for_an_answer_on_it() {
     let (_root, a, mut b) = two().await;
     share_many(&a, &b, 100).await;
     remove_many(&b, 100).await;
-    assert_eq!(100, asks(&b, &[&a, &b]).await);
+    asks(&b, &[&a, &b], 100).await;
     some_rounds(&[&a, &b]).await;
     assert_eq!((100, 0), (how_many(&a), how_many(&b)));
     b.restart().await;
-    assert_eq!(100, asks(&b, &[&a, &b]).await);
+    asks(&b, &[&a, &b], 100).await;
     assert_eq!((100, 0), (how_many(&a), how_many(&b)));
     let c = b.client().await;
     let id = &folder_id(&b).await;
@@ -366,7 +366,7 @@ async fn many_deletions_on_one_device_wait_for_an_answer_on_it() {
     assert!(!c.pair(id).await.unwrap().unwrap().status.pending_approval);
 
     remove_many(&a, 85).await;
-    assert_eq!(85, asks(&a, &[&a, &b]).await);
+    asks(&a, &[&a, &b], 85).await;
     a.client().await.approve_once(&folder_id(&a).await).await.unwrap();
     has(&b, &[&a, &b], 15).await;
     for d in [&a, &b] {

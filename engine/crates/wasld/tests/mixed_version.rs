@@ -612,7 +612,7 @@ async fn many_deletions_with_the_previous_release_are_asked_about_on_this_one() 
     let both = [&old, &new];
     share_many(&old, &new, 204).await;
     remove_many(&old, 170).await;
-    assert_eq!(170, asks(&new, &both).await);
+    asks(&new, &both, 170).await;
     some_rounds(&both).await;
     assert_eq!(204, how_many(&new));
     // Its files win again, there too.
@@ -623,7 +623,7 @@ async fn many_deletions_with_the_previous_release_are_asked_about_on_this_one() 
     assert_eq!(204, how_many(&new));
 
     remove_many(&old, 170).await;
-    assert_eq!(170, asks(&new, &both).await);
+    asks(&new, &both, 170).await;
     c.approve_once(id).await.unwrap();
     has(&new, &both, 34).await;
 
@@ -632,7 +632,7 @@ async fn many_deletions_with_the_previous_release_are_asked_about_on_this_one() 
     for i in 170..204 {
         std::fs::remove_file(new.path(&format!("many-{i}.txt"))).unwrap();
     }
-    assert_eq!(34, asks(&new, &both).await);
+    asks(&new, &both, 34).await;
     some_rounds(&both).await;
     assert_eq!(34, how_many(&old), "it hears nothing before the answer");
     c.approve_once(id).await.unwrap();

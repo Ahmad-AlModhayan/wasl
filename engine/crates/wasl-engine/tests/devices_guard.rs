@@ -316,6 +316,35 @@ async fn wanting_them_back_sends_the_files_here_to_the_others() {
     assert_eq!(204, a.there(0..204));
 }
 
+/// A run that begins while the files are being deleted sees some of them gone. They are one question
+/// with the rest once that is gone too, and one answer is for all of it.
+#[tokio::test]
+async fn a_question_grows_with_what_goes_missing_before_the_answer() {
+    let (a, b) = pair_of(100, true, true).await;
+    b.remove(0..49);
+    asks(&b.run(&[&a]).await, BlockKind::Deletions, BlockSide::Devices, 49);
+    b.remove(49..100);
+    asks(&b.run(&[&a]).await, BlockKind::Wipe, BlockSide::Devices, 100);
+    assert_eq!(None, a.run(&[&b]).await);
+    assert_eq!((100, 0), (a.there(0..100), b.there(0..100)));
+    b.restore();
+    assert_eq!(None, b.run(&[&a]).await);
+    assert_eq!(100, b.there(0..100));
+
+    // Deleted there, by a device that asks nobody.
+    let (a, b) = pair_of(100, true, false).await;
+    b.remove(0..49);
+    b.run(&[&a]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 49);
+    b.remove(49..100);
+    b.run(&[&a]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Wipe, BlockSide::Device, 100);
+    assert_eq!(100, a.there(0..100));
+    a.approve();
+    assert_eq!(None, a.run(&[&b]).await);
+    assert_eq!(0, a.there(0..100));
+}
+
 #[tokio::test]
 async fn files_put_back_by_hand_end_the_stop() {
     let (a, b) = pair_of(100, true, true).await;

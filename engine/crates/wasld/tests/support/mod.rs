@@ -380,6 +380,8 @@ pub async fn share_many(a: &Device, b: &Device, n: usize) {
         std::fs::write(a.path(&format!("many-{i}.txt")), format!("text of {i}")).unwrap();
     }
     has(b, &[a, b], n).await;
+    // The runs their coming started are over before anything is deleted.
+    some_rounds(&[a, b]).await;
 }
 
 /// Waits until `d` has `n` of them.
@@ -411,25 +413,27 @@ pub async fn folder_id(d: &Device) -> String {
     s.pairs[0].pair.id.clone()
 }
 
-/// Waits until `d` stops to ask, and returns how many files it is about. Twice the same: a run that
-/// was on while the files went saw only some of them go.
-pub async fn asks(d: &Device, all: &[&Device]) -> u32 {
+/// Waits until `d` stops to ask about `n` files. A run that began while they were being deleted asks
+/// about the ones gone by then, and the next one about all of them.
+pub async fn asks(d: &Device, all: &[&Device], n: u32) {
     let id = &folder_id(d).await;
-    let last = &std::sync::atomic::AtomicU32::new(0);
-    eventually(&format!("a question on {}", d.name), all, || async {
-        for d in all {
-            d.sync_now().await;
-        }
-        let c = d.client().await;
-        let held = c.pair(id).await.ok()??.status.pending_approval;
-        let review = c.deletion_review(id).await;
-        if let (true, Err(e)) = (held, &review) {
-            panic!("no review: {e}");
-        }
-        let review = review.ok().filter(|_| held)?;
-        let n = review.files_on_device + review.files_on_other_devices;
-        (last.swap(n, std::sync::atomic::Ordering::Relaxed) == n).then_some(n)
-    })
+    eventually(
+        &format!("a question about {n} files on {}", d.name),
+        all,
+        || async {
+            for d in all {
+                d.sync_now().await;
+            }
+            let c = d.client().await;
+            let held = c.pair(id).await.ok()??.status.pending_approval;
+            let review = c.deletion_review(id).await;
+            if let (true, Err(e)) = (held, &review) {
+                panic!("no review: {e}");
+            }
+            let review = review.ok().filter(|_| held)?;
+            (review.files_on_device + review.files_on_other_devices == n).then_some(())
+        },
+    )
     .await
 }
 
