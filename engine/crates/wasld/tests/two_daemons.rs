@@ -352,7 +352,7 @@ async fn arrives(from: &Device, to: &Device, name: &str, body: &[u8]) {
 async fn many_deletions_on_one_device_wait_for_an_answer_on_it() {
     let (_root, a, mut b) = two().await;
     share_many(&a, &b, 100).await;
-    remove_many(&b, 100);
+    remove_many(&b, 100).await;
     assert_eq!(100, asks(&b, &[&a, &b]).await);
     some_rounds(&[&a, &b]).await;
     assert_eq!((100, 0), (how_many(&a), how_many(&b)));
@@ -365,7 +365,7 @@ async fn many_deletions_on_one_device_wait_for_an_answer_on_it() {
     has(&b, &[&a, &b], 100).await;
     assert!(!c.pair(id).await.unwrap().unwrap().status.pending_approval);
 
-    remove_many(&a, 85);
+    remove_many(&a, 85).await;
     assert_eq!(85, asks(&a, &[&a, &b]).await);
     a.client().await.approve_once(&folder_id(&a).await).await.unwrap();
     has(&b, &[&a, &b], 15).await;

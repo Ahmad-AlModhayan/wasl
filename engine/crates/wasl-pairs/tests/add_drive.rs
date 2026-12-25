@@ -1272,9 +1272,11 @@ async fn a_stop_or_a_pause_while_the_devices_sync_leaves_drive_alone() {
         let lists = drive.calls("List");
         a.run(Trigger::Manual).await;
         assert!(a.env.when_devices_sync.lock().unwrap().is_none(), "{why}");
-        assert!(
-            !a.files().contains_key("gone.txt"),
-            "{why}: the devices part went through"
+        // A stop ends the devices part too. Only written down, as here, a pause is for the next run.
+        assert_eq!(
+            why == "stop",
+            a.files().contains_key("gone.txt"),
+            "{why} {partial}"
         );
         assert_eq!(1, drive.calls("List") - lists, "{why} {partial}");
         assert!(on_drive(&drive).contains_key("gone.txt"), "{why} {partial}");

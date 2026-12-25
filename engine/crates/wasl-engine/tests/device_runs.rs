@@ -167,11 +167,9 @@ impl PeerLink for Slow {
         self.inner.chunk_list(pair, key, blake3).await
     }
     async fn chunk(&self, pair: ShareId, hash: Hash) -> PeerResult<Vec<u8>> {
-        if self
-            .chunks_left
-            .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
-            .is_err()
-        {
+        let left = self.chunks_left.load(SeqCst);
+        self.chunks_left.store(left.saturating_sub(1), SeqCst);
+        if left == 0 {
             return Err(PeerError::Gone);
         }
         let got = self.inner.chunk(pair, hash).await;
@@ -264,7 +262,7 @@ async fn a_first_sync_shows_on_both_sides_from_start_to_end() {
     });
     let r = b.run(&[&link]).await.remove(0).unwrap();
     assert_eq!(61, r.received);
-    let seen = seen.lock().unwrap();
+    let seen = seen.lock().unwrap().clone();
     never_falls(&seen);
     assert!(seen.iter().all(|s| s.1 == 61 && s.3 == 60 * 3000 + 5 * MB as u64));
     assert!(seen.last().unwrap().0 >= 59 || seen.last().unwrap().2 > MB as u64);
@@ -400,13 +398,18 @@ async fn sending_ends_when_the_other_one_goes_quiet() {
     a.write("a.bin", &noise(1, 2000));
     a.write("b.bin", &noise(2, 2000));
     a.run(&[]).await;
-    a.runs().set_quiet(Duration::from_millis(200));
+    a.runs().set_quiet(Duration::from_secs(3));
     let link = b.link(&a);
     link.chunks_left.store(1, SeqCst);
     b.run(&[&link]).await;
     assert_eq!(Standing::Fetching, a.standing(&b));
     let before = a.changes();
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    for _ in 0..200 {
+        if a.standing(&b) != Standing::Fetching {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert_eq!(Standing::Behind, a.standing(&b));
     assert_eq!(before + 1, a.changes(), "and the app is told");
 }

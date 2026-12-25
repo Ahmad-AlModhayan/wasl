@@ -393,11 +393,16 @@ pub async fn has(d: &Device, all: &[&Device], n: usize) {
     .await;
 }
 
-/// Deletes the first `n` of them on `d`.
-pub fn remove_many(d: &Device, n: usize) {
+/// Deletes the first `n` of them on `d`, all between two runs: one that looks at the folder meanwhile
+/// would find a few gone, which is no reason to ask, and then the rest.
+pub async fn remove_many(d: &Device, n: usize) {
+    let (c, id) = (d.client().await, folder_id(d).await);
+    c.set_paused(&id, true, None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
     for i in 0..n {
         std::fs::remove_file(d.path(&format!("many-{i}.txt"))).unwrap();
     }
+    c.set_paused(&id, false, None).await.unwrap();
 }
 
 /// The ID `d` gave the folder: the device that joins makes its own.

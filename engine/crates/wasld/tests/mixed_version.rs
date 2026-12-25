@@ -611,7 +611,7 @@ async fn many_deletions_with_the_previous_release_are_asked_about_on_this_one() 
     let (_root, old, new) = mixed().await;
     let both = [&old, &new];
     share_many(&old, &new, 204).await;
-    remove_many(&old, 170);
+    remove_many(&old, 170).await;
     assert_eq!(170, asks(&new, &both).await);
     some_rounds(&both).await;
     assert_eq!(204, how_many(&new));
@@ -622,7 +622,7 @@ async fn many_deletions_with_the_previous_release_are_asked_about_on_this_one() 
     has(&old, &both, 204).await;
     assert_eq!(204, how_many(&new));
 
-    remove_many(&old, 170);
+    remove_many(&old, 170).await;
     assert_eq!(170, asks(&new, &both).await);
     c.approve_once(id).await.unwrap();
     has(&new, &both, 34).await;
