@@ -239,6 +239,29 @@ impl Store {
         Ok(())
     }
 
+    /// The person stopped the run: every answer it didn't carry out ends, wherever the files are, and the
+    /// questions are there again. Returns whether there was one.
+    pub fn take_answers_back(&self, pair_id: &str) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut holds = load(&tx, pair_id)?;
+        let mut any = holds.here_answer.take().is_some();
+        if any {
+            turn(&tx, pair_id, HERE, ANSWERED, ASKED)?;
+        }
+        for (peer, reading) in &mut holds.from {
+            if reading.answer.take().is_some() {
+                any = true;
+                begin_again(&tx, pair_id, peer, reading.begun)?;
+                turn(&tx, pair_id, peer, ANSWERED, ASKED)?;
+            }
+        }
+        if any {
+            save(&tx, pair_id, &holds)?;
+        }
+        tx.commit()?;
+        Ok(any)
+    }
+
     /// The files and folders a stop is about that nobody answered.
     pub fn asked_about(&self, pair_id: &str, at: &StopAt) -> Result<HashSet<String>> {
         held(&self.conn, pair_id, at.peer(), ASKED)

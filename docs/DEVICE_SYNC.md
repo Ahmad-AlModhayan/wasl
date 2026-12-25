@@ -268,7 +268,8 @@ would empty a folder that was synced before, asks once before it does. The limit
 - **An answer is for the stop that was shown.** Wasl keeps the names of the files each stop is about, and
   which stop the person sees. **Yes** (`approve_once`) is for those files and no others: whatever went
   missing since is counted by itself and asked about if it is too much. With several stops, the next one is
-  shown after the first has its answer. An answer ends with the run it was given for.
+  shown after the first has its answer. An answer ends with the run it was given for: a stop or
+  a pause before that run carried it out puts the question back.
 - **Which stop the person saw.** Each stop has an id made from its files (`stop_id`, on the review and on the
   stored stop), and an app sends it back with the answer. If the stop is another one by now, nothing is
   approved or restored, and the answer is `refused.stop_changed`. An app that sends none (0.5.0) answers the
@@ -279,7 +280,7 @@ would empty a folder that was synced before, asks once before it does. The limit
 - **Yes** records or carries out the deletions. **Restore** brings back what is gone from here, from a
   device that has it, and makes a version newer than the deletion of what is still here, so it goes back to
   the others. A device that is away does its part when it is back, and what it deleted can be looked at and
-  answered meanwhile. Files put back by hand end the question by themselves.
+  answered meanwhile (a stop or a pause of the folder before then puts that question back too). Files put back by hand end the question by themselves.
 - **The mark.** Each deletion a person said yes to is marked, and the mark goes along on the index page
   (`asked`: the positions of those entries, left out when there are none). A device that reads a marked
   deletion doesn't count it, and passes the mark on. A file that is back loses its mark.

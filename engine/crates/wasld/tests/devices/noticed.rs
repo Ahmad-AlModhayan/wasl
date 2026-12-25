@@ -146,7 +146,8 @@ async fn a_change_without_an_event_is_found_by_a_look_at_the_folder() {
     );
     assert_eq!(1, changed.unwrap());
     assert!(a.daemon.engine.changed_since_last_sync("quiet").is_some());
-    within("the look starts a sync", Duration::from_secs(15), || {
+    // Looks come 2, 4, 8 and 16 seconds apart, and the folder may have been at rest for a while.
+    within("the look starts a sync", Duration::from_secs(40), || {
         runs() > before
     })
     .await
@@ -194,4 +195,20 @@ async fn files_that_wait_for_an_answer_start_no_sync_after_sync() {
     assert!(runs() <= before + 1, "{before} syncs, then {}", runs());
     assert_eq!((asked, look), (id(), differs()));
     assert_eq!((40, 100), (files_in(&ra), files_in(&rb)));
+    // Meanwhile the folder goes on as any other: what is new here is there soon.
+    std::fs::write(ra.join("new.mp3"), "new").unwrap();
+    within("a new file", Duration::from_secs(10), || {
+        rb.join("new.mp3").exists()
+    })
+    .await
+    .unwrap();
+    // The answer starts a sync by itself, and the other device follows: no look is due by now.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let before = runs();
+    a.daemon.engine.approve_once("asked").unwrap();
+    within("the yes", Duration::from_secs(5), || files_in(&rb) == 41)
+        .await
+        .unwrap();
+    assert!(runs() > before);
+    assert_eq!(None, id());
 }

@@ -1493,6 +1493,14 @@ async fn names_that_clash_are_a_problem_that_names_them() {
     let v: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
     assert_eq!("needs_you", v["pairs"][0]["problem"]);
     assert_eq!("folder.names_clash", v["pairs"][0]["words"]["key"]);
+
+    // Beside a question about deletions: both are listed.
+    *d.fake.photos_run.lock().unwrap() = Some((RunStatus::Blocked, wasl_proto::ErrorKind::Other, clash));
+    let r = wasl(d.dir.path(), "en", &["problems", "--json"]).await;
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    let listed = |i: usize| v["pairs"][i]["problem"].as_str().unwrap_or_default().to_owned();
+    assert_eq!(["blocked", "needs_you"], [listed(0), listed(1)], "{}", r.stdout);
+    assert_eq!("folder.names_clash", v["pairs"][1]["words"]["key"]);
 }
 
 /// A run's cause stays out of the line but shows behind `--details`, redacted; a partial run says how

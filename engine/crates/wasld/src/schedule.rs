@@ -27,7 +27,8 @@
 //! A run that is skipped (its conditions, device sync off), fails, is blocked or is cancelled takes
 //! nothing, and the pair waits `Timing::skip_wait` before it tries again. A partial run takes what
 //! was seen before it and also waits, so its failed items are not retried on every tick (one between
-//! devices that names its cause doesn't: it has a pause of its own, and the rest goes on). Each run in
+//! devices that names its cause doesn't: it has a pause of its own, and the rest goes on). So does one in
+//! a folder without Drive that stops to ask about deletions: the rest of its work is done. Each run in
 //! a row that fails, is blocked or is cancelled waits longer ([`backoff`]), also once the retries
 //! below have given up; a run that succeeds, a change to the pair, an approval or signing in again
 //! ends the wait ([`Standing`]).
@@ -183,6 +184,8 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
     let started: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let looks = Looks::default();
     let mut checks = Checks::default();
+    // Per folder, the answers about deletions between devices that have had a run started for them.
+    let mut answered: HashMap<String, HashSet<String>> = HashMap::new();
     let mut watchers: HashMap<String, Watching> = HashMap::new();
     // Watchers on their way, each with the folder it is for.
     let mut starting: HashMap<String, (String, mpsc::Receiver<Option<Watching>>)> = HashMap::new();
@@ -264,6 +267,11 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
             if daemon.engine.is_running(&p.id) || lock(&started).contains(&p.id) {
                 continue;
             }
+            // The person is waiting for what they answered: no wait holds it back.
+            let answer = runs_on_its_own(p) && newly_answered(&mut answered, &p.id, answers(&daemon, p));
+            if answer {
+                lock(&retry_at).remove(&p.id);
+            }
             let mut back = false;
             {
                 let mut waiting = lock(&retry_at);
@@ -295,7 +303,10 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
             // before it: not its interval, not a change. One that synced in part, with some of its
             // devices, still runs for a change: that is for the others.
             let retry = timing.retry.plan(&p.status).filter(|_| runs_on_its_own(p));
-            let trigger = if retry.is_some_and(|r| r.next_at.is_none_or(|at| now_ms >= at)) {
+            let trigger = if answer {
+                // Nothing in the folder changes to start it.
+                Some(Trigger::Instant)
+            } else if retry.is_some_and(|r| r.next_at.is_none_or(|at| now_ms >= at)) {
                 Some(Trigger::Schedule)
             } else if runs_on_its_own(p) && daemon.drive_start_due(p) {
                 // Its sync with devices has ended, however that went: Drive's turn.
@@ -337,6 +348,7 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                 let (ch, retry) = (changed.clone(), retry_at.clone());
                 let (skip_wait, policy) = (timing.skip_wait, timing.retry);
                 let as_of = Standing::of(p, &no_sign_in);
+                let only_devices = p.route == wasl_core::Route::Devices;
                 let _started = Started(started.clone(), id.clone());
                 tokio::spawn(async move {
                     let _started = _started;
@@ -349,7 +361,11 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                     let in_part = outcome.status == RunStatus::Partial
                         && (outcome.error_kind.is_some_and(named)
                             || outcome.message.as_deref().is_some_and(clash));
+                    // Between devices only, a run that stops to ask did the rest of its work: what is left
+                    // waits for the answer, and the next change counts at once.
+                    let asks = only_devices && outcome.status == RunStatus::Blocked;
                     let retried = in_part
+                        || asks
                         || outcome.status == RunStatus::Failed
                             && outcome.error_kind.is_some_and(ErrorKind::transient)
                             && d.store
@@ -508,6 +524,35 @@ impl Looks {
         }
         known
     }
+}
+
+/// The answers about deletions between devices that wait in `p` for a run to carry them out: the device
+/// each is about, or "" for files gone from here.
+fn answers(daemon: &Daemon, p: &Pair) -> HashSet<String> {
+    if p.route == wasl_core::Route::Drive {
+        return HashSet::new();
+    }
+    let holds = daemon.store.lock().device_holds(&p.id).unwrap_or_default();
+    let from = holds.from.into_iter().filter(|(_, r)| r.answer.is_some());
+    let here = holds.here_answer.map(|_| String::new());
+    from.map(|(d, _)| d).chain(here).collect()
+}
+
+/// Whether there is an answer no run was started for. One about a device that is away stays until that
+/// is back, and starts no run after run.
+fn newly_answered(
+    started: &mut HashMap<String, HashSet<String>>,
+    id: &str,
+    answers: HashSet<String>,
+) -> bool {
+    let new = started
+        .get(id)
+        .map_or(!answers.is_empty(), |s| !answers.is_subset(s));
+    match answers.is_empty() {
+        true => started.remove(id),
+        false => started.insert(id.to_owned(), answers),
+    };
+    new
 }
 
 /// When each watched folder is looked over for changes its watcher missed.
@@ -685,7 +730,9 @@ fn after_run(
     retried: bool,
 ) -> bool {
     match outcome.status {
-        RunStatus::Success | RunStatus::Partial => {
+        RunStatus::Success | RunStatus::Partial | RunStatus::Blocked
+            if retried || outcome.status != RunStatus::Blocked =>
+        {
             if let Some(seen) = seen {
                 seen.taken_by_run(start);
             }
@@ -932,6 +979,21 @@ mod tests {
         assert_eq!(34, began[0], "half a minute after its last events");
         assert!((3..=6).contains(&began.len()), "{began:?}");
         assert!(*began.last().unwrap() < 1800, "{began:?}");
+    }
+
+    #[test]
+    fn an_answer_starts_one_run() {
+        let mut started = HashMap::new();
+        let mut each =
+            |a: &[&str]| newly_answered(&mut started, "p", a.iter().map(|d| (*d).to_owned()).collect());
+        assert!(!each(&[]));
+        assert!(each(&["away"]));
+        assert!(!each(&["away"]), "its device is away, and the answer stays");
+        assert!(each(&["away", ""]), "a second one");
+        assert!(!each(&["away"]));
+        assert!(each(&["other"]), "one went and another came between two looks");
+        assert!(!each(&[]));
+        assert!(each(&["other"]));
     }
 
     #[test]

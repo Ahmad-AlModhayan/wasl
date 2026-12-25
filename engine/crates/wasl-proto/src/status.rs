@@ -387,6 +387,7 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
         needs.push(say("folder.needs_approval", &values, None));
         // The other thing a sync between devices can leave to the person, in the same run.
         if ran == Some(RunStatus::Blocked)
+            && (pair.route == crate::Route::Devices || st.only_drive_waits())
             && let Some(names) = raw.and_then(words::names_clash)
         {
             needs.push(say("folder.names_clash", &values.clone().file(names), raw));
