@@ -1882,7 +1882,7 @@ mod tests {
     #[test]
     fn what_the_devices_have_moves_a_folder_that_would_read_up_to_date() {
         let p = Pair {
-            route: Route::Devices,
+            route: crate::Route::Devices,
             ..pair()
         };
         let there = || {

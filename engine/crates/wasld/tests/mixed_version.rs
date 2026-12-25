@@ -664,11 +664,7 @@ async fn progress_and_up_to_date_hold_with_the_previous_release() {
         ("speed_limit_down", &old, &new, "to-new.bin"),
     ] {
         c.set_setting(key, "524288").await.unwrap();
-        std::fs::write(
-            from.path(name),
-            body(name.len() as u32 + u32::from(name == "to-old.bin")),
-        )
-        .unwrap();
+        std::fs::write(from.path(name), body(name.bytes().map(u32::from).sum())).unwrap();
         let (mut sending, mut fetching) = (0, 0);
         for _ in 0..300 {
             let now = c.status().await.unwrap().pairs.remove(0);

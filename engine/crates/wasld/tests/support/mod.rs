@@ -406,9 +406,11 @@ pub async fn folder_id(d: &Device) -> String {
     s.pairs[0].pair.id.clone()
 }
 
-/// Waits until `d` stops to ask, and returns how many files it is about.
+/// Waits until `d` stops to ask, and returns how many files it is about. Twice the same: a run that
+/// was on while the files went saw only some of them go.
 pub async fn asks(d: &Device, all: &[&Device]) -> u32 {
     let id = &folder_id(d).await;
+    let last = &std::sync::atomic::AtomicU32::new(0);
     eventually(&format!("a question on {}", d.name), all, || async {
         for d in all {
             d.sync_now().await;
@@ -420,7 +422,8 @@ pub async fn asks(d: &Device, all: &[&Device]) -> u32 {
             panic!("no review: {e}");
         }
         let review = review.ok().filter(|_| held)?;
-        Some(review.files_on_device + review.files_on_other_devices)
+        let n = review.files_on_device + review.files_on_other_devices;
+        (last.swap(n, std::sync::atomic::Ordering::Relaxed) == n).then_some(n)
     })
     .await
 }
