@@ -310,7 +310,7 @@ pub struct RunEvent {
     pub at: i64,
     pub level: EventLevel,
     /// `UPLOAD`, `DOWNLOAD`, `EXPORT`, `DELETE_LOCAL`, `DELETE_REMOTE`, `CONFLICT`, `MKDIR`, `SKIP`,
-    /// `ERROR`, `BLOCKED`, `INFO`, as in 1.1.4.
+    /// `ERROR`, `BLOCKED`, `INFO`, as in 1.1.4; `KEPT_BOTH` for a file changed on two devices.
     pub action: String,
     pub key: Option<String>,
     pub message: String,
@@ -334,7 +334,7 @@ impl RunEvent {
     }
 }
 
-/// A file changed on both sides (SRS FR-F4).
+/// A file changed on both sides, here and on Drive or on another device (SRS FR-F4).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct ConflictRecord {
@@ -349,6 +349,15 @@ pub struct ConflictRecord {
     pub message: String,
     pub resolved: bool,
     pub resolved_at: Option<i64>,
+    /// The other side is another of the person's devices, not Drive.
+    #[serde(default)]
+    #[cfg_attr(feature = "ffi", uniffi(default = false))]
+    pub between_devices: bool,
+    /// The name of the device the other version came from. `None` when several others have the folder:
+    /// which of them changed the file isn't known then. Only with `between_devices`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub other_device: Option<String>,
 }
 
 /// Where a changeset is in its life.

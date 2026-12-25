@@ -4666,6 +4666,8 @@ async fn a_code_leads_to_this_device_the_way_that_was_chosen() {
 
 // macOS has no loopback address but 127.0.0.1.
 #[cfg(not(target_os = "macos"))]
+#[path = "devices/kept.rs"]
+mod kept;
 #[path = "devices/news.rs"]
 mod news;
 #[path = "devices/noticed.rs"]

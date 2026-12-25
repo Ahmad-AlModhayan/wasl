@@ -492,6 +492,14 @@ falling back to English.
 - Arabic (many): {count} ملفًا في {folder} تغيّرت في مكانين وتحتاج إلى اختيارك.
 - Arabic (other): {count} ملف في {folder} تغيّرت في مكانين وتحتاج إلى اختيارك.
 
+## `run.kept_both`
+
+- Note: A line in a run's log, for a folder that syncs between the person's devices. {file} is the file's name; the word conflict is part of the second file's name and stays in English.
+- Values: file
+- Fix: none
+- English: {file} was changed on two devices, so Wasl kept both versions. One of them has "conflict" in its name.
+- Arabic: تغيّر {file} على جهازين، فاحتفظ وصل بالنسختين. في اسم إحداهما كلمة «conflict».
+
 ## `run.partial`
 
 - Note: Shown after a run that finished with some items failing. {count} is how many items failed; Details has the first cause.

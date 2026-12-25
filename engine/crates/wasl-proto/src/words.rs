@@ -814,6 +814,16 @@ pub const ENTRIES: &[Entry] = &[
         &[Folder, Count],
         "Open conflicts wait for the person. {count} is the number of files.",
     ),
+    e(
+        "run.kept_both",
+        Forms::single(
+            "{file} was changed on two devices, so Wasl kept both versions. One of them has \"conflict\" in its name.",
+        ),
+        Forms::single("تغيّر {file} على جهازين، فاحتفظ وصل بالنسختين. في اسم إحداهما كلمة «conflict»."),
+        None,
+        &[File],
+        "A line in a run's log, for a folder that syncs between the person's devices. {file} is the file's name; the word conflict is part of the second file's name and stays in English.",
+    ),
     // ---- a run that finished but not every item synced
     e(
         "run.partial",
@@ -3559,6 +3569,8 @@ pub const EVENT_FILE_GONE: &str = "FILE_GONE";
 pub const EVENT_NAME_REFUSED: &str = "NAME_REFUSED";
 /// The action of a run event for a name left out because another item there has the same one.
 pub const EVENT_NAME_CLASH: &str = "NAME_CLASH";
+/// A file changed on two devices, of which both versions are in the folder now.
+pub const EVENT_KEPT_BOTH: &str = "KEPT_BOTH";
 
 /// The entry that words a run event of this `action` code, for the codes that are failures people
 /// act on; `None` for the routine ones (`UPLOAD`, `SKIP`, …). Typed: the code is the engine's.
@@ -3567,6 +3579,7 @@ pub fn event_key(action: &str) -> Option<&'static str> {
         EVENT_FILE_GONE => Some("error.file_gone"),
         EVENT_NAME_REFUSED => Some("error.name_refused"),
         EVENT_NAME_CLASH => Some("run.name_clash"),
+        EVENT_KEPT_BOTH => Some("run.kept_both"),
         _ => None,
     }
 }

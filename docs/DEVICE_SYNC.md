@@ -161,6 +161,9 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
     winner deterministically on every device (newer mtime, then higher device ID), the loser is
     kept as a conflict copy, and the merged vv plus one tick of the resolving device dominates
     both, so every device resolves it the same way exactly once.
+    The device that makes the copy writes the conflict down and asks its person which one to keep,
+    as for a conflict with Drive; the others say nothing. It is settled by itself once one of the
+    two files is deleted or renamed, on any device.
 - **Renames and moves**: a key that disappears and a key that appears in the same scan with the
   same hash are one move; on a peer, a move whose content hash is already present locally is
   applied as a local rename (no transfer). On Drive the file id is stable across renames, so a

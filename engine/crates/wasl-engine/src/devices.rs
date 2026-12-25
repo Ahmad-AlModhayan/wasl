@@ -30,7 +30,7 @@ use wasl_ignore::{FileKind, IgnoreRules};
 use wasl_net::{DeviceId, IndexPage, Offer, PeerError, PeerLink, PeerResult, PeerService, ShareId};
 use wasl_proto::words::{Lang, Values};
 use wasl_proto::{Note, PlanReason, ReasonWords};
-use wasl_store::{OLD_INDEX_LIMIT, OVERWRITTEN, Pair, ScanNotes, SharedStore, Store};
+use wasl_store::{ConflictRecord, OLD_INDEX_LIMIT, OVERWRITTEN, Pair, ScanNotes, SharedStore, Store};
 
 use crate::apply::{Apply, remove_folder};
 use crate::engine::{Preview, PreviewWatch};
@@ -118,6 +118,8 @@ pub struct PullReport {
     pub renamed: usize,
     /// Conflicts resolved here (the losing content kept as a copy or binned).
     pub conflicts: usize,
+    /// The files of which two versions are in the folder now: the one of each that has the name.
+    pub kept_both: Vec<String>,
     /// Changes left for later: the local file changed since the last scan, or a step failed.
     pub deferred: usize,
     /// Of those, the ones a program on this device has open, by their names here.
@@ -169,6 +171,8 @@ pub struct DeviceSync {
     me: DeviceId,
     clock: Arc<dyn Clock>,
     mode: ConflictMode,
+    /// The other device, when the folder is shared with one ([`DeviceSync::with_other_device`]).
+    other_device: Option<String>,
     /// The rules the last scan compiled, rule files included.
     rules: Mutex<Option<Arc<IgnoreRules>>>,
     /// Most entries and bytes one pull collects from a peer.
@@ -198,11 +202,19 @@ impl DeviceSync {
             me,
             clock,
             mode,
+            other_device: None,
             rules: Mutex::new(None),
             pull_limit: (MAX_PULL_ENTRIES, MAX_PULL_BYTES),
             #[cfg(any(test, feature = "test-support"))]
             fault: None,
         }
+    }
+
+    /// The name of the one other device that has the folder. With several, a version doesn't say which
+    /// of them made it, and none is named.
+    pub fn with_other_device(mut self, name: Option<String>) -> Self {
+        self.other_device = name;
+        self
     }
 
     /// Test seam: stops a pull where `fault` says, as if the process had died there.
@@ -569,6 +581,7 @@ impl DeviceSync {
                     },
                 )?;
                 save_unused(&s, &pair_id, &unused, now)?;
+                settle_conflicts(&s, fs.as_ref(), &pair_id, &index, now)?;
                 s.remove_setting(&arriving_key(&pair_id))?;
                 s.remove_setting(&renaming_key(&pair_id))?;
             }
@@ -1327,7 +1340,14 @@ impl DeviceSync {
                     copy_key,
                 } => {
                     let r = self
-                        .resolve(&mut index, &key, &winner, copy_key.as_deref(), &mut changed)
+                        .resolve(
+                            &mut index,
+                            &key,
+                            &winner,
+                            copy_key.as_deref(),
+                            &mut changed,
+                            &mut report,
+                        )
                         .await;
                     match r {
                         Ok(put_aside) => {
@@ -1392,6 +1412,7 @@ impl DeviceSync {
             let since = (report.deferred == 0).then_some(since);
             let keys = (changed.as_slice(), dropped.as_slice());
             s.save_pull(&self.pair.id, &index, keys, &peer, since, report.news())?;
+            settle_conflicts(&s, self.fs.as_ref(), &self.pair.id, &index, self.clock.now_ms())?;
             if !made_again.is_empty() || !moved.is_empty() {
                 let now = self.clock.now_ms();
                 unused.extend(load_unused(&s, &self.pair.id, now)?);
@@ -2302,6 +2323,7 @@ impl DeviceSync {
                     ..v.clone()
                 };
                 record_file(index, &copy, version, &installed, since);
+                report.kept_both.push(key.to_owned());
             }
             self.keep_folder(index, key, v, waiting, report)
         }
@@ -2482,6 +2504,7 @@ impl DeviceSync {
         winner: &Version,
         copy_key: Option<&str>,
         changed: &mut Vec<String>,
+        report: &mut PullReport,
     ) -> Result<bool, Deferred> {
         if self.unused_here(key, winner).map_err(later)? {
             return Ok(false); // Nothing of anyone's to keep.
@@ -2506,6 +2529,12 @@ impl DeviceSync {
                     .map_err(|_| Deferred::Later)?
                 {
                     return Err(Deferred::Later);
+                }
+                report.kept_both.push(key.to_owned());
+                // Before anything else can stop this pull: by the next one, the copy is a file like
+                // any other. A folder that takes the name leaves nothing to choose between.
+                if !winner.is_dir {
+                    self.ask_which(key, &self.lp(copy)).map_err(later)?;
                 }
                 // The copy is a new file here, with the losing content. Its vector descends from
                 // whatever the index held at that name (an earlier copy's tombstone), so no old
@@ -2540,6 +2569,31 @@ impl DeviceSync {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// Writes down that `key` was changed here and on another device: this device's version is now at
+    /// `copy`, and the other one gets the name.
+    fn ask_which(&self, key: &str, copy: &str) -> Result<()> {
+        let theirs = self.other_device.as_deref().unwrap_or("another device");
+        let c = ConflictRecord {
+            id: new_id(self.clock.as_ref()),
+            pair_id: self.pair.id.clone(),
+            key: key.to_owned(),
+            detected_at: self.clock.now_ms(),
+            policy: self.pair.conflict_policy,
+            local_copy_rel: Some(copy.to_owned()),
+            remote_file_id: None,
+            message: format!(
+                "Changed here and on {theirs}. This device's version is kept as \"{}\"; the other one has the original name.",
+                name_of(copy)
+            ),
+            resolved: false,
+            resolved_at: None,
+            between_devices: true,
+            other_device: self.other_device.clone(),
+        };
+        self.store.lock().add_conflict(&c)?;
+        Ok(())
     }
 
     /// `copy`, or `copy` numbered (`f (conflict 1a2b 9f3c07d2 2).txt`) when something already holds
@@ -3001,6 +3055,20 @@ fn live_copies<'a>(index: &Index, texts: &HashSet<&'a str>) -> HashMap<&'a str, 
         }
     }
     copies
+}
+
+/// Settles what nobody needs to be asked any more ([`Store::settle_device_conflicts`]): `index` says
+/// which files are here.
+fn settle_conflicts(s: &Store, fs: &dyn LocalFs, pair_id: &str, index: &Index, now: i64) -> Result<()> {
+    let live = |key: &str| index.get(key).is_some_and(|v| !v.deleted);
+    s.settle_device_conflicts(pair_id, now, |c| {
+        let copy = c.local_copy_rel.as_deref().unwrap_or_default();
+        // Asked of the disk when the index has no such key: a name this disk can't hold is mapped, and a
+        // copy that a program has open isn't in the index yet.
+        let there = live(copy) || !matches!(fs.stat(copy), Ok(None));
+        (live(&c.key), there)
+    })?;
+    Ok(())
 }
 
 fn name_of(rel: &str) -> &str {
