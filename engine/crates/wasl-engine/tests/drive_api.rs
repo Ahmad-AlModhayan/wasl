@@ -905,6 +905,11 @@ async fn an_item_in_several_folders_stays_after_an_upgrade_and_follows_the_chang
         let conn = rusqlite::Connection::open(&old).unwrap();
         // Refused when the column isn't there.
         let _ = conn.execute("ALTER TABLE drive_nodes DROP COLUMN other_parents_json", []);
+        conn.execute_batch(
+            "ALTER TABLE conflicts DROP COLUMN between_devices; ALTER TABLE conflicts DROP COLUMN other_device;
+             ALTER TABLE conflicts DROP COLUMN both_here; ALTER TABLE conflicts DROP COLUMN awaited;",
+        )
+        .unwrap();
         conn.pragma_update(None, "user_version", 18).unwrap();
     }
 

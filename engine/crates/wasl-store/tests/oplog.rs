@@ -287,6 +287,18 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
         before.remove("drive_nodes").unwrap().1,
         after.remove("drive_nodes").unwrap().1
     );
+    // Schema v20 adds the columns of a conflict between devices: what was there is one with Drive.
+    let (was, is) = (
+        before.remove("conflicts").unwrap(),
+        after.remove("conflicts").unwrap(),
+    );
+    let with_drive = |r: &String| {
+        format!(
+            "{}, Integer(0), Null, Integer(0), Null]",
+            r.strip_suffix(']').unwrap()
+        )
+    };
+    assert_eq!(was.1.iter().map(with_drive).collect::<Vec<_>>(), is.1);
     // agent_changesets gained a column; its rows are compared above.
     before.remove("agent_changesets");
     after.remove("agent_changesets");
