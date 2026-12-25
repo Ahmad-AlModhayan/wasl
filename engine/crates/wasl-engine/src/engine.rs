@@ -551,7 +551,19 @@ impl Engine {
     pub fn cancel(&self, pair_id: &str) {
         self.stop_waiting(|id| id == pair_id);
         self.device_runs().stop(pair_id);
-        let _ = self.store.lock().drop_waiting_start(pair_id);
+        let s = self.store.lock();
+        let _ = s.drop_waiting_start(pair_id);
+        // A run takes an answer back that it didn't come to. Without one, the answer waits for a device that
+        // is away, or a folder that isn't there: the question is there again at once.
+        if !self.pair_locks().is_held(pair_id)
+            && s.take_answers_back(pair_id).unwrap_or(false)
+            && let Ok(Some(pair)) = s.get_pair(pair_id)
+        {
+            let _ = crate::devices::settle_stop(&s, &pair, &PlanSummary::default(), self.clock.now_ms());
+        }
+        drop(s);
+        // Also one that began just now, with the answer in its hands.
+        self.device_runs().stop(pair_id);
         if let Some(a) = self.active.lock().unwrap_or_else(|p| p.into_inner()).get(pair_id) {
             a.cancel.cancel();
         }

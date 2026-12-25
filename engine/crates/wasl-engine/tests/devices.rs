@@ -684,7 +684,7 @@ async fn quic_pair(a: &Device, b: &Device) -> (Endpoint, Endpoint, wasl_net::Qui
 /// how much travels compressed depends on how loaded the machine is (#85). One at a time, a slot
 /// is always free.
 struct OneChunkAtATime {
-    link: wasl_net::QuicLink,
+    link: Box<dyn PeerLink>,
     turn: tokio::sync::Mutex<()>,
 }
 
@@ -757,7 +757,7 @@ async fn text_travels_compressed_media_raw_and_the_files_are_identical() {
     b.sync.scan().await.unwrap();
     b.sync
         .pull(&OneChunkAtATime {
-            link: link.clone(),
+            link: Box::new(link.clone()),
             turn: Default::default(),
         })
         .await
@@ -5039,4 +5039,223 @@ async fn files_with_the_longest_names_come_from_another_device() {
     a.pull_from(&b).await;
     assert_eq!(4, a.files().len());
     assert_eq!(1, b.bin_count(), "the first version of the edited file");
+}
+
+/// The folder was moved away, or its drive unplugged: that is what is said, and it isn't everything in
+/// it deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_is_gone_says_so_and_nothing_is_deleted_elsewhere() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("one.txt", b"one");
+    a.write("sub/two.txt", b"two");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    let both = b.files();
+    assert_eq!(2, both.len());
+
+    let away = a.root.with_file_name("moved");
+    std::fs::rename(&a.root, &away).unwrap();
+    for _ in 0..2 {
+        let e = a.sync.scan().await.unwrap_err();
+        assert_eq!(wasl_core::ErrorKind::FolderMissing, e.kind(), "{e}");
+        b.pull_from(&a).await;
+        assert_eq!(both, b.files());
+    }
+    std::fs::rename(&away, &a.root).unwrap();
+    assert_eq!(0, a.sync.scan().await.unwrap().changed);
+    b.pull_from(&a).await;
+    assert_eq!((both, 0), (b.files(), b.bin_count()));
+}
+
+/// The folder goes while files are still coming: what comes next must not make it again, with next to
+/// nothing in it. The next look would take the rest for deleted, here and then on every device.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_goes_during_a_sync_is_not_made_again() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("kept.txt", b"kept");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    b.write("new/folder/file.txt", b"new");
+    b.sync.scan().await.unwrap();
+
+    a.sync.scan().await.unwrap();
+    let away = a.root.with_file_name("moved");
+    std::fs::rename(&a.root, &away).unwrap();
+    let _ = a.sync.pull(&a.link_to(&b)).await;
+    assert!(!a.root.exists(), "made again");
+    assert!(a.sync.scan().await.is_err());
+    b.pull_from(&a).await;
+    assert!(b.holds(b"kept") && b.holds(b"new"));
+
+    std::fs::rename(&away, &a.root).unwrap();
+    a.pull_from(&b).await;
+    b.pull_from(&a).await;
+    assert_eq!((2, a.files()), (b.files().len(), b.files()));
+}
+
+/// The folder goes while its files are being read: the ones not read yet aren't deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_goes_while_it_is_read_deletes_nothing() {
+    let copies = tempfile::tempdir().unwrap();
+    let opens = common::SlowOpens::copying(copies.path());
+    let a = Device::build(1, None, Disk::Saved(opens.clone()));
+    let b = Device::new(2);
+    for name in ["1.txt", "2.txt", "3.txt"] {
+        a.write(name, b"first");
+    }
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    for name in ["1.txt", "2.txt", "3.txt"] {
+        a.write(name, b"the second");
+    }
+    let (root, away) = (a.root.clone(), a.root.with_file_name("moved"));
+    *opens.after_copy.lock().unwrap() = Some(Box::new(move || std::fs::rename(root, away).unwrap()));
+    let e = a.sync.scan().await.unwrap_err();
+    assert_eq!(wasl_core::ErrorKind::FolderMissing, e.kind(), "{e}");
+    b.pull_from(&a).await;
+    assert_eq!((3, 0), (b.files().len(), b.bin_count()));
+}
+
+/// The names in the folder of `d`, folders too, that are Wasl's own.
+fn own_names(d: &Device) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut todo = vec![d.root.clone()];
+    while let Some(dir) = todo.pop() {
+        for e in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+            let name = e.file_name().into_string().unwrap();
+            if name.ends_with(wasl_fs::PART_SUFFIX) {
+                found.push(name);
+            } else if e.file_type().unwrap().is_dir() {
+                todo.push(e.path());
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Writes `rel` as if months ago.
+fn long_ago(d: &Device, rel: &str, bytes: &[u8]) {
+    d.write(rel, bytes);
+    let old = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+    filetime::set_file_mtime(d.root.join(rel), old).unwrap();
+}
+
+/// What a transfer that was cut off left: the pieces that came, by the hash of each.
+fn leave_pieces(d: &Device, name: &str) -> PathBuf {
+    let dir = d.root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    for piece in [&b"one piece"[..], b"another"] {
+        std::fs::write(dir.join(blake3::hash(piece).to_hex().as_str()), piece).unwrap();
+    }
+    dir
+}
+
+/// A crash, an empty battery or a restart during a big file left all of its pieces in the person's
+/// folder for good, once the file had come another way.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pieces_of_a_transfer_that_was_cut_off_go_at_the_next_look() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("music/big1.wav", &noise(3 << 20, 1));
+    a.sync.scan().await.unwrap();
+    let cut = "a".repeat(200);
+    let left = [
+        leave_pieces(&b, "music/big1.wav.wasl-part.19af-0.wasl-part"),
+        // The file it was for has gone since, or never came.
+        leave_pieces(&b, "other.bin.wasl-part.19af3b2c1d0-1f.wasl-part"),
+        // A long name is cut, with a hash of the whole one.
+        leave_pieces(&b, &format!("{cut}.0123456789abcdef.19af3b2c1d0-2.wasl-part")),
+    ];
+    // Put together, and not yet in its place when the process ended, some hours ago.
+    b.write("here.txt", b"here");
+    let long = format!("{}.txt", "b".repeat(245));
+    b.write(&long, b"long");
+    b.sync.scan().await.unwrap();
+    assert!(left.iter().all(|d| !d.exists()), "{:?}", own_names(&b));
+    long_ago(&b, "here.txt.wasl-part", b"most of it");
+    long_ago(&b, &wasl_fs::own_name(&long, wasl_fs::PART_SUFFIX), b"some of it");
+    b.pull_from(&a).await;
+    a.pull_from(&b).await;
+    assert_eq!(Vec::<String>::new(), own_names(&b));
+    assert_eq!(a.files(), b.files());
+    assert_eq!(0, b.bin_count());
+}
+
+/// Taking back what an agent changed puts the earlier version together beside its place, with its old
+/// time, and that can be the only copy: while a session waits, no such file is taken for a leftover.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_agents_session_puts_back_is_no_leftover() {
+    use wasl_store::{Changeset, ChangesetStatus};
+    let d = Device::new(1);
+    d.write("a.txt", b"a");
+    d.sync.scan().await.unwrap();
+    let cs = Changeset {
+        id: "cs".into(),
+        pair_id: Some("p".into()),
+        actor: "agent:test".into(),
+        label: None,
+        scope: String::new(),
+        session: None,
+        status: ChangesetStatus::Held,
+        started_at: 1,
+        ended_at: Some(2),
+        decided_at: None,
+    };
+    d.store.lock().create_changeset(&cs, &[]).unwrap();
+    long_ago(&d, "a.txt.wasl-part", b"the earlier version");
+    d.sync.scan().await.unwrap();
+    assert_eq!(vec!["a.txt.wasl-part"], own_names(&d));
+    let decided = ChangesetStatus::Reverted;
+    d.store.lock().decide_changeset("cs", decided, 3).unwrap();
+    d.sync.scan().await.unwrap();
+    assert!(own_names(&d).is_empty());
+}
+
+/// Only what Wasl made: the same endings on a person's file or folder, and what another program put in a
+/// folder of pieces, stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_a_person_made_goes_with_the_pieces() {
+    let b = Device::new(2);
+    b.write("mine.wasl-part/notes.txt", b"mine");
+    b.write("song.wasl-part.live-set.wasl-part/notes.txt", b"mine");
+    b.write("x.bin.wasl-part.19af-0.wasl-part/notes.txt", b"mine");
+    b.write("x.bin.wasl-part.19af-1.wasl-part/deep/notes.txt", b"mine");
+    b.write("19af-2.wasl-part/notes.txt", b"mine");
+    b.write("a.wasl-part.19af-3.wasl-part.txt", b"mine");
+    // Being put together now by a restore, which isn't a sync.
+    b.write("fresh.bin", b"fresh");
+    b.write("fresh.bin.wasl-part", b"on its way");
+    // Beside no file that Wasl knows.
+    long_ago(&b, "thesis.wasl-part", b"mine");
+    let before = b.files();
+    for _ in 0..3 {
+        b.sync.scan().await.unwrap();
+    }
+    assert_eq!(before, b.files());
+}
+
+/// A sync that is stopped (paused, or the app closes) takes the pieces that came with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transfer_that_is_stopped_takes_its_pieces_with_it() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("big.bin", &noise(1 << 20, 2));
+    a.sync.scan().await.unwrap();
+    b.sync.scan().await.unwrap();
+    let link = OneChunkAtATime {
+        link: Box::new(b.link_to(&a)),
+        turn: tokio::sync::Mutex::new(()),
+    };
+    // No piece comes while this is held.
+    let _held = link.turn.lock().await;
+    let mut pull = Box::pin(b.sync.pull(&link));
+    for _ in 0..200 {
+        let ended = tokio::time::timeout(Duration::from_millis(20), &mut pull).await;
+        assert!(ended.is_err(), "it ended by itself");
+        if !own_names(&b).is_empty() {
+            break;
+        }
+    }
+    assert_eq!(1, own_names(&b).len(), "the transfer has begun");
+    drop(pull);
+    assert_eq!(Vec::<String>::new(), own_names(&b));
 }

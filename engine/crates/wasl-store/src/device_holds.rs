@@ -8,7 +8,7 @@ use crate::{Result, Store};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use wasl_core::guards::Stop;
+use wasl_core::guards::{GuardConfig, Stop, arriving};
 
 /// The person's answer to a stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +48,7 @@ const ANSWERED: i64 = 2;
 const RESTORED: i64 = 3;
 const UNSEEN: i64 = 4;
 const WANTED: i64 = 5;
+const CHOSEN: i64 = 6;
 
 /// The stop between devices that the person sees.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +68,9 @@ pub struct Reading {
     pub stop: Option<Stop>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<Answer>,
+    /// The stop the answer is about, once a pull has gone by it and left some of it undone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered: Option<Stop>,
     /// A part of it that was read already left something out: once through, it begins again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub left_out: bool,
@@ -249,11 +253,36 @@ impl Store {
             turn(&tx, pair_id, HERE, ANSWERED, ASKED)?;
         }
         for (peer, reading) in &mut holds.from {
-            if reading.answer.take().is_some() {
-                any = true;
-                begin_again(&tx, pair_id, peer, reading.begun)?;
-                turn(&tx, pair_id, peer, ANSWERED, ASKED)?;
+            if reading.answer.take().is_none() {
+                continue;
             }
+            any = true;
+            begin_again(&tx, pair_id, peer, reading.begun)?;
+            if let Some(stop) = reading.answered.take() {
+                // Some of it was carried out: the question is about the rest, however few that are.
+                forget_done(&tx, pair_id, peer)?;
+                let files =
+                    "SELECT COUNT(*) FROM device_index WHERE pair_id = ?1 AND deleted = 0 AND is_dir = 0";
+                let left: u32 = tx.query_row(
+                    &format!(
+                        "{files} AND key IN (SELECT key FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?3)"
+                    ),
+                    params![pair_id, peer, ANSWERED],
+                    |r| r.get(0),
+                )?;
+                let here: u32 = tx.query_row(&format!("{files} AND seq > 0"), [pair_id], |r| r.get(0))?;
+                let rest = match stop.0.count == left {
+                    true => Some(stop),
+                    false => arriving(
+                        &GuardConfig::default().still_asking(),
+                        here,
+                        here.saturating_sub(left),
+                        left,
+                    ),
+                };
+                reading.stop = reading.stop.take().or(rest);
+            }
+            turn(&tx, pair_id, peer, ANSWERED, ASKED)?;
         }
         if any {
             save(&tx, pair_id, &holds)?;
@@ -351,6 +380,25 @@ impl Store {
         held(&self.conn, pair_id, HERE, RESTORED)
     }
 
+    /// Files a person's choice in Wasl took away, by their names here: the next scan finds them gone, and
+    /// that is no deletion to ask about.
+    pub fn chosen_away(&self, pair_id: &str, rel: &str) -> Result<()> {
+        put_held(&self.conn, pair_id, HERE, &[rel.to_owned()], CHOSEN)
+    }
+
+    /// The choice was undone: the file is one like any other.
+    pub fn not_chosen_away(&self, pair_id: &str, rel: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?3 AND key = ?4",
+            params![pair_id, HERE, CHOSEN, rel],
+        )?;
+        Ok(())
+    }
+
+    pub fn chosen(&self, pair_id: &str) -> Result<HashSet<String>> {
+        held(&self.conn, pair_id, HERE, CHOSEN)
+    }
+
     /// Which stop `pair_id`'s stored one is. `None` without one, and for one from an earlier release.
     pub fn shown_id(&self, pair_id: &str) -> Result<Option<String>> {
         let id = self
@@ -404,7 +452,8 @@ impl Store {
                 empty.insert(peer.clone());
             }
         }
-        let dropped = |p: &str, r: &Reading| (r.stop.is_some() || r.left_out) && (of(p) || empty.contains(p));
+        let held = |r: &Reading| r.stop.is_some() || r.answered.is_some() || r.left_out;
+        let dropped = |p: &str, r: &Reading| held(r) && (of(p) || empty.contains(p));
         for (peer, reading) in holds.from.iter().filter(|(p, r)| dropped(p, r)) {
             begin_again(&tx, pair_id, peer, reading.begun)?;
             forget(&tx, pair_id, peer, ASKED)?;
@@ -458,7 +507,7 @@ pub(crate) fn forget_all(conn: &Connection, pair_id: &str) -> Result<()> {
 /// Part of saving a scan: it carried out the answer about what is gone from here (`answered`), made what
 /// was restored newer (`renewed`), and holds these files or could not see them (`unseen`): they wait for
 /// the person from now on, however the run ends. Files the person wants back wait until they are in
-/// `here`, what the scan found.
+/// `here`, what the scan found. It has seen what became of the files in `chosen`.
 pub(crate) fn put_scan(
     conn: &Connection,
     pair_id: &str,
@@ -466,7 +515,14 @@ pub(crate) fn put_scan(
     renewed: &[String],
     unseen: &[String],
     here: &HashSet<&str>,
+    chosen: &HashSet<String>,
 ) -> Result<()> {
+    for k in chosen {
+        conn.prepare_cached(
+            "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?3 AND key = ?4",
+        )?
+        .execute(params![pair_id, HERE, CHOSEN, k])?;
+    }
     for k in held(conn, pair_id, HERE, WANTED)? {
         if here.contains(k.as_str()) {
             conn.prepare_cached(
@@ -513,6 +569,16 @@ fn forget(conn: &Connection, pair_id: &str, peer: &str, what: i64) -> Result<()>
     conn.execute(
         "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?3",
         params![pair_id, peer, what],
+    )?;
+    Ok(())
+}
+
+/// An answer about `peer`'s deletions was carried out for the files that aren't here any more.
+fn forget_done(conn: &Connection, pair_id: &str, peer: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?3 AND key NOT IN
+         (SELECT key FROM device_index WHERE pair_id = ?1 AND deleted = 0)",
+        params![pair_id, peer, ANSWERED],
     )?;
     Ok(())
 }
@@ -581,6 +647,9 @@ pub(crate) fn put_reading(conn: &Connection, pair_id: &str, peer: &str, note: Re
     if note.reading.as_ref().is_some_and(|r| r.answer.is_none()) {
         // The answer is carried out: it says nothing about the next question.
         forget(conn, pair_id, peer, ANSWERED)?;
+    } else if note.reading.is_some() {
+        // Nor does the rest of one say anything about a file that went by it, should that come back.
+        forget_done(conn, pair_id, peer)?;
     }
     match note.reading {
         Some(r) => {

@@ -88,6 +88,13 @@ impl StdFs {
         }
     }
 
+    /// Makes a folder in the pair's folder, and never that one itself: moved away, or its drive unplugged,
+    /// it would be here again with next to nothing in it, and the rest would read as deleted.
+    fn make_dirs(&self, dir: &Path) -> io::Result<()> {
+        fs::metadata(&self.root)?;
+        fs::create_dir_all(dir)
+    }
+
     /// [`exchange`], asked for once in a folder whose disk doesn't offer it.
     fn exchange(&self, staged: &Path, target: &Path) -> io::Result<PathBuf> {
         let refused = || self.no_exchange.lock().unwrap_or_else(|p| p.into_inner());
@@ -108,7 +115,7 @@ impl StdFs {
     fn ready(&self, staged: &Path, rel: &str, mtime_ms: Option<i64>) -> io::Result<(PathBuf, FsEntry)> {
         let target = self.path(rel)?;
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+            self.make_dirs(parent)?;
         }
         if let Some(ms) = mtime_ms.filter(|ms| *ms > 0) {
             filetime::set_file_mtime(
@@ -476,6 +483,10 @@ fn flush_dir(dir: &Path) {
 
 impl LocalFs for StdFs {
     fn list(&self, dir: &str) -> io::Result<Vec<FsEntry>> {
+        self.list_with_parts(dir, &mut Vec::new())
+    }
+
+    fn list_with_parts(&self, dir: &str, parts: &mut Vec<FsEntry>) -> io::Result<Vec<FsEntry>> {
         let mut out = Vec::new();
         for item in fs::read_dir(self.path(dir)?)? {
             let item = item?;
@@ -483,6 +494,12 @@ impl LocalFs for StdFs {
                 continue;
             }; // not UTF-8: cannot be synced
             if is_internal_name(&name) {
+                if name.ends_with(PART_SUFFIX)
+                    && let Ok(meta) = item.metadata()
+                    && (meta.is_dir() || meta.is_file())
+                {
+                    parts.push(entry(name, &meta));
+                }
                 continue;
             }
             // Symlinks are not followed: a link could lead outside the pair folder.
@@ -621,7 +638,11 @@ impl LocalFs for StdFs {
     }
 
     fn mkdir(&self, rel: &str) -> io::Result<()> {
-        fs::create_dir_all(self.path(rel)?)
+        let path = self.path(rel)?;
+        match rel.is_empty() {
+            true => fs::create_dir_all(path),
+            false => self.make_dirs(&path),
+        }
     }
 
     fn remove_file(&self, rel: &str) -> io::Result<()> {
@@ -791,7 +812,7 @@ impl LocalFs for StdFs {
     fn restore_from_bin(&self, location: &str, rel: &str) -> io::Result<()> {
         let target = self.path(rel)?;
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+            self.make_dirs(parent)?;
         }
         let binned = self.bin_path(location)?;
         match move_own(&binned, &target) {

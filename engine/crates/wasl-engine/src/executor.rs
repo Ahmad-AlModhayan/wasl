@@ -1378,6 +1378,8 @@ impl Executor {
             ),
             resolved: false,
             resolved_at: None,
+            between_devices: false,
+            other_device: None,
         })?;
         self.event(
             EventLevel::Warn,

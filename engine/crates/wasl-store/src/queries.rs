@@ -202,24 +202,11 @@ impl Store {
 
     fn open_or_resolved_conflicts(&self) -> Result<Vec<ConflictRecord>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, pair_id, key, detected_at, policy, local_copy_rel, remote_file_id, message, resolved, resolved_at
+            "SELECT id, pair_id, key, detected_at, policy, local_copy_rel, remote_file_id, message, resolved, resolved_at,
+                    between_devices, other_device
              FROM conflicts ORDER BY detected_at DESC, id",
         )?;
-        let rows = stmt.query_map([], |r| {
-            let policy: String = r.get(4)?;
-            Ok(ConflictRecord {
-                id: r.get(0)?,
-                pair_id: r.get(1)?,
-                key: r.get(2)?,
-                detected_at: r.get(3)?,
-                policy: crate::parse_policy(&policy).unwrap_or(wasl_core::ConflictPolicy::KeepBoth),
-                local_copy_rel: r.get(5)?,
-                remote_file_id: r.get(6)?,
-                message: r.get(7)?,
-                resolved: r.get(8)?,
-                resolved_at: r.get(9)?,
-            })
-        })?;
+        let rows = stmt.query_map([], crate::history::conflict_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }

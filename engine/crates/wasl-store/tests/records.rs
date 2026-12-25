@@ -352,6 +352,8 @@ fn conflicts_open_and_resolve() {
         message: "Both sides changed".into(),
         resolved: false,
         resolved_at: None,
+        between_devices: false,
+        other_device: None,
     };
     s.add_conflict(&c).unwrap();
     assert_eq!(vec![c.clone()], s.open_conflicts(Some("p")).unwrap());

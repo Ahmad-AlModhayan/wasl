@@ -508,6 +508,14 @@ falling back to English.
 - Arabic (many): {count} ملفًا في {folder} تغيّرت في مكانين وتحتاج إلى اختيارك.
 - Arabic (other): {count} ملف في {folder} تغيّرت في مكانين وتحتاج إلى اختيارك.
 
+## `run.kept_both`
+
+- Note: A line in a run's log, for a folder that syncs between the person's devices. {file} is the file's name; the word conflict is part of the second file's name and stays in English.
+- Values: file
+- Fix: none
+- English: {file} was changed on two devices, so Wasl kept both versions. One of them has "conflict" in its name.
+- Arabic: تغيّر {file} على جهازين، فاحتفظ وصل بالنسختين. في اسم إحداهما كلمة «conflict».
+
 ## `run.partial`
 
 - Note: Shown after a run that finished with some items failing. {count} is how many items failed; Details has the first cause.
@@ -1645,6 +1653,14 @@ falling back to English.
 - Fix: none
 - English: That device no longer offers this folder. Ask on that device to share it with this one again.
 - Arabic: لم يعد ذلك الجهاز يعرض هذا المجلد. اطلب منه أن يشاركه مع هذا الجهاز من جديد.
+
+## `refused.other_version_not_here`
+
+- Note: Refused choice for a file changed on two devices: the person wants to keep the other device's version, which is still on its way. Nothing was changed.
+- Values: file
+- Fix: none
+- English: The other version of {file} hasn't arrived on this device yet. Choose again after the next sync.
+- Arabic: لم تصل النسخة الأخرى من {file} إلى هذا الجهاز بعد. اختر من جديد بعد المزامنة التالية.
 
 ## `refused.not_shared`
 

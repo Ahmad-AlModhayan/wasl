@@ -49,6 +49,13 @@ pub trait LocalFs: Send + Sync {
     /// The children of folder `dir`.
     fn list(&self, dir: &str) -> io::Result<Vec<FsEntry>>;
 
+    /// [`LocalFs::list`] that also puts what it leaves out as Wasl's own working files
+    /// ([`crate::PART_SUFFIX`]) into `parts`, in the same look. A folder whose files are put together
+    /// elsewhere has none.
+    fn list_with_parts(&self, dir: &str, _parts: &mut Vec<FsEntry>) -> io::Result<Vec<FsEntry>> {
+        self.list(dir)
+    }
+
     /// The entry at `rel`, or `None` when nothing is there.
     fn stat(&self, rel: &str) -> io::Result<Option<FsEntry>>;
 

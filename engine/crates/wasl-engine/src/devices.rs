@@ -32,8 +32,8 @@ use wasl_net::{DeviceId, IndexPage, Offer, PeerError, PeerLink, PeerResult, Peer
 use wasl_proto::words::{Lang, Values};
 use wasl_proto::{Note, PlanReason, ReasonWords};
 use wasl_store::{
-    Answer, OLD_INDEX_LIMIT, OVERWRITTEN, Pair, Reading, ReadingNote, ScanNotes, SharedStore, Shown, StopAt,
-    Store,
+    Answer, ConflictRecord, OLD_INDEX_LIMIT, OVERWRITTEN, Pair, Reading, ReadingNote, ScanNotes, SharedStore,
+    Shown, StopAt, Store,
 };
 
 use crate::apply::{Apply, remove_folder};
@@ -123,6 +123,8 @@ pub struct PullReport {
     pub renamed: usize,
     /// Conflicts resolved here (the losing content kept as a copy or binned).
     pub conflicts: usize,
+    /// The files of which two versions are in the folder now: the one of each that has the name.
+    pub kept_both: Vec<String>,
     /// Changes left for later: the local file changed since the last scan, or a step failed.
     pub deferred: usize,
     /// Of those, the ones a program on this device has open, by their names here.
@@ -183,6 +185,8 @@ pub struct DeviceSync {
     me: DeviceId,
     clock: Arc<dyn Clock>,
     mode: ConflictMode,
+    /// The other device, when the folder is shared with one ([`DeviceSync::with_other_device`]).
+    other_device: Option<String>,
     /// The rules the last scan compiled, rule files included.
     rules: Mutex<Option<Arc<IgnoreRules>>>,
     /// What the last scan found gone and didn't record: the person is asked first. The index still
@@ -217,6 +221,7 @@ impl DeviceSync {
             me,
             clock,
             mode,
+            other_device: None,
             rules: Mutex::new(None),
             gone: Mutex::default(),
             pull_limit: (MAX_PULL_ENTRIES, MAX_PULL_BYTES),
@@ -224,6 +229,13 @@ impl DeviceSync {
             #[cfg(any(test, feature = "test-support"))]
             fault: None,
         }
+    }
+
+    /// The name of the one other device that has the folder. With several, a version doesn't say which
+    /// of them made it, and none is named.
+    pub fn with_other_device(mut self, name: Option<String>) -> Self {
+        self.other_device = name;
+        self
     }
 
     /// The run this is a part of.
@@ -408,6 +420,8 @@ impl DeviceSync {
             }
         }
         let renewed: Vec<String> = restored_keys.into_iter().collect();
+        // Before the folder is listed: a choice made meanwhile is the next scan's.
+        let chosen = self.store.lock().chosen(&self.pair.id)?;
         let (pair, device) = (self.pair.clone(), self.me);
         let builder = crate::engine::rules_builder(&self.pair);
         // A name this disk maps (`a:b` on Windows) is found on disk under its local name and goes
@@ -437,7 +451,30 @@ impl DeviceSync {
             if stopped() {
                 return Err(EngineError::Cancelled);
             }
-            let scan = scan?;
+            // A folder that is gone is said as that, not as a file that can't be read.
+            let scan = scan.map_err(|e| crate::support::root_gone(fs.as_ref()).unwrap_or(e))?;
+            // Found in passing: this costs no look of its own.
+            let root = Path::new(&pair.local_root);
+            // A file beside the one it was for, which Wasl knows. Any other could be a person's.
+            let known = |rel: &str| {
+                index.entries.keys().any(|k| {
+                    let of = local_path(fs.as_ref(), k);
+                    parent_of(&of) == parent_of(rel)
+                        && wasl_fs::own_name(name_of(&of), wasl_fs::PART_SUFFIX) == name_of(rel)
+                })
+            };
+            let here = scan.parts.iter().filter(|p| p.is_dir || known(&p.rel));
+            let mut left: Vec<(PathBuf, bool, i64)> = here
+                .map(|p| (root.join(&p.rel), p.is_dir, p.mtime))
+                .chain(staged_elsewhere(fs.as_ref(), root))
+                .collect();
+            // Drive's part of the pair puts its files together under such names too, and so does taking
+            // back what an agent changed: that goes on beside a scan, while its session waits, and what
+            // it puts together can be the only copy.
+            let files_too = pair.route == wasl_core::Route::Devices
+                && store.lock().changesets(Some(&pair_id), false)?.is_empty();
+            left.retain(|(_, is_dir, _)| *is_dir || files_too);
+            remove_left_behind(&left, SystemClock.now_ms());
             // One that is gone by now is no trouble: the next scan says so.
             let there = |rel: &String| !matches!(fs.stat(rel), Ok(None));
             let mut report = ScanReport {
@@ -612,6 +649,19 @@ impl DeviceSync {
                 }
             };
             let (gone, mut gone_folders) = index.gone(&scanned);
+            // What Wasl took away itself is no deletion to ask about: a copy the person chose against, and a
+            // version put aside for another one that is still to come.
+            let aside_for: HashSet<String> = {
+                let there: HashSet<&str> = scanned.iter().map(|s| s.key.as_str()).collect();
+                let put = store.lock().put_aside(&pair_id)?.into_iter();
+                put.filter(|(_, copy)| there.contains(key_of(copy).as_str()))
+                    .map(|(k, _)| k)
+                    .collect()
+            };
+            let against: HashSet<String> = chosen.iter().map(|rel| key_of(rel)).collect();
+            let (own, gone): (Vec<String>, Vec<String>) = gone
+                .into_iter()
+                .partition(|k| aside_for.contains(k) || against.contains(k));
             let (said, gone): (Vec<String>, Vec<String>) = gone.into_iter().partition(|k| said.contains(k));
             let asking = store.lock().waiting(&pair_id)?;
             let mut unseen: Vec<String> = asking.intersection(&as_before).cloned().collect();
@@ -640,7 +690,7 @@ impl DeviceSync {
                 } else {
                     0
                 };
-                let before = live_files(&index).saturating_sub(count(agreed));
+                let before = live_files(&index).saturating_sub(count(agreed + own.len()));
                 if guards::gone_here(&cfg, before, count(there.count()), count(gone.len())).is_some() {
                     let holding: HashSet<&str> = gone.iter().flat_map(|k| above(k)).collect();
                     let folders = gone_folders.iter().filter(|k| holding.contains(k.as_str()));
@@ -666,6 +716,7 @@ impl DeviceSync {
             if answer == Some(Answer::Approve) {
                 index.mark_asked(&said);
             }
+            index.mark_asked(own.iter().filter(|k| against.contains(*k)));
             report.changed += changes.changed.len() + same.len();
             report.moves = changes.moves.len();
             let before = now - TOMBSTONE_RETENTION_MS;
@@ -684,6 +735,10 @@ impl DeviceSync {
             // What the others changed under a rule was read and turned down. With other rules, or once
             // a file isn't left out any more, they are read from the start again.
             let rules_key = format!("rules:{pair_id}");
+            // Gone since it was listed: what couldn't be read then would be saved as deleted.
+            if let Some(e) = crate::support::root_gone(fs.as_ref()) {
+                return Err(e.into());
+            }
             {
                 let mut s = store.lock();
                 let before = s.setting(&rules_key)?;
@@ -702,9 +757,11 @@ impl DeviceSync {
                         renewed: &renewed,
                         unseen: &unseen,
                         here: there,
+                        chosen: &chosen,
                     },
                 )?;
                 save_unused(&s, &pair_id, &unused, now)?;
+                settle_conflicts(&s, fs.as_ref(), &pair_id, &index, &HashMap::new(), now)?;
                 s.remove_setting(&arriving_key(&pair_id))?;
                 s.remove_setting(&removing_key(&pair_id))?;
                 s.remove_setting(&renaming_key(&pair_id))?;
@@ -1627,7 +1684,7 @@ impl DeviceSync {
         // The guard was turned off: what it held is read again.
         if let Some(r) = before
             .as_ref()
-            .filter(|r| !guarded && (r.stop.is_some() || r.left_out))
+            .filter(|r| !guarded && (r.stop.is_some() || r.answered.is_some() || r.left_out))
         {
             start = start.min(r.begun);
         }
@@ -1653,6 +1710,15 @@ impl DeviceSync {
             (more, since, truncated, _) = self.collect(link, since, &mut asked).await?;
             remote.extend(more);
         }
+        let was = |key: &str| index.get(key).filter(|v| v.deleted).map(|v| v.vv.clone());
+        // What was deleted elsewhere, and is news here: a deletion of this device's own can come back.
+        // Without a text, too: a device that has put its version aside for another keeps the text.
+        let gone_there: HashMap<String, VersionVector> = remote
+            .iter()
+            .filter(|(_, v)| v.deleted && v.hash.is_none())
+            .filter(|(k, v)| was(k).is_none_or(|own| !covers(&own, &v.vv)))
+            .map(|(k, v)| (k.clone(), v.vv.clone()))
+            .collect();
         let mut report = PullReport {
             truncated,
             ..PullReport::default()
@@ -1686,8 +1752,12 @@ impl DeviceSync {
         }
         // The deletions a person agreed to: what is recorded of them says so.
         let mut agreed: HashSet<String> = asked;
+        let mut yes_to: Vec<String> = Vec::new();
         match answer {
-            Some(Answer::Approve) => agreed.extend(judged.said),
+            Some(Answer::Approve) => {
+                yes_to.clone_from(&judged.said);
+                agreed.extend(judged.said);
+            }
             Some(Answer::Restore) => {
                 let back: HashSet<&str> = judged.said.iter().map(String::as_str).collect();
                 let folders: HashSet<&str> = judged.said.iter().flat_map(|k| above(k)).collect();
@@ -1755,6 +1825,11 @@ impl DeviceSync {
         // Every key not dealt with yet, and in the end the ones left for a later pull: a folder
         // isn't judged while something in it still waits.
         let mut waiting = Waiting::default();
+        // The folder went since it was looked at, its drive unplugged, say. Nothing was changed yet: the
+        // person's answer, and what was read, are as they were for the run that finds it back.
+        if let Some(e) = crate::support::root_gone(self.fs.as_ref()) {
+            return Err(e.into());
+        }
         // What moved with a followed rename, noted down before the disk changed.
         let mut moved: Vec<(String, Version)> = Vec::new();
         let (steps, leaving) = self
@@ -1918,8 +1993,17 @@ impl DeviceSync {
                     winner,
                     copy_key,
                 } => {
+                    // As the other device has it: `winner` has seen the version here too.
+                    let theirs = remote.iter().find(|(k, _)| *k == key).map(|(_, v)| &v.vv);
                     let r = self
-                        .resolve(&mut index, &key, &winner, copy_key.as_deref(), &mut changed)
+                        .resolve(
+                            &mut index,
+                            &key,
+                            (&winner, theirs.unwrap_or(&winner.vv)),
+                            copy_key.as_deref(),
+                            &mut changed,
+                            &mut report,
+                        )
                         .await;
                     match r {
                         Ok(put_aside) => {
@@ -2004,9 +2088,22 @@ impl DeviceSync {
         // With an answer to some of it, a reading in several parts first carries that out everywhere:
         // what else it holds is asked about when it begins again.
         let asked_later = answer.is_some() && (truncated || going_on.is_some());
+        // What the person said yes to and is still here: the run was stopped, the folder went, a program has
+        // one open. The yes stays for it, so it is neither lost nor taken for a small deletion later; a stop
+        // makes it a question again ([`Store::take_answers_back`]).
+        yes_to.retain(|k| report.deferred > 0 && index.get(k).is_some_and(|l| !l.deleted && !l.is_dir));
+        let yes = before.as_ref().filter(|_| answer.is_some());
+        let yes = yes.and_then(|r| r.answered.clone().or(r.stop.clone()));
+        // Beside a new question they are asked about once more, with the others.
+        let goes_on = !yes_to.is_empty() && (report.stop.is_none() || asked_later);
         let ask = match &report.stop {
             Some(_) if stopped.is_some() => None,
-            Some(_) => Some(judged.ask.into_iter().chain(waiting_folders).collect()),
+            Some(_) => Some(
+                (judged.ask.into_iter())
+                    .chain(waiting_folders)
+                    .chain(yes_to)
+                    .collect(),
+            ),
             None if truncated => None,
             None => Some(Vec::new()),
         };
@@ -2015,6 +2112,15 @@ impl DeviceSync {
                 begun,
                 stop: report.stop.clone(),
                 answer,
+                answered: yes,
+                left_out: again,
+            })
+        } else if goes_on {
+            Some(Reading {
+                begun,
+                stop: None,
+                answer,
+                answered: yes,
                 left_out: again,
             })
         } else {
@@ -2048,6 +2154,8 @@ impl DeviceSync {
             let mut s = self.store.lock();
             let keys = (changed.as_slice(), dropped.as_slice());
             s.save_pull(&self.pair.id, &index, keys, &peer, since, report.news(), reading)?;
+            let now = self.clock.now_ms();
+            settle_conflicts(&s, self.fs.as_ref(), &self.pair.id, &index, &gone_there, now)?;
             if !made_again.is_empty() || !moved.is_empty() {
                 let now = self.clock.now_ms();
                 unused.extend(load_unused(&s, &self.pair.id, now)?);
@@ -2792,7 +2900,6 @@ impl DeviceSync {
             apply.check_name(&rel).map_err(later)?;
         }
         if v.deleted {
-            let was_here = exists.is_some();
             match exists {
                 Some(d) if d.is_dir => {
                     // Only an empty folder goes; anything left in it keeps it.
@@ -2807,12 +2914,14 @@ impl DeviceSync {
                         return Err(Deferred::Later);
                     }
                 }
-                None => {}
+                // It was there a moment ago. The whole folder may be gone, its drive unplugged: then nothing
+                // was deleted, and the next scan says what is here.
+                None => return Err(Deferred::Later),
             }
             apply.before_record().map_err(later)?;
             record(index, key, v.clone(), 0, 0);
             report.taken += 1;
-            report.deleted += usize::from(was_here);
+            report.deleted += 1;
             return Ok(());
         }
         if v.is_dir {
@@ -2976,6 +3085,7 @@ impl DeviceSync {
                     ..v.clone()
                 };
                 record_file(index, &copy, version, &installed, since);
+                report.kept_both.push(key.to_owned());
             }
             self.keep_folder(index, key, v, waiting, report)
         }
@@ -3022,6 +3132,7 @@ impl DeviceSync {
         let spool = spool_dir(&staged, &new_id(self.clock.as_ref()));
         // Exclusive: never reuse (or later delete) a folder this pull did not make.
         std::fs::create_dir(&spool).ok()?;
+        let pieces = Pieces(spool.clone());
         // Fetch what is not here, checked as it arrives; then assemble without the network. A
         // local chunk that turns out stale is fetched and the assembly runs again.
         let mut wanted: Vec<Hash> = plan.to_fetch().iter().map(|c| c.hash).collect();
@@ -3109,7 +3220,7 @@ impl DeviceSync {
                 Err(_) => break,
             }
         }
-        let _ = std::fs::remove_dir_all(&spool);
+        drop(pieces);
         if made && result.is_none() {
             let _ = std::fs::remove_file(&staged);
         }
@@ -3165,9 +3276,10 @@ impl DeviceSync {
         &self,
         index: &mut Index,
         key: &str,
-        winner: &Version,
+        (winner, theirs): (&Version, &VersionVector),
         copy_key: Option<&str>,
         changed: &mut Vec<String>,
+        report: &mut PullReport,
     ) -> Result<bool, Deferred> {
         if self.unused_here(key, winner).map_err(later)? {
             return Ok(false); // Nothing of anyone's to keep.
@@ -3184,15 +3296,23 @@ impl DeviceSync {
             (Some(copy), Some(d)) if !d.is_dir => {
                 let copy = self.free_copy_name(index, copy)?;
                 let copy = copy.as_str();
+                // Before the rename: after a stop in between, the copy would be a file like any other. A
+                // folder that takes the name leaves nothing to choose between.
+                let asked = match winner.is_dir {
+                    true => None,
+                    false => Some(self.ask_which(key, &self.lp(copy), theirs).map_err(later)?),
+                };
                 // The copy's name is made here, not the peer's: if the disk refuses it, the peer's
                 // item is not at fault, so it waits like any other failed step.
-                if !apply
-                    .rename(&self.lp(key), &self.lp(copy))
-                    .await
-                    .map_err(|_| Deferred::Later)?
-                {
+                let renamed = apply.rename(&self.lp(key), &self.lp(copy)).await;
+                if !matches!(renamed, Ok(true)) {
+                    if let Some(id) = asked.filter(|_| !self.killed()) {
+                        let forgotten = self.store.lock().forget_conflict(&id);
+                        forgotten.map_err(|_| Deferred::Later)?;
+                    }
                     return Err(Deferred::Later);
                 }
+                report.kept_both.push(key.to_owned());
                 // The copy is a new file here, with the losing content. Its vector descends from
                 // whatever the index held at that name (an earlier copy's tombstone), so no old
                 // deletion of that name can bin it (#141).
@@ -3226,6 +3346,31 @@ impl DeviceSync {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// Writes down that `key` was changed on two devices: the version that was here goes to `copy`, and
+    /// the other one (`awaited`) gets the name. Returns the conflict's id.
+    fn ask_which(&self, key: &str, copy: &str, awaited: &VersionVector) -> Result<String> {
+        let c = ConflictRecord {
+            id: new_id(self.clock.as_ref()),
+            pair_id: self.pair.id.clone(),
+            key: key.to_owned(),
+            detected_at: self.clock.now_ms(),
+            policy: self.pair.conflict_policy,
+            local_copy_rel: Some(copy.to_owned()),
+            remote_file_id: None,
+            message: format!(
+                "Changed on two devices. The version that was here is kept as \"{}\"; the other one has the original name.",
+                name_of(copy)
+            ),
+            resolved: false,
+            resolved_at: None,
+            between_devices: true,
+            other_device: self.other_device.clone(),
+        };
+        let awaited = serde_json::to_string(awaited).map_err(|e| EngineError::Other(e.to_string()))?;
+        self.store.lock().add_device_conflict(&c, &awaited)?;
+        Ok(c.id)
     }
 
     /// `copy`, or `copy` numbered (`f (conflict 1a2b 9f3c07d2 2).txt`) when something already holds
@@ -3698,6 +3843,52 @@ fn live_copies<'a>(index: &Index, texts: &HashSet<&'a str>) -> HashMap<&'a str, 
     copies
 }
 
+/// Whether `a` has seen everything `b` has.
+fn covers(a: &VersionVector, b: &VersionVector) -> bool {
+    matches!(a.compare(b), Causality::Equal | Causality::Dominates)
+}
+
+/// Settles what nobody needs to be asked any more ([`Store::settle_device_conflicts`]): `index` says
+/// which files are here, `gone_there` what was deleted elsewhere since.
+fn settle_conflicts(
+    s: &Store,
+    fs: &dyn LocalFs,
+    pair_id: &str,
+    index: &Index,
+    gone_there: &HashMap<String, VersionVector>,
+    now: i64,
+) -> Result<()> {
+    // One the person wants back comes from another device: it is as good as here, unless it was deleted
+    // there as well.
+    let waits: HashSet<String> = {
+        let waits = s.waiting(pair_id)?.into_iter();
+        let comes = waits.filter(|k| index.get(k).is_none_or(|v| !v.deleted));
+        comes.map(|k| local_path(fs, &k)).collect()
+    };
+    // Also asked of the disk: a name this disk can't hold is mapped, a file that a program has open or
+    // is saving anew may not be in the index.
+    let here = |key: &str, rel: &str| {
+        index.get(key).is_some_and(|v| !v.deleted && !v.is_dir)
+            || waits.contains(rel)
+            || !matches!(
+                fs.stat(rel),
+                Ok(None | Some(wasl_fs::FsEntry { is_dir: true, .. }))
+            )
+    };
+    s.settle_device_conflicts(pair_id, now, |c, awaited| {
+        let copy = c.local_copy_rel.as_deref().unwrap_or_default();
+        wasl_store::ConflictFiles {
+            original: here(&c.key, &local_path(fs, &c.key)),
+            copy: here(copy, copy),
+            original_deleted: gone_there.get(&c.key).is_some_and(|gone| {
+                let awaited = awaited.and_then(|a| serde_json::from_str::<VersionVector>(a).ok());
+                awaited.is_some_and(|a| covers(gone, &a))
+            }),
+        }
+    })?;
+    Ok(())
+}
+
 fn name_of(rel: &str) -> &str {
     rel.rsplit_once('/').map_or(rel, |(_, n)| n)
 }
@@ -3737,6 +3928,91 @@ fn spool_dir(staged: &Path, id: &str) -> PathBuf {
         &name,
         &format!(".{id}{}", wasl_fs::PART_SUFFIX),
     ))
+}
+
+/// The pieces of one file on its way, gone when it is here and also when its pull is stopped.
+struct Pieces(PathBuf);
+
+impl Drop for Pieces {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// How long a file that is being put together may lie untouched before it counts as left behind. What
+/// a person restores is put together outside a sync, so a scan can meet one that goes on.
+const LEFT_BEHIND_MS: i64 = 60 * 60 * 1000;
+
+/// Whether `name` is one [`spool_dir`] gives: `<staged>.<id>.wasl-part`, where the staging file's own
+/// name ends as [`wasl_fs::own_name`] made it, or was cut and ends with a hash.
+fn is_spool_name(name: &str) -> bool {
+    let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let Some((staged, id)) = name
+        .strip_suffix(wasl_fs::PART_SUFFIX)
+        .and_then(|n| n.rsplit_once('.'))
+    else {
+        return false;
+    };
+    let cut = |(_, hash): (&str, &str)| hash.len() == 16 && hex(hash);
+    id.split_once('-').is_some_and(|(at, n)| hex(at) && hex(n))
+        && (staged.ends_with(wasl_fs::PART_SUFFIX) || staged.rsplit_once('.').is_some_and(cut))
+}
+
+/// Removes what a transfer that was cut off left. Every pull fetches into a folder of its own, so no
+/// later one uses the pieces: they only take up room, as much as the file. The caller holds the pair's
+/// lock, so none of `parts` belongs to a pull that goes on.
+///
+/// Only what Wasl made goes: a folder needs the name and nothing in it but pieces, each named by its
+/// hash. Whatever else is in there stays, and keeps the folder.
+fn remove_left_behind(parts: &[(PathBuf, bool, i64)], now: i64) {
+    for (path, is_dir, mtime) in parts {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if !is_dir {
+            if now - mtime > LEFT_BEHIND_MS {
+                let _ = std::fs::remove_file(path);
+            }
+            continue;
+        }
+        if !is_spool_name(&name) {
+            continue;
+        }
+        let Ok(inside) = std::fs::read_dir(path).and_then(|d| d.collect::<io::Result<Vec<_>>>()) else {
+            continue;
+        };
+        let piece = |e: &std::fs::DirEntry| {
+            e.file_type().is_ok_and(|t| t.is_file())
+                && e.file_name().to_str().is_some_and(|n| parse_hash(n).is_some())
+        };
+        if inside.iter().all(piece) {
+            for e in inside {
+                let _ = std::fs::remove_file(e.path());
+            }
+            let _ = std::fs::remove_dir(path);
+        }
+    }
+}
+
+/// [`remove_left_behind`] for a folder that isn't put together in place (one from Android's folder
+/// picker): what lies where its files are.
+fn staged_elsewhere(fs: &dyn LocalFs, root: &Path) -> Vec<(PathBuf, bool, i64)> {
+    let Some(dir) = fs
+        .staging_path("x")
+        .ok()
+        .and_then(|p| Some(p.parent()?.to_owned()))
+    else {
+        return Vec::new();
+    };
+    if dir == root {
+        return Vec::new();
+    }
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let own = entries.filter(|e| e.file_name().to_string_lossy().ends_with(wasl_fs::PART_SUFFIX));
+    own.filter_map(|e| {
+        let m = e.metadata().ok()?;
+        let at = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some((e.path(), m.is_dir(), at.as_millis() as i64))
+    })
+    .collect()
 }
 
 fn remember_chunks(store: &SharedStore, pair_id: &str, key: &str, list: &ChunkList) -> Result<()> {

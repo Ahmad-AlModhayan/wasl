@@ -207,7 +207,8 @@ pub struct ConflictDetails {
     pub folder: String,
     /// This device's edit, kept under the conflict name.
     pub device: Option<ConflictSide>,
-    /// Drive's edit, now at the original name.
+    /// The other side's edit, now at the original name: Drive's, or another device's for a conflict
+    /// with [`ConflictRecord::between_devices`].
     pub drive: Option<ConflictSide>,
 }
 
@@ -215,7 +216,9 @@ pub struct ConflictDetails {
 #[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum ConflictChoice {
     KeepBoth,
+    /// This device's version: the copy.
     KeepDevice,
+    /// The other side's version: Drive's, or the other device's.
     KeepDrive,
 }
 

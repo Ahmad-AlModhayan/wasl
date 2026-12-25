@@ -176,6 +176,8 @@ fn a_resolved_conflict_can_be_undone() {
         message: "m".into(),
         resolved: false,
         resolved_at: None,
+        between_devices: false,
+        other_device: None,
     };
     s.add_conflict(&c).unwrap();
     s.resolve_conflict("c", 5).unwrap();

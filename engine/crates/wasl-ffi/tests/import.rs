@@ -117,6 +117,8 @@ fn conflict(id: &str, resolved: bool) -> ConflictRecord {
         message: "Changed on both sides".into(),
         resolved,
         resolved_at: None,
+        between_devices: false,
+        other_device: None,
     }
 }
 

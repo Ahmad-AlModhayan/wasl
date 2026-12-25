@@ -6,6 +6,15 @@ use wasl_core::{ConflictPolicy, ErrorKind, RunStatus};
 
 pub use wasl_proto::store::{ConflictRecord, EventLevel, RunEvent, RunRecord, RunStats};
 
+/// Which files of a conflict between devices are in the folder.
+#[derive(Debug, Clone, Copy)]
+pub struct ConflictFiles {
+    pub original: bool,
+    pub copy: bool,
+    /// The other version was deleted elsewhere before it came.
+    pub original_deleted: bool,
+}
+
 fn run_from_row(r: &Row<'_>) -> rusqlite::Result<RunRecord> {
     let status: String = r.get(3)?;
     let stats: String = r.get(4)?;
@@ -24,7 +33,7 @@ fn run_from_row(r: &Row<'_>) -> rusqlite::Result<RunRecord> {
     })
 }
 
-fn conflict_from_row(r: &Row<'_>) -> rusqlite::Result<ConflictRecord> {
+pub(crate) fn conflict_from_row(r: &Row<'_>) -> rusqlite::Result<ConflictRecord> {
     let policy: String = r.get(4)?;
     Ok(ConflictRecord {
         id: r.get(0)?,
@@ -37,6 +46,8 @@ fn conflict_from_row(r: &Row<'_>) -> rusqlite::Result<ConflictRecord> {
         message: r.get(7)?,
         resolved: r.get(8)?,
         resolved_at: r.get(9)?,
+        between_devices: r.get(10)?,
+        other_device: r.get(11)?,
     })
 }
 
@@ -327,8 +338,9 @@ impl Store {
 
     pub fn add_conflict(&self, c: &ConflictRecord) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO conflicts (id, pair_id, key, detected_at, policy, local_copy_rel, remote_file_id, message, resolved, resolved_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO conflicts (id, pair_id, key, detected_at, policy, local_copy_rel, remote_file_id, message, resolved, resolved_at,
+                                    between_devices, other_device)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 c.id,
                 c.pair_id,
@@ -339,7 +351,9 @@ impl Store {
                 c.remote_file_id,
                 c.message,
                 c.resolved,
-                c.resolved_at
+                c.resolved_at,
+                c.between_devices,
+                c.other_device
             ],
         )?;
         Ok(())
@@ -348,11 +362,91 @@ impl Store {
     /// Open conflicts, newest first; for one pair or all.
     pub fn open_conflicts(&self, pair_id: Option<&str>) -> Result<Vec<ConflictRecord>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, pair_id, key, detected_at, policy, local_copy_rel, remote_file_id, message, resolved, resolved_at
+            "SELECT id, pair_id, key, detected_at, policy, local_copy_rel, remote_file_id, message, resolved, resolved_at,
+                    between_devices, other_device
              FROM conflicts WHERE resolved = 0 AND (?1 IS NULL OR pair_id = ?1) ORDER BY detected_at DESC, id",
         )?;
         let rows = stmt.query_map([pair_id], conflict_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Records a conflict between devices: `awaited` is the version vector of the other version, which is
+    /// still to come.
+    pub fn add_device_conflict(&self, c: &ConflictRecord, awaited: &str) -> Result<()> {
+        self.add_conflict(c)?;
+        self.conn.execute(
+            "UPDATE conflicts SET awaited = ?2 WHERE id = ?1",
+            [c.id.as_str(), awaited],
+        )?;
+        // The version that has the name goes to a copy now: for an earlier conflict about the same file, too,
+        // the one that gets the name is on its way.
+        self.conn.execute(
+            "UPDATE conflicts SET both_here = 0
+             WHERE pair_id = ?1 AND key = ?2 AND between_devices = 1 AND resolved = 0",
+            [c.pair_id.as_str(), c.key.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Settles the pair's open conflicts between devices of which one file is gone by now, deleted or
+    /// renamed here or elsewhere. The other version may still be on its way: an original counts as gone
+    /// once it has been here, or when it was deleted elsewhere before it came. `files` is also given
+    /// what [`Store::add_device_conflict`] was told to await.
+    pub fn settle_device_conflicts(
+        &self,
+        pair_id: &str,
+        at: i64,
+        files: impl Fn(&ConflictRecord, Option<&str>) -> ConflictFiles,
+    ) -> Result<()> {
+        for c in self.open_conflicts(Some(pair_id))? {
+            if !c.between_devices {
+                continue;
+            }
+            let awaited: Option<String> =
+                self.conn
+                    .query_row("SELECT awaited FROM conflicts WHERE id = ?1", [&c.id], |r| {
+                        r.get(0)
+                    })?;
+            let f = files(&c, awaited.as_deref());
+            if f.original && f.copy {
+                self.set_both_here(&c.id, true)?;
+            } else if !f.copy || f.original_deleted {
+                self.resolve_conflict(&c.id, at)?;
+            } else {
+                self.conn.execute(
+                    "UPDATE conflicts SET resolved = 1, resolved_at = ?2 WHERE id = ?1 AND both_here = 1",
+                    params![c.id, at],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The files whose version here was put aside for one that is still on its way, each with the name that
+    /// version has now.
+    pub fn put_aside(&self, pair_id: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT key, local_copy_rel FROM conflicts WHERE pair_id = ?1 AND between_devices = 1
+             AND resolved = 0 AND both_here = 0 AND local_copy_rel IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([pair_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether both files of a conflict between devices have been in the folder. Set back before a
+    /// choice moves one of them, so a choice that is cut short leaves the question open.
+    pub fn set_both_here(&self, id: &str, both: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE conflicts SET both_here = ?2 WHERE id = ?1 AND both_here <> ?2",
+            params![id, both],
+        )?;
+        Ok(())
+    }
+
+    /// Takes back a conflict that didn't come to be.
+    pub fn forget_conflict(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM conflicts WHERE id = ?1", [id])?;
+        Ok(())
     }
 
     pub fn resolve_conflict(&self, id: &str, at: i64) -> Result<()> {

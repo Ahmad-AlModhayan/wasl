@@ -30,7 +30,7 @@ const EXIT_CODES: &str = "Exit codes:
 #[derive(Parser, Debug)]
 #[command(
     name = "wasl",
-    version,
+    version = concat!(env!("CARGO_PKG_VERSION"), " (the sync engine; the Wasl apps have a version of their own)"),
     about = "Wasl: sync folders between your devices and with Google Drive",
     long_about = None,
     after_help = EXIT_CODES,

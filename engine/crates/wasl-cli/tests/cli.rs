@@ -340,6 +340,7 @@ impl Handler for Fake {
                                 if pair.status.last_status == Some(RunStatus::Failed)
                                     && pair.status.last_error_kind.is_some_and(|k| k.transient())
                                 {
+                                    s.needs_you.clear();
                                     s.retry = Some(wasl_proto::RetryInfo {
                                         attempt: 1,
                                         max_tries: wasl_proto::retry::MAX_TRIES,
@@ -888,7 +889,11 @@ async fn status_shows_the_daemon_and_each_pair() {
     let d = start();
     let r = wasl(d.dir.path(), "en", &["status"]).await;
     assert_eq!(0, r.code, "{}", r.stderr);
-    assert!(r.stdout.contains("Wasl (wasld test): Synced"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("Wasl (sync engine test): Synced"),
+        "{}",
+        r.stdout
+    );
     let photos = r.stdout.lines().find(|l| l.starts_with("Photos")).unwrap();
     assert!(photos.contains("/home/me/Photos ↔ My Drive/Photos"), "{photos}");
     assert!(photos.contains("Synced"), "{photos}");
@@ -917,7 +922,11 @@ async fn status_draws_what_the_daemon_decided_in_the_clis_language() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let r = wasl(d.dir.path(), "en", &["status"]).await;
     assert_eq!(0, r.code, "{}", r.stderr);
-    assert!(r.stdout.contains("Wasl (wasld test): Needs you"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("Wasl (sync engine test): Needs you"),
+        "{}",
+        r.stdout
+    );
     let photos = r.stdout.lines().find(|l| l.starts_with("Photos")).unwrap();
     assert!(
         photos.contains("Look over what Wasl will do in Photos"),
@@ -1987,7 +1996,7 @@ async fn arabic_output() {
     let r = wasl(d.dir.path(), "ar", &["status"]).await;
     assert_eq!(0, r.code, "{}", r.stderr);
     assert!(
-        r.stdout.contains("وصل (wasld test): تمت المزامنة"),
+        r.stdout.contains("وصل (محرك المزامنة test): تمت المزامنة"),
         "{}",
         r.stdout
     );
@@ -3453,4 +3462,46 @@ async fn help_says_folders_sync_between_devices_too() {
         "{}",
         r.stdout
     );
+}
+
+/// The desktop app 1.0.0 brought a `wasl` that said 0.5.0, and nothing said that it is another number.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_says_it_is_the_engines() {
+    let d = start();
+    for (lang, args, says) in [
+        ("en", "--version", "the sync engine"),
+        ("en", "status", "Wasl (sync engine test)"),
+        ("ar", "status", "محرك المزامنة test"),
+    ] {
+        let r = wasl(d.dir.path(), lang, &[args]).await;
+        assert!(r.stdout.contains(says), "{lang} {args}: {}", r.stdout);
+    }
+    let r = wasl(d.dir.path(), "en", &["--version"]).await;
+    let start = format!("wasl {} ", env!("CARGO_PKG_VERSION"));
+    assert!(r.stdout.starts_with(&start), "{}", r.stdout);
+}
+
+/// `wasl status` said that a new folder waits to be started, and `wasl problems`: "No problems."
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_waits_for_its_start_is_among_the_problems() {
+    let d = start();
+    d.fake.all_kept.store(true, std::sync::atomic::Ordering::SeqCst);
+    d.fake
+        .with_status
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for (lang, says) in [
+        ("en", "Look over what Wasl will do in Photos"),
+        ("ar", "راجع ما سيفعله وصل في Photos"),
+    ] {
+        for command in ["status", "problems"] {
+            let r = wasl(d.dir.path(), lang, &[command]).await;
+            assert!(r.stdout.contains(says), "{lang} {command}: {}", r.stdout);
+        }
+        assert_eq!(6, wasl(d.dir.path(), lang, &["problems"]).await.code);
+    }
+    let r = wasl(d.dir.path(), "en", &["problems", "--json"]).await;
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(1, v["pairs"].as_array().unwrap().len(), "{v}");
+    assert_eq!("needs_you", v["pairs"][0]["problem"]);
+    assert_eq!("folder.first_preview", v["pairs"][0]["words"]["key"]);
 }

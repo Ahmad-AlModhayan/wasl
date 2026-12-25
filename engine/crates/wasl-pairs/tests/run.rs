@@ -525,7 +525,8 @@ async fn fetching(route: Route) -> (Arc<Node>, Node, tokio::task::JoinHandle<Pai
     let here = a.clone();
     let run = tokio::spawn(async move { here.run(Trigger::Manual).await });
     for _ in 0..400 {
-        if a.engine.progress("p").is_some_and(|p| p.bytes_done > 0) {
+        // Not the part with Drive, which comes first and has bytes of its own.
+        if !a.engine.is_running("p") && a.engine.progress("p").is_some_and(|p| p.bytes_done > 0) {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;

@@ -2572,10 +2572,12 @@ fn retrying(ps: &wasl_ipc::PairState) -> bool {
     ps.status.as_ref().is_some_and(|s| s.retry.is_some())
 }
 
-/// What a folder whose last run didn't fail asks of the person all the same: a new name for one of two
-/// that clash, or to add this device again.
+/// What a folder whose last run didn't fail asks of the person all the same: to be started, a new name
+/// for one of two that clash, or to add this device again.
 fn asks_for(status: &wasl_proto::FolderStatus) -> Option<&wasl_proto::Rendered> {
-    const ITEMS: [&str; 3] = [
+    const ITEMS: [&str; 5] = [
+        "folder.first_preview",
+        "folder.drive_first_preview",
         "folder.device_removed",
         "folder.device_removed_add",
         "folder.names_clash",

@@ -14,7 +14,7 @@ use wasl_core::paths::{name_of, parent_of};
 use wasl_core::planner::mapped_local_rel_with;
 use wasl_core::{Action, PlanInput, PlanSummary, RunStatus, SyncPlan};
 use wasl_fs::LocalFs;
-use wasl_proto::PlanReason;
+use wasl_proto::{PlanReason, Values};
 use wasl_store::{BinEntry, BinSide, NewBinEntry, OVERWRITTEN, Pair, RunStats};
 
 pub use wasl_proto::engine::{
@@ -413,6 +413,14 @@ impl Engine {
                 "The device copy is no longer at {copy}."
             )));
         }
+        let o = original.clone();
+        let there = blocking(&fs, move |fs| fs.stat(&o)).await?;
+        // Between devices the copy can be the only version here: the other one is still on its way.
+        let missing = there.as_ref().is_none_or(|e| e.is_dir);
+        if c.between_devices && missing && (choice == ConflictChoice::KeepDrive || there.is_some()) {
+            let file = Values::default().file(name_of(&c.key));
+            return Err(EngineError::said("refused.other_version_not_here", file));
+        }
         let result = match choice {
             ConflictChoice::KeepDrive => {
                 // The copy has its own key (it was uploaded under its conflict name); file it there
@@ -428,16 +436,29 @@ impl Engine {
                 undo(id, None, None)
             }
             ConflictChoice::KeepDevice => {
+                // The next look at the folder would take a choice that is cut short for one that is made.
+                self.store.lock().set_both_here(conflict_id, false)?;
                 let id = self
                     .bin_local_file(&pair, &fs, &c.key, &original, "CONFLICT")
                     .await?;
                 let (from, to) = (copy.clone(), original.clone());
-                blocking(&fs, move |fs| fs.rename(&from, &to)).await?;
-                undo(id, Some(copy), Some(original))
+                if let Err(e) = blocking(&fs, move |fs| fs.rename(&from, &to)).await {
+                    // The copy is open in a program, for example: everything is as it was.
+                    if let Some(id) = &id {
+                        self.restore_one(id).await?;
+                    }
+                    return Err(e);
+                }
+                undo(id, Some(copy.clone()), Some(original))
             }
             ConflictChoice::KeepBoth => unreachable!("handled above"),
         };
-        self.store.lock().resolve_conflict(conflict_id, now)?;
+        let s = self.store.lock();
+        if pair.route != wasl_core::Route::Drive {
+            // The copy is gone by the person's own word: no other device is to ask about it.
+            s.chosen_away(&pair.id, &copy)?;
+        }
+        s.resolve_conflict(conflict_id, now)?;
         Ok(result)
     }
 
@@ -454,7 +475,13 @@ impl Engine {
                 self.restore_one(id).await?;
             }
         }
-        self.store.lock().unresolve_conflict(&u.conflict_id)?;
+        let s = self.store.lock();
+        if let Some(c) = &c
+            && let Some(copy) = &c.local_copy_rel
+        {
+            s.not_chosen_away(&c.pair_id, copy)?;
+        }
+        s.unresolve_conflict(&u.conflict_id)?;
         Ok(())
     }
 

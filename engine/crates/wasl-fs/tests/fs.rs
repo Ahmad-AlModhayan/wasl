@@ -337,6 +337,26 @@ fn a_folder_with_a_saved_file_under_a_private_name_stays() {
     assert!(fs.remove_dir_if_empty("d").unwrap());
 }
 
+/// The folder was moved away: a file that is put back, or arrives, doesn't make it again with nothing
+/// else in it. The next look would take the rest for deleted.
+#[test]
+fn a_folder_that_is_gone_is_not_made_again_by_what_comes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, bin) = (dir.path().join("root"), dir.path().join("bin"));
+    fs::create_dir_all(&root).unwrap();
+    let fs = StdFs::new(&root, &bin);
+    write(&root, "d/a.txt", "a");
+    let binned = fs.move_to_bin("d/a.txt").unwrap();
+    fs::rename(&root, dir.path().join("moved")).unwrap();
+    let staged = dir.path().join("staged");
+    fs::write(&staged, "b").unwrap();
+    assert!(fs.restore_from_bin(&binned, "d/a.txt").is_err());
+    assert!(fs.install(&staged, "d/b.txt", None).is_err());
+    assert!(fs.install_new(&staged, "b.txt", None).is_err());
+    assert!(fs.mkdir("d").is_err());
+    assert!(!root.exists());
+}
+
 // ---------------------------------------------------------------- hashing
 
 #[test]

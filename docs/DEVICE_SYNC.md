@@ -161,6 +161,9 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
     winner deterministically on every device (newer mtime, then higher device ID), the loser is
     kept as a conflict copy, and the merged vv plus one tick of the resolving device dominates
     both, so every device resolves it the same way exactly once.
+    The device that makes the copy writes the conflict down and asks its person which one to keep,
+    as for a conflict with Drive; the others say nothing. It is settled by itself once one of the
+    two files is deleted or renamed, on any device.
 - **Renames and moves**: a key that disappears and a key that appears in the same scan with the
   same hash are one move; on a peer, a move whose content hash is already present locally is
   applied as a local rename (no transfer). On Drive the file id is stable across renames, so a
@@ -259,14 +262,17 @@ would empty a folder that was synced before, asks once before it does. The limit
 - **What doesn't count.** A file that only has another name now: a renamed folder is no question. For that,
   a file with its content has to come in the same reading; a copy that was here before is none. A file a
   rule leaves out. A file that is gone on both sides already. A folder that comes in the place of a file
-  does count: the file goes.
+  does count: the file goes. What Wasl took away itself doesn't: the copy of a conflict that the person chose
+  against, and a version put aside for another one that is still on its way.
 - **A pull in parts** reads on to the end first, only to count, as soon as one part would delete
   something. The answer is for the whole reading, also when a pull is stopped in the middle.
 - **An answer is for the stop that was shown.** Wasl keeps the names of the files each stop is about, and
   which stop the person sees. **Yes** (`approve_once`) is for those files and no others: whatever went
   missing since is counted by itself and asked about if it is too much. With several stops, the next one is
   shown after the first has its answer. An answer ends with the run it was given for: a stop or
-  a pause before that run carried it out puts the question back.
+  a pause before that run carried it out puts the question back, about what is left of it. A run that is cut
+  short otherwise (the folder's drive is unplugged, the connection breaks, a program has a file open) keeps
+  the yes for those files, and the next run goes on with it.
 - **Which stop the person saw.** Each stop has an id made from its files (`stop_id`, on the review and on the
   stored stop), and an app sends it back with the answer. If the stop is another one by now, nothing is
   approved or restored, and the answer is `refused.stop_changed`. An app that sends none (0.5.0) answers the

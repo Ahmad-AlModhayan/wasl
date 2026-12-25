@@ -213,3 +213,27 @@ async fn names_that_clash_are_named_and_the_rest_counts_as_synced() {
         assert_eq!(7, std::fs::read_dir(&n.root).unwrap().count());
     }
 }
+
+/// A folder that was moved or whose drive is unplugged: "couldn't read or write a file" sent the person
+/// looking for a file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_is_gone_is_said_to_be_gone() {
+    let (a, b) = pair_up().await;
+    std::fs::write(a.root.join("one.txt"), b"one").unwrap();
+    for n in [&a, &b] {
+        n.daemon.run("p", Trigger::Manual).await;
+    }
+    std::fs::rename(&a.root, a.root.with_file_name("Moved")).unwrap();
+    let r = a.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(RunStatus::Failed, r.status);
+    for lang in [Lang::En, Lang::Ar] {
+        let needs = folder(&a, lang).needs_you;
+        let said: Vec<_> = needs.iter().map(|w| (w.key.as_str(), w.fix)).collect();
+        assert_eq!(
+            vec![("error.folder_missing", Some(wasl_proto::Fix::OpenFolder))],
+            said
+        );
+    }
+    b.daemon.run("p", Trigger::Manual).await;
+    assert!(b.root.join("one.txt").exists());
+}

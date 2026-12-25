@@ -464,6 +464,8 @@ struct Rest {
     lacks: bool,
     /// The names the last round left out until a person renames one of them.
     clashes: Vec<String>,
+    /// The files kept twice because two devices changed them, of every round.
+    kept_both: Vec<String>,
     /// Those are all the last round left: every other file is as the devices have it.
     only_clashes: bool,
 }
@@ -476,6 +478,7 @@ impl Rest {
         self.summary.download_bytes += r.bytes_fetched;
         self.summary.delete_local += r.deleted as u32;
         self.summary.conflicts += r.conflicts as u32;
+        self.kept_both.extend(r.kept_both.iter().cloned());
     }
 }
 
@@ -2908,6 +2911,16 @@ impl Devices {
         }
     }
 
+    /// The name of the other device that has the pair's folder, if it is one and no more.
+    fn only_other_device(&self, pair: &Pair) -> Option<String> {
+        let me = self.key.id();
+        let others = self.members().into_iter().filter(|d| d.id != me);
+        let s = self.store.lock();
+        let mut with = others.filter(|d| s.share_allows(&pair.id, &d.id.to_string()).unwrap_or(true));
+        let one = with.next()?;
+        with.next().is_none().then_some(one.name)
+    }
+
     /// A pair synced only with devices records its runs like a Drive pair (a Drive-and-devices
     /// pair's status comes from its Drive run).
     fn record(&self, pair: &Pair, outcome: &RunOutcome, rest: &Rest, ignored: u32, trigger: Trigger) {
@@ -2950,7 +2963,17 @@ impl Devices {
                 bytes: 0,
                 words: None,
             });
-            let _ = s.append_events(&run_id, &left_out.collect::<Vec<_>>());
+            let kept_both = rest.kept_both.iter().take(MAX_CLASH_EVENTS).map(|key| RunEvent {
+                at: now,
+                level: EventLevel::Warn,
+                action: wasl_proto::words::EVENT_KEPT_BOTH.into(),
+                key: Some(key.clone()),
+                message: "Changed on two devices. Both versions are kept.".into(),
+                detail: None,
+                bytes: 0,
+                words: None,
+            });
+            let _ = s.append_events(&run_id, &left_out.chain(kept_both).collect::<Vec<_>>());
             let failure = outcome.error_kind.filter(|_| outcome.status == RunStatus::Failed);
             let _ = s.finish_run_with_kind(
                 &run_id,
@@ -3373,6 +3396,7 @@ impl Devices {
             self.key.id(),
             Arc::new(SystemClock),
         )
+        .with_other_device(self.only_other_device(pair))
         .in_run(run.clone());
         let scan = match sync.scan().await {
             Ok(s) => s,
