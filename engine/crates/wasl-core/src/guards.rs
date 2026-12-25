@@ -116,6 +116,17 @@ pub fn arriving(cfg: &GuardConfig, here: u32, left: u32, delete: u32) -> Option<
     between_devices(cfg, &input, Some(BlockSide::Device))
 }
 
+impl GuardConfig {
+    /// For files a person was asked about and did not answer: they stay held, however few they are.
+    pub fn still_asking(self) -> GuardConfig {
+        GuardConfig {
+            mass_delete_min_files: 0,
+            approved_once: false,
+            ..self
+        }
+    }
+}
+
 /// The same thresholds as for Drive, in the words for devices.
 fn between_devices(cfg: &GuardConfig, input: &GuardInput, side: Option<BlockSide>) -> Option<Stop> {
     let cfg = GuardConfig {

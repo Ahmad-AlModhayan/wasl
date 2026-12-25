@@ -183,7 +183,7 @@ impl Engine {
         let pair = self.pair(pair_id)?;
         let tracker = Arc::new(Tracker::new(pair_id, "", None));
         let p = self
-            .prepare(&pair, false, &tracker, &Arc::new(CancelToken::default()), false)
+            .prepare(&pair, None, &tracker, &Arc::new(CancelToken::default()), false)
             .await?;
         let size_of = |a: &Action| -> u64 {
             let k = a.key();
@@ -204,19 +204,48 @@ impl Engine {
                     .unwrap_or(0)
             }
         };
-        Ok(review(&p.plan, size_of, false))
+        let mut review = review(&p.plan, size_of, false);
+        let s = self.store.lock();
+        // What is looked at is what the answer is for: the stored stop follows it.
+        let waits = s.get_pair(pair_id)?.is_some_and(|p| p.status.pending_approval);
+        if waits && p.plan.blocked && s.device_holds(pair_id)?.shown.is_none() {
+            self.store_stop(&s, pair_id, &p, false)?;
+        }
+        review.stop_id = s.shown_id(pair_id)?;
+        Ok(review)
     }
 
     /// "Restore": copies every file the stopped plan would delete back to the side that lost it,
     /// then clears the stop. Returns how many files came back.
     pub async fn restore_deletions(&self, pair_id: &str) -> Result<u32> {
         let pair = self.pair(pair_id)?;
+        {
+            // This is the person's last word: a yes that no run has used yet is taken back, whatever
+            // becomes of the restore.
+            let s = self.store.lock();
+            if let Some(mut st) = s
+                .get_pair(pair_id)?
+                .map(|p| p.status)
+                .filter(|st| st.approve_once)
+            {
+                st.approve_once = false;
+                s.set_pair_status(pair_id, &st)?;
+            }
+        }
+        // No run beside it: one that began with the yes would delete what isn't back yet.
+        let Some(_alone) = self.pair_locks().acquire_within(pair_id, RESTORE_WAIT).await else {
+            let folder = wasl_proto::words::Values::default().folder(&pair.name);
+            return Err(EngineError::said("wait.already_syncing", folder));
+        };
         let tracker = Arc::new(Tracker::new(pair_id, "", None));
         let p = self
-            .prepare(&pair, false, &tracker, &Arc::new(CancelToken::default()), false)
+            .prepare(&pair, None, &tracker, &Arc::new(CancelToken::default()), false)
             .await?;
         let mut actions = Vec::new();
-        for a in &p.plan.actions {
+        // The files the person was asked about; what went missing since is a question of its own.
+        let asked = self.store.lock().drive_stop(pair_id)?;
+        let wanted = p.plan.actions.iter();
+        for a in wanted.filter(|a| asked.is_empty() || asked.contains(a.key())) {
             match a {
                 // Gone from the device, still on Drive: bring it back down.
                 Action::DeleteRemote {
@@ -283,12 +312,14 @@ impl Engine {
             summary: PlanSummary::default(),
             blocked: false,
         };
-        let stats = self.run_internal_plan(&pair, p, plan, "restore").await?;
-        {
-            // A device may still bring a deletion of these that is older than the person's choice.
-            let _hold = self.pair_locks().acquire_within(pair_id, RESTORE_WAIT).await;
-            self.store.lock().renew(pair_id, &back)?;
+        // Noted first: a device may still bring a deletion of these that is older than the person's choice,
+        // also when only some of them come back now.
+        if pair.route == wasl_core::Route::DriveAndDevices {
+            self.store.lock().restoring(pair_id, &back)?;
         }
+        // The files stay the ones the person was asked about until they are back: one that doesn't come now
+        // is not deleted by the next run.
+        let stats = self.run_internal_plan(&pair, p, plan, "restore").await?;
         {
             let s = self.store.lock();
             if let Some(mut st) = s.get_pair(pair_id)?.map(|p| p.status) {
@@ -821,8 +852,8 @@ impl Engine {
     }
 }
 
-/// How long restored files wait for a run with the devices to end before the devices hear of them.
-const RESTORE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a restore waits for a run of the folder to end.
+const RESTORE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// What `plan` would delete, for the person to look at. `between_devices`: what is gone from here
 /// would be deleted on the other devices, not on Drive.
@@ -879,5 +910,6 @@ pub fn review(plan: &SyncPlan, size_of: impl Fn(&Action) -> u64, between_devices
         bytes: files.iter().map(|f| size_of(f)).sum(),
         files_on_other_devices: if between_devices { away } else { 0 },
         items,
+        stop_id: None,
     }
 }

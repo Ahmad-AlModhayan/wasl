@@ -183,6 +183,10 @@ fn news_stays_until_each_device_was_told_of_the_last_of_it() {
         rules: ("rules", "none"),
         read_again: false,
         news,
+        answered: false,
+        renewed: &[],
+        unseen: &[],
+        here: Default::default(),
     };
     s.save_scan("p", &idx, &[], &[], notes(false)).unwrap();
     assert!(s.device_news(None).unwrap().is_empty(), "nothing changed");

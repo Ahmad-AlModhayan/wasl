@@ -361,7 +361,19 @@ impl Client {
         self.call(Request::Cancel { id: id.into() }).await
     }
     pub async fn approve_once(&self, id: &str) -> Result<(), ClientError> {
-        self.call(Request::ApproveOnce { id: id.into() }).await
+        self.call(Request::ApproveOnce {
+            id: id.into(),
+            stop_id: None,
+        })
+        .await
+    }
+    /// [`Client::approve_once`] for the stop the person saw, and no other.
+    pub async fn approve_stop(&self, id: &str, stop_id: &str) -> Result<(), ClientError> {
+        self.call(Request::ApproveOnce {
+            id: id.into(),
+            stop_id: Some(stop_id.into()),
+        })
+        .await
     }
     pub async fn runs(&self, pair_id: Option<&str>, limit: u32) -> Result<Vec<RunRecord>, ClientError> {
         self.call(Request::Runs {
@@ -416,6 +428,15 @@ impl Client {
     pub async fn restore_deletions(&self, pair_id: &str) -> Result<u32, ClientError> {
         self.call(Request::RestoreDeletions {
             pair_id: pair_id.into(),
+            stop_id: None,
+        })
+        .await
+    }
+    /// [`Client::restore_deletions`] for the stop the person saw, and no other.
+    pub async fn restore_stop(&self, pair_id: &str, stop_id: &str) -> Result<u32, ClientError> {
+        self.call(Request::RestoreDeletions {
+            pair_id: pair_id.into(),
+            stop_id: Some(stop_id.into()),
         })
         .await
     }

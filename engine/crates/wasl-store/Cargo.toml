@@ -15,6 +15,7 @@ publish.workspace = true
 wasl-proto.workspace = true
 uniffi = { workspace = true, optional = true }
 wasl-core.workspace = true
+blake3.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
 wasl-drive.workspace = true

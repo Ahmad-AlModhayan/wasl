@@ -1333,7 +1333,7 @@ impl Node {
     async fn restore(&self) -> u32 {
         let devices = Some(self.devices.as_ref());
         self.pairs
-            .restore_deletions(&self.engine, devices, "p")
+            .restore_deletions(&self.engine, devices, "p", None)
             .await
             .unwrap()
     }
@@ -1647,7 +1647,10 @@ async fn what_was_restored_with_drive_is_newer_than_a_late_deletion() {
     a.remove(100);
     a.stops().await;
     let near = Some(a.devices.as_ref());
-    a.pairs.restore_deletions(&a.engine, near, "p").await.unwrap();
+    a.pairs
+        .restore_deletions(&a.engine, near, "p", None)
+        .await
+        .unwrap();
     b.ok(Trigger::Manual).await;
     a.run(Trigger::Manual).await;
     settle(&a, &b).await;
@@ -1707,4 +1710,309 @@ async fn a_question_about_a_device_that_is_away_can_be_looked_at_and_answered() 
         a.asks_nothing();
         assert_eq!(100, a.files().len(), "nothing goes before the device is back");
     }
+}
+
+impl Node {
+    fn stop_id(&self) -> String {
+        self.store
+            .lock()
+            .shown_id("p")
+            .unwrap()
+            .expect("a stop has an id")
+    }
+    fn remove_from(&self, from: usize, to: usize) {
+        for i in from..to {
+            std::fs::remove_file(self.root.join(format!("f{i}.txt"))).unwrap();
+        }
+    }
+}
+
+/// An answer names the stop the person saw. If it is another one by now, nothing is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_to_a_stop_that_changed_is_refused() {
+    for with_drive in [false, true] {
+        let (a, b, drive) = two().await;
+        a.fill(204);
+        settle(&a, &b).await;
+        if with_drive {
+            a.add_drive(&drive).await.unwrap();
+            a.ok(Trigger::Preview).await;
+            settle(&a, &b).await;
+        }
+        a.remove(30);
+        a.stops().await;
+        let seen = a.stop_id();
+        assert_eq!(Some(&seen), a.review().await.stop_id.as_ref());
+        a.stops().await;
+        assert_eq!(seen, a.stop_id(), "the same files are the same stop");
+        a.remove_from(30, 60);
+        a.stops().await;
+        let changed = |e: wasl_engine::EngineError| matches!(e, wasl_engine::EngineError::Said { key, .. } if key == "refused.stop_changed");
+        assert!(changed(a.engine.approve_stop("p", Some(&seen)).unwrap_err()));
+        let devices = Some(a.devices.as_ref());
+        let back = a.pairs.restore_deletions(&a.engine, devices, "p", Some(&seen));
+        assert!(changed(back.await.unwrap_err()));
+        a.stops().await;
+        assert_eq!((144, 204), (a.files().len(), b.files().len()));
+        let now = a.review().await;
+        assert_eq!(60, now.items.len());
+        a.engine.approve_stop("p", now.stop_id.as_deref()).unwrap();
+        a.ok(Trigger::Manual).await;
+        a.asks_nothing();
+        b.ok(Trigger::Manual).await;
+        assert_eq!(144, b.files().len(), "{with_drive}");
+    }
+}
+
+/// Drive's yes is for the files it asked about: more that went missing before the run is a new question.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_for_drive_covers_only_what_was_shown() {
+    let (a, b, drive) = two().await;
+    a.fill(204);
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    // Nothing is asked: there is nothing to say yes to.
+    a.approve();
+    assert!(!a.pair().status.approve_once);
+    a.remove(30);
+    a.stops().await;
+    a.approve();
+    a.remove_from(30, 90);
+    let s = a.stops().await;
+    assert_eq!(90, s.blocked_count);
+    a.stops().await;
+    assert_eq!(204, on_drive(&drive).len());
+    b.run(Trigger::Manual).await;
+    assert_eq!(204, b.files().len());
+    a.approve();
+    a.ok(Trigger::Manual).await;
+    a.asks_nothing();
+    assert_eq!(114, on_drive(&drive).len());
+}
+
+/// Files held for the person stay held on Drive too, however few are left of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_from_drive_does_not_turn_into_a_yes() {
+    let (a, b, drive) = two().await;
+    a.fill(204);
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    a.remove(40);
+    a.stops().await;
+    for i in 3..40 {
+        a.write(&format!("f{i}.txt"), &format!("text of {i}"));
+    }
+    assert_eq!(3, a.stops().await.blocked_count);
+    assert_eq!(3, a.stops().await.blocked_count);
+    assert_eq!(204, on_drive(&drive).len());
+    b.run(Trigger::Manual).await;
+    assert_eq!(204, b.files().len());
+    for i in 0..3 {
+        a.write(&format!("f{i}.txt"), &format!("text of {i}"));
+    }
+    a.ok(Trigger::Manual).await;
+    a.asks_nothing();
+}
+
+/// A restore that brings back only some of the files is not undone by the next run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_ends_early_is_not_undone() {
+    let (a, b, drive) = two().await;
+    a.fill(204);
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    a.remove(30);
+    a.stops().await;
+    drive.fail_next(
+        wasl_engine::Op::Download,
+        DriveError::Http {
+            code: 400,
+            reason: None,
+            message: "once".into(),
+        },
+    );
+    let devices = Some(a.devices.as_ref());
+    let _ = a.pairs.restore_deletions(&a.engine, devices, "p", None).await;
+    let back = a.files().len();
+    assert!(back < 204, "{back}");
+    a.run(Trigger::Schedule).await;
+    a.run(Trigger::Schedule).await;
+    b.run(Trigger::Manual).await;
+    assert_eq!((204, 204), (on_drive(&drive).len(), b.files().len()));
+}
+
+/// What waits between the devices waits on Drive too, and is not deleted there as a few files.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_devices_hold_is_held_on_drive() {
+    let (a, b, drive) = two().await;
+    a.fill(100);
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    *a.env.signed_out.lock().unwrap() = true;
+    a.remove(10);
+    a.run(Trigger::Manual).await;
+    assert!(a.pair().status.pending_approval, "the devices part asks");
+    for i in 3..10 {
+        a.write(&format!("f{i}.txt"), &format!("text of {i}"));
+    }
+    *a.env.signed_out.lock().unwrap() = false;
+    assert_eq!(3, a.stops().await.blocked_count);
+    b.run(Trigger::Manual).await;
+    assert_eq!((100, 100), (on_drive(&drive).len(), b.files().len()));
+    a.approve();
+    a.ok(Trigger::Manual).await;
+    a.asks_nothing();
+    b.ok(Trigger::Manual).await;
+    assert_eq!((97, 97), (on_drive(&drive).len(), b.files().len()));
+}
+
+/// `a` has `n` files, and so have `b` and Drive.
+async fn with_drive(n: usize) -> (Node, Node, Arc<MemoryRemote>) {
+    let (a, b, drive) = two().await;
+    a.fill(n);
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    assert_eq!(n, on_drive(&drive).len());
+    (a, b, drive)
+}
+
+/// A yes that no run could use ends when the person wants the files back instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_takes_an_unused_yes_back() {
+    let (a, b, drive) = with_drive(204).await;
+    a.remove(30);
+    a.stops().await;
+    a.approve();
+    assert!(a.pair().status.approve_once);
+    let devices = Some(a.devices.as_ref());
+    let back = a.pairs.restore_deletions(&a.engine, devices, "p", None).await;
+    assert_eq!(30, back.unwrap());
+    a.remove(100);
+    assert_eq!(100, a.stops().await.blocked_count);
+    b.run(Trigger::Manual).await;
+    assert_eq!((204, 204), (on_drive(&drive).len(), b.files().len()));
+    // A flag left over from anything else is a yes to nothing.
+    a.restore().await;
+    a.store.lock().set_approve_once("p").unwrap();
+    a.remove(100);
+    assert_eq!(100, a.stops().await.blocked_count);
+    assert_eq!(204, on_drive(&drive).len());
+}
+
+/// Files the person wants back wait for them on Drive too, until they are here.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_wanted_back_are_not_deleted_on_drive_meanwhile() {
+    let (a, b, drive) = with_drive(100).await;
+    *a.env.signed_out.lock().unwrap() = true;
+    a.remove(10);
+    a.run(Trigger::Manual).await;
+    for i in 3..10 {
+        a.write(&format!("f{i}.txt"), &format!("text of {i}"));
+    }
+    a.run(Trigger::Manual).await;
+    b.devices.close();
+    a.restore().await;
+    a.run(Trigger::Manual).await;
+    *a.env.signed_out.lock().unwrap() = false;
+    assert_eq!(3, a.stops().await.blocked_count);
+    assert_eq!(100, on_drive(&drive).len());
+    assert_eq!(3, a.restore().await);
+    a.run(Trigger::Manual).await;
+    assert_eq!((100, 100), (a.files().len(), on_drive(&drive).len()));
+}
+
+/// A question of the devices' part ends when the files are back, also while that part doesn't run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_about_files_that_are_back_does_not_come_again() {
+    let (a, _b, drive) = with_drive(204).await;
+    a.remove(30);
+    a.stops().await;
+    a.fill(30);
+    let alone = a.pairs.run(&a.engine, None, "p", Trigger::Manual).await;
+    assert_eq!(RunStatus::Success, alone.outcome.status);
+    a.remove(1);
+    let alone = a.pairs.run(&a.engine, None, "p", Trigger::Manual).await;
+    assert_eq!(RunStatus::Success, alone.outcome.status, "{:?}", alone.outcome);
+    assert_eq!(203, on_drive(&drive).len());
+}
+
+/// A start from the preview is a yes to the deletions the preview showed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_from_the_preview_covers_what_it_showed() {
+    let (a, _b, drive) = with_drive(204).await;
+    let preview = || a.pairs.preview(&a.engine, Some(&a.devices), "p");
+    a.remove(30);
+    assert!(preview().await.unwrap().plan.blocked);
+    a.remove_from(30, 60);
+    let r = a.run(Trigger::Preview).await;
+    assert_eq!(RunStatus::Blocked, r.status, "thirty more than it showed");
+    assert_eq!(204, on_drive(&drive).len());
+    a.restore().await;
+    a.ok(Trigger::Manual).await;
+    a.remove(30);
+    preview().await.unwrap();
+    a.ok(Trigger::Preview).await;
+    assert_eq!(174, on_drive(&drive).len());
+}
+
+/// Wanting the files back is the last word, also when they can't come now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_fails_leaves_no_yes_behind() {
+    let (a, b, drive) = with_drive(204).await;
+    a.remove(30);
+    a.stops().await;
+    a.approve();
+    *a.env.signed_out.lock().unwrap() = true;
+    let devices = Some(a.devices.as_ref());
+    let back = a.pairs.restore_deletions(&a.engine, devices, "p", None).await;
+    assert!(back.is_err());
+    *a.env.signed_out.lock().unwrap() = false;
+    assert_eq!(30, a.stops().await.blocked_count);
+    b.run(Trigger::Manual).await;
+    assert_eq!((204, 204), (on_drive(&drive).len(), b.files().len()));
+    // Nor does one run beside it.
+    let locks = a.engine.pair_locks().clone();
+    let held = locks
+        .acquire_within("p", std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    let waits = std::time::Duration::from_millis(300);
+    let restore = a.pairs.restore_deletions(&a.engine, devices, "p", None);
+    let mut restore = std::pin::pin!(restore);
+    assert!(tokio::time::timeout(waits, &mut restore).await.is_err());
+    assert_eq!(174, a.files().len());
+    drop(held);
+    assert_eq!(30, restore.await.unwrap());
+}
+
+/// The first sync of a mirror asks about what its preview didn't show, and one yes is enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_after_a_start_from_an_old_preview_is_enough() {
+    let (a, _b, drive) = two().await;
+    a.write("mine.txt", "mine");
+    for i in 0..40 {
+        drive.put_file(&format!("Photos/old{i}.txt"), b"old");
+    }
+    a.add_drive(&drive).await.unwrap();
+    a.change(|p| p.method = SyncMode::UploadMirror);
+    a.engine.preview("p").await.unwrap();
+    drive.put_file("Photos/one more.txt", b"new");
+    let r = a.run(Trigger::Preview).await;
+    assert_eq!(RunStatus::Blocked, r.status, "{r:?}");
+    assert_eq!(41, on_drive(&drive).len());
+    a.approve();
+    let r = a.run(Trigger::Manual).await;
+    assert_eq!(RunStatus::Success, r.status, "{r:?}");
+    a.asks_nothing();
+    assert_eq!(1, on_drive(&drive).len());
 }

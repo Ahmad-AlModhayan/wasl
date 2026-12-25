@@ -222,6 +222,9 @@ pub struct BlockedPlan {
     pub reason: String,
     pub summary: Option<PlanSummary>,
     pub created_at: i64,
+    /// Which stop it is: sent back with the answer, it is for this stop only. `None` for one from before.
+    #[uniffi(default = None)]
+    pub stop_id: Option<String>,
 }
 
 struct TokenBridge(Arc<dyn TokenSource>);
@@ -958,23 +961,24 @@ impl WaslEngine {
         self.engine.progress(&id)
     }
 
-    /// The user approved a stopped plan, or started from the preview.
-    pub fn approve_once(&self, id: String) -> Result<(), WaslError> {
-        let set = self.engine.approve_once(&id);
+    /// The user approved a stopped plan, or started from the preview. `stop_id`: which stop they saw. If it
+    /// is another one by now, nothing is approved and the error is `refused.stop_changed`.
+    #[uniffi::method(default(stop_id = None))]
+    pub fn approve_once(&self, id: String, stop_id: Option<String>) -> Result<(), WaslError> {
+        let set = self.engine.approve_stop(&id, stop_id.as_deref());
         self.touched();
         Ok(set?)
     }
 
     pub fn blocked_plan(&self, id: String) -> Result<Option<BlockedPlan>, WaslError> {
-        Ok(self
-            .engine
-            .store()
-            .lock()
-            .blocked_plan(&id)?
+        let s = self.engine.store().lock();
+        let stop_id = s.shown_id(&id)?;
+        Ok(s.blocked_plan(&id)?
             .map(|(reason, json, created_at)| BlockedPlan {
                 reason,
                 summary: serde_json::from_str(&json).ok(),
                 created_at,
+                stop_id,
             }))
     }
 
@@ -1017,12 +1021,18 @@ impl WaslEngine {
         Ok(review.await?)
     }
 
-    /// Copies everything a stopped plan would delete back to the side that lost it.
-    pub async fn restore_deletions(&self, pair_id: String) -> Result<u32, WaslError> {
+    /// Copies everything a stopped plan would delete back to the side that lost it. `stop_id` as for
+    /// [`WaslEngine::approve_once`].
+    #[uniffi::method(default(stop_id = None))]
+    pub async fn restore_deletions(
+        &self,
+        pair_id: String,
+        stop_id: Option<String>,
+    ) -> Result<u32, WaslError> {
         let devices = self.devices();
         let restored = self
             .pairs
-            .restore_deletions(&self.engine, devices.as_deref(), &pair_id)
+            .restore_deletions(&self.engine, devices.as_deref(), &pair_id, stop_id.as_deref())
             .await;
         self.touched();
         Ok(restored?)
@@ -1151,7 +1161,7 @@ impl WaslEngine {
 
     /// Forgets a stopped plan (the user dealt with it another way).
     pub fn clear_blocked_plan(&self, id: String) -> Result<(), WaslError> {
-        self.set_pair_flags(id.clone(), None, Some(false), None)?;
+        self.set_pair_flags(id.clone(), Some(false), Some(false), None)?;
         let gone = self.engine.store().lock().delete_blocked_plan(&id);
         self.touched();
         Ok(gone?)

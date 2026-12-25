@@ -4285,6 +4285,7 @@ name = "wasl-store"
 version = "0.5.0"
 dependencies = [
  "async-trait",
+ "blake3",
  "proptest",
  "rusqlite",
  "serde",

@@ -176,6 +176,10 @@ pub struct DeletionReview {
     #[serde(default)]
     #[cfg_attr(feature = "ffi", uniffi(default = 0))]
     pub files_on_other_devices: u32,
+    /// Which stop this shows: sent back with the answer, it is for this stop only. `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub stop_id: Option<String>,
 }
 
 /// One side of a conflict as the compare screen shows it.

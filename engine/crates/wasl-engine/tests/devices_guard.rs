@@ -155,6 +155,8 @@ impl Dev {
     fn settle(&self) -> Option<PlanSummary> {
         let (here, _, keys) = self.sync.stop_here().unwrap();
         let s = self.store.lock();
+        s.drop_device_stops("p", |_| !self.pair.mass_delete_guard)
+            .unwrap();
         s.hold_here("p", here, &keys).unwrap();
         let open = settle_stop(&s, &self.pair, &PlanSummary::default(), 1).unwrap();
         let st = s.get_pair("p").unwrap().unwrap().status;
@@ -164,7 +166,7 @@ impl Dev {
     }
 
     fn approve(&self) {
-        self.store.lock().approve_shown("p").unwrap();
+        self.store.lock().approve_shown("p", None).unwrap();
     }
 
     fn restore(&self) {
@@ -805,6 +807,155 @@ async fn an_empty_folder_renamed_here_does_not_come_back_with_the_files() {
     b.run(&[&a]).await;
     assert_eq!(100, b.there(0..100));
     assert!(!b.root.join("empty").exists() && b.root.join("other").exists());
+}
+
+#[tokio::test]
+async fn a_question_does_not_turn_into_a_yes_when_fewer_files_are_missing() {
+    // Gone from here: most of them are put back.
+    let (a, b) = pair_of(204, true, true).await;
+    b.remove(0..40);
+    asks(&b.run(&[&a]).await, BlockKind::Deletions, BlockSide::Devices, 40);
+    b.fill(3..40);
+    for _ in 0..2 {
+        asks(&b.run(&[&a]).await, BlockKind::Deletions, BlockSide::Devices, 3);
+        assert_eq!(None, a.run(&[&b]).await);
+        assert_eq!(204, a.there(0..204));
+    }
+    b.approve();
+    assert_eq!(None, b.run(&[&a]).await);
+    assert_eq!(None, a.run(&[&b]).await);
+    assert_eq!(201, a.there(0..204));
+    // Deleted there: the folder grows.
+    let (a, b) = pair_of(150, true, false).await;
+    b.remove(0..10);
+    b.run(&[&a]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 10);
+    for i in 0..100 {
+        b.write(&format!("more/{i}.txt"), &format!("more {i}"));
+    }
+    b.run(&[&a]).await;
+    for _ in 0..2 {
+        asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 10);
+        assert_eq!(150, a.there(0..150));
+    }
+}
+
+#[tokio::test]
+async fn an_emptied_folder_that_gets_a_new_file_is_still_a_question() {
+    let (a, b) = pair_of(3, true, true).await;
+    b.remove(0..3);
+    a.write("new.txt", "made on a");
+    a.run(&[]).await;
+    for _ in 0..3 {
+        assert!(b.run(&[&a]).await.is_some());
+        assert_eq!(None, a.run(&[&b]).await);
+        assert_eq!(3, a.there(0..3));
+    }
+}
+
+#[tokio::test]
+async fn a_question_about_files_that_are_gone_by_now_ends() {
+    let (a, b) = pair_of(204, true, false).await;
+    let c = dev(3, true);
+    assert_eq!(None, c.run(&[&a]).await);
+    c.remove(0..50);
+    c.run(&[]).await;
+    c.approve();
+    c.run(&[]).await;
+    b.remove(0..50);
+    b.run(&[]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 50);
+    assert_eq!(None, a.run(&[&c]).await, "agreed to on the third device");
+    assert_eq!(154, a.there(0..204));
+}
+
+#[tokio::test]
+async fn a_held_file_is_held_against_every_device() {
+    let (a, d) = pair_of(400, true, false).await;
+    let e = dev(3, false);
+    assert_eq!(None, e.run(&[&a]).await);
+    d.remove(0..15);
+    d.run(&[]).await;
+    e.run(&[&d]).await;
+    d.remove(15..25);
+    d.run(&[]).await;
+    asks(&a.run(&[&d]).await, BlockKind::Deletions, BlockSide::Device, 25);
+    assert!(a.run(&[&e]).await.is_some());
+    assert_eq!(400, a.there(0..400));
+}
+
+#[tokio::test]
+async fn a_restore_asked_for_while_the_changes_are_read_is_kept() {
+    let (a, b) = pair_of(150, true, false).await;
+    b.remove(0..10);
+    b.run(&[&a]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 10);
+    for i in 0..100 {
+        a.write(&format!("more/{i}.txt"), &format!("more {i}"));
+    }
+    a.sync.scan().await.unwrap();
+    let link = Meanwhile {
+        link: a.link(&b),
+        at: AtomicI64::new(1),
+        then: Box::new(|| a.restore()),
+    };
+    a.sync.pull(&link).await.unwrap();
+    assert_eq!(150, a.there(0..150));
+    a.run(&[&b]).await;
+    b.run(&[&a]).await;
+    assert_eq!((150, 150), (a.there(0..150), b.there(0..150)));
+
+    // Gone from here, and a preview looks before the run that brings them back.
+    let (a, b) = pair_of(150, true, true).await;
+    b.remove(0..10);
+    assert!(b.run(&[&a]).await.is_some());
+    for i in 0..100 {
+        b.write(&format!("more/{i}.txt"), &format!("more {i}"));
+    }
+    assert!(b.run(&[&a]).await.is_some());
+    b.restore();
+    let watch = wasl_engine::PreviewWatch::new("p", Arc::default(), None);
+    b.sync.scan_watched(&watch, ()).await.unwrap();
+    b.run(&[&a]).await;
+    assert_eq!(150, b.there(0..150));
+}
+
+#[tokio::test]
+async fn an_old_answer_does_not_widen_the_next_one() {
+    let (a, b) = pair_of(204, true, false).await;
+    b.remove(0..30);
+    b.run(&[&a]).await;
+    assert!(a.run(&[&b]).await.is_some());
+    a.approve();
+    b.remove(30..80);
+    b.run(&[&a]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 50);
+    // The first thirty come back, and go again after the second question.
+    b.fill(0..30);
+    b.run(&[&a]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 50);
+    assert_eq!(30, a.there(0..30));
+    b.remove(0..30);
+    b.run(&[]).await;
+    a.approve();
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 30);
+    assert_eq!((30, 0), (a.there(0..30), a.there(30..80)));
+}
+
+#[tokio::test]
+async fn a_run_cut_short_after_the_scan_still_holds_what_it_held() {
+    let (a, b) = pair_of(204, true, true).await;
+    b.remove(0..40);
+    b.sync.scan().await.unwrap();
+    b.fill(3..40);
+    asks(&b.run(&[&a]).await, BlockKind::Deletions, BlockSide::Devices, 3);
+    b.fill(0..3);
+    assert_eq!(None, b.run(&[&a]).await);
+    // Nothing is left of the question: one deletion later is none.
+    b.remove(0..1);
+    assert_eq!(None, b.run(&[&a]).await);
+    assert_eq!(None, a.run(&[&b]).await);
+    assert_eq!(203, a.there(0..204));
 }
 
 /// Files leave a folder during device sync only in the places the guard was put before. One more

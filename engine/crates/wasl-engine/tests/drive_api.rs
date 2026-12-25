@@ -907,7 +907,7 @@ async fn an_item_in_several_folders_stays_after_an_upgrade_and_follows_the_chang
         let _ = conn.execute("ALTER TABLE drive_nodes DROP COLUMN other_parents_json", []);
         conn.execute_batch(
             "DROP INDEX device_index_asked; ALTER TABLE device_index DROP COLUMN asked;
-             DROP TABLE device_holds; DROP TABLE device_held;",
+             DROP TABLE device_holds; DROP TABLE device_held; ALTER TABLE blocked_plans DROP COLUMN stop_id;",
         )
         .unwrap();
         conn.pragma_update(None, "user_version", 18).unwrap();
