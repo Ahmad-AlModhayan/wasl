@@ -645,10 +645,11 @@ async fn a_yes_that_was_carried_out_in_part_is_a_question_again_after_a_stop() {
         a.run_over(&link).await.unwrap();
         if stop {
             // As the service does it when a run was stopped.
-            let s = a.store.lock();
-            assert!(s.take_answers_back("p").unwrap());
-            settle_stop(&s, &a.pair, &PlanSummary::default(), 1).unwrap();
-            drop(s);
+            {
+                let s = a.store.lock();
+                assert!(s.take_answers_back("p").unwrap());
+                settle_stop(&s, &a.pair, &PlanSummary::default(), 1).unwrap();
+            }
             assert_eq!((600, Some(40)), (a.there(0..600), a.asked()));
             // Most of them go by hand meanwhile: the few that are left still wait.
             a.remove(0..33);

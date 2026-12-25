@@ -1506,6 +1506,7 @@ mod tests {
     #[test]
     fn a_conflict_a_clash_and_a_stop_are_said_together() {
         let mut p = pair();
+        p.route = crate::Route::Devices;
         p.status.last_error = Some(words::names_clash_message(&["Foo.txt".into(), "foo.txt".into()]));
         p.status.last_error_kind = Some(ErrorKind::Other);
         let decided = |p: &Pair, conflicts| {
