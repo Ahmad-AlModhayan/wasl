@@ -463,6 +463,7 @@ fn burn_marks_invitation_used_and_expired_check_removed_fails() {
     let mut inv = invitation();
     inv.burn();
     assert!(inv.is_used());
+    assert_eq!(inv.code.secret, [0u8; SECRET_LEN]);
     assert_eq!(inv.start(inviter_key().public(), T0).err(), Some(PairError::Used));
     assert_eq!(
         inv.check_removed(inviter_key().public(), T0).err(),

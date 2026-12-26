@@ -70,9 +70,12 @@ research only. Each section names the crate that implements it.
   code. If the removed device proves it holds the code, the inviter clears that slot, keeps the
   invitation open with the same code, and refuses with `pair.device_removed`. If the proof fails,
   times out, or aborts, the inviter burns and closes the invitation so a removed device gets at
-  most one guess per code. Any later attempt by a removed device on the same invitation is refused
-  directly with `pair.device_removed` without sending another proof; if a removed device drops off
-  after the first round, a new device can still pair on that code. On the joiner, the four words
+  most one guess per code. The separate slot has no background timer: if the removed device drops
+  off silently after the first round, the invitation stays open until the code expires (and a new
+  device can still pair on it); the 30-second proof timeout burns and closes the invitation only if
+  the removed device sends another round after 30 seconds. Any later attempt by a removed device on
+  the same invitation is refused directly with `pair.device_removed` without sending another proof.
+  On the joiner, the four words
   are not shown until its proof is accepted, so a removed device never flashes words before
   `pair.device_removed`. The joiner records the removal and starts over with a new key on its next
   start (wasl#13) only if the refusing device proved the pairing code, was pinned by a scanned QR

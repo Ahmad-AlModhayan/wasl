@@ -12,7 +12,7 @@ use wasl_chunk::{ChunkList, Hash};
 use wasl_devices::devices::{DeviceConfig, Devices};
 use wasl_devices::{Pairing, PairingStage, PairingStatus};
 use wasl_net::nets::{Interface, Nets};
-use wasl_net::pairing::{CodeKind, Message};
+use wasl_net::pairing::{CodeKind, JoinCode, Message, Session, ShortCode};
 use wasl_net::{
     DeviceId, DeviceKey, Endpoint, IndexPage, MemoryKeyStore, PairReply, PairRound, PeerError, PeerLink,
     PeerResult, PeerService, ShareId,
@@ -418,6 +418,7 @@ async fn removed_peer_sending_wrong_proof_burns_the_invitation() {
 
     let sa = a.pairing().status();
     assert_eq!(PairingStage::Failed, sa.stage, "{sa:?}");
+    assert_eq!(Some("pair.wrong_code"), sa.failure.as_deref(), "{sa:?}");
     assert_eq!(None, sa.short_code);
     assert_eq!(None, sa.code);
 
@@ -444,6 +445,7 @@ async fn removed_peer_sending_wrong_proof_burns_the_invitation() {
     assert_eq!(Some("pair.wrong_code"), sb.failure.as_deref(), "{sb:?}");
     assert_eq!(None, b.devices().was_removed());
     let sa = wait_stage(a.pairing(), PairingStage::Failed).await;
+    assert_eq!(Some("pair.cancelled"), sa.failure.as_deref(), "{sa:?}");
     assert_eq!(None, sa.short_code);
 
     let c2 = Node::open_new("C2");
@@ -540,6 +542,7 @@ async fn removed_joiner_never_flashes_confirmation_words_before_device_removed()
     assert_eq!(Some("pair.device_removed"), sb.failure.as_deref(), "{sb:?}");
 
     let seen = history.lock().unwrap().clone();
+    assert!(!seen.is_empty(), "on_change recorded at least one update");
     assert!(
         seen.iter()
             .all(|(stage, words)| *stage != PairingStage::Confirm && *words == 0),
@@ -548,4 +551,335 @@ async fn removed_joiner_never_flashes_confirmation_words_before_device_removed()
     let still = a.pairing().status();
     assert_eq!(PairingStage::Waiting, still.stage, "{still:?}");
     assert_eq!(Some(short), still.short_code);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_host_after_cancel_and_reinvite_never_clobbers_new_invitation() {
+    let a = Node::open_new("A");
+    let b_key = DeviceKey::from_seed(&[71; 32]);
+    let b_id = b_key.id();
+    a.devices().add_member(b_key.public(), "B", 1).unwrap();
+    a.devices().remove_member(b_id).unwrap();
+
+    let raw = Endpoint::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &b_key,
+        Arc::new(|_: &[u8; 32]| true),
+    )
+    .unwrap();
+
+    for attempt in 0..5u8 {
+        let _inv1 = a.pairing().invite().unwrap();
+        let link1 = raw.connect(a.addr(), Some(a.id())).await.unwrap();
+        let pk = b_key.public();
+        let send = tokio::spawn(async move {
+            let _ = link1
+                .pair(PairRound {
+                    msgs: vec![
+                        Message::Hello {
+                            pk,
+                            nonce: [attempt.wrapping_add(1); 32],
+                            kind: CodeKind::Short,
+                        },
+                        Message::Proof { mac: [0xAA; 32] },
+                    ],
+                    name: Some("B".into()),
+                })
+                .await;
+            link1.close();
+        });
+
+        // Cancel Host1 and open Host2 while Host1 is in 200k-round PBKDF2.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        a.pairing().cancel();
+        let inv2 = a.pairing().invite().unwrap();
+        let short2 = inv2.short_code.clone().unwrap();
+        let qr2 = inv2.code.clone().unwrap();
+
+        send.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let still = a.pairing().status();
+        assert_eq!(
+            PairingStage::Waiting,
+            still.stage,
+            "attempt {attempt}: stale Host1 clobbered Host2: {still:?}"
+        );
+        assert_eq!(Some(short2.clone()), still.short_code, "attempt {attempt}");
+        assert_eq!(Some(qr2), still.code, "attempt {attempt}");
+
+        if attempt == 4 {
+            let c = Node::open_new("C");
+            c.pairing().join_at(&short2, &[a.addr().to_string()]).unwrap();
+            let sa = wait_stage(a.pairing(), PairingStage::Confirm).await;
+            let sc = wait_stage(c.pairing(), PairingStage::Confirm).await;
+            assert_eq!(sa.words, sc.words);
+            a.pairing().confirm(true).unwrap();
+            c.pairing().confirm(true).unwrap();
+            wait_stage(a.pairing(), PairingStage::Paired).await;
+            wait_stage(c.pairing(), PairingStage::Paired).await;
+            assert!(a.devices().members().iter().any(|m| m.id == c.id()));
+        } else {
+            a.pairing().cancel();
+        }
+    }
+    raw.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_distinct_removed_peers_share_the_one_check_limit() {
+    let a = Node::open_new("A");
+    let r1_key = DeviceKey::from_seed(&[81; 32]);
+    let r2_key = DeviceKey::from_seed(&[82; 32]);
+    a.devices().add_member(r1_key.public(), "R1", 1).unwrap();
+    a.devices().add_member(r2_key.public(), "R2", 2).unwrap();
+    a.devices().remove_member(r1_key.id()).unwrap();
+    a.devices().remove_member(r2_key.id()).unwrap();
+
+    let short = a.pairing().invite().unwrap().short_code.unwrap();
+    let ep1 = Endpoint::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &r1_key,
+        Arc::new(|_: &[u8; 32]| true),
+    )
+    .unwrap();
+    let ep2 = Endpoint::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &r2_key,
+        Arc::new(|_: &[u8; 32]| true),
+    )
+    .unwrap();
+
+    let link1 = ep1.connect(a.addr(), Some(a.id())).await.unwrap();
+    let reply1 = link1
+        .pair(PairRound {
+            msgs: vec![Message::Hello {
+                pk: r1_key.public(),
+                nonce: [1; 32],
+                kind: CodeKind::Short,
+            }],
+            name: Some("R1".into()),
+        })
+        .await
+        .expect("R1 gets the one Proof_I check");
+    assert!(reply1.msgs.iter().any(|m| matches!(m, Message::Proof { .. })));
+    link1.close();
+
+    let link2 = ep2.connect(a.addr(), Some(a.id())).await.unwrap();
+    let err = link2
+        .pair(PairRound {
+            msgs: vec![Message::Hello {
+                pk: r2_key.public(),
+                nonce: [2; 32],
+                kind: CodeKind::Short,
+            }],
+            name: Some("R2".into()),
+        })
+        .await
+        .expect_err("R2 must not get a second Proof_I")
+        .to_string();
+    assert!(err.contains("device was removed"), "{err}");
+    link2.close();
+    ep1.close();
+    ep2.close();
+
+    let still = a.pairing().status();
+    assert_eq!(PairingStage::Waiting, still.stage, "{still:?}");
+    assert_eq!(Some(short.clone()), still.short_code);
+
+    let c = Node::open_new("C");
+    c.pairing().join_at(&short, &[a.addr().to_string()]).unwrap();
+    let sa = wait_stage(a.pairing(), PairingStage::Confirm).await;
+    let sc = wait_stage(c.pairing(), PairingStage::Confirm).await;
+    assert_eq!(sa.words, sc.words);
+    a.pairing().confirm(true).unwrap();
+    c.pairing().confirm(true).unwrap();
+    wait_stage(a.pairing(), PairingStage::Paired).await;
+    wait_stage(c.pairing(), PairingStage::Paired).await;
+    assert!(a.devices().members().iter().any(|m| m.id == c.id()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_peer_bundling_hello_and_proof_in_one_round_burns_invitation() {
+    let a = Node::open_new("A");
+    let b_key = DeviceKey::from_seed(&[83; 32]);
+    let b_id = b_key.id();
+    a.devices().add_member(b_key.public(), "B", 1).unwrap();
+    a.devices().remove_member(b_id).unwrap();
+
+    let short = a.pairing().invite().unwrap().short_code.unwrap();
+    let raw = Endpoint::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &b_key,
+        Arc::new(|_: &[u8; 32]| true),
+    )
+    .unwrap();
+    let link = raw.connect(a.addr(), Some(a.id())).await.unwrap();
+    let reply = link
+        .pair(PairRound {
+            msgs: vec![
+                Message::Hello {
+                    pk: b_key.public(),
+                    nonce: [3; 32],
+                    kind: CodeKind::Short,
+                },
+                Message::Proof { mac: [0xBB; 32] },
+            ],
+            name: Some("B".into()),
+        })
+        .await;
+    match reply {
+        Ok(r) => {
+            assert!(r.msgs.contains(&Message::Abort), "{r:?}");
+            assert!(r.ops.is_empty());
+        }
+        Err(PeerError::Connection(_)) => {}
+        Err(other) => panic!("unexpected error on bundled Hello+Proof: {other:?}"),
+    }
+    link.close();
+    raw.close();
+
+    let sa = a.pairing().status();
+    assert_eq!(PairingStage::Failed, sa.stage, "{sa:?}");
+    assert_eq!(Some("pair.wrong_code"), sa.failure.as_deref(), "{sa:?}");
+    assert_eq!(None, sa.short_code);
+    assert_eq!(None, sa.code);
+
+    let c = Node::open_new("C");
+    c.pairing().join_at(&short, &[a.addr().to_string()]).unwrap();
+    wait_stage(c.pairing(), PairingStage::Failed).await;
+    assert!(!a.devices().members().iter().any(|m| m.id == c.id()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_peer_sending_confirm_after_valid_proof_is_refused() {
+    let a = Node::open_new("A");
+    let b_key = DeviceKey::from_seed(&[84; 32]);
+    let b_id = b_key.id();
+    a.devices().add_member(b_key.public(), "B", 1).unwrap();
+    a.devices().remove_member(b_id).unwrap();
+
+    let short = a.pairing().invite().unwrap().short_code.unwrap();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (mut session, hello) = Session::join(
+        &JoinCode::Short(ShortCode::parse(&short).unwrap()),
+        b_key.public(),
+        now_secs,
+    )
+    .unwrap();
+    let raw = Endpoint::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &b_key,
+        Arc::new(|_: &[u8; 32]| true),
+    )
+    .unwrap();
+    let link = raw.connect(a.addr(), Some(a.id())).await.unwrap();
+    let r1 = link
+        .pair(PairRound {
+            msgs: vec![hello],
+            name: Some("B".into()),
+        })
+        .await
+        .expect("Round 1 returns Hello_I + Proof_I");
+    let mut proof_j = Vec::new();
+    for m in &r1.msgs {
+        proof_j.extend(session.handle(m, now_secs));
+    }
+    assert!(proof_j.iter().any(|m| matches!(m, Message::Proof { .. })));
+
+    let r2 = link
+        .pair(PairRound {
+            msgs: proof_j,
+            name: Some("B".into()),
+        })
+        .await
+        .expect_err("valid Proof_J must refuse with device removed")
+        .to_string();
+    assert!(r2.contains("device was removed"), "{r2}");
+
+    let r3 = link
+        .pair(PairRound {
+            msgs: vec![Message::Confirm],
+            name: Some("B".into()),
+        })
+        .await;
+    assert!(r3.is_err(), "Round 3 Confirm must be refused: {r3:?}");
+    link.close();
+    raw.close();
+
+    let still = a.pairing().status();
+    assert_eq!(PairingStage::Waiting, still.stage, "{still:?}");
+    assert_eq!(Some(short), still.short_code);
+    assert!(!a.devices().members().iter().any(|m| m.id == b_id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn second_qr_attempt_after_removed_check_consumed_still_notes_removal() {
+    let a = Node::open_new("A");
+    let mut b = Node::open_new("B");
+    let old_b = b.id();
+    a.devices().add_member(b.devices().public_key(), "B", 1).unwrap();
+    b.devices()
+        .join(&a.devices().group_ops(), &a.devices().public_key())
+        .unwrap();
+    a.devices().remove_member(old_b).unwrap();
+    b.devices().remove_member(a.id()).unwrap();
+
+    let invited = a.pairing().invite().unwrap();
+    let qr = invited.code.unwrap();
+    let short = invited.short_code.unwrap();
+
+    // Consume removed_checked first using another removed peer that disconnects after Round 1.
+    let other_key = DeviceKey::from_seed(&[85; 32]);
+    a.devices().add_member(other_key.public(), "R", 2).unwrap();
+    a.devices().remove_member(other_key.id()).unwrap();
+    let raw = Endpoint::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &other_key,
+        Arc::new(|_: &[u8; 32]| true),
+    )
+    .unwrap();
+    let link = raw.connect(a.addr(), Some(a.id())).await.unwrap();
+    let r1 = link
+        .pair(PairRound {
+            msgs: vec![Message::Hello {
+                pk: other_key.public(),
+                nonce: [5; 32],
+                kind: CodeKind::Short,
+            }],
+            name: Some("R".into()),
+        })
+        .await
+        .expect("first removed peer consumes removed_checked");
+    assert!(r1.msgs.iter().any(|m| matches!(m, Message::Proof { .. })));
+    link.close();
+    raw.close();
+
+    // Now B joins via QR: inviter refuses directly without Proof_I, yet B trusts the refusal
+    // because the QR pinned A's device ID.
+    b.pairing().join(&qr).unwrap();
+    let sb = wait_stage(b.pairing(), PairingStage::Failed).await;
+    assert_eq!(Some("pair.device_removed"), sb.failure.as_deref(), "{sb:?}");
+    assert_eq!(Some(false), b.devices().was_removed());
+
+    let still = a.pairing().status();
+    assert_eq!(PairingStage::Waiting, still.stage, "{still:?}");
+    assert_eq!(Some(qr.clone()), still.code);
+    assert_eq!(Some(short), still.short_code);
+
+    // Restarting rotates B's key, and the same QR code pairs cleanly.
+    b.restart().await;
+    assert_ne!(old_b, b.id());
+    b.pairing().join(&qr).unwrap();
+    let sa = wait_stage(a.pairing(), PairingStage::Confirm).await;
+    let sb = wait_stage(b.pairing(), PairingStage::Confirm).await;
+    assert_eq!(sa.words, sb.words);
+    a.pairing().confirm(true).unwrap();
+    b.pairing().confirm(true).unwrap();
+    wait_stage(a.pairing(), PairingStage::Paired).await;
+    wait_stage(b.pairing(), PairingStage::Paired).await;
+    assert!(a.devices().members().iter().any(|m| m.id == b.id()));
+    assert!(!a.devices().members().iter().any(|m| m.id == old_b));
 }

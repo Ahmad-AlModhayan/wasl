@@ -8,8 +8,10 @@
 //! operations, which the joiner adopts.
 //!
 //! The joiner's key in the pairing messages must be the key it proved in the TLS handshake, so a
-//! relay in the middle cannot pair its own key. One code, one attempt: the first connection uses
-//! the invitation up, whatever happens next.
+//! relay in the middle cannot pair its own key. One code, one non-removed attempt: the first
+//! non-removed connection uses the invitation up, whatever happens next. A device the group
+//! removed gets at most one separate proof check per invitation (burning the code if its proof
+//! fails, or keeping it open if its proof checks out).
 
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -117,7 +119,7 @@ pub struct Pairing {
     on_change: Arc<dyn Fn() + Send + Sync>,
     /// Counts pairings started and cancelled, so a join task that was cancelled never touches the
     /// pairing that came after it.
-    epoch: AtomicU64,
+    epoch: Arc<AtomicU64>,
 }
 
 impl Pairing {
@@ -128,7 +130,7 @@ impl Pairing {
             session: Arc::new(Mutex::new(None)),
             outbox: Arc::new(Mutex::new(Vec::new())),
             on_change,
-            epoch: AtomicU64::new(0),
+            epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -165,7 +167,7 @@ impl Pairing {
             }
             e
         })?;
-        self.epoch.fetch_add(1, Ordering::SeqCst);
+        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let mut invitation =
             Invitation::new(self.devices.id(), addrs, now()).map_err(|_| NotInvited::new("pair.other"))?;
         // The same invitation also reads as 8 characters a person can type.
@@ -178,6 +180,8 @@ impl Pairing {
                 peer: None,
                 removed_check: None,
             }),
+            epoch,
+            current_epoch: self.epoch.clone(),
             session: self.session.clone(),
             outbox: self.outbox.clone(),
             status: self.status.clone(),
@@ -459,11 +463,13 @@ impl Pairing {
         let deadline = now() + wasl_net::pairing::CODE_TTL_SECS;
         let started = tokio::time::Instant::now();
         let mut code_proved = false;
+        let mut has_outgoing = false;
         loop {
             if !self.current(epoch) {
                 return Err(Stop::Cancelled);
             }
             if let Some(b) = budget
+                && !has_outgoing
                 && started.elapsed() > b
                 && self.status().stage != PairingStage::Confirm
             {
@@ -503,7 +509,7 @@ impl Pairing {
             if swapped {
                 return Err(Stop::Failed("pair.other"));
             }
-            let (state, has_outgoing) = {
+            let state = {
                 let mut guard = self.session.lock().unwrap_or_else(|p| p.into_inner());
                 let Some(s) = guard.as_mut() else {
                     return Err(Stop::Cancelled);
@@ -516,7 +522,7 @@ impl Pairing {
                 if s.words().is_some() {
                     code_proved = true;
                 }
-                let has_outgoing = {
+                has_outgoing = {
                     let mut outbox = self.outbox.lock().unwrap_or_else(|p| p.into_inner());
                     outbox.extend(out);
                     !outbox.is_empty()
@@ -528,7 +534,7 @@ impl Pairing {
                 if !has_outgoing && !matches!(state, State::Aborted(_)) {
                     self.show(s);
                 }
-                (state, has_outgoing)
+                state
             };
             match state {
                 State::Paired if !reply.ops.is_empty() => {
@@ -739,6 +745,8 @@ struct HostState {
 /// The inviter's side: answers pairing rounds on the pairing endpoint, nothing else.
 struct Host {
     state: Mutex<HostState>,
+    epoch: u64,
+    current_epoch: Arc<AtomicU64>,
     session: Arc<Mutex<Option<Session>>>,
     outbox: Arc<Mutex<Vec<wasl_net::pairing::Message>>>,
     status: Arc<Mutex<PairingStatus>>,
@@ -747,6 +755,10 @@ struct Host {
 }
 
 impl Host {
+    fn active(&self) -> bool {
+        self.current_epoch.load(Ordering::SeqCst) == self.epoch
+    }
+
     fn burn_removed_check(&self, reason: wasl_net::pairing::AbortReason) {
         let burned = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -757,20 +769,28 @@ impl Host {
                 if let Some(inv) = state.invitation.as_mut() {
                     inv.burn();
                 }
-                let key = abort_key(reason, true);
-                let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
-                if matches!(st.stage, PairingStage::Waiting | PairingStage::Confirm) {
-                    st.stage = PairingStage::Failed;
-                    st.code = None;
-                    st.short_code = None;
-                    st.words.clear();
-                    st.failure = Some(key.to_owned());
-                    st.message = Some(words_en(key));
+                if !self.active() {
+                    false
+                } else {
+                    let key = abort_key(reason, true);
+                    let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                    if !self.active() {
+                        false
+                    } else {
+                        if matches!(st.stage, PairingStage::Waiting | PairingStage::Confirm) {
+                            st.stage = PairingStage::Failed;
+                            st.code = None;
+                            st.short_code = None;
+                            st.words.clear();
+                            st.failure = Some(key.to_owned());
+                            st.message = Some(words_en(key));
+                        }
+                        true
+                    }
                 }
-                true
             }
         };
-        if burned {
+        if burned && self.active() {
             self.devices.close_pairing();
             (self.on_change)();
         }
@@ -822,6 +842,9 @@ impl PeerService for Host {
                 hello = true;
             }
         }
+        if !self.active() {
+            return Err(refuse());
+        }
         let action = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match state.peer.as_ref() {
@@ -845,7 +868,9 @@ impl PeerService for Host {
                             }
                             Err(e) => {
                                 drop(state);
-                                self.devices.close_pairing();
+                                if self.active() {
+                                    self.devices.close_pairing();
+                                }
                                 return Err(PeerError::Remote(e.to_string()));
                             }
                         }
@@ -862,6 +887,9 @@ impl PeerService for Host {
                 // anything else is refused without using it up.
                 None if !hello => return Err(refuse()),
                 None => {
+                    if !self.active() {
+                        return Err(refuse());
+                    }
                     let started = match state
                         .invitation
                         .as_mut()
@@ -871,7 +899,9 @@ impl PeerService for Host {
                         Ok(s) => s,
                         Err(e) => {
                             drop(state);
-                            self.devices.close_pairing();
+                            if self.active() {
+                                self.devices.close_pairing();
+                            }
                             return Err(PeerError::Remote(e.to_string()));
                         }
                     };
@@ -882,6 +912,9 @@ impl PeerService for Host {
                     let name = round.name.as_deref().and_then(clean_name);
                     state.peer = Some((peer, name.clone()));
                     let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                    if !self.active() {
+                        return Err(refuse());
+                    }
                     st.peer_id = Some(peer.to_string());
                     st.peer_name = name;
                     Action::Normal(Some(started))
@@ -966,8 +999,14 @@ impl PeerService for Host {
             }
             Action::Normal(started) => started,
         };
+        if !self.active() {
+            return Err(refuse());
+        }
         let (msgs, paired, ended) = {
             let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.active() {
+                return Err(refuse());
+            }
             let s = match started {
                 Some(s) => guard.insert(s),
                 None => guard.as_mut().ok_or_else(refuse)?,
@@ -977,13 +1016,18 @@ impl PeerService for Host {
                 out.extend(s.handle(m, now()));
             }
             out.extend(s.tick(now()));
-            show(&self.status, s);
+            if self.active() {
+                show(&self.status, s);
+            }
             let paired = matches!(s.state(), State::Paired)
                 .then(|| s.paired_peer())
                 .flatten()
                 .filter(|p| p.id == peer);
             (out, paired, matches!(s.state(), State::Aborted(_)))
         };
+        if !self.active() {
+            return Err(refuse());
+        }
         if ended {
             // Over without pairing: nobody else may connect on this code.
             self.devices.close_pairing();
@@ -995,6 +1039,9 @@ impl PeerService for Host {
                 ops: Vec::new(),
             });
         };
+        if !self.active() {
+            return Err(refuse());
+        }
         // Both confirmed: add the joiner (once) and hand over the group.
         let name = self
             .state
@@ -1012,15 +1059,18 @@ impl PeerService for Host {
                 .add_member(paired.pk, &name, now())
                 .map_err(PeerError::Remote)?;
         }
-        self.devices.close_pairing();
-        {
+        if self.active() {
+            self.devices.close_pairing();
             let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
-            st.stage = PairingStage::Paired;
-            st.peer_name = Some(name);
-            st.code = None;
-            st.short_code = None;
+            if self.active() {
+                st.stage = PairingStage::Paired;
+                st.peer_name = Some(name);
+                st.code = None;
+                st.short_code = None;
+            }
+            drop(st);
+            (self.on_change)();
         }
-        (self.on_change)();
         Ok(PairReply {
             msgs,
             ops: self.devices.group_ops(),
