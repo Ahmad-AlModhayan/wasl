@@ -65,13 +65,22 @@ research only. Each section names the crate that implements it.
   `pair.other`), carried in `PairingStatus.failure`.
 
   **A removed device tries again.** If the group lists the joiner's key as removed, the inviter
-  refuses its first Hello with `pair.device_removed` before the invitation is started, so the code
-  stays good. If the refusing device is a member of the joiner's own group, the joiner records
-  the removal and, at its next start, takes a new key and a group of its own with no rows left
-  about the old group (wasl#13); it then pairs as a new device. A member's refusal is trusted
-  because the joiner's group is all it knows: a removed device that the joiner's stale group
-  still lists could send it too, and the joiner would then start over with a new key (it loses
-  nothing the group did not already hold). Joining another group clears the note.
+  never adds that key back. On the first such attempt for an invitation, the inviter runs one
+  proof check in a separate slot without changing the invitation's waiting state or consuming the
+  code. If the removed device proves it holds the code, the inviter clears that slot, keeps the
+  invitation open with the same code, and refuses with `pair.device_removed`. If the proof fails,
+  times out, or aborts, the inviter burns and closes the invitation so a removed device gets at
+  most one guess per code. The separate slot has no background timer: if the removed device drops
+  off silently after the first round, the invitation stays open until the code expires (and a new
+  device can still pair on it); the 30-second proof timeout burns and closes the invitation only if
+  the removed device sends another round after 30 seconds. Any later attempt by a removed device on
+  the same invitation is refused directly with `pair.device_removed` without sending another proof.
+  On the joiner, the four words
+  are not shown until its proof is accepted, so a removed device never flashes words before
+  `pair.device_removed`. The joiner records the removal and starts over with a new key on its next
+  start (wasl#13) only if the refusing device proved the pairing code, was pinned by a scanned QR
+  code, or is still a member of the joiner's own group; an unproven short-code peer outside the
+  group becomes `pair.other` without noting removal. Joining another group clears the note.
 
   **A removed device hears of it without pairing too (2026-12).** A member that refuses the key of a
   device its group removed says so to that device: it lets the handshake finish, waits for the hello,
