@@ -372,7 +372,11 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   on mobile data, on Tailscale, on an IPv4 network of four addresses or fewer (many VPNs) or on an
   interface with a public IPv4 address, and over IPv4 only where the router also gives out public
   IPv6 addresses (a network without IPv4 is then left out). Any Wi-Fi with private addresses counts as
-  a home network. The interfaces are looked at again every five seconds. A UDP broadcast probe on port
+  a home network. The interfaces are looked at again every five seconds. Whether it works is judged
+  by this device hearing its own announcement back at its own home address (over IPv4 where it has
+  one): the mDNS library doesn't tell when it couldn't open its sockets. When that isn't heard, or
+  not any more, discovery is started again as it was, 15 seconds after the networks changed and
+  otherwise every five minutes. A UDP broadcast probe on port
   41414, for networks that block multicast, is written but not used yet.
 - **Internet** (reach `lan_and_internet`, FR-N6–N7): each device publishes a signed
   `peers/<id>.json` (LAN addresses, IPv6 addresses, the public address from STUN, a UPnP/NAT-PMP

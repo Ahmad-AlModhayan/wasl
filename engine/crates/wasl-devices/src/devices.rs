@@ -31,6 +31,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use crate::dial_log::DialLog;
+use crate::discovery::{Finder, LanSlot, follow_discovery};
 use futures_util::StreamExt;
 use futures_util::stream::{self, FuturesUnordered};
 use tokio::sync::mpsc;
@@ -38,12 +40,12 @@ use wasl_chunk::{ChunkList, Hash};
 use wasl_core::conditions::{DeviceState, blocker};
 use wasl_core::{ErrorKind, FindBy, PlanSummary, RunStatus};
 use wasl_engine::{
-    CONDITIONS_MESSAGE, Clock, DeletionReview, DeviceService, DeviceSync, EngineError, Phase, Preview,
-    PreviewWatch, RunOutcome, Standing, SystemClock, Trigger,
+    CONDITIONS_MESSAGE, Clock, DeletionReview, DeviceService, DeviceSync, Discovery, EngineError, Phase,
+    Preview, PreviewWatch, RunOutcome, Standing, SystemClock, Trigger,
 };
 use wasl_fs::LocalFs;
 use wasl_net::compress;
-use wasl_net::discover::{Lan, Token};
+use wasl_net::discover::Token;
 use wasl_net::group::{Screened, SignerThrottle};
 use wasl_net::{
     Admit, DeviceId, DeviceKey, Endpoint, GroupOp, GroupOps, IndexPage, KeyStore, NetKind, Nets, OpId,
@@ -187,7 +189,7 @@ const INTERNET_FRESH: Duration = Duration::from_secs(1);
 /// How long a yes to it still counts while the store is busy.
 const INTERNET_STALE: Duration = Duration::from_secs(10);
 /// How often this device looks whether a pair may use the internet, to close what is open to it.
-const INTERNET_EVERY: Duration = Duration::from_secs(5);
+pub(crate) const INTERNET_EVERY: Duration = Duration::from_secs(5);
 /// A device that finds this much time gone between two looks [`INTERNET_EVERY`] apart was asleep.
 const SLEPT: Duration = Duration::from_secs(15);
 /// After a sleep this long the devices that are away are looked for as after a start. Not after a
@@ -539,7 +541,8 @@ pub struct Devices {
     /// One device is told by one task at a time.
     telling: Mutex<HashMap<DeviceId, Arc<tokio::sync::Mutex<()>>>>,
     token: Token,
-    lan: Mutex<Option<Lan>>,
+    lan: Mutex<LanSlot>,
+    dial_log: Arc<DialLog>,
     /// Background work (group exchange, discovery), stopped by [`Devices::close`].
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Sent to after every save of a folder: what is on its way looks again whether it may go on.
@@ -718,6 +721,7 @@ impl Devices {
             default_name: default_name.to_owned(),
             on_change: on_change.clone(),
         }));
+        let dial_log = Arc::new(DialLog::new(store.clone(), cfg.nets.clone()));
         let devices = Arc::new_cyclic(|me| Devices {
             me: me.clone(),
             saved: saved.clone(),
@@ -751,7 +755,8 @@ impl Devices {
             looks,
             telling: Mutex::default(),
             token: Token::random(),
-            lan: Mutex::new(None),
+            lan: Mutex::default(),
+            dial_log,
             tasks: Mutex::new(Vec::new()),
             metered: AtomicBool::new(false),
             on_change,
@@ -773,7 +778,7 @@ impl Devices {
         let back = tokio::spawn(follow_arrivals(Arc::downgrade(&devices), arrivals));
         devices.tasks().extend([exchange, redial, internet, news, back]);
         if cfg.discover {
-            devices.clone().start_discovery();
+            devices.start_discovery(Finder::system());
         }
         Ok((devices, rx))
     }
@@ -882,22 +887,14 @@ impl Devices {
     /// nothing derived from the code (`wasl_net::discover::PAIRING_SERVICE_TYPE`).
     pub fn open_pairing(&self, host: Arc<dyn PeerService>) {
         *self.pairing.lock().unwrap_or_else(|p| p.into_inner()) = Some(host);
-        if let (Some(lan), Ok(addr)) = (
-            self.lan.lock().unwrap_or_else(|p| p.into_inner()).as_ref(),
-            self.endpoint.local_addr(),
-        ) {
+        if let (Some(lan), Ok(addr)) = (self.lan().lan.as_ref(), self.endpoint.local_addr()) {
             let _ = lan.announce_pairing(self.token, addr.port());
         }
     }
 
     /// Looks for devices on this network with a pairing open. `None` when LAN discovery is off.
     pub fn browse_pairing(&self) -> Option<wasl_net::discover::Browser> {
-        self.lan
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()?
-            .browse_pairing()
-            .ok()
+        self.lan().lan.as_ref()?.browse_pairing().ok()
     }
 
     /// This device's own token, to skip its own announcements.
@@ -978,7 +975,7 @@ impl Devices {
 
     pub fn close_pairing(&self) {
         *self.pairing.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        if let Some(lan) = self.lan.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        if let Some(lan) = self.lan().lan.as_ref() {
             lan.stop_announcing_pairing(self.token);
         }
         self.drop_untrusted();
@@ -1862,8 +1859,8 @@ impl Devices {
         stream::iter(round)
             .for_each_concurrent(DISCOVERY_DIALS, |(id, internet, groups)| async move {
                 // At home first; Tailscale only when nothing there answers, then typed addresses.
-                for addrs in groups {
-                    if self.dial_first(id, &addrs, internet).await {
+                for (addrs, typed) in groups.into_iter().zip([false, false, true]) {
+                    if self.dial_first(id, &addrs, internet, typed).await {
                         return;
                     }
                 }
@@ -1874,8 +1871,8 @@ impl Devices {
     /// Dials `id` at `addrs`, each a moment after the one before, and keeps the first connection
     /// made. True once the device is connected. Only `id` is accepted, and only as a member:
     /// whoever else has the address now never sees this device's certificate.
-    async fn dial_first(&self, id: DeviceId, addrs: &[SocketAddr], internet: bool) -> bool {
-        let mut dials = self.dials(id, addrs, internet);
+    async fn dial_first(&self, id: DeviceId, addrs: &[SocketAddr], internet: bool, typed: bool) -> bool {
+        let mut dials = self.dials(id, addrs, internet, typed);
         while let Some(dialed) = dials.next().await {
             let Some((addr, link)) = dialed else { continue };
             return self.keep_dialed(&link, addr).await;
@@ -1890,20 +1887,24 @@ impl Devices {
         id: DeviceId,
         addrs: &[SocketAddr],
         internet: bool,
+        typed: bool,
     ) -> FuturesUnordered<impl Future<Output = Option<(SocketAddr, QuicLink)>> + Send + 'static + use<>> {
         let member = self.members_only();
         let only: Trust = Arc::new(move |pk: &[u8; 32]| DeviceId::from_public_key(pk) == id && member(pk));
-        let (endpoint, nets) = (self.endpoint.clone(), self.nets.clone());
+        let (endpoint, nets, log) = (self.endpoint.clone(), self.nets.clone(), self.dial_log.clone());
         one_after_another(addrs, move |addr| {
             let (endpoint, nets, only) = (endpoint.clone(), nets.clone(), only.clone());
+            let log = log.clone();
             async move {
                 // Asked again now: Tailscale may have gone down since the list was made.
                 if !internet && nets.kind(addr.ip()) == NetKind::Public {
+                    log.not_dialed(id, addr, typed);
                     return None;
                 }
                 let dial = endpoint.connect_trusting(addr, only);
-                let link = tokio::time::timeout(DISCOVERY_DIAL_TIMEOUT, dial).await;
-                Some((addr, link.ok()?.ok()?))
+                let dialed = tokio::time::timeout(DISCOVERY_DIAL_TIMEOUT, dial).await;
+                log.dialed(Some(id), addr, typed, dialed.as_ref().ok());
+                Some((addr, dialed.ok()?.ok()?))
             }
         })
     }
@@ -1925,7 +1926,7 @@ impl Devices {
     ) -> Option<FuturesUnordered<impl Future<Output = Option<(SocketAddr, QuicLink)>> + Send + 'static + use<>>>
     {
         let linked = self.links().get(&id).is_some_and(QuicLink::is_open);
-        (!linked && self.addresses.may_dial_back(id, from)).then(|| self.dials(id, &[from], false))
+        (!linked && self.addresses.may_dial_back(id, from)).then(|| self.dials(id, &[from], false, false))
     }
 
     /// Keeps `link`, just made to a saved address, if its device is still a member.
@@ -2322,8 +2323,9 @@ impl Devices {
         self.look_for_devices();
         let addrs = &self.nearest_first(addrs)[..];
         let mut dials = one_after_another(addrs, |addr| async move {
-            let dial = self.endpoint.connect_trusting(addr, self.members_only());
-            (addr, dial.await)
+            let dialed = self.endpoint.connect_trusting(addr, self.members_only()).await;
+            self.dial_log.dialed(None, addr, true, Some(&dialed));
+            (addr, dialed)
         });
         // By the address's place in the list: the last home or Tailscale one's reason is told, or
         // else the last public one's, whichever ended last.
@@ -2359,7 +2361,7 @@ impl Devices {
     fn go_on_nearer(&self, id: DeviceId, addrs: &[SocketAddr]) {
         let mut near = addrs.to_vec();
         near.retain(|a| self.nets.kind(a.ip()) != NetKind::Public);
-        let (me, mut dials) = (self.me.clone(), self.dials(id, &near, false));
+        let (me, mut dials) = (self.me.clone(), self.dials(id, &near, false, false));
         tokio::spawn(async move {
             while let Some(dialed) = dials.next().await {
                 let Some((addr, link)) = dialed else { continue };
@@ -2376,7 +2378,9 @@ impl Devices {
     pub(crate) async fn dial(&self, addr: SocketAddr, typed: bool) -> Result<DeviceId, ConnectError> {
         // Members only, whatever pairing is open: a stranger at `addr` is refused before it sees
         // this device's certificate.
-        let link = match self.endpoint.connect_trusting(addr, self.members_only()).await {
+        let dialed = self.endpoint.connect_trusting(addr, self.members_only()).await;
+        self.dial_log.dialed(None, addr, typed, Some(&dialed));
+        let link = match dialed {
             Ok(link) => link,
             Err(e) => return Err(self.connect_error(addr, e).await),
         };
@@ -2573,7 +2577,9 @@ impl Devices {
                 continue;
             }
             let dial = self.endpoint.connect_trusting(addr, self.members_only());
-            if let Ok(Ok(link)) = tokio::time::timeout(DISCOVERY_DIAL_TIMEOUT, dial).await
+            let dialed = tokio::time::timeout(DISCOVERY_DIAL_TIMEOUT, dial).await;
+            self.dial_log.dialed(None, addr, false, dialed.as_ref().ok());
+            if let Ok(Ok(link)) = dialed
                 && let Some(id) = self.settle(link, addr, false).await
             {
                 return Some(id);
@@ -2627,38 +2633,44 @@ impl Devices {
             .collect()
     }
 
-    fn start_discovery(self: Arc<Self>) {
-        let Ok(port) = self.endpoint.local_addr().map(|a| a.port()) else {
-            return;
-        };
-        // every address: mDNS is multicast. Tests set `discover: false`.
-        let Ok(lan) = Lan::new() else { return };
-        if lan.announce(self.token, port).is_err() {
+    /// Announces this device and looks for others on the home network, until the devices are closed.
+    pub(crate) fn start_discovery(self: &Arc<Self>, finder: Finder) {
+        self.set_discovery(Discovery::Starting);
+        // Here, not in the task: a pairing may be looked for right after this.
+        let seen = self.restart_discovery(&finder);
+        let task = tokio::spawn(follow_discovery(Arc::downgrade(self), finder, seen));
+        self.tasks().push(task);
+    }
+
+    pub(crate) fn lan(&self) -> std::sync::MutexGuard<'_, LanSlot> {
+        self.lan.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn service(&self) -> Arc<DeviceService> {
+        self.service.clone()
+    }
+
+    /// Whether a pairing code is open here.
+    pub(crate) fn pairing_open(&self) -> bool {
+        self.pairing.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+    }
+
+    /// Whether devices on the home network can be found now.
+    pub fn discovery(&self) -> Discovery {
+        self.service.runs().discovery()
+    }
+
+    /// Discovery is this now: for the diagnostics, and a line in the log when it changed.
+    pub(crate) fn set_discovery(&self, now: Discovery) {
+        let runs = self.service.runs();
+        if runs.discovery() == now {
             return;
         }
-        let Ok(mut browser) = lan.browse() else { return };
-        *self.lan.lock().unwrap_or_else(|p| p.into_inner()) = Some(lan);
-        let me = self.token;
-        let weak = Arc::downgrade(&self);
-        let task = tokio::spawn(async move {
-            // Anyone on the network can announce: dials run a few at a time, each bounded.
-            let dials = Arc::new(tokio::sync::Semaphore::new(DISCOVERY_DIALS));
-            while let Some(found) = browser.next().await {
-                if found.token == me {
-                    continue;
-                }
-                let Ok(permit) = dials.clone().acquire_owned().await else {
-                    return;
-                };
-                let Some(devices) = weak.upgrade() else { return };
-                tokio::spawn(async move {
-                    // A stranger fails the handshake; a member is kept.
-                    let _ = devices.connect_found(&found.addrs).await;
-                    drop(permit);
-                });
-            }
-        });
-        self.tasks().push(task);
+        runs.set_discovery(now);
+        if let Some(log) = self.store.lock().log() {
+            log.event("discovery", &[("state", LogValue::Word(now.word()))]);
+        }
     }
 
     /// Runs one pair with the connected devices: records local changes, pulls from every device
@@ -3756,9 +3768,8 @@ impl Devices {
         for t in self.tasks().drain(..) {
             t.abort();
         }
-        if let Some(lan) = self.lan.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            lan.shutdown();
-        }
+        self.lan().close();
+        self.service.runs().set_discovery(Discovery::Off);
         self.endpoint.close();
     }
 }
@@ -4395,6 +4406,58 @@ mod tests {
         assert_eq!(None, b.was_removed());
         assert_eq!("", noted());
         assert_eq!(Some(0), *last_told.lock().unwrap(), "the apps hear of it");
+    }
+
+    /// What the log says of dials: the device's tag, the kind of way and the reason, never an address, an
+    /// id or a name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_dial_is_in_the_log_by_device_way_and_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = two_members(dir.path());
+        let logs = dir.path().join("logs");
+        a.store.lock().set_log(wasl_store::Log::in_dir(&logs));
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let silent = silent.local_addr().map(|at| (silent, at)).unwrap();
+        let tag = LogValue::device(&b.id().to_string());
+        let lines = || {
+            let log = std::fs::read_to_string(logs.join("wasl.log")).unwrap_or_default();
+            let dials = log.lines().filter_map(|l| l.split_once(" dial "));
+            dials.map(|(_, l)| l.to_owned()).collect::<Vec<_>>()
+        };
+
+        assert!(!a.dial_first(b.id(), &[silent.1], false, false).await);
+        assert_eq!(
+            lines(),
+            [format!("device={tag} way=home result=no_answer times=1")]
+        );
+        // The same again is counted, not written.
+        assert!(!a.dial_first(b.id(), &[silent.1], false, false).await);
+        assert_eq!(1, lines().len());
+        // Another way is another line, and so is a device that is not the one looked for.
+        assert!(!a.dial_first(b.id(), &[silent.1], false, true).await);
+        let stranger = two_members(&dir.path().join("others")).0;
+        let there = stranger.local_addr().unwrap();
+        assert!(!a.dial_first(b.id(), &[there], false, false).await);
+        assert_eq!(None, a.connect_found(&[there]).await);
+        // Connected: what was counted until then comes first.
+        assert_eq!(b.id(), a.connect(b.local_addr().unwrap()).await.unwrap());
+        assert_eq!(
+            lines()[1..],
+            [
+                format!("device={tag} way=typed result=no_answer times=1"),
+                format!("device={tag} way=home result=another_device times=1"),
+                "device=unknown way=home result=another_device times=1".into(),
+                format!("device={tag} way=home result=no_answer times=1"),
+                format!("device={tag} way=typed result=connected times=1"),
+            ]
+        );
+        let all = std::fs::read_to_string(logs.join("wasl.log")).unwrap();
+        for (device, name) in [(&a, "Desktop"), (&b, "Phone"), (&stranger, "Desktop")] {
+            let id = device.id().to_string();
+            for private in [&id[..], &id[..8], name, "127.0.0", "192.168"] {
+                assert!(!all.contains(private), "{private} in {all}");
+            }
+        }
     }
 
     /// The end of a removed device's connection, and an answer that was still on its way, can come

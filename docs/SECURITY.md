@@ -68,6 +68,12 @@ Android app) plus dependency audits; each finding was checked against the code b
   a name not known here. On an interface that is left in, a question is answered whoever sent it, so a router that
   forwards port 5353 to the device lets it in. On Windows a public IPv6 address marked
   deprecated is not seen, so discovery may run over IPv6 beside it. The answer holds a random token, the port and the addresses on that network, never the device's ID or name.
+  Discovery that doesn't work is started again with the same port, networks and token. Someone on the network can fake
+  or withdraw this device's announcement, and so hide that it doesn't work or cause such a restart, one in five minutes
+  at most while the networks stay the same; neither lets anyone connect.
+- Log and diagnostics: whether discovery runs, and each dial's result by device, kind of way and reason. A device is a
+  short tag made from its ID, never the ID, a name or an address; one not known before the dial that didn't prove who it is reads `unknown`. The
+  same result for the same device is counted and written once in ten minutes, so nobody can flood the log with dials.
 - Android: no cleartext traffic, every PendingIntent immutable, the automation receiver gated by a 128-bit secret, the
   Files-app provider read-only for vaults and protected by `MANAGE_DOCUMENTS`, keys wrapped by non-exportable Keystore keys.
 - Desktop app: strict CSP, no remote content, minimal Tauri capabilities.

@@ -375,7 +375,13 @@ impl Pairing {
                         continue;
                     }
                     Ok(Some(_)) => continue,
-                    _ => break Err(none_fit(answered, outdated)),
+                    // Discovery was started again meanwhile: look on with that one. There is none once
+                    // it is over.
+                    Ok(None) => {
+                        browser = self.devices.browse_pairing();
+                        continue;
+                    }
+                    Err(_) => break Err(none_fit(answered, outdated)),
                 }
             };
             if let Err(stop) = self.start_session(&JoinCode::Short(code.clone())) {

@@ -249,6 +249,13 @@ async fn diagnostics_and_the_log_hold_no_names_contents_addresses_or_tokens() {
     }
     // It does say what happened.
     assert!(copied.contains("run.end"), "{copied}");
+    // Without devices there is nothing to discover.
+    assert!(copied.contains("\ndiscovery: off\n"), "{copied}");
+    let runs = wasl_engine::DeviceRuns::default();
+    w.engine.set_device_runs(runs.clone());
+    runs.set_discovery(wasl_engine::Discovery::NotRunning);
+    let later = w.engine.diagnostics().unwrap();
+    assert!(later.contains("\ndiscovery: not_running\n"), "{later}");
     assert!(copied.contains("status=FAILED error=AUTH"), "{copied}");
     assert!(copied.contains("needs=[error.auth]"), "{copied}");
     assert!(copied.ends_with(&written), "{copied}");

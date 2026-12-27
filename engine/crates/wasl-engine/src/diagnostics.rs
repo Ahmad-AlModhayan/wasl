@@ -24,6 +24,7 @@ impl Engine {
             std::env::consts::OS,
             std::env::consts::ARCH,
         );
+        out.push_str(&format!("discovery: {}\n", self.device_runs().discovery().word()));
         match &folders {
             Ok(folders) => {
                 out.push_str(&format!("folders: {}\n", folders.len()));
