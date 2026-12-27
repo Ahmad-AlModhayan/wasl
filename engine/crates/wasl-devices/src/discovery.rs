@@ -5,7 +5,7 @@
 //! what it announces, and hears its own announcement back on each home network while the sockets work
 //! there. Not heard, or not any more (it expires within two minutes), discovery doesn't work there,
 //! whatever the cause, and it is started again as it was: after a change of networks, and then after
-//! [`RETRY`] and longer.
+//! [`RETRY`], or longer beside a network that works.
 //!
 //! That this device hears itself is all this says. Another device may still not hear it, or not be
 //! heard: a firewall or the router can be in between. And a loss of IPv4 alone, after it worked, does
@@ -26,8 +26,9 @@ use crate::devices::{DISCOVERY_DIALS, Devices, INTERNET_EVERY};
 /// a second for the first and looks at the networks every five.
 const SETTLES: Duration = Duration::from_secs(15);
 /// How long discovery that doesn't work runs before it is started again while the networks stay the
-/// same. Twice as long each time that changed nothing, up to [`MOST`]: there may be an adapter that
-/// never hears itself, and a start interrupts the networks that work.
+/// same. Beside a network that works, at least this long whatever changes, and twice as long each time
+/// that changed nothing, up to [`MOST`]: there may be an adapter that never hears itself, and a start
+/// interrupts the networks that work.
 const RETRY: Duration = Duration::from_secs(300);
 const MOST: Duration = Duration::from_secs(3600);
 
@@ -110,11 +111,11 @@ impl Watch {
         }
     }
 
-    /// It is started again now. For the same as the last time: that start changed nothing, so the next
-    /// one waits twice as long.
+    /// It is started again now. For the same as the last time, beside a network that works: that start
+    /// changed nothing, so the next one waits twice as long.
     fn again(&self, home: Vec<OnInterface>) -> Watch {
         let tried = self.silent();
-        let wait = if tried == self.tried {
+        let wait = if tried == self.tried && self.hears_any() {
             (self.wait * 2).min(MOST)
         } else {
             RETRY
@@ -176,17 +177,23 @@ impl Watch {
         silent.filter(|a| !hears(a.interface)).copied().collect()
     }
 
+    /// Whether it hears itself on one of its home networks at least.
+    fn hears_any(&self) -> bool {
+        let silent = self.silent();
+        let hears = |a: &OnInterface| silent.iter().all(|s| s.interface != a.interface);
+        self.home.iter().any(hears)
+    }
+
     /// How discovery is, once that can be told.
     fn state(&self) -> Option<Discovery> {
         let silent = self.silent();
-        let hears = |a: &OnInterface| silent.iter().all(|s| s.interface != a.interface);
         if self.home.is_empty() {
             Some(Discovery::NoNetwork)
         } else if silent.is_empty() {
             Some(Discovery::Running)
         } else if self.since.elapsed() < SETTLES {
             None
-        } else if self.home.iter().any(hears) {
+        } else if self.hears_any() {
             Some(Discovery::Partly)
         } else {
             Some(Discovery::NotRunning)
@@ -199,8 +206,13 @@ impl Watch {
             return false;
         }
         let new = silent.iter().any(|a| !self.tried.contains(a));
-        let wait = if new { RETRY } else { self.wait };
-        (self.moved && new) || self.started.elapsed() >= wait
+        let runs = self.started.elapsed();
+        if self.hears_any() {
+            // A start interrupts what works: not for each return of an adapter that comes and goes.
+            runs >= if new { RETRY } else { self.wait }
+        } else {
+            (self.moved && new) || runs >= RETRY
+        }
     }
 }
 
@@ -523,11 +535,35 @@ mod tests {
         assert_eq!((started + 1, Discovery::Partly), w.after(20).await);
     }
 
+    /// Nothing works that a start could interrupt, and the port may be free again any minute.
+    #[tokio::test(start_paused = true)]
+    async fn while_nothing_is_heard_anywhere_it_keeps_trying_every_five_minutes() {
+        let w = World::start(&[HOME, VIRTUAL], &[]);
+        let (starts, state) = w.after(6 * 3600).await;
+        assert_eq!(Discovery::NotRunning, state);
+        assert!((70..=73).contains(&starts), "{starts}");
+        w.net().hears = on(&[HOME, VIRTUAL]);
+        assert_eq!((starts + 1, Discovery::Running), w.after(320).await);
+    }
+
+    /// Each time it is back it is new, but the Wi-Fi beside it works and a start interrupts it.
+    #[tokio::test(start_paused = true)]
+    async fn an_adapter_that_comes_and_goes_does_not_keep_interrupting_one_that_works() {
+        let w = World::start(&[HOME], &[HOME]);
+        for _ in 0..60 {
+            w.net().home = on(&[HOME, VIRTUAL]);
+            w.after(30).await;
+            w.net().home = on(&[HOME]);
+            w.after(30).await;
+        }
+        let starts = w.net().starts.len();
+        assert!((2..=13).contains(&starts), "{starts} in an hour");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn after_a_time_without_a_network_the_same_one_is_tried_again_at_once() {
         let w = World::start(&[HOME], &[]);
-        let (starts, _) = w.after(6 * 3600).await;
-        assert!(starts < 12, "{starts}");
+        let (starts, _) = w.after(3600).await;
         w.net().home.clear();
         assert_eq!((starts, Discovery::NoNetwork), w.after(60).await);
         w.net().home = on(&[HOME]);
