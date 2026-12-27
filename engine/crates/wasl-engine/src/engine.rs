@@ -513,7 +513,7 @@ impl Engine {
         *self.device_runs.lock().unwrap_or_else(|p| p.into_inner()) = runs;
     }
 
-    fn device_runs(&self) -> crate::device_runs::DeviceRuns {
+    pub(crate) fn device_runs(&self) -> crate::device_runs::DeviceRuns {
         self.device_runs.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 

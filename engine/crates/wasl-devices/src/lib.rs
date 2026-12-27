@@ -11,6 +11,8 @@ uniffi::setup_scaffolding!();
 mod addresses;
 pub mod board;
 pub mod devices;
+mod dial_log;
+mod discovery;
 pub mod pairing;
 pub mod reach;
 mod rounds;

@@ -31,6 +31,41 @@ pub enum Standing {
     Behind,
 }
 
+/// Whether discovery on the home networks works, as far as this device can tell alone: it hears its own
+/// announcement. Not whether another device hears it, or it another: a firewall or a router that keeps
+/// devices apart doesn't show here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Discovery {
+    /// This device doesn't look for others there, or takes no part in a group.
+    #[default]
+    Off,
+    /// It was started a moment ago.
+    Starting,
+    /// This device hears its own announcement on every one of its home networks, over IPv4 where that has
+    /// it. A loss of IPv4 after a good start doesn't show while IPv6 still works there.
+    Running,
+    /// It hears it on some of them, not on all.
+    Partly,
+    /// This device is on no home network.
+    NoNetwork,
+    /// It was started, and this device hears itself on none of them.
+    NotRunning,
+}
+
+impl Discovery {
+    /// Its word in the diagnostics and the log.
+    pub fn word(self) -> &'static str {
+        match self {
+            Discovery::Off => "off",
+            Discovery::Starting => "starting",
+            Discovery::Running => "running",
+            Discovery::Partly => "partly_running",
+            Discovery::NoNetwork => "no_home_network",
+            Discovery::NotRunning => "not_running",
+        }
+    }
+}
+
 /// The runs with other devices, shared by the engine and this device's part in its group.
 #[derive(Clone, Default)]
 pub struct DeviceRuns(Arc<Shared>);
@@ -44,6 +79,7 @@ struct Shared {
     /// Folders whose last run left something the others have.
     lacking: Mutex<HashSet<String>>,
     quiet: Mutex<Option<Duration>>,
+    discovery: Mutex<Discovery>,
 }
 
 struct Run {
@@ -98,6 +134,15 @@ impl DeviceRuns {
     /// Who hears the progress of what is fetched.
     pub(crate) fn set_listener(&self, f: Option<ProgressListener>) {
         *lock(&self.0.listener) = f;
+    }
+
+    /// Whether devices on the home network can be found now, for the diagnostics.
+    pub fn discovery(&self) -> Discovery {
+        *lock(&self.0.discovery)
+    }
+
+    pub fn set_discovery(&self, now: Discovery) {
+        *lock(&self.0.discovery) = now;
     }
 
     /// Called when a folder begins or ends to sync with devices, or another device's part in it changes.

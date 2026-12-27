@@ -22,19 +22,27 @@ static WRITING: Mutex<()> = Mutex::new(());
 pub enum Value {
     Word(&'static str),
     Num(u64),
-    /// A folder, by a number made from its id: the same folder reads the same on every line.
-    Folder(u32),
+    /// A folder or a device, by a number made from its id: the same one reads the same on every line.
+    Tag(u32),
 }
 
 impl Value {
     /// The tag for the folder with this pair id.
     pub fn folder(pair_id: &str) -> Value {
-        // FNV-1a: the id itself is chosen by whoever made the folder, so it isn't written.
-        let hash = pair_id.bytes().fold(0x811c_9dc5_u32, |h, b| {
-            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
-        });
-        Value::Folder(hash)
+        // The id itself is chosen by whoever made the folder, so it isn't written.
+        Value::Tag(tag(pair_id))
     }
+
+    /// The tag for the device with this id, which isn't written either.
+    pub fn device(id: &str) -> Value {
+        Value::Tag(tag(id))
+    }
+}
+
+/// FNV-1a.
+fn tag(id: &str) -> u32 {
+    id.bytes()
+        .fold(0x811c_9dc5, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
 }
 
 impl std::fmt::Display for Value {
@@ -42,7 +50,7 @@ impl std::fmt::Display for Value {
         match self {
             Value::Word(w) => f.write_str(w),
             Value::Num(n) => write!(f, "{n}"),
-            Value::Folder(n) => write!(f, "{n:08x}"),
+            Value::Tag(n) => write!(f, "{n:08x}"),
         }
     }
 }

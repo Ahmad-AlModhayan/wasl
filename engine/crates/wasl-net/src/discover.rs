@@ -21,7 +21,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use if_addrs::{IfAddr, Interface};
-use mdns_sd::{IfKind, IfPredicate, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{IfKind, IfPredicate, MDNS_PORT, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
 use tokio::net::UdpSocket;
 
 use crate::nets::in_tailscale_range;
@@ -96,6 +96,23 @@ pub struct Found {
     pub addrs: Vec<SocketAddr>,
 }
 
+/// An address on one of this device's interfaces, by the number the system gives that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OnInterface {
+    pub interface: u32,
+    pub ip: IpAddr,
+}
+
+/// What a [`Browser`] says about one device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Seen {
+    /// It is announced, at these addresses. None when none of them is on a local network. And all it
+    /// is announced with, each on the interface of this device that heard it.
+    Here(Found, Vec<OnInterface>),
+    /// Its announcement was taken back, or nobody answers for it any more.
+    Gone(Token),
+}
+
 /// What systems call their mobile-data interfaces: Android (`rmnet`, `ccmni`, `seth_`, and `v4-` or
 /// `clat` for IPv4 over an IPv6 carrier), Apple (`pdp_ip`), Linux (`wwan`, `wwp`, `ppp`), Windows.
 const MOBILE_NAMES: [&str; 13] = [
@@ -153,6 +170,27 @@ fn home_networks(
     }
 }
 
+/// This device's addresses on home networks, where discovery runs: not those of this device alone.
+pub fn home_addrs() -> Vec<OnInterface> {
+    home_addrs_of(&if_addrs::get_if_addrs().unwrap_or_default())
+}
+
+fn home_addrs_of(all: &[Interface]) -> Vec<OnInterface> {
+    // What `mdns_sd` leaves out by itself, whatever it is told: nothing is announced there.
+    let left_out = |i: &Interface| {
+        !i.is_oper_up() || i.is_p2p() || ["awdl", "llw"].iter().any(|n| i.name.starts_with(n))
+    };
+    let on = all
+        .iter()
+        .filter(|i| !i.is_loopback() && !left_out(i) && home_network(i, all));
+    // Numbered as `mdns_sd` does it, to compare with what it hears.
+    on.map(|i| OnInterface {
+        interface: i.index.unwrap_or(0),
+        ip: i.ip(),
+    })
+    .collect()
+}
+
 /// mDNS announcing and browsing on home networks alone. Runs its own background thread until
 /// [`Lan::shutdown`] or drop.
 pub struct Lan {
@@ -162,14 +200,16 @@ pub struct Lan {
 impl Lan {
     pub fn new() -> Result<Self, DiscoverError> {
         // every address: mDNS is multicast. Tests keep discovery off.
-        Self::listing(if_addrs::get_if_addrs)
+        Self::listing(MDNS_PORT, if_addrs::get_if_addrs)
     }
 
+    /// Tests use a port of their own: the system and other programs answer on mDNS's.
     fn listing(
+        port: u16,
         lister: impl Fn() -> std::io::Result<Vec<Interface>> + Send + Sync + 'static,
     ) -> Result<Self, DiscoverError> {
         // every address: mDNS is multicast. Tests keep discovery off.
-        let daemon = ServiceDaemon::new().map_err(mdns_error)?;
+        let daemon = ServiceDaemon::new_with_port(port).map_err(mdns_error)?;
         // Before anything is announced. The daemon asks again about every interface each 5 s
         // (`mdns_sd::IP_CHECK_INTERVAL_IN_SECS_DEFAULT`), so this follows the networks.
         let home = home_networks(lister);
@@ -262,17 +302,41 @@ impl Browser {
     /// announcement: compare tokens to skip it.
     pub async fn next(&mut self) -> Option<Found> {
         loop {
-            if let ServiceEvent::ServiceResolved(service) = self.events.recv_async().await.ok()? {
-                // Any host on the network can announce; a name that does not fit is skipped like
-                // any other bad entry, never the end of browsing.
-                let Some(token) = instance_token(&service.fullname, self.service_type) else {
-                    continue;
-                };
-                let addrs = lan_addrs(service.addresses.iter().map(|ip| socket_addr(ip, service.port)));
-                if addrs.is_empty() {
-                    continue;
+            match self.next_seen().await? {
+                Seen::Here(found, _) if !found.addrs.is_empty() => return Some(found),
+                _ => {}
+            }
+        }
+    }
+
+    /// The next device that came, changed or went; `None` once discovery has stopped. This device's
+    /// own announcement is among them, as heard back from its interfaces. What that says, in
+    /// `mdns_sd` 0.21.6 (check it when that is updated):
+    /// - An address is announced only once the socket of its kind (IPv4 or IPv6) was opened and has
+    ///   joined the multicast group on its interface. So one that is heard shows that both worked.
+    /// - It expires within two minutes once nothing is heard on that interface any more. But a question
+    ///   for an IPv4 address that comes in over IPv6 is answered there, and an answer doesn't say
+    ///   which of the two it came over. So a socket that stops working later doesn't show while the
+    ///   other kind still works on the same interface.
+    pub async fn next_seen(&mut self) -> Option<Seen> {
+        loop {
+            // Any host on the network can announce; a name that does not fit is skipped like
+            // any other bad entry, never the end of browsing.
+            match self.events.recv_async().await.ok()? {
+                ServiceEvent::ServiceResolved(service) => {
+                    let Some(token) = instance_token(&service.fullname, self.service_type) else {
+                        continue;
+                    };
+                    let addrs = lan_addrs(service.addresses.iter().map(|ip| socket_addr(ip, service.port)));
+                    let heard = service.addresses.iter().flat_map(heard_on).collect();
+                    return Some(Seen::Here(Found { token, addrs }, heard));
                 }
-                return Some(Found { token, addrs });
+                ServiceEvent::ServiceRemoved(_, name) => {
+                    if let Some(token) = instance_token(&name, self.service_type) {
+                        return Some(Seen::Gone(token));
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -290,6 +354,21 @@ pub fn lan_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr>
     out.dedup();
     out.truncate(MAX_FOUND_ADDRS);
     out
+}
+
+/// An announced address on each interface that heard it.
+fn heard_on(ip: &ScopedIp) -> Vec<OnInterface> {
+    let on = match ip {
+        ScopedIp::V4(v4) => v4.interface_ids(),
+        ScopedIp::V6(v6) => std::slice::from_ref(v6.scope_id()),
+        _ => &[],
+    };
+    let ip = ip.to_ip_addr();
+    let on = on.iter().map(|i| OnInterface {
+        interface: i.index,
+        ip,
+    });
+    on.collect()
 }
 
 fn socket_addr(ip: &ScopedIp, port: u16) -> SocketAddr {
@@ -596,10 +675,82 @@ mod tests {
         assert!(!unknown(&all[0]));
     }
 
+    /// Not mDNS's own: other programs hold that one, and answer there.
+    const TEST_PORT: u16 = 41_453;
+
+    #[test]
+    fn this_devices_own_and_linked_addresses_are_not_where_discovery_is_expected() {
+        let mut all = iface("lo", &["127.0.0.1/8", "::1/128"]);
+        all.extend(iface("Wi-Fi", &["192.168.1.20/24", "fe80::20/64"]));
+        all.extend(iface("office vpn", &["10.8.0.2/32"]));
+        all.extend(iface("awdl0", &["fe80::7/64"]));
+        let mut linked = iface("tun0", &["10.9.0.2/24"]);
+        linked[0].is_p2p = true;
+        let mut down = iface("Ethernet", &["10.7.0.2/24"]);
+        down[0].oper_status = if_addrs::IfOperStatus::Down;
+        all.extend(linked.into_iter().chain(down));
+        let home = home_addrs_of(&all);
+        let ips: Vec<String> = home.iter().map(|a| a.ip.to_string()).collect();
+        assert_eq!(ips, ["192.168.1.20", "fe80::20"]);
+        let wifi = all.iter().find(|i| i.name == "Wi-Fi").unwrap().index.unwrap();
+        assert!(home.iter().all(|a| a.interface == wifi), "{home:?}");
+    }
+
+    /// Where this device hears its own announcement on this port, over the next `secs` seconds.
+    async fn hears_itself(port: u16, secs: u64) -> Vec<OnInterface> {
+        // every address: mDNS is multicast. Not run on Windows unless asked for.
+        let lan = Lan::listing(port, if_addrs::get_if_addrs).unwrap();
+        let token = Token::random();
+        lan.announce(token, 4246).unwrap();
+        let mut browser = lan.browse().unwrap();
+        let mut heard = Vec::new();
+        let own = async {
+            while let Some(seen) = browser.next_seen().await {
+                if let Seen::Here(f, on) = seen
+                    && f.token == token
+                {
+                    heard.extend(on);
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(secs), own).await;
+        heard
+    }
+
+    /// The sockets as they are: another program holds the port when discovery starts, which the
+    /// library doesn't tell. Its own announcement is not heard then, and is once it is started again:
+    /// on each interface, with that one's address.
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(windows, ignore = "opens a port on every address, so the firewall asks")]
+    async fn a_port_in_use_shows_in_the_own_announcement_not_being_heard() {
+        const PORT: u16 = 41_454;
+        // every address: what another program does. Not run on Windows unless asked for.
+        let v4 = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, PORT)).unwrap();
+        // every address: as above. Linux has both kinds on this one, or there is no IPv6.
+        let v6 = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, PORT)).ok();
+        let home = home_addrs();
+        let on_home = |heard: &[OnInterface]| heard.iter().any(|a| home.contains(a));
+        assert!(!on_home(&hears_itself(PORT, 8).await), "the port is in use");
+        // The one kind doesn't stand in for the other: its addresses are not heard.
+        drop(v6);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let heard = hears_itself(PORT, 8).await;
+        assert!(!heard.iter().any(|a| a.ip.is_ipv4()), "{heard:?}");
+        drop(v4);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if home.is_empty() {
+            eprintln!("note: half skipped, this machine is on no home network");
+            return;
+        }
+        let heard = hears_itself(PORT, 8).await;
+        eprintln!("home {home:?}, heard {heard:?}");
+        assert!(on_home(&heard), "{heard:?}");
+    }
+
     /// Whether the mDNS daemon announces on any interface while the system lists these.
     fn announces(lister: impl Fn() -> std::io::Result<Vec<Interface>> + Send + Sync + 'static) -> bool {
         // every address: mDNS is multicast. Not run on Windows unless asked for.
-        let lan = Lan::listing(lister).unwrap();
+        let lan = Lan::listing(TEST_PORT, lister).unwrap();
         let events = lan.daemon.monitor().unwrap();
         lan.announce(Token::random(), 4000).unwrap();
         let end = Instant::now() + Duration::from_secs(4);
