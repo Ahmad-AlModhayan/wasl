@@ -4451,6 +4451,14 @@ mod tests {
                 format!("device={tag} way=typed result=connected times=1"),
             ]
         );
+        // A stranger's announcements can name this member's address: each dial connects.
+        for _ in 0..20 {
+            assert_eq!(Some(b.id()), a.connect_found(&[b.local_addr().unwrap()]).await);
+        }
+        assert_eq!(
+            lines()[6..],
+            [format!("device={tag} way=home result=connected times=1")]
+        );
         let all = std::fs::read_to_string(logs.join("wasl.log")).unwrap();
         for (device, name) in [(&a, "Desktop"), (&b, "Phone"), (&stranger, "Desktop")] {
             let id = device.id().to_string();

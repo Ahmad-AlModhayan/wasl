@@ -73,7 +73,9 @@ Android app) plus dependency audits; each finding was checked against the code b
   at most while the networks stay the same; neither lets anyone connect.
 - Log and diagnostics: whether discovery runs, and each dial's result by device, kind of way and reason. A device is a
   short tag made from its ID, never the ID, a name or an address; one not known before the dial that didn't prove who it is reads `unknown`. The
-  same result for the same device is counted and written once in ten minutes, so nobody can flood the log with dials.
+  same result for the same device and way, a connection too, is counted and written once in ten minutes, so nobody can
+  flood the log with dials. The first connection after a written failure is written at once, which adds at most one
+  such line, and the counts still open, per failure written.
 - Android: no cleartext traffic, every PendingIntent immutable, the automation receiver gated by a 128-bit secret, the
   Files-app provider read-only for vaults and protected by `MANAGE_DOCUMENTS`, keys wrapped by non-exportable Keystore keys.
 - Desktop app: strict CSP, no remote content, minimal Tauri capabilities.
