@@ -2656,7 +2656,7 @@ impl Devices {
         self.pairing.lock().unwrap_or_else(|p| p.into_inner()).is_some()
     }
 
-    /// Whether devices on the home network can be found now.
+    /// Whether this device hears its own announcement on its home networks now. Not whether others do.
     pub fn discovery(&self) -> Discovery {
         self.service.runs().discovery()
     }
@@ -4441,8 +4441,9 @@ mod tests {
         assert_eq!(None, a.connect_found(&[there]).await);
         // Connected: what was counted until then comes first.
         assert_eq!(b.id(), a.connect(b.local_addr().unwrap()).await.unwrap());
+        // It may also be dialed at home by now, which is the next line.
         assert_eq!(
-            lines()[1..],
+            lines()[1..6],
             [
                 format!("device={tag} way=typed result=no_answer times=1"),
                 format!("device={tag} way=home result=another_device times=1"),

@@ -31,7 +31,9 @@ pub enum Standing {
     Behind,
 }
 
-/// Whether devices on the home network can be found by this one, and it by them.
+/// Whether discovery on the home networks works, as far as this device can tell alone: it hears its own
+/// announcement. Not whether another device hears it, or it another: a firewall or a router that keeps
+/// devices apart doesn't show here.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Discovery {
     /// This device doesn't look for others there, or takes no part in a group.
@@ -39,10 +41,14 @@ pub enum Discovery {
     Off,
     /// It was started a moment ago.
     Starting,
+    /// This device hears its own announcement on every one of its home networks, over IPv4 where that has
+    /// it. A loss of IPv4 after a good start doesn't show while IPv6 still works there.
     Running,
+    /// It hears it on some of them, not on all.
+    Partly,
     /// This device is on no home network.
     NoNetwork,
-    /// It was started, and doesn't work.
+    /// It was started, and this device hears itself on none of them.
     NotRunning,
 }
 
@@ -53,6 +59,7 @@ impl Discovery {
             Discovery::Off => "off",
             Discovery::Starting => "starting",
             Discovery::Running => "running",
+            Discovery::Partly => "partly_running",
             Discovery::NoNetwork => "no_home_network",
             Discovery::NotRunning => "not_running",
         }

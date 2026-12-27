@@ -2,12 +2,15 @@
 //!
 //! The mDNS library opens its sockets once, at its start, and tells nobody when it can't: another
 //! program holds the port, say. So whether it works is judged by what it is for: this device browses
-//! what it announces, and hears its own announcement back from the network while the sockets work, at
-//! its address there. Not heard, or not any more (it expires within two minutes), discovery isn't
-//! running, whatever the cause, and it is started again as it was: after a change of networks, and
-//! every [`RETRY`].
+//! what it announces, and hears its own announcement back on each home network while the sockets work
+//! there. Not heard, or not any more (it expires within two minutes), discovery doesn't work there,
+//! whatever the cause, and it is started again as it was: after a change of networks, and then after
+//! [`RETRY`] and longer.
+//!
+//! That this device hears itself is all this says. Another device may still not hear it, or not be
+//! heard: a firewall or the router can be in between. And a loss of IPv4 alone, after it worked, does
+//! not show while IPv6 still works on the same interface (`Watch::silent`).
 
-use std::net::IpAddr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -15,15 +18,18 @@ use futures_util::StreamExt;
 use futures_util::stream::{self, BoxStream};
 use tokio::time::Instant;
 use wasl_engine::Discovery;
-use wasl_net::discover::{DiscoverError, Lan, Seen, Token};
+use wasl_net::discover::{DiscoverError, Lan, OnInterface, Seen, Token};
 
 use crate::devices::{DISCOVERY_DIALS, Devices, INTERNET_EVERY};
 
 /// How long an announcement gets to be heard after a start or a change of networks: the library takes
 /// a second for the first and looks at the networks every five.
 const SETTLES: Duration = Duration::from_secs(15);
-/// How often discovery that doesn't work is started again while the networks stay the same.
+/// How long discovery that doesn't work runs before it is started again while the networks stay the
+/// same. Twice as long each time that changed nothing, up to [`MOST`]: there may be an adapter that
+/// never hears itself, and a start interrupts the networks that work.
 const RETRY: Duration = Duration::from_secs(300);
+const MOST: Duration = Duration::from_secs(3600);
 
 /// The discovery that runs now, if any.
 #[derive(Default)]
@@ -48,7 +54,7 @@ pub(crate) struct Finder {
     /// Announces the token with the port, and that a pairing is open when it is, and looks for others.
     pub(crate) start: Box<dyn Fn(Token, u16, bool) -> Result<Started, DiscoverError> + Send + Sync>,
     /// This device's addresses on home networks.
-    pub(crate) home: Box<dyn Fn() -> Vec<IpAddr> + Send + Sync>,
+    pub(crate) home: Box<dyn Fn() -> Vec<OnInterface> + Send + Sync>,
 }
 
 impl Finder {
@@ -75,18 +81,22 @@ impl Finder {
 /// Discovery since it was last started.
 struct Watch {
     /// This device's addresses on home networks now.
-    home: Vec<IpAddr>,
-    /// Those its own announcement was last heard with.
-    heard: Vec<IpAddr>,
+    home: Vec<OnInterface>,
+    /// Those its own announcement was last heard with, and where.
+    heard: Vec<OnInterface>,
     started: Instant,
     /// When something last happened after which it may take a moment.
     since: Instant,
-    /// The networks changed since it last worked.
+    /// The networks changed since it last worked on all of them.
     moved: bool,
+    /// What was silent when it was last started again for that, and how long it then runs before the
+    /// next start for the same.
+    tried: Vec<OnInterface>,
+    wait: Duration,
 }
 
 impl Watch {
-    fn new(mut home: Vec<IpAddr>) -> Watch {
+    fn new(mut home: Vec<OnInterface>) -> Watch {
         home.sort();
         let now = Instant::now();
         Watch {
@@ -95,51 +105,102 @@ impl Watch {
             started: now,
             since: now,
             moved: false,
+            tried: Vec::new(),
+            wait: RETRY,
+        }
+    }
+
+    /// It is started again now. For the same as the last time: that start changed nothing, so the next
+    /// one waits twice as long.
+    fn again(&self, home: Vec<OnInterface>) -> Watch {
+        let tried = self.silent();
+        let wait = if tried == self.tried {
+            (self.wait * 2).min(MOST)
+        } else {
+            RETRY
+        };
+        Watch {
+            tried,
+            wait,
+            ..Watch::new(home)
         }
     }
 
     /// This device's addresses on home networks are these now.
-    fn looked(&mut self, mut home: Vec<IpAddr>) {
+    fn looked(&mut self, mut home: Vec<OnInterface>) {
         home.sort();
         if home != self.home {
+            // One that comes back later is new again.
+            self.tried.retain(|a| home.contains(a));
             self.home = home;
             self.since = Instant::now();
             self.moved = true;
         }
-        self.moved &= !self.works();
+        self.settle();
     }
 
     /// Its own announcement was heard with these addresses, or not any more.
-    fn heard(&mut self, addrs: Vec<IpAddr>) {
-        let worked = self.works();
+    fn heard(&mut self, addrs: Vec<OnInterface>) {
+        let before = self.silent();
         self.heard = addrs;
-        if worked && !self.works() {
+        if self.silent().iter().any(|a| !before.contains(a)) {
             self.since = Instant::now();
         }
-        self.moved &= !self.works();
+        self.settle();
     }
 
-    /// Heard at an address this device has there. Over IPv4 where it has one: the two kinds of sockets
-    /// fail apart, and each tells the addresses of its own kind.
-    fn works(&self) -> bool {
-        let v4 = self.home.iter().any(IpAddr::is_ipv4);
-        let mut counts = self.home.iter().filter(|a| a.is_ipv4() == v4);
-        counts.any(|a| self.heard.contains(a))
+    fn settle(&mut self) {
+        if self.silent().is_empty() {
+            self.moved = false;
+            self.tried.clear();
+        }
+    }
+
+    /// This device's addresses on the interfaces where it doesn't hear itself. Each interface is judged
+    /// alone: an adapter for virtual machines hears itself whatever the Wi-Fi does. And over IPv4 where
+    /// it has that: the two kinds of sockets fail apart, and most devices are found over IPv4.
+    ///
+    /// An address is announced only once its kind of socket was opened and has joined on its interface,
+    /// so a failure of either shows. A loss after that shows only when nothing is heard on the interface
+    /// any more: while IPv6 works there, it keeps the IPv4 address heard (`Browser::next_seen`).
+    fn silent(&self) -> Vec<OnInterface> {
+        let judged = |a: &&OnInterface| {
+            let v4 = |b: &OnInterface| b.interface == a.interface && b.ip.is_ipv4();
+            a.ip.is_ipv4() || !self.home.iter().any(v4)
+        };
+        let hears = |interface| {
+            let mut judged = self.home.iter().filter(judged);
+            judged.any(|a| a.interface == interface && self.heard.contains(a))
+        };
+        let silent = self.home.iter().filter(judged);
+        silent.filter(|a| !hears(a.interface)).copied().collect()
     }
 
     /// How discovery is, once that can be told.
     fn state(&self) -> Option<Discovery> {
+        let silent = self.silent();
+        let hears = |a: &OnInterface| silent.iter().all(|s| s.interface != a.interface);
         if self.home.is_empty() {
             Some(Discovery::NoNetwork)
-        } else if self.works() {
+        } else if silent.is_empty() {
             Some(Discovery::Running)
+        } else if self.since.elapsed() < SETTLES {
+            None
+        } else if self.home.iter().any(hears) {
+            Some(Discovery::Partly)
         } else {
-            (self.since.elapsed() >= SETTLES).then_some(Discovery::NotRunning)
+            Some(Discovery::NotRunning)
         }
     }
 
     fn start_again(&self) -> bool {
-        self.state() == Some(Discovery::NotRunning) && (self.moved || self.started.elapsed() >= RETRY)
+        let silent = self.silent();
+        if silent.is_empty() || self.since.elapsed() < SETTLES {
+            return false;
+        }
+        let new = silent.iter().any(|a| !self.tried.contains(a));
+        let wait = if new { RETRY } else { self.wait };
+        (self.moved && new) || self.started.elapsed() >= wait
     }
 }
 
@@ -172,21 +233,19 @@ pub(crate) async fn follow_discovery(
     let mut look = tokio::time::interval(INTERNET_EVERY);
     look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut state = Discovery::Starting;
+    let mut watch = Watch::new((finder.home)());
     loop {
         let Some(me) = devices.upgrade().map(|d| d.token()) else {
             return;
         };
-        let mut watch = Watch::new((finder.home)());
         while !watch.start_again() {
             tokio::select! {
                 _ = look.tick() => watch.looked((finder.home)()),
                 next = seen.next() => match next {
-                    Some(Seen::Here(own)) if own.token == me => {
-                        watch.heard(own.addrs.iter().map(|a| a.ip()).collect());
-                    }
+                    Some(Seen::Here(own, heard)) if own.token == me => watch.heard(heard),
                     Some(Seen::Gone(token)) if token == me => watch.heard(Vec::new()),
                     Some(Seen::Gone(_)) => {}
-                    Some(Seen::Here(found)) => {
+                    Some(Seen::Here(found, _)) => {
                         let Ok(permit) = dials.clone().acquire_owned().await else { return };
                         let Some(d) = devices.upgrade() else { return };
                         tokio::spawn(async move {
@@ -210,6 +269,7 @@ pub(crate) async fn follow_discovery(
         }
         let Some(d) = devices.upgrade() else { return };
         seen = d.restart_discovery(&finder);
+        watch = watch.again((finder.home)());
     }
 }
 
@@ -225,16 +285,28 @@ mod tests {
 
     const HOME: &str = "192.168.1.20";
 
-    fn ips(all: &[&str]) -> Vec<IpAddr> {
-        all.iter().map(|a| a.parse().unwrap()).collect()
+    /// The same Wi-Fi's address over IPv6, and an adapter for virtual machines beside it.
+    const HOME_V6: &str = "fe80::20";
+    const VIRTUAL: &str = "172.20.0.1@2";
+
+    /// Addresses, on interface 1 or the one after the `@`.
+    fn on(all: &[&str]) -> Vec<OnInterface> {
+        let one = |a: &&str| {
+            let (ip, interface) = a.split_once('@').unwrap_or((a, "1"));
+            OnInterface {
+                interface: interface.parse().unwrap(),
+                ip: ip.parse().unwrap(),
+            }
+        };
+        all.iter().map(one).collect()
     }
 
     /// The network and the mDNS library, as far as this device sees them.
     #[derive(Default)]
     struct Net {
-        home: Vec<IpAddr>,
+        home: Vec<OnInterface>,
         /// Where its announcement is heard from after a start; nowhere while the sockets don't open.
-        hears: Vec<IpAddr>,
+        hears: Vec<OnInterface>,
         /// Each start, and whether a pairing was announced with it.
         starts: Vec<bool>,
         tell: Option<(Token, mpsc::UnboundedSender<Seen>)>,
@@ -242,12 +314,14 @@ mod tests {
 
     impl Net {
         fn hear(&self, from: &[&str]) {
+            self.hear_all(on(from));
+        }
+
+        fn hear_all(&self, from: Vec<OnInterface>) {
             let (token, tell) = self.tell.as_ref().unwrap();
-            let addrs = ips(from)
-                .into_iter()
-                .map(|ip| SocketAddr::new(ip, 4000))
-                .collect();
-            tell.send(Seen::Here(Found { token: *token, addrs })).unwrap();
+            let addrs = from.iter().map(|a| SocketAddr::new(a.ip, 4000)).collect();
+            tell.send(Seen::Here(Found { token: *token, addrs }, from))
+                .unwrap();
         }
     }
 
@@ -273,8 +347,8 @@ mod tests {
             let (devices, _) =
                 Devices::open(dir.path(), &keys, store, no_folder, "Planted name", &cfg).unwrap();
             let net = Arc::new(Mutex::new(Net {
-                home: ips(home),
-                hears: ips(hears),
+                home: on(home),
+                hears: on(hears),
                 ..Net::default()
             }));
             let (at_start, at_home) = (net.clone(), net.clone());
@@ -285,8 +359,7 @@ mod tests {
                     net.starts.push(pairing);
                     net.tell = Some((token, tell));
                     if !net.hears.is_empty() {
-                        let hears: Vec<String> = net.hears.iter().map(ToString::to_string).collect();
-                        net.hear(&hears.iter().map(String::as_str).collect::<Vec<_>>());
+                        net.hear_all(net.hears.clone());
                     }
                     let seen = stream::unfold(heard, |mut h| async move { Some((h.recv().await?, h)) });
                     Ok((None, seen.boxed()))
@@ -319,7 +392,7 @@ mod tests {
         assert_eq!((1, Discovery::NotRunning), w.after(240).await, "not all the time");
         assert_eq!((2, Discovery::NotRunning), w.after(60).await);
         // The other program let go of the port.
-        w.net().hears = ips(&[HOME]);
+        w.net().hears = on(&[HOME]);
         assert_eq!((3, Discovery::Running), w.after(300).await);
         assert_eq!(
             (3, Discovery::Running),
@@ -344,8 +417,8 @@ mod tests {
     async fn discovery_that_does_not_work_is_started_again_when_the_networks_change() {
         let w = World::start(&[HOME], &[]);
         assert_eq!((1, Discovery::NotRunning), w.after(60).await);
-        w.net().home = ips(&["10.0.0.7"]);
-        w.net().hears = ips(&["10.0.0.7"]);
+        w.net().home = on(&["10.0.0.7"]);
+        w.net().hears = on(&["10.0.0.7"]);
         assert_eq!((2, Discovery::Running), w.after(25).await);
     }
 
@@ -353,7 +426,7 @@ mod tests {
     async fn discovery_that_works_follows_a_change_of_networks_by_itself() {
         let w = World::start(&[HOME], &[HOME]);
         assert_eq!((1, Discovery::Running), w.after(60).await);
-        w.net().home = ips(&["10.0.0.7"]);
+        w.net().home = on(&["10.0.0.7"]);
         tokio::time::sleep(Duration::from_secs(8)).await;
         w.net().hear(&["10.0.0.7"]);
         assert_eq!((1, Discovery::Running), w.after(3600).await);
@@ -386,23 +459,80 @@ mod tests {
     async fn without_a_home_network_there_is_nothing_to_start_again() {
         let w = World::start(&[], &[]);
         assert_eq!((1, Discovery::NoNetwork), w.after(3600).await);
-        w.net().home = ips(&[HOME]);
-        w.net().hears = ips(&[HOME]);
+        w.net().home = on(&[HOME]);
+        w.net().hears = on(&[HOME]);
         assert_eq!((2, Discovery::Running), w.after(25).await);
     }
 
     /// The two kinds of sockets fail apart, and most devices are found over IPv4.
     #[tokio::test(start_paused = true)]
     async fn being_heard_over_ipv6_alone_is_not_enough_where_there_is_ipv4() {
-        let w = World::start(&[HOME, "fe80::20"], &["fe80::20"]);
+        let w = World::start(&[HOME, HOME_V6], &[HOME_V6]);
         assert_eq!((1, Discovery::NotRunning), w.after(60).await);
         // Nor is this device's token from somewhere else, or from itself alone.
         w.net().hear(&["192.168.1.99", "127.0.0.1"]);
         assert_eq!((1, Discovery::NotRunning), w.after(60).await);
-        w.net().hear(&["fe80::20", HOME]);
+        w.net().hear(&[HOME_V6, HOME]);
         assert_eq!((1, Discovery::Running), w.after(60).await);
-        let only = World::start(&["fe80::20"], &["fe80::20"]);
+        let only = World::start(&[HOME_V6], &[HOME_V6]);
         assert_eq!((1, Discovery::Running), only.after(60).await);
+    }
+
+    /// An adapter of a virtual machine or a container hears itself whatever the Wi-Fi does.
+    #[tokio::test(start_paused = true)]
+    async fn a_network_that_is_heard_does_not_hide_one_that_is_not() {
+        let w = World::start(&[HOME, HOME_V6, VIRTUAL], &[HOME_V6, VIRTUAL]);
+        assert_eq!((1, Discovery::Partly), w.after(60).await);
+        w.net().hears = on(&[HOME, HOME_V6, VIRTUAL]);
+        assert_eq!((2, Discovery::Running), w.after(300).await);
+        assert_eq!((2, Discovery::Running), w.after(3600).await);
+        // Lost later there alone.
+        w.net().hear(&[VIRTUAL]);
+        assert_eq!((3, Discovery::Running), w.after(20).await);
+    }
+
+    /// Two interfaces on one network each announce the addresses of both.
+    #[tokio::test(start_paused = true)]
+    async fn an_address_counts_only_on_its_own_interface() {
+        let cable = "192.168.1.21@2";
+        let w = World::start(&[HOME, cable], &["192.168.1.20@2", cable]);
+        assert_eq!((1, Discovery::Partly), w.after(60).await);
+        w.net().hear(&[HOME, "192.168.1.20@2", cable]);
+        assert_eq!((1, Discovery::Running), w.after(60).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_adapter_that_never_hears_itself_causes_fewer_and_fewer_starts() {
+        let w = World::start(&[HOME, VIRTUAL], &[HOME]);
+        assert_eq!((1, Discovery::Partly), w.after(290).await);
+        // After 5 minutes, then 5, 10, 20, 40, and 60 from there on.
+        assert_eq!((3, Discovery::Partly), w.after(330).await);
+        assert_eq!((3, Discovery::Partly), w.after(500).await);
+        // Not close to the next start, which is on the hour.
+        let (starts, _) = w.after(24 * 3600 + 1500).await;
+        assert!((26..=30).contains(&starts), "{starts}");
+        // Another network that works is no reason, a change of the one that worked is.
+        w.net().home = on(&[HOME, VIRTUAL, "10.0.0.7@3"]);
+        w.net().hears = on(&[HOME, "10.0.0.7@3"]);
+        w.net().hear(&[HOME, "10.0.0.7@3"]);
+        let started = w.net().starts.len();
+        assert_eq!((started, Discovery::Partly), w.after(120).await);
+        w.net().home = on(&["192.168.7.7", VIRTUAL]);
+        w.net().hears = on(&["192.168.7.7"]);
+        assert_eq!(started + 1, w.after(25).await.0);
+        assert_eq!((started + 1, Discovery::Partly), w.after(20).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_time_without_a_network_the_same_one_is_tried_again_at_once() {
+        let w = World::start(&[HOME], &[]);
+        let (starts, _) = w.after(6 * 3600).await;
+        assert!(starts < 12, "{starts}");
+        w.net().home.clear();
+        assert_eq!((starts, Discovery::NoNetwork), w.after(60).await);
+        w.net().home = on(&[HOME]);
+        w.net().hears = on(&[HOME]);
+        assert_eq!((starts + 1, Discovery::Running), w.after(25).await);
     }
 
     #[tokio::test(start_paused = true)]

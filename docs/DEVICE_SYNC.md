@@ -373,10 +373,16 @@ Messages are length-prefixed CBOR. Limits on every length; unknown message types
   interface with a public IPv4 address, and over IPv4 only where the router also gives out public
   IPv6 addresses (a network without IPv4 is then left out). Any Wi-Fi with private addresses counts as
   a home network. The interfaces are looked at again every five seconds. Whether it works is judged
-  by this device hearing its own announcement back at its own home address (over IPv4 where it has
-  one): the mDNS library doesn't tell when it couldn't open its sockets. When that isn't heard, or
-  not any more, discovery is started again as it was, 15 seconds after the networks changed and
-  otherwise every five minutes. A UDP broadcast probe on port
+  by this device hearing its own announcement, on each interface with that one's own address (over
+  IPv4 where it has one): the mDNS library doesn't tell when it couldn't open its sockets. When that
+  isn't heard on one of them, or not any more, discovery is started again as it was: 15 seconds after
+  the networks changed, and otherwise after five minutes, then twice as long each time that changed
+  nothing, up to an hour, as an adapter may never hear itself. Diagnostics say `running` when it is
+  heard on every home network, `partly_running` on some, `not_running` on none. That is all they say:
+  another device may still not hear this one or not be heard, as behind a firewall or a router that
+  keeps devices apart. And where IPv4 stops working after a good start while IPv6 goes on on the same
+  interface, it stays `running`: the library answers for the IPv4 address over IPv6 too, and doesn't
+  tell which way an answer came. A failure at the start does show. A UDP broadcast probe on port
   41414, for networks that block multicast, is written but not used yet.
 - **Internet** (reach `lan_and_internet`, FR-N6–N7): each device publishes a signed
   `peers/<id>.json` (LAN addresses, IPv6 addresses, the public address from STUN, a UPnP/NAT-PMP
