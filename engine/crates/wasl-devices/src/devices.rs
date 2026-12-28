@@ -2984,11 +2984,15 @@ impl Devices {
     /// A pair synced only with devices records its runs like a Drive pair (a Drive-and-devices
     /// pair's status comes from its Drive run).
     fn record(&self, pair: &Pair, outcome: &RunOutcome, rest: &Rest, ignored: u32, trigger: Trigger) {
-        if outcome.status == RunStatus::Skipped {
+        let skipped = outcome.status == RunStatus::Skipped;
+        if skipped {
             if outcome.message.as_deref().is_some_and(found_nobody) {
                 self.nobody_to_retry_with(pair, |k| k != ErrorKind::Other);
             }
-            return;
+            // What its scan recorded is counted now or never: no later run finds it changed again.
+            if rest.changed_here == 0 {
+                return;
+            }
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3047,6 +3051,10 @@ impl Devices {
                 failure,
                 now,
             );
+        }
+        // Only the row: the folder's status stays as a run that was skipped leaves it.
+        if skipped {
+            return;
         }
         let mut st = current.status;
         let passing = |kind: Option<ErrorKind>| kind.is_some_and(ErrorKind::transient);

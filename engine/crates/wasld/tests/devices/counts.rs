@@ -118,3 +118,29 @@ async fn a_folder_also_on_drive_leaves_its_changes_to_the_drive_run() {
     assert!(!a.daemon.store.lock().runs(Some("p"), 10).unwrap().is_empty());
     assert_eq!(0, sum(&a).changed_here);
 }
+
+/// With the other device off, the run that records a change is the only one that can count it.
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_recorded_with_no_device_to_sync_with_are_counted_once() {
+    let a = node("Solo");
+    let rows = || a.daemon.store.lock().runs(Some("p"), 10).unwrap();
+    put(&a, "one.txt", "one");
+    a.daemon.run("p", Trigger::Instant).await;
+    assert!(rows().is_empty(), "the first look at a folder is no change");
+
+    put(&a, "one.txt", "one, edited");
+    let r = a.daemon.run("p", Trigger::Instant).await;
+    assert_eq!(RunStatus::Skipped, r.status, "{:?}", r.message);
+    let notable = a.daemon.store.lock().notable_runs(Some("p"), 10).unwrap();
+    assert_eq!(1, notable.len(), "{notable:?}");
+    assert_eq!(1, notable[0].stats.changed_here);
+    assert_eq!(RunStatus::Skipped, notable[0].status);
+    assert_eq!(Some(wasl_devices::NO_PEER), notable[0].message.as_deref());
+    // The folder's own status is as a run that found nobody leaves it.
+    let status = a.daemon.store.lock().get_pair("p").unwrap().unwrap().status;
+    assert_eq!((None, None), (status.last_status, status.last_run_at));
+
+    a.daemon.run("p", Trigger::Instant).await;
+    a.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(1, rows().len(), "nothing new, so nothing to say");
+}
