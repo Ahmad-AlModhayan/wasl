@@ -359,7 +359,11 @@ impl Vaults {
         }
         // First time since the start: read once, wipe at once, remember the answer.
         // A read that failed says nothing about the entry: a later look reads again.
-        if self.unreadable().get(id).is_some_and(|at| at.elapsed() < REREAD_AFTER) {
+        if self
+            .unreadable()
+            .get(id)
+            .is_some_and(|at| at.elapsed() < REREAD_AFTER)
+        {
             return false;
         }
         let Ok(stored) = self.keychain.read(id) else {

@@ -1998,9 +1998,9 @@ fn drive_err_ref(d: &DriveError, message: String) -> RemoteError {
     }
     let kind = match d {
         DriveError::Auth { .. } => ErrorKind::Auth,
-        DriveError::Network(_)
-        | DriveError::KeychainUnavailable(_)
-        | DriveError::VaultKeysUnavailable(_) => ErrorKind::Network,
+        DriveError::Network(_) | DriveError::KeychainUnavailable(_) | DriveError::VaultKeysUnavailable(_) => {
+            ErrorKind::Network
+        }
         DriveError::NotFound(_) => ErrorKind::NotFound,
         _ => ErrorKind::Other,
     };

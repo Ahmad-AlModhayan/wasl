@@ -277,7 +277,10 @@ async fn a_client_that_read_the_last_starts_token_asks_again_with_the_new_one() 
         let token = Token::create(&file).unwrap();
         let stale = answer_hello(first, &token).await;
         let again = listener.accept().await.unwrap();
-        (stale, tokio::spawn(async move { answer_hello(again, &token).await }))
+        (
+            stale,
+            tokio::spawn(async move { answer_hello(again, &token).await }),
+        )
     });
     let c = Client::connect(&paths).await.unwrap();
     assert_eq!("test", c.daemon_version);

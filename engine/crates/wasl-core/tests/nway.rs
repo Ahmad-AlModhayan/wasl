@@ -657,7 +657,10 @@ fn a_long_ending_after_a_dot_is_cut_only_when_the_copy_would_not_fit() {
     let arabic = wasl_core::nway::conflict_key(&format!("a{}.txt", "م".repeat(125)), &lost);
     let numbered = wasl_core::nway::numbered_conflict_key(&arabic, 99);
     assert!(numbered.len() <= 255, "{}", numbered.len());
-    assert!(numbered.ends_with("م (conflict 0007 aa11bb22 99).txt"), "{numbered}");
+    assert!(
+        numbered.ends_with("م (conflict 0007 aa11bb22 99).txt"),
+        "{numbered}"
+    );
     assert_eq!(
         "d/f (conflict 0007 aa11bb22 2).txt",
         wasl_core::nway::numbered_conflict_key("d/f (conflict 0007 aa11bb22).txt", 2)
