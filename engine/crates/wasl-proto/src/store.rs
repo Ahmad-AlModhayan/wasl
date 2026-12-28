@@ -259,6 +259,19 @@ pub struct RunStats {
     /// run never enters it. None of these are in `skipped`.
     #[cfg_attr(feature = "ffi", uniffi(default = 0))]
     pub ignored: u32,
+    /// Files renamed or moved here because Drive or another device renamed them: once each.
+    #[cfg_attr(feature = "ffi", uniffi(default = 0))]
+    pub renamed: u32,
+    /// Folders made: on this device or on Drive by a Drive run, here because another device has
+    /// them by a devices run.
+    #[cfg_attr(feature = "ffi", uniffi(default = 0))]
+    pub folders: u32,
+    /// What changed on this device that the other devices are to get: files and folders added,
+    /// edited, deleted or moved here (a move once), and files sent back after another device
+    /// deleted them. A folder that is also on Drive counts only the files sent back: the rest is
+    /// its Drive run's to report. The first look at a folder counts nothing.
+    #[cfg_attr(feature = "ffi", uniffi(default = 0))]
+    pub changed_here: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

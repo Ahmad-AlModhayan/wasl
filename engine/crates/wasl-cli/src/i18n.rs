@@ -200,6 +200,9 @@ messages! {
     FilesOf => "{0}/{1} files", "{0}/{1} ملف";
     Checked => "{0} files checked", "فُحص {0} ملف";
     Changes => "{0} up, {1} down, {2} deleted", "رفع {0}، تنزيل {1}، حذف {2}";
+    ChangesRenamed => "{0} renamed", "أعيدت تسمية {0}";
+    ChangesFolders => "{0} new folder(s)", "مجلدات جديدة {0}";
+    ChangesHere => "{0} changed here", "تغيّر هنا {0}";
 
     StateOn => "On", "يعمل";
     StateOff => "Off", "معطّل";

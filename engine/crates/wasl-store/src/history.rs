@@ -206,21 +206,24 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// [`Store::runs`] without the checks that changed nothing: a run the person didn't start
-    /// that ended as success or skipped with every count at zero. Running ones stay. The limit
+    /// [`Store::runs`] without the checks that changed nothing: a run the person didn't start (not
+    /// a sync, a preview or a restore of theirs) that ended as success or skipped with every count at zero. Running ones stay. The limit
     /// counts what is left.
     pub fn notable_runs(&self, pair_id: Option<&str>, limit: u32) -> Result<Vec<RunRecord>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, pair_id, trigger, status, stats_json, message, started_at, ended_at, error_kind FROM runs
              WHERE (?1 IS NULL OR pair_id = ?1) AND NOT (
-                 status IN ('SUCCESS', 'SKIPPED') AND trigger NOT IN ('manual', 'preview')
+                 status IN ('SUCCESS', 'SKIPPED') AND trigger NOT IN ('manual', 'preview', 'restore')
                  AND COALESCE(json_extract(stats_json, '$.uploaded'), 0) = 0
                  AND COALESCE(json_extract(stats_json, '$.downloaded'), 0) = 0
                  AND COALESCE(json_extract(stats_json, '$.exported'), 0) = 0
                  AND COALESCE(json_extract(stats_json, '$.deleted_local'), 0) = 0
                  AND COALESCE(json_extract(stats_json, '$.deleted_remote'), 0) = 0
                  AND COALESCE(json_extract(stats_json, '$.conflicts'), 0) = 0
-                 AND COALESCE(json_extract(stats_json, '$.errors'), 0) = 0)
+                 AND COALESCE(json_extract(stats_json, '$.errors'), 0) = 0
+                 AND COALESCE(json_extract(stats_json, '$.renamed'), 0) = 0
+                 AND COALESCE(json_extract(stats_json, '$.folders'), 0) = 0
+                 AND COALESCE(json_extract(stats_json, '$.changed_here'), 0) = 0)
              ORDER BY started_at DESC, rowid DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![pair_id, limit], run_from_row)?;

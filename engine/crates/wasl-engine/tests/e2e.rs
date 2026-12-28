@@ -4052,3 +4052,30 @@ async fn what_a_stopped_download_of_a_long_name_left_is_never_synced_and_goes() 
     );
     assert_eq!(2, w.drive_files().len());
 }
+
+/// A run that only renamed or made folders says so, or the history would drop it as a check that
+/// changed nothing.
+#[tokio::test]
+async fn renames_followed_and_folders_made_are_counted() {
+    let w = World::new();
+    w.write("a.txt", "a");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    let counts = |s: wasl_store::RunStats| (s.renamed, s.folders);
+
+    w.drive.move_path("Sync/a.txt", "Sync/b.txt");
+    let run = w.sync().await;
+    assert_eq!(Some("a".into()), w.read("b.txt"));
+    assert_eq!((1, 0), counts(stats(&w, &run)));
+
+    std::fs::create_dir(w.path("made-here")).unwrap();
+    let run = w.sync().await;
+    assert_eq!((0, 1), counts(stats(&w, &run)), "on Drive");
+
+    w.drive.mkdirs("Sync/made-there");
+    let run = w.sync().await;
+    assert!(w.path("made-there").is_dir());
+    assert_eq!((0, 1), counts(stats(&w, &run)), "on the device");
+
+    let run = w.sync().await;
+    assert_eq!((0, 0), counts(stats(&w, &run)));
+}

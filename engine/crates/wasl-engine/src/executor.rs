@@ -477,6 +477,7 @@ impl Executor {
         e.local_mtime = st.map_or(0, |s| s.mtime_ms);
         e.remote_id = self.remote_id(key);
         self.put_baseline(&e)?;
+        self.lock(&self.stats).folders += 1;
         self.event(
             EventLevel::Info,
             "MKDIR",
@@ -506,7 +507,10 @@ impl Executor {
                         self.bin_if_empty(&made.id).await?;
                         first
                     }
-                    _ => made,
+                    _ => {
+                        self.lock(&self.stats).folders += 1;
+                        made
+                    }
                 }
             }
         };

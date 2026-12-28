@@ -5247,3 +5247,6 @@ async fn a_saved_start_of_the_drive_side_outlives_the_service_and_waits_while_pa
     assert_eq!(1, runs_of(&a));
     schedule.abort();
 }
+
+#[path = "devices/counts.rs"]
+mod counts;

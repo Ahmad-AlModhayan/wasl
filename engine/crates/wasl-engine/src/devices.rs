@@ -71,6 +71,9 @@ const MORE_FOR_A_RENAME: usize = 2;
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ScanReport {
     pub changed: usize,
+    /// Of those, what was changed on this device since the last scan, a move once
+    /// ([`wasl_store::RunStats::changed_here`]): nothing at the first look at the folder.
+    pub changed_here: usize,
     pub moves: usize,
     pub hashed: usize,
     /// Entries of the folder the ignore rules left out ([`wasl_store::RunStats::ignored`]).
@@ -146,6 +149,8 @@ pub struct PullReport {
     pub refused: Vec<String>,
     /// Files received and installed here (new or replaced content).
     pub received: usize,
+    /// Folders made here because the peer has them.
+    pub folders: usize,
     /// The spellings of names held twice, here or on the peer (ADR-0004 rule 2): everything with
     /// those names stays out of the pull, and is read again, until one is renamed. Their steps
     /// count in `deferred` too.
@@ -719,6 +724,9 @@ impl DeviceSync {
             index.mark_asked(own.iter().filter(|k| against.contains(*k)));
             report.changed += changes.changed.len() + same.len();
             report.moves = changes.moves.len();
+            // What Wasl put aside for a conflict is counted as that, not as a change made here.
+            let mine = changes.changed.iter().filter(|k| !aside_for.contains(*k));
+            let changed_here = mine.count().saturating_sub(changes.moves.len());
             let before = now - TOMBSTONE_RETENTION_MS;
             let mut pruned: Vec<String> = index
                 .entries
@@ -742,6 +750,10 @@ impl DeviceSync {
             {
                 let mut s = store.lock();
                 let before = s.setting(&rules_key)?;
+                // Saved by every scan: without it this is the first, and what it found was there.
+                if before.is_some() {
+                    report.changed_here = changed_here;
+                }
                 let read_again = back || restoring || before.is_some_and(|b| b != rules_now);
                 let note = (rules_key.as_str(), rules_now.as_str());
                 s.save_scan(
@@ -2937,6 +2949,7 @@ impl DeviceSync {
             bring_back_folders(index, key);
             record(index, key, v.clone(), 0, 0);
             report.taken += 1;
+            report.folders += usize::from(!exists.is_some_and(|d| d.is_dir));
             return Ok(());
         }
         let blake3 = v.hash.as_deref().and_then(parse_hash).ok_or(Deferred::Never)?;

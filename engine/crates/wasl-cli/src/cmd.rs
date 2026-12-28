@@ -514,6 +514,29 @@ fn changes(uploaded: u32, downloaded: u32, deleted: u32) -> String {
     t!(Changes, uploaded, downloaded, deleted)
 }
 
+/// [`changes`] of a run in the history, then what else it did, when it did.
+fn run_changes(s: &wasl_proto::RunStats) -> String {
+    let mut text = changes(
+        s.uploaded,
+        s.downloaded + s.exported,
+        s.deleted_local + s.deleted_remote,
+    );
+    let more = [
+        (s.renamed > 0).then(|| t!(ChangesRenamed, s.renamed)),
+        (s.folders > 0).then(|| t!(ChangesFolders, s.folders)),
+        (s.changed_here > 0).then(|| t!(ChangesHere, s.changed_here)),
+    ];
+    for part in more.into_iter().flatten() {
+        text.push_str(if words::lang() == wasl_proto::Lang::Ar {
+            "، "
+        } else {
+            ", "
+        });
+        text.push_str(&part);
+    }
+    text
+}
+
 fn summary_changes(s: &PlanSummary) -> String {
     changes(
         s.uploads,
@@ -2406,11 +2429,7 @@ async fn history(pair: Option<String>, limit: u32, json: bool) -> R<u8> {
                 .unwrap_or(&r.pair_id)
                 .to_owned(),
             out::styled(&status, tone),
-            changes(
-                r.stats.uploaded,
-                r.stats.downloaded + r.stats.exported,
-                r.stats.deleted_local + r.stats.deleted_remote,
-            ),
+            run_changes(&r.stats),
             w.as_ref().map(|w| w.text.clone()).unwrap_or_default(),
         ]);
         if let Some(d) = w.as_ref().and_then(|w| w.details.clone()) {

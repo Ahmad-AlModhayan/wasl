@@ -3614,3 +3614,20 @@ async fn a_folder_that_waits_for_its_start_is_among_the_problems() {
     assert_eq!("needs_you", v["pairs"][0]["problem"]);
     assert_eq!("folder.first_preview", v["pairs"][0]["words"]["key"]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_counts_renames_new_folders_and_changes_made_here() {
+    let d = start();
+    let mut run = run_record("r1", PHOTOS, RunStatus::Success, "done");
+    (run.stats.renamed, run.stats.folders, run.stats.changed_here) = (2, 1, 3);
+    *d.fake.run_history.lock().unwrap() = vec![run];
+    for (lang, words) in [
+        ("en", ["2 renamed", "1 new folder(s)", "3 changed here"]),
+        ("ar", ["أعيدت تسمية 2", "مجلدات جديدة 1", "تغيّر هنا 3"]),
+    ] {
+        let r = wasl(d.dir.path(), lang, &["history"]).await;
+        for w in words {
+            assert!(r.stdout.contains(w), "{lang}: {w} in {}", r.stdout);
+        }
+    }
+}
