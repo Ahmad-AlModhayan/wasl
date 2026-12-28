@@ -1116,10 +1116,15 @@ impl Engine {
             if let Some(mut st) = s.get_pair(&pair.id)?.map(|p| p.status)
                 && (st.approve_once || st.pending_approval || st.hold_for_preview)
             {
+                let starts = st.hold_for_preview;
                 st.approve_once = false;
                 st.pending_approval = false;
                 st.hold_for_preview = false;
                 s.set_pair_status(&pair.id, &st)?;
+                if starts && pair.route == wasl_core::Route::DriveAndDevices {
+                    // The other devices wait for it, also when it is empty here.
+                    s.note_news(&pair.id)?;
+                }
                 s.delete_blocked_plan(&pair.id)?;
                 // What another device wants deleted here still waits for its answer. What is gone from
                 // here is judged again by the devices part.

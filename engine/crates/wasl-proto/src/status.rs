@@ -1057,6 +1057,23 @@ pub fn with_not_there(
     status
 }
 
+/// Adds, after [`with_not_there`], that every other device that has the folder still waits for its first preview:
+/// `device` is one of them. Nothing it has is known here, so the folder isn't up to date.
+pub fn with_not_started_there(
+    mut status: FolderStatus,
+    device: Option<&str>,
+    only_devices: bool,
+    lang: Lang,
+) -> FolderStatus {
+    if let Some(device) = device {
+        let values = Values::default().folder(status.name.clone()).device(device);
+        let note = words::render("folder.start_there", &values, lang, None, &[], &mut |_| {});
+        waits_with(&mut status, &note, only_devices, lang);
+        instead_of_away(&mut status, &note, None, lang);
+    }
+    status
+}
+
 /// Adds how the folder's devices find each other, after [`with_peers`]. With a chosen way that
 /// leads to none of them now (`reached` is false) the status says so in one sentence, and a folder
 /// that syncs only between devices and would read synced waits with that sentence instead.

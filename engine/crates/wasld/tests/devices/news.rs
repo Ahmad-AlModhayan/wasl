@@ -10,7 +10,7 @@ use std::time::Instant;
 const SOON: Duration = Duration::from_secs(10);
 
 /// Runs what `d` asks for, as the daemon's server does, until it stops. Counts the runs.
-fn serve(d: &Arc<Daemon>) -> Arc<AtomicUsize> {
+pub(super) fn serve(d: &Arc<Daemon>) -> Arc<AtomicUsize> {
     let runs = Arc::new(AtomicUsize::new(0));
     let (mut asked, d, n) = (d.take_notifications().unwrap(), d.clone(), runs.clone());
     tokio::spawn(async move {
@@ -220,6 +220,29 @@ async fn a_change_is_told_once_the_folder_was_started() {
     let back = Instant::now();
     a.daemon.run("p", Trigger::Instant).await;
     arrives(&b, "new.txt", back).await;
+}
+
+/// Two folders that sync with Drive too were started, and Drive doesn't work on either device: the approval stays
+/// unused, and the two don't start each other over and over (wasl#208).
+#[tokio::test(flavor = "multi_thread")]
+async fn two_started_folders_whose_drive_side_fails_come_to_rest() {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    group(&a, &[&b]);
+    for n in [&a, &b] {
+        let s = n.daemon.store.lock();
+        s.set_pair_route("p", wasl_core::Route::DriveAndDevices).unwrap();
+        let mut st = s.get_pair("p").unwrap().unwrap().status;
+        (st.hold_for_preview, st.approve_once) = (true, true);
+        s.set_pair_status("p", &st).unwrap();
+    }
+    let runs = [serve(&a.daemon), serve(&b.daemon)];
+    dial(&a.daemon, &b.daemon).await;
+    dial(&b.daemon, &a.daemon).await;
+    a.daemon.run("p", Trigger::Manual).await;
+    let n = quiet(&runs).await;
+    assert!(n <= 4, "{n} runs");
+    let st = a.daemon.store.lock().get_pair("p").unwrap().unwrap().status;
+    assert!(st.hold_for_preview && st.approve_once, "Drive never took it");
 }
 
 /// What can't be read any more doesn't run the folder at every connection from then on.

@@ -608,6 +608,14 @@ falling back to English.
 - English: {device} doesn't sync {folder} with this device. Open Wasl there to add the folder, or to choose this device for it.
 - Arabic: {device} لا يزامن {folder} مع هذا الجهاز. افتح وصل هناك لإضافة المجلد، أو لاختيار هذا الجهاز له.
 
+## `folder.start_there`
+
+- Note: A folder that syncs only between devices, when every other device that has it still waits for its first preview to be started. {device} is one of them.
+- Values: folder, device
+- Fix: none
+- English: {device} hasn't started syncing {folder} yet. Open Wasl there and start it.
+- Arabic: لم يبدأ {device} مزامنة {folder} بعد. افتح وصل هناك وابدأها.
+
 ## `folder.device_retry`
 
 - Note: A sync between devices was broken off by the connection or by the other device, and Wasl tries again by itself. Details names the device.
@@ -2239,6 +2247,14 @@ falling back to English.
 - Fix: `retry`
 - English: {device} reports no files in this folder yet. If the folder waits for its preview there, start it there first, then look here again.
 - Arabic: لا يذكر {device} أي ملفات في هذا المجلد بعد. إن كان المجلد ينتظر معاينته هناك، فابدأه هناك أولًا، ثم انظر هنا من جديد.
+
+## `wait.not_started_there`
+
+- Note: A line under a preview between devices when this device has no files in the folder: the other device still waits for its own preview, so what it has isn't known here. {device} is its name.
+- Values: device
+- Fix: `retry`
+- English: {device} hasn't started this folder yet, so its files aren't listed here. Start the folder on {device} too.
+- Arabic: لم يبدأ {device} هذا المجلد بعد، لذلك لا تظهر ملفاته هنا. ابدأ المجلد على {device} أيضًا.
 
 ## `wait.not_compared_yet`
 

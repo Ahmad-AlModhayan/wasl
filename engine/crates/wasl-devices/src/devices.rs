@@ -560,7 +560,9 @@ pub struct Devices {
     /// Members that refuse this device a folder only for the way it asks, and the way it asked by.
     refused_by: Mutex<HashMap<(String, DeviceId), FindBy>>,
     /// Members that said they don't sync a folder with this device: not added there, or not any more.
-    without: Without,
+    without: Noted,
+    /// Members that have a folder and give nothing of it: it waits there for its first preview.
+    unstarted: Noted,
     /// Members that said they removed this device ([`Devices::heard_removed`]).
     removed_by: Mutex<HashSet<DeviceId>>,
     /// This device is on a metered network (mobile data): ask peers to compress harder.
@@ -719,7 +721,7 @@ impl Devices {
         }));
         let listening = endpoint.local_addr().ok();
         let addresses = Arc::new(AddressBook::new(store.clone(), cfg.nets.clone(), listening));
-        let without = Without::default();
+        let without = Noted::default();
         endpoint.serve(Arc::new(Gate {
             inner: service.clone(),
             without: without.clone(),
@@ -740,6 +742,7 @@ impl Devices {
             service: service.clone(),
             refused_by: Mutex::default(),
             without: without.clone(),
+            unstarted: Noted::default(),
             key,
             default_name: default_name.to_owned(),
             rt,
@@ -1353,22 +1356,32 @@ impl Devices {
                 };
                 // Before what they have: a run may have left something to fetch from a device removed since.
                 let status = wasl_proto::with_no_device(status, only_devices, lang);
-                let without = self.none_has(&status);
+                let (without, unstarted) = self.none_gives(&status);
                 let status = wasl_proto::with_not_there(status, without.as_deref(), only_devices, lang);
+                let status =
+                    wasl_proto::with_not_started_there(status, unstarted.as_deref(), only_devices, lang);
                 self.with_what_they_have(status, &there, only_devices, lang)
             })
             .collect()
     }
 
-    /// The first of the folder's devices, by name, when every one of them said it doesn't sync the folder
-    /// with this device.
-    fn none_has(&self, status: &FolderStatus) -> Option<String> {
+    /// When none of the folder's devices gives anything of it, one of them: by name the first, when every one said
+    /// it doesn't sync the folder with this device; or else the first that waits for its preview, when every one
+    /// that has the folder does.
+    fn none_gives(&self, status: &FolderStatus) -> (Option<String>, Option<String>) {
         let share = self.store.lock().share_id(&status.pair_id).ok().flatten();
-        let share = ShareId::from_hex(&share?)?;
-        let lacks =
-            |p: &FolderPeer| DeviceId::parse(&p.device_id).is_ok_and(|id| self.without.contains(share, id));
-        let first = status.peers.first()?;
-        status.peers.iter().all(lacks).then(|| first.name.clone())
+        let Some(share) = share.and_then(|s| ShareId::from_hex(&s)) else {
+            return (None, None);
+        };
+        let is = |noted: &Noted, p: &FolderPeer| {
+            DeviceId::parse(&p.device_id).is_ok_and(|id| noted.contains(share, id))
+        };
+        let mut having = status.peers.iter().filter(|p| !is(&self.without, p)).peekable();
+        if having.peek().is_none() {
+            return (status.peers.first().map(|p| p.name.clone()), None);
+        }
+        let first = having.peek().map(|p| p.name.clone());
+        (None, first.filter(|_| having.all(|p| is(&self.unstarted, p))))
     }
 
     /// Adds which of the devices that are `there` are fetching from this one, and which don't have
@@ -1480,7 +1493,7 @@ impl Devices {
         {
             let has = offers.iter().any(|o| o.share == share);
             if has || all {
-                new |= self.without.note(share, peer, has);
+                new |= self.without.note(share, peer, !has);
             }
         }
         if new {
@@ -3001,6 +3014,9 @@ impl Devices {
             if !shared {
                 return Some(outcome(RunStatus::Skipped, Some(NOT_SHARED.into())));
             }
+            // Once, as the hold goes: nothing of the folder was given before, and the others wait for it also
+            // when it is empty here.
+            let _ = s.note_news(&pair.id);
         }
         None
     }
@@ -3207,7 +3223,7 @@ impl Devices {
 
     /// Notes whether `peer` said it syncs the folder with this device, for the folder's status.
     fn note_has(&self, share: ShareId, peer: DeviceId, has: bool) {
-        if self.without.note(share, peer, has) {
+        if self.without.note(share, peer, !has) {
             self.changed();
         }
     }
@@ -3362,9 +3378,18 @@ impl Devices {
         // Read now: this folder may have been started while it was compared.
         let status = self.store.lock().get_pair(&pair.id)?.map(|p| p.status);
         let held_here = status.is_some_and(|s| s.hold_for_preview && !s.approve_once);
-        if files > 0 {
+        if files > 0 || !waiting.is_empty() {
             for m in self.members().iter() {
-                let note = if waiting.contains(&m.id) {
+                let note = if waiting.contains(&m.id) && files == 0 {
+                    Note::new(
+                        "wait.not_started_there",
+                        Values::default().device(&m.name),
+                        format!(
+                            "{0} hasn't started this folder yet, so its files aren't listed here. Start the folder on {0} too.",
+                            m.name
+                        ),
+                    )
+                } else if waiting.contains(&m.id) {
                     let here = match files {
                         1 => "the one file here isn't compared with it".to_owned(),
                         n => format!("the {n} files here aren't compared with it"),
@@ -3382,7 +3407,7 @@ impl Devices {
                             m.name
                         ),
                     )
-                } else if silent.contains(&m.id) {
+                } else if files > 0 && silent.contains(&m.id) {
                     Note::new(
                         "wait.start_there_first",
                         Values::default().device(&m.name),
@@ -3620,10 +3645,14 @@ impl Devices {
                 break;
             }
             // Names that clash wait for a person, and don't run the folder at every connection.
-            if matches!(&pulled, Ok(r) if !r.truncated && r.deferred == r.held) {
+            let clean = matches!(&pulled, Ok(r) if !r.truncated && r.deferred == r.held);
+            if clean {
                 read();
-            } else if pulled.is_err() || !link.link.is_open() {
-                // Broken off: read again as soon as there is a connection to it, not a while later.
+            }
+            // Broken off: read again as soon as there is a connection to it, not a while later. So is one that
+            // waits for its preview there, or a restart here would forget that nothing of it was read.
+            let cut_short = !clean && (pulled.is_err() || !link.link.is_open());
+            if cut_short || self.unstarted.contains(share, peer) {
                 keep_about(&self.group(), &self.store, peer, |s| {
                     let _ = s.note_news_from(&pair.id, &from);
                 });
@@ -3970,6 +3999,14 @@ impl PeerLink for RunLink<'_> {
             .unless_left(self.link.changes_since(pair, since, limit))
             .await;
         self.failed.fetch_or(page.is_err(), Ordering::Relaxed);
+        if let Ok(page) = &page
+            && self
+                .devices
+                .unstarted
+                .note(pair, self.link.peer(), page.waits_for_preview)
+        {
+            self.devices.changed();
+        }
         page
     }
     async fn chunk_list(&self, pair: ShareId, key: &str, blake3: Hash) -> PeerResult<ChunkList> {
@@ -4002,18 +4039,18 @@ impl PeerLink for RunLink<'_> {
     }
 }
 
-/// The folders each member said it doesn't sync with this device, until it has one or asks for it.
+/// Folders and the members something was noted about, for the folder's status.
 #[derive(Clone, Default)]
-struct Without(Arc<Mutex<HashSet<(ShareId, DeviceId)>>>);
+struct Noted(Arc<Mutex<HashSet<(ShareId, DeviceId)>>>);
 
-impl Without {
-    /// Notes whether `peer` has the folder. True if that is new.
-    fn note(&self, share: ShareId, peer: DeviceId, has: bool) -> bool {
+impl Noted {
+    /// Notes it of `peer`, or no longer. True if that is new.
+    fn note(&self, share: ShareId, peer: DeviceId, noted: bool) -> bool {
         let mut all = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if has {
-            all.remove(&(share, peer))
-        } else {
+        if noted {
             all.insert((share, peer))
+        } else {
+            all.remove(&(share, peer))
         }
     }
 
@@ -4026,7 +4063,7 @@ impl Without {
 /// What the endpoint serves: sync requests for members only, pairing rounds while a code is open.
 struct Gate {
     inner: Arc<DeviceService>,
-    without: Without,
+    without: Noted,
     addresses: Arc<AddressBook>,
     kind: DeviceKind,
     group: Arc<Mutex<GroupOps>>,
@@ -4100,7 +4137,7 @@ impl PeerService for Gate {
         self.tell_refusals();
         if page.is_ok() {
             // One that fetches the folder has it.
-            self.tell_if(self.without.note(pair, peer, true));
+            self.tell_if(self.without.note(pair, peer, false));
         }
         page
     }
@@ -4640,7 +4677,7 @@ mod tests {
         let no_folder = |_: &Pair| unreachable!("no folder is opened");
         let (came, mut arrivals) = mpsc::unbounded_channel();
         let gate = Gate {
-            without: Without::default(),
+            without: Noted::default(),
             inner: Arc::new(DeviceService::new(store.clone(), no_folder, |_, _, _| {})),
             addresses: book.clone(),
             kind: DeviceKind::Phone,

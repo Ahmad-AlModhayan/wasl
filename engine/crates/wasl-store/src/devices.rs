@@ -282,6 +282,11 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Every device the folder is shared with is to be told of it, also when none of its files changed.
+    pub fn note_news(&self, pair_id: &str) -> Result<()> {
+        put_news(&self.conn, pair_id, EVERYONE, false)
+    }
+
     /// `device` was told of the pair's news up to `n`; what came up since then stays.
     pub fn device_told(&self, pair_id: &str, device: &str, n: i64) -> Result<()> {
         self.conn.execute(
