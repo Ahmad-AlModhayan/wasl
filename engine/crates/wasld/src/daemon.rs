@@ -1200,19 +1200,21 @@ impl Daemon {
                 ok(())
             }
             Request::DeleteBinForever { ids } => {
-                let n = e.delete_bin_forever(&ids).await.map_err(engine_err)?;
+                let n = e.delete_bin_forever(&ids).await;
+                // Also after an error: the others are gone.
                 self.emit(Event::Changed);
-                ok(n)
+                ok(n.map_err(engine_err)?)
             }
             Request::EmptyBin => {
-                let n = e.empty_bin().await.map_err(engine_err)?;
+                let n = e.empty_bin().await;
                 self.emit(Event::Changed);
-                ok(n)
+                ok(n.map_err(engine_err)?)
             }
             Request::EmptyBinExpecting { expected, shown } => {
                 let n = e
                     .empty_bin_expecting(expected, shown.as_deref())
                     .await
+                    .inspect_err(|_| self.emit(Event::Changed))
                     .map_err(engine_err)?
                     .map_err(|held| {
                         RemoteError::refused(

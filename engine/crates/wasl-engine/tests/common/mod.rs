@@ -36,6 +36,8 @@ impl TestClock {
 pub struct TestEnv {
     pub root: PathBuf,
     pub bin: PathBuf,
+    /// Where an app holds each pair's bin; the pair here has its own in `bin`.
+    pub bins: PathBuf,
     pub remote: Arc<dyn Remote>,
     pub device: Mutex<DeviceState>,
     /// Set to make every file open slow and counted (a phone's shared storage, to stop mid-way).
@@ -52,6 +54,9 @@ pub struct TestEnv {
 }
 
 impl Environment for TestEnv {
+    fn bin_root(&self) -> Option<PathBuf> {
+        Some(self.bins.clone())
+    }
     fn local_fs(&self, _pair: &Pair) -> wasl_engine::Result<Arc<dyn LocalFs>> {
         let fs = Arc::new(StdFs::new(&self.root, &self.bin));
         if *self.windows_names.lock().unwrap() {
@@ -154,6 +159,7 @@ impl World {
         let env = Arc::new(TestEnv {
             root,
             bin: dir.path().join("bin"),
+            bins: dir.path().join("bins"),
             remote: match wrap {
                 Some(w) => w(drive.clone()),
                 None => drive.clone(),
