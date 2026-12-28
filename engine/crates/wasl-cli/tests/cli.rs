@@ -44,6 +44,11 @@ struct Fake {
     /// How often the pairing's status was read, and how often it was cancelled.
     pairing_reads: std::sync::atomic::AtomicUsize,
     pairing_cancels: std::sync::atomic::AtomicUsize,
+    /// When set, the request that opens a pairing answers late, and none is open until then.
+    pairing_starts_late: std::sync::atomic::AtomicBool,
+    /// How often a pairing was asked for, and whether the late one has opened.
+    pairing_asked: std::sync::atomic::AtomicUsize,
+    pairing_opened: std::sync::atomic::AtomicBool,
     /// Introductions requests, as text (docs/INTRODUCTIONS.md).
     introductions: Mutex<Vec<String>>,
     /// Op-log requests, as JSON.
@@ -87,8 +92,12 @@ impl Fake {
     /// The one pairing, open.
     fn pairing(&self) -> wasl_proto::PairingStatus {
         let waits = self.pairing_waits.load(std::sync::atomic::Ordering::SeqCst);
+        let late = self.pairing_starts_late.load(std::sync::atomic::Ordering::SeqCst)
+            && !self.pairing_opened.load(std::sync::atomic::Ordering::SeqCst);
         wasl_proto::PairingStatus {
-            stage: if waits {
+            stage: if late {
+                wasl_proto::PairingStage::Idle
+            } else if waits {
                 wasl_proto::PairingStage::Waiting
             } else {
                 wasl_proto::PairingStage::Confirm
@@ -831,7 +840,15 @@ impl Handler for Fake {
                 pair_rule: None,
                 entry: None,
             }),
-            Request::InviteDevice { .. } => ok(self.pairing()),
+            Request::InviteDevice { .. } => {
+                use std::sync::atomic::Ordering::SeqCst;
+                self.pairing_asked.fetch_add(1, SeqCst);
+                if self.pairing_starts_late.load(SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    self.pairing_opened.store(true, SeqCst);
+                }
+                ok(self.pairing())
+            }
             Request::JoinDevice { .. } => ok(()),
             Request::PairingStatus => {
                 self.pairing_reads
@@ -2037,6 +2054,40 @@ async fn ctrl_c_while_a_pairing_waits_cancels_it() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let sent = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = tokio::task::spawn_blocking(move || child.wait().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(Some(130), status.code(), "{status:?}");
+    assert_eq!(1, d.fake.pairing_cancels.load(SeqCst));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_before_the_code_is_shown_cancels_the_pairing() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let d = start();
+    d.fake.pairing_waits.store(true, SeqCst);
+    d.fake.pairing_starts_late.store(true, SeqCst);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wasl"))
+        .args(["device", "add"])
+        .env("WASL_HOME", d.dir.path())
+        .env("WASL_LANG", "en")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if d.fake.pairing_asked.load(SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let sent = Command::new("kill")
         .args(["-INT", &child.id().to_string()])

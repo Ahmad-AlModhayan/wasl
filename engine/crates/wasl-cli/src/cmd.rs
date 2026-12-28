@@ -1761,12 +1761,19 @@ async fn device_pair(code: Option<&str>, addresses: &[String], yes: bool, json: 
         return Err(Fail::new(USAGE, t!(NeedsYes)));
     }
     let c = connect().await?;
-    match code {
-        None => {
-            let s = c.invite_device().await?;
-            if json {
-                pairing_line(&s)?;
-            } else {
+    let start = async {
+        Ok(match code {
+            None => Some(c.invite_device().await?),
+            Some(code) => {
+                c.join_device_at(code, addresses).await?;
+                None
+            }
+        })
+    };
+    let rest = async |invited: Option<wasl_ipc::PairingStatus>| {
+        match invited {
+            Some(s) if json => pairing_line(&s)?,
+            Some(s) => {
                 println!("{}", t!(PairShowCode));
                 println!();
                 println!("    {}", s.short_code.clone().unwrap_or_default());
@@ -1777,22 +1784,52 @@ async fn device_pair(code: Option<&str>, addresses: &[String], yes: bool, json: 
                 println!();
                 println!("{}", t!(PairCodeNext));
             }
+            None if !json => println!("{}", t!(PairReaching)),
+            None => {}
         }
-        Some(code) => {
-            c.join_device_at(code, addresses).await?;
-            if !json {
-                println!("{}", t!(PairReaching));
+        finish_pairing(&c, yes, json).await
+    };
+    let interrupted = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    one_pairing(start, rest, interrupted, cancel_open_pairing).await
+}
+
+/// How long an interrupted command waits for the answer to the request that opens a pairing.
+const START_WAIT: Duration = Duration::from_secs(5);
+
+/// One pairing, from `start` (the request that opens it) to the end of `rest`.
+async fn one_pairing<T>(
+    start: impl Future<Output = R<T>>,
+    rest: impl AsyncFnOnce(T) -> R<u8>,
+    interrupted: impl Future<Output = ()>,
+    cancel: impl AsyncFnOnce(),
+) -> R<u8> {
+    let mut start = std::pin::pin!(start);
+    let mut interrupted = std::pin::pin!(interrupted);
+    let started = tokio::select! {
+        // Ctrl+C is listened for before the request is sent.
+        biased;
+        () = &mut interrupted => {
+            // What the request opens is cancelled once it has answered. A refused one opened
+            // nothing, and one already open is another command's.
+            if !matches!(tokio::time::timeout(START_WAIT, start).await, Ok(Err(_))) {
+                cancel().await;
             }
+            return Ok(INTERRUPTED);
         }
-    }
+        started = &mut start => started?,
+    };
     // The pairing is this command's from here on: whichever way it ends, one still open is
     // cancelled, or no other could start until the code expires.
     let end = tokio::select! {
-        end = finish_pairing(&c, yes, json) => end,
+        end = rest(started) => end,
         // As a shell reports a command ended by Ctrl+C.
-        Ok(()) = tokio::signal::ctrl_c() => Ok(INTERRUPTED),
+        () = interrupted => Ok(INTERRUPTED),
     };
-    cancel_open_pairing().await;
+    cancel().await;
     end
 }
 
@@ -2973,6 +3010,35 @@ fn service_status() -> R<u8> {
 
 #[cfg(test)]
 mod tests {
+    /// A Ctrl+C that nobody listens for ends the process, and what the request opened stays open.
+    #[tokio::test]
+    async fn ctrl_c_is_heard_from_the_request_that_opens_a_pairing() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        // How the request answers, and how often the pairing is then cancelled.
+        for (opens, cancelled) in [(true, 1), (false, 0)] {
+            let (listening, cancels) = (Cell::new(false), Cell::new(0));
+            let start = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(listening.get(), "nobody hears Ctrl+C yet");
+                if opens {
+                    Ok(())
+                } else {
+                    Err(super::Fail::new(1, "already open".into()))
+                }
+            };
+            let interrupted = async {
+                listening.set(true);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let rest = async |()| panic!("an interrupted command goes no further");
+            let cancel = async || cancels.set(cancels.get() + 1);
+            let end = super::one_pairing(start, rest, interrupted, cancel).await;
+            assert_eq!(Some(super::INTERRUPTED), end.ok());
+            assert_eq!(cancelled, cancels.get(), "opens: {opens}");
+        }
+    }
+
     #[test]
     fn a_note_only_a_newer_daemon_knows_is_shown_as_it_was_sent() {
         let known = wasl_proto::Note::about("note.same_name_on_drive", &["a"], "old").words;
