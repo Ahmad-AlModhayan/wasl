@@ -3559,12 +3559,13 @@ pub fn names_clash(message: &str) -> Option<String> {
     Some(format!("{}{more}", some.join(", ")))
 }
 
-/// Why a run between devices didn't start, for one that says so in a sentence of its own.
+/// Why a run didn't start, for one that says so in a sentence of its own.
 pub fn not_started_key(message: &str) -> Option<&'static str> {
     match message {
         crate::engine::NO_PEER => Some("folder.no_device_connected"),
         crate::engine::DEVICE_REMOVED => Some("folder.device_removed"),
         crate::engine::DEVICE_REMOVED_ADD => Some("folder.device_removed_add"),
+        crate::engine::HOLD_MESSAGE => Some("folder.first_preview"),
         _ => None,
     }
 }

@@ -2050,6 +2050,27 @@ async fn ctrl_c_while_a_pairing_waits_cancels_it() {
     assert_eq!(1, d.fake.pairing_cancels.load(SeqCst));
 }
 
+/// Waiting for the first preview is no failure (#192).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_waiting_for_its_first_preview_is_not_called_a_failure() {
+    let d = start();
+    *d.fake.photos_run.lock().unwrap() = Some((
+        RunStatus::Skipped,
+        wasl_proto::ErrorKind::Other,
+        wasl_proto::HOLD_MESSAGE.into(),
+    ));
+    for (lang, said) in [
+        ("en", "Look over what Wasl will do in Photos, then start syncing."),
+        ("ar", "ثم ابدأ المزامنة."),
+    ] {
+        let r = wasl(d.dir.path(), lang, &["sync", "photos"]).await;
+        assert!(r.stdout.contains(said), "{lang}: {}", r.stdout);
+        assert!(r.stdout.contains("--start"), "{}", r.stdout);
+        assert!(!r.stdout.contains("went wrong"), "{}", r.stdout);
+        assert!(!r.stderr.contains("catalogue"), "{}", r.stderr);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_daemon_it_says_how_to_start_one() {
     let empty = tempfile::tempdir().unwrap();
