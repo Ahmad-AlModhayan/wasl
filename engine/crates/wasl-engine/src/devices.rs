@@ -22,7 +22,8 @@ use wasl_chunk::{ChunkList, ChunkLocation, ChunkParams, ChunkSource, Hash, plan_
 use wasl_core::guards::{self, Stop};
 use wasl_core::names::{NameRules, to_local_name_with};
 use wasl_core::nway::{
-    ConflictMode, Index, IndexEntry, Scanned, Step, Version, conflict_key, is_racy, plan_with,
+    ConflictMode, Index, IndexEntry, Scanned, Step, Version, conflict_key, is_racy, numbered_conflict_key,
+    plan_with,
 };
 use wasl_core::vv::{Causality, ShortId, VersionVector};
 use wasl_core::{Action, LocalEntry, PlanSummary, RemoteEntry, SyncPlan};
@@ -3396,12 +3397,8 @@ impl DeviceSync {
         if !taken(copy)? {
             return Ok(copy.to_owned());
         }
-        let (stem, ext) = match copy.rsplit_once(')') {
-            Some((s, e)) => (s, e),
-            None => (copy, ""),
-        };
         for n in 2..100 {
-            let name = format!("{stem} {n}){ext}");
+            let name = numbered_conflict_key(copy, n);
             if !taken(&name)? {
                 return Ok(name);
             }
