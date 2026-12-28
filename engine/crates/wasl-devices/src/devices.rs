@@ -1346,8 +1346,9 @@ impl Devices {
                     }
                     None => status,
                 };
-                let status = self.with_what_they_have(status, &there, only_devices, lang);
-                wasl_proto::with_no_device(status, only_devices, lang)
+                // Before what they have: a run may have left something to fetch from a device removed since.
+                let status = wasl_proto::with_no_device(status, only_devices, lang);
+                self.with_what_they_have(status, &there, only_devices, lang)
             })
             .collect()
     }

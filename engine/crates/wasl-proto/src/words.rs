@@ -943,8 +943,10 @@ pub const ENTRIES: &[Entry] = &[
     ),
     e(
         "folder.no_other_device",
-        Forms::single("None of your other devices syncs {folder}. Choose a device for it."),
-        Forms::single("لا يزامن أي من أجهزتك الأخرى {folder}. اختر جهازًا له."),
+        Forms::single(
+            "None of your other devices syncs {folder}. Add a device, or choose one for this folder.",
+        ),
+        Forms::single("لا يوجد جهاز آخر يزامن {folder}. أضِف جهازًا، أو اختر جهازًا لهذا المجلد."),
         None,
         &[Folder],
         "A folder that syncs only between devices, when none of the others has it: it was never shared, or the device that had it was removed.",

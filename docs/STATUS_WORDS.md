@@ -597,8 +597,8 @@ falling back to English.
 - Note: A folder that syncs only between devices, when none of the others has it: it was never shared, or the device that had it was removed.
 - Values: folder
 - Fix: none
-- English: None of your other devices syncs {folder}. Choose a device for it.
-- Arabic: لا يزامن أي من أجهزتك الأخرى {folder}. اختر جهازًا له.
+- English: None of your other devices syncs {folder}. Add a device, or choose one for this folder.
+- Arabic: لا يوجد جهاز آخر يزامن {folder}. أضِف جهازًا، أو اختر جهازًا لهذا المجلد.
 
 ## `folder.device_retry`
 

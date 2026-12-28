@@ -1014,8 +1014,8 @@ fn waits_with(status: &mut FolderStatus, note: &Rendered, only_devices: bool, la
     }
 }
 
-/// Adds, last of all, that no other device syncs the folder: nothing leaves this device or comes to it, so one
-/// that syncs only between devices waits rather than reads synced.
+/// Adds, after [`with_route`] and [`with_other_way`], that no other device syncs the folder: nothing leaves this
+/// device or comes to it, so one that syncs only between devices waits rather than reads synced.
 pub fn with_no_device(mut status: FolderStatus, only_devices: bool, lang: Lang) -> FolderStatus {
     if status.peers.is_empty() {
         let values = Values::default().folder(status.name.clone());
@@ -2009,11 +2009,14 @@ mod tests {
             (s.state, s.wait)
         );
         assert_eq!(
-            "None of your other devices syncs Photos. Choose a device for it.",
+            "None of your other devices syncs Photos. Add a device, or choose one for this folder.",
             s.words.text
         );
         let ar = s.in_lang(Lang::Ar);
-        assert_eq!("لا يزامن أي من أجهزتك الأخرى Photos. اختر جهازًا له.", ar.words.text);
+        assert_eq!(
+            "لا يوجد جهاز آخر يزامن Photos. أضِف جهازًا، أو اختر جهازًا لهذا المجلد.",
+            ar.words.text
+        );
         assert_eq!(OverallState::Waiting, overall_status(&[s], 0, Lang::En).state);
         // One device that has it, or Drive, and it is up to date.
         let shared = alone(true, vec![peer("Laptop", DevicePresence::Online)]);
