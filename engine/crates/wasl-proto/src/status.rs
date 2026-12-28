@@ -1014,6 +1014,17 @@ fn waits_with(status: &mut FolderStatus, note: &Rendered, only_devices: bool, la
     }
 }
 
+/// Adds, after [`with_route`] and [`with_other_way`], that no other device syncs the folder: nothing leaves this
+/// device or comes to it, so one that syncs only between devices waits rather than reads synced.
+pub fn with_no_device(mut status: FolderStatus, only_devices: bool, lang: Lang) -> FolderStatus {
+    if status.peers.is_empty() {
+        let values = Values::default().folder(status.name.clone());
+        let note = words::render("folder.no_other_device", &values, lang, None, &[], &mut |_| {});
+        waits_with(&mut status, &note, only_devices, lang);
+    }
+    status
+}
+
 /// Adds how the folder's devices find each other, after [`with_peers`]. With a chosen way that
 /// leads to none of them now (`reached` is false) the status says so in one sentence, and a folder
 /// that syncs only between devices and would read synced waits with that sentence instead.
@@ -1981,6 +1992,41 @@ mod tests {
             name: name.into(),
             state,
         }
+    }
+
+    #[test]
+    fn a_devices_only_folder_no_other_device_syncs_is_not_up_to_date() {
+        let alone = |only, peers| {
+            with_no_device(
+                with_peers(decide(&facts(&pair())), peers, only, Lang::En),
+                only,
+                Lang::En,
+            )
+        };
+        let s = alone(true, Vec::new());
+        assert_eq!(
+            (FolderState::Waiting, Some(WaitReason::Device)),
+            (s.state, s.wait)
+        );
+        assert_eq!(
+            "None of your other devices syncs Photos. Add a device, or choose one for this folder.",
+            s.words.text
+        );
+        let ar = s.in_lang(Lang::Ar);
+        assert_eq!(
+            "لا يوجد جهاز آخر يزامن Photos. أضِف جهازًا، أو اختر جهازًا لهذا المجلد.",
+            ar.words.text
+        );
+        assert_eq!(OverallState::Waiting, overall_status(&[s], 0, Lang::En).state);
+        // One device that has it, or Drive, and it is up to date.
+        let shared = alone(true, vec![peer("Laptop", DevicePresence::Online)]);
+        assert_eq!(FolderState::Synced, shared.state);
+        assert_eq!(FolderState::Synced, alone(false, Vec::new()).state);
+        // What the folder says for itself comes first.
+        let mut paused = pair();
+        paused.paused = true;
+        let own = decide(&facts(&paused));
+        assert_eq!(own.words, with_no_device(own.clone(), true, Lang::En).words);
     }
 
     #[test]

@@ -942,6 +942,16 @@ pub const ENTRIES: &[Entry] = &[
         "Why a sync asked for by hand did nothing: the folder syncs with devices only, and none that has it is connected.",
     ),
     e(
+        "folder.no_other_device",
+        Forms::single(
+            "None of your other devices syncs {folder}. Add a device, or choose one for this folder.",
+        ),
+        Forms::single("لا يوجد جهاز آخر يزامن {folder}. أضِف جهازًا، أو اختر جهازًا لهذا المجلد."),
+        None,
+        &[Folder],
+        "A folder that syncs only between devices, when none of the others has it: it was never shared, or the device that had it was removed.",
+    ),
+    e(
         "folder.device_retry",
         Forms::single("Wasl couldn't finish syncing {folder} with another device. It will try again soon."),
         Forms::single("لم يتمكن وصل من إكمال مزامنة {folder} مع جهاز آخر. سيحاول مجددًا قريبًا."),
