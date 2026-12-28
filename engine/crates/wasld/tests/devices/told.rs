@@ -181,6 +181,69 @@ async fn a_folder_the_other_device_does_not_have_says_so_until_it_does() {
     assert_eq!("folder.not_there", folder(&a, Lang::En).words.key);
 }
 
+/// A folder that waits for its preview gives its list to nobody. A device that starts first, and has none of the
+/// files, isn't up to date: its preview and its status name the device to start the folder on (wasl#208).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_the_other_device_has_not_started_says_so_until_it_is_started() {
+    for with_files in [true, false] {
+        let (a, b) = pair_up().await;
+        if with_files {
+            std::fs::write(a.root.join("song.txt"), b"x").unwrap();
+        }
+        for n in [&a, &b] {
+            let mut st = n.daemon.store.lock().get_pair("p").unwrap().unwrap().status;
+            st.hold_for_preview = true;
+            n.daemon.store.lock().set_pair_status("p", &st).unwrap();
+        }
+
+        news::serve(&b.daemon);
+
+        // B is empty, so there is nothing here to compare: the wait is still said.
+        let early = preview_of(&b).await.unwrap();
+        let keys: Vec<&str> = early.note_words.iter().map(|w| w.key.as_str()).collect();
+        assert_eq!(vec!["wait.not_started_there"], keys, "files: {with_files}");
+        let wait = &early.note_words[0];
+        assert!(wait.text.contains("Start the folder on Laptop"), "{}", wait.text);
+        assert_ne!(wait.text, wait.in_lang(Lang::Ar).text);
+        assert_eq!(early.plan.summary.warnings, vec![wait.text.clone()]);
+        // What B itself waits for comes first.
+        assert_eq!(FolderState::NeedsYou, folder(&b, Lang::En).state);
+
+        assert_eq!(
+            RunStatus::Success,
+            b.daemon.run("p", Trigger::Preview).await.status
+        );
+        let en = folder(&b, Lang::En);
+        assert_eq!("folder.start_there", en.words.key, "{}", en.words.text);
+        assert_eq!(
+            (FolderState::Waiting, Some(wasl_proto::WaitReason::Device)),
+            (en.state, en.wait)
+        );
+        assert!(folder(&b, Lang::Ar).words.text.contains("افتح وصل هناك"));
+        // Read again at the next connection, so B still knows it after a restart.
+        let from_a = a.daemon.devices.as_ref().unwrap().id().to_string();
+        let unread = || b.daemon.store.lock().news_from(&from_a).unwrap().len();
+        assert_eq!(1, unread());
+
+        // Started there: B hears so and has the files, without a run by hand.
+        assert_eq!(
+            RunStatus::Success,
+            a.daemon.run("p", Trigger::Preview).await.status
+        );
+        until("B is up to date", || {
+            folder(&b, Lang::En).state == FolderState::Synced
+                && (!with_files || b.root.join("song.txt").exists())
+        })
+        .await;
+        until("A is up to date", || {
+            folder(&a, Lang::En).state == FolderState::Synced
+        })
+        .await;
+        until("B has read all of it", || unread() == 0).await;
+        assert!(preview_of(&b).await.unwrap().note_words.is_empty());
+    }
+}
+
 /// After a restart the removed device has a new key and a group of its own. Its folder still says what
 /// happened, until the device is added again.
 #[tokio::test(flavor = "multi_thread")]

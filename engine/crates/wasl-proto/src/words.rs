@@ -964,6 +964,14 @@ pub const ENTRIES: &[Entry] = &[
         "A folder that syncs only between devices, when none of those it is shared with syncs it: it was offered and not added there yet, removed or turned off there, or kept there to other devices. {device} is one of them.",
     ),
     e(
+        "folder.start_there",
+        Forms::single("{device} hasn't started syncing {folder} yet. Open Wasl there and start it."),
+        Forms::single("لم يبدأ {device} مزامنة {folder} بعد. افتح وصل هناك وابدأها."),
+        None,
+        &[Folder, Device],
+        "A folder that syncs only between devices, when every other device that has it still waits for its first preview to be started. {device} is one of them.",
+    ),
+    e(
         "folder.device_retry",
         Forms::single("Wasl couldn't finish syncing {folder} with another device. It will try again soon."),
         Forms::single("لم يتمكن وصل من إكمال مزامنة {folder} مع جهاز آخر. سيحاول مجددًا قريبًا."),
@@ -2870,6 +2878,18 @@ pub const ENTRIES: &[Entry] = &[
         Some(Retry),
         &[Device],
         "A line under a preview between devices: wait for the other device, then look again. {device} is its name.",
+    ),
+    e(
+        "wait.not_started_there",
+        Forms::single(
+            "{device} hasn't started this folder yet, so its files aren't listed here. Start the folder on {device} too.",
+        ),
+        Forms::single(
+            "لم يبدأ {device} هذا المجلد بعد، لذلك لا تظهر ملفاته هنا. ابدأ المجلد على {device} أيضًا.",
+        ),
+        Some(Retry),
+        &[Device],
+        "A line under a preview between devices when this device has no files in the folder: the other device still waits for its own preview, so what it has isn't known here. {device} is its name.",
     ),
     e(
         "wait.not_compared_yet",

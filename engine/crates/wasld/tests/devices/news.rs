@@ -10,7 +10,7 @@ use std::time::Instant;
 const SOON: Duration = Duration::from_secs(10);
 
 /// Runs what `d` asks for, as the daemon's server does, until it stops. Counts the runs.
-fn serve(d: &Arc<Daemon>) -> Arc<AtomicUsize> {
+pub(super) fn serve(d: &Arc<Daemon>) -> Arc<AtomicUsize> {
     let runs = Arc::new(AtomicUsize::new(0));
     let (mut asked, d, n) = (d.take_notifications().unwrap(), d.clone(), runs.clone());
     tokio::spawn(async move {
