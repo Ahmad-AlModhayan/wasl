@@ -1454,6 +1454,14 @@ falling back to English.
 - English: This vault's keys on this computer can't be used. Lock the vault and unlock it again.
 - Arabic: تعذّر استخدام مفاتيح هذه الخزنة على هذا الحاسوب. اقفلها ثم افتحها من جديد.
 
+## `vault.keys_unreadable`
+
+- Note: The system keychain, where a vault's keys are kept, could not be read this time.
+- Values: none
+- Fix: `retry`
+- English: The system's keychain couldn't be read just now, so this vault's keys can't be used. Wasl tries again later.
+- Arabic: تعذّرت قراءة سلسلة مفاتيح النظام الآن، فلا يمكن استخدام مفاتيح هذه الخزنة. سيعيد وصل المحاولة لاحقًا.
+
 ## `vault.check_failed`
 
 - Note: Drive did not answer while checking for a vault.

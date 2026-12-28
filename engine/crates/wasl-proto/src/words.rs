@@ -1910,6 +1910,18 @@ pub const ENTRIES: &[Entry] = &[
         "The keychain holds something that is not the vault keys.",
     ),
     e(
+        "vault.keys_unreadable",
+        Forms::single(
+            "The system's keychain couldn't be read just now, so this vault's keys can't be used. Wasl tries again later.",
+        ),
+        Forms::single(
+            "تعذّرت قراءة سلسلة مفاتيح النظام الآن، فلا يمكن استخدام مفاتيح هذه الخزنة. سيعيد وصل المحاولة لاحقًا.",
+        ),
+        Some(Retry),
+        &[],
+        "The system keychain, where a vault's keys are kept, could not be read this time.",
+    ),
+    e(
         "vault.check_failed",
         Forms::single(
             "Wasl couldn't check whether {folder} on Drive is an encrypted vault, so it stopped there. Try again when Drive can be reached.",
@@ -3503,6 +3515,10 @@ pub fn classify_for(platform: Platform, kind: crate::run::ErrorKind, raw: &str) 
         if name_refused.contains(&code) {
             return "error.name_refused";
         }
+    }
+    // The engine's own whole sentence, so no file's name can be taken for it.
+    if kind == K::Network && raw == english("vault.keys_unreadable", &Values::default()) {
+        return "vault.keys_unreadable";
     }
     if kind == K::Integrity
         && let Some(key) = crate::plan_words::plain_vault_key(raw)
