@@ -4,6 +4,7 @@ mod common;
 
 use common::World;
 use wasl_core::RunStatus;
+use wasl_store::{BinSide, NewBinEntry, Pair};
 
 const DAY: i64 = 24 * 3600 * 1000;
 
@@ -88,6 +89,31 @@ async fn it_goes_back_also_when_its_folder_was_deleted_since() {
     assert_eq!(Some("v0".to_owned()), w.read("docs/a.txt"));
 }
 
+/// The folder was added again, then went missing: one old file in it would read as "all others deleted".
+#[tokio::test]
+async fn it_makes_no_folder_that_a_synced_pair_misses() {
+    let w = removed().await;
+    let root = w.env.root.to_str().unwrap();
+    let inside = w.env.root.join("docs");
+    for synced in [root, inside.to_str().unwrap()] {
+        let store = w.engine.store();
+        store
+            .lock()
+            .create_pair(&Pair::new("again", "Again", synced))
+            .unwrap();
+        let _ = std::fs::remove_dir_all(synced);
+        let r = w.engine.restore_bin_entries(&in_bin(&w)).await.unwrap();
+        assert_eq!((0, 1), (r.restored.len(), r.failed.len()), "{synced}");
+        assert!(!std::path::Path::new(synced).exists(), "{synced}");
+        assert_eq!((1, 1), (in_bin(&w).len(), files(&w)), "it waits in the bin");
+        store.lock().delete_pair("again").unwrap();
+        std::fs::create_dir_all(&w.env.root).unwrap();
+    }
+    // Nothing misses it now.
+    let r = w.engine.restore_bin_entries(&in_bin(&w)).await.unwrap();
+    assert_eq!(1, r.restored.len());
+}
+
 /// One file that can't be deleted now keeps no other in the bin, and stays listed.
 #[tokio::test]
 async fn one_that_cannot_go_holds_up_no_other() {
@@ -138,7 +164,37 @@ async fn files_an_earlier_version_left_behind_go_when_their_time_is_over() {
     let ours = place(&w.pair_id, &format!("{}_0_d.txt", now - 31 * DAY));
     let only_old = place("gone-too", &format!("{}_0_e.txt", now - 31 * DAY));
 
+    // A removed pair's own file, listed and kept longer: the list decides, not the name.
+    let listed = place("listed", &format!("{}_0_f.txt", now - 31 * DAY));
+    {
+        let s = w.engine.store().lock();
+        s.create_pair(&Pair::new(
+            "listed",
+            "Listed",
+            w.env.root.join("l").to_str().unwrap(),
+        ))
+        .unwrap();
+        s.add_to_bin(&NewBinEntry {
+            id: "f".into(),
+            pair_id: "listed".into(),
+            side: BinSide::Local,
+            key: "f.txt".into(),
+            reason: "DELETED".into(),
+            location: listed.file_name().unwrap().to_str().unwrap().into(),
+            deleted_at: now,
+            expires_at: now + 30 * DAY,
+            size: 1,
+            account_id: None,
+            remote_file_id: None,
+            display_name: None,
+            pair_name: None,
+        })
+        .unwrap();
+        s.delete_pair("listed").unwrap();
+    }
+
     w.engine.purge_expired_bin().await.unwrap();
+    assert!(listed.exists());
     assert!(!old.exists() && !imported.exists() && !only_old.parent().unwrap().exists());
     assert!(
         recent.exists() && unknown.exists() && year.exists(),

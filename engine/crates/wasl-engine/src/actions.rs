@@ -712,14 +712,12 @@ impl Engine {
         let pair = self.bin_pair(&b.entry.pair_id)?;
         match b.entry.side {
             BinSide::Local => {
-                // A folder Wasl no longer syncs may be deleted since: it is made again. Only it, so
-                // nothing is put where a drive that isn't connected would be.
-                if pair.storage_mode == wasl_store::StorageMode::Files && self.pair(&b.entry.pair_id).is_err()
-                {
-                    let _ = std::fs::create_dir(&pair.local_root);
-                }
                 let fs = self.env.local_fs(&pair)?;
                 let rel = self.local_rel_of(&pair, &b.entry.key)?;
+                if pair.storage_mode == wasl_store::StorageMode::Files && self.pair(&b.entry.pair_id).is_err()
+                {
+                    self.place_of_removed(&pair, &rel)?;
+                }
                 // It may hold an edit that was never synced.
                 self.bin_local_file(&pair, &fs, &b.entry.key, &rel, "RESTORED_VERSION")
                     .await?;
@@ -737,6 +735,27 @@ impl Engine {
         }
         self.store.lock().remove_from_bin(entry_id)?;
         Ok(b)
+    }
+
+    /// Makes the folder of a removed pair again when it was deleted since, for `rel` to go back to.
+    /// Only the folder itself, so nothing is put where a drive that isn't connected would be. And
+    /// not while the folder of a synced pair is missing: this may be that folder or lead to it, and
+    /// with one file in it again, the pair's next sync would read all the others as deleted.
+    fn place_of_removed(&self, pair: &Pair, rel: &str) -> Result<()> {
+        let root = std::path::Path::new(&pair.local_root);
+        if root.join(rel).parent().is_some_and(std::path::Path::is_dir) {
+            return Ok(());
+        }
+        let missing =
+            |p: &Pair| wasl_core::paths::comparable(&p.local_root).is_none_or(|folder| !folder.is_dir());
+        if self.store.lock().list_pairs()?.iter().any(missing) {
+            return Err(EngineError::FolderMissing(format!(
+                "The folder {} isn't there",
+                pair.local_root
+            )));
+        }
+        let _ = std::fs::create_dir(root);
+        Ok(())
     }
 
     /// Restores several entries; each one succeeds or fails on its own.
@@ -844,7 +863,8 @@ impl Engine {
                 continue;
             }
             if let Err(e) = self.delete_binned(&b.entry).await {
-                if on_drive {
+                use wasl_core::ErrorKind::{Auth, Locked, Network, RateLimit, Server};
+                if on_drive && matches!(e.kind(), Auth | Locked | Network | RateLimit | Server) {
                     unreachable.insert(b.entry.pair_id.clone());
                 }
                 failed.get_or_insert(e);
@@ -867,7 +887,10 @@ impl Engine {
                 blocking(&fs, move |fs| fs.purge_from_bin(&loc)).await?;
             }
             BinSide::Drive => {
-                if let Some(rid) = &e.remote_file_id {
+                // Of a removed pair only the entry goes: Drive empties its own bin.
+                if let Some(rid) = &e.remote_file_id
+                    && self.pair(&e.pair_id).is_ok()
+                {
                     self.env.remote(&pair)?.delete_permanently(rid).await?;
                 }
             }
