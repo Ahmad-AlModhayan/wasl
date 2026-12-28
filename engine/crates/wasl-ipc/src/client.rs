@@ -98,12 +98,18 @@ impl Client {
                 .await
                 .map_err(|_| ClientError::NotRunning)?;
             tries += 1;
-            match Client::handshake(stream, &token, range).await {
-                Err(ClientError::NotRunning) if tries < CONNECT_TRIES => {
-                    tokio::time::sleep(CONNECT_PAUSE).await;
-                }
-                done => return done,
+            let done = Client::handshake(stream, &token, range).await;
+            let again = match done {
+                Err(ClientError::NotRunning) => true,
+                // A starting service holds the pipe before it writes its token: with another one
+                // on disk now, what was read was the last start's.
+                Err(ClientError::Untrusted) => Token::read(&paths.token()).is_ok_and(|now| now != token),
+                _ => false,
+            };
+            if !again || tries >= CONNECT_TRIES {
+                return done;
             }
+            tokio::time::sleep(CONNECT_PAUSE).await;
         }
     }
 
