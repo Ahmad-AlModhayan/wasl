@@ -2,7 +2,7 @@
 //! names are one name to the devices.
 
 use super::*;
-use wasl_proto::{FolderState, FolderStatus};
+use wasl_proto::{DevicePresence, FolderState, FolderStatus};
 
 fn folder(n: &Node, lang: Lang) -> FolderStatus {
     let mut all = n.daemon.folder_statuses(lang).unwrap();
@@ -116,6 +116,69 @@ async fn a_folder_no_other_device_syncs_any_more_says_so() {
     std::fs::write(a.root.join("after.txt"), b"y").unwrap();
     a.daemon.run("p", Trigger::Manual).await;
     assert_eq!("folder.no_other_device", folder(&a, Lang::En).words.key);
+}
+
+/// A folder the other device was only offered, or no longer has, isn't up to date: nothing of it gets there
+/// (wasl#198). It is again once the other device syncs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_the_other_device_does_not_have_says_so_until_it_does() {
+    let (a, b) = pair_up().await;
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    std::fs::write(a.root.join("first.txt"), b"x").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    b.daemon.run("p", Trigger::Manual).await;
+    until("A is up to date", || {
+        folder(&a, Lang::En).state == FolderState::Synced
+    })
+    .await;
+
+    // B drops it. A hears so when the two compare what they share, without a run and also from a B too old to
+    // be asked about the folder itself.
+    let share = b.daemon.store.lock().share_id("p").unwrap().unwrap();
+    b.daemon.store.lock().remove_share_id("p").unwrap();
+    da.exchange_groups().await;
+    assert_eq!("folder.not_there", folder(&a, Lang::En).words.key);
+    b.daemon.store.lock().set_share_id("p", &share).unwrap();
+    da.exchange_groups().await;
+    assert_eq!(FolderState::Synced, folder(&a, Lang::En).state);
+    b.daemon.store.lock().remove_share_id("p").unwrap();
+
+    // A run says it too.
+    std::fs::write(a.root.join("before.txt"), b"x").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    let en = folder(&a, Lang::En);
+    assert_eq!("folder.not_there", en.words.key, "{}", en.words.text);
+    assert_eq!(FolderState::Waiting, en.state);
+    assert!(en.words.text.contains("Desktop"), "{}", en.words.text);
+    assert!(folder(&a, Lang::Ar).words.text.contains("افتح وصل هناك"));
+
+    // The other device adds it and fetches it: A hears that without a run of its own.
+    b.daemon.store.lock().set_share_id("p", &share).unwrap();
+    assert_eq!(
+        RunStatus::Success,
+        b.daemon.run("p", Trigger::Manual).await.status
+    );
+    assert!(b.root.join("before.txt").exists());
+    until("A no longer says so", || {
+        folder(&a, Lang::En).words.key != "folder.not_there"
+    })
+    .await;
+    a.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(FolderState::Synced, folder(&a, Lang::En).state);
+
+    // B drops it again and goes away: it won't sync "when it is back online".
+    b.daemon.store.lock().remove_share_id("p").unwrap();
+    da.exchange_groups().await;
+    db.end_usual_connection(&da.id());
+    da.end_usual_connection(&db.id());
+    until("B is away", || {
+        folder(&a, Lang::En).peers[0].state != DevicePresence::Online
+    })
+    .await;
+    assert_eq!("folder.not_there", folder(&a, Lang::En).words.key);
 }
 
 /// After a restart the removed device has a new key and a group of its own. Its folder still says what

@@ -952,6 +952,18 @@ pub const ENTRIES: &[Entry] = &[
         "A folder that syncs only between devices, when none of the others has it: it was never shared, or the device that had it was removed.",
     ),
     e(
+        "folder.not_there",
+        Forms::single(
+            "{device} doesn't sync {folder} with this device. Open Wasl there to add the folder, or to choose this device for it.",
+        ),
+        Forms::single(
+            "{device} لا يزامن {folder} مع هذا الجهاز. افتح وصل هناك لإضافة المجلد، أو لاختيار هذا الجهاز له.",
+        ),
+        None,
+        &[Folder, Device],
+        "A folder that syncs only between devices, when none of those it is shared with syncs it: it was offered and not added there yet, removed or turned off there, or kept there to other devices. {device} is one of them.",
+    ),
+    e(
         "folder.device_retry",
         Forms::single("Wasl couldn't finish syncing {folder} with another device. It will try again soon."),
         Forms::single("لم يتمكن وصل من إكمال مزامنة {folder} مع جهاز آخر. سيحاول مجددًا قريبًا."),
