@@ -1800,15 +1800,13 @@ async fn confirm_aside(question: String) -> R<bool> {
 /// The rest of [`device_pair`]: the words, the answer, and the other device's.
 async fn finish_pairing(c: &Client, yes: bool, json: bool) -> R<u8> {
     use wasl_ipc::PairingStage;
-    let wait_for = |want: &'static [PairingStage]| {
-        async move {
-            loop {
-                let s = c.pairing_status().await?;
-                if want.contains(&s.stage) || s.stage == PairingStage::Failed {
-                    return Ok::<_, Fail>(s);
-                }
-                tokio::time::sleep(Duration::from_millis(300)).await;
+    let wait_for = |want: &'static [PairingStage]| async move {
+        loop {
+            let s = c.pairing_status().await?;
+            if want.contains(&s.stage) || s.stage == PairingStage::Failed {
+                return Ok::<_, Fail>(s);
             }
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
     };
     let s = wait_for(&[PairingStage::Confirm]).await?;

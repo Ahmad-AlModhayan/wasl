@@ -617,5 +617,8 @@ fn the_copy_of_a_very_long_name_still_fits_on_a_disk() {
     let key = wasl_core::nway::conflict_key(&long, &lost);
     let name = key.strip_prefix("d/").unwrap();
     assert!(name.len() <= 255, "{}", name.len());
-    assert!(name.starts_with("aمم") && name.ends_with("م (conflict 0007 aa11bb22).txt"), "{name}");
+    assert!(
+        name.starts_with("aمم") && name.ends_with("م (conflict 0007 aa11bb22).txt"),
+        "{name}"
+    );
 }

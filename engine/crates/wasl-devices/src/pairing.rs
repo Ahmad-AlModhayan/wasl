@@ -205,7 +205,13 @@ impl Pairing {
                 if !devices.pairing_host_is(&service) {
                     return;
                 }
-                let joiner = host.state.lock().unwrap_or_else(|p| p.into_inner()).peer.as_ref().map(|p| p.0);
+                let joiner = host
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .peer
+                    .as_ref()
+                    .map(|p| p.0);
                 if joiner.is_some_and(|id| devices.group_removed(&id)) {
                     break "pair.other";
                 }

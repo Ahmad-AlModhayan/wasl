@@ -634,8 +634,11 @@ impl Client {
     /// [`Client::empty_bin`] only while the bin holds `expected` items
     /// ([`Request::EmptyBinExpecting`]).
     pub async fn empty_bin_expecting(&self, expected: u32) -> Result<u32, ClientError> {
-        self.call(Request::EmptyBinExpecting { expected, shown: None })
-            .await
+        self.call(Request::EmptyBinExpecting {
+            expected,
+            shown: None,
+        })
+        .await
     }
     pub async fn suggested_folders(&self) -> Result<Vec<SuggestedFolder>, ClientError> {
         self.call(Request::SuggestedFolders).await

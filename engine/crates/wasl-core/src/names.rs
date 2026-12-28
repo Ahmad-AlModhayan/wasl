@@ -310,7 +310,9 @@ fn conflict_name_with(name: &str, device: &str, stamp: &str) -> String {
 /// `base`, `added` and `ext` as one name within [`MAX_NAME_BYTES`]: only `base` is cut, between
 /// characters, so what tells the copy apart and its extension stay whole.
 pub(crate) fn with_added(base: &str, added: &str, ext: &str) -> String {
-    let mut end = base.len().min(MAX_NAME_BYTES.saturating_sub(added.len() + ext.len()));
+    let mut end = base
+        .len()
+        .min(MAX_NAME_BYTES.saturating_sub(added.len() + ext.len()));
     while !base.is_char_boundary(end) {
         end -= 1;
     }

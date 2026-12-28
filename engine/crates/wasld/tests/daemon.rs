@@ -2934,12 +2934,48 @@ async fn the_runs_that_matter_can_be_asked_for_alone() {
         // Each count on its own, then what changed nothing: newer, so a limit taken first would
         // leave only these.
         let counts: [(&str, RunStats); 7] = [
-            ("uploaded", RunStats { uploaded: 1, ..none() }),
-            ("downloaded", RunStats { downloaded: 1, ..none() }),
-            ("exported", RunStats { exported: 1, ..none() }),
-            ("deleted_local", RunStats { deleted_local: 1, ..none() }),
-            ("deleted_remote", RunStats { deleted_remote: 1, ..none() }),
-            ("conflicts", RunStats { conflicts: 1, ..none() }),
+            (
+                "uploaded",
+                RunStats {
+                    uploaded: 1,
+                    ..none()
+                },
+            ),
+            (
+                "downloaded",
+                RunStats {
+                    downloaded: 1,
+                    ..none()
+                },
+            ),
+            (
+                "exported",
+                RunStats {
+                    exported: 1,
+                    ..none()
+                },
+            ),
+            (
+                "deleted_local",
+                RunStats {
+                    deleted_local: 1,
+                    ..none()
+                },
+            ),
+            (
+                "deleted_remote",
+                RunStats {
+                    deleted_remote: 1,
+                    ..none()
+                },
+            ),
+            (
+                "conflicts",
+                RunStats {
+                    conflicts: 1,
+                    ..none()
+                },
+            ),
             ("errors", RunStats { errors: 1, ..none() }),
         ];
         for (n, (id, stats)) in (1..).zip(counts) {
@@ -2950,7 +2986,13 @@ async fn the_runs_that_matter_can_be_asked_for_alone() {
         add(12, "from-preview", "preview", Some(RunStatus::Skipped), none());
         add(13, "running", "instant", None, none());
         for (n, trigger) in (20..).zip(["schedule", "instant", "automation"]) {
-            add(n, &format!("quiet-{trigger}"), trigger, Some(RunStatus::Success), none());
+            add(
+                n,
+                &format!("quiet-{trigger}"),
+                trigger,
+                Some(RunStatus::Success),
+                none(),
+            );
         }
         add(30, "skipped", "schedule", Some(RunStatus::Skipped), none());
     };
@@ -2966,8 +3008,12 @@ async fn the_runs_that_matter_can_be_asked_for_alone() {
     };
     // Without the field, as before.
     let all = ids(serde_json::json!({"op": "runs", "pair_id": null, "limit": 4})).await;
-    assert_eq!(vec!["skipped", "quiet-automation", "quiet-instant", "quiet-schedule"], all);
-    let notable = ids(serde_json::json!({"op": "runs", "pair_id": "p1", "limit": 100, "notable": true})).await;
+    assert_eq!(
+        vec!["skipped", "quiet-automation", "quiet-instant", "quiet-schedule"],
+        all
+    );
+    let notable =
+        ids(serde_json::json!({"op": "runs", "pair_id": "p1", "limit": 100, "notable": true})).await;
     assert_eq!(
         vec![
             "running",

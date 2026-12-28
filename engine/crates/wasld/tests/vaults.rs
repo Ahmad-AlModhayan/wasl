@@ -1013,7 +1013,8 @@ async fn a_failed_read_of_the_keychain_is_not_remembered_as_locked() {
     use std::sync::atomic::Ordering::SeqCst;
     let s = setup();
     let keychain = Arc::new(FailingSecrets::default());
-    let made = Vaults::new(s.store.clone(), keychain.clone(), s.dir.path().join("t2")).with_kdf(KdfParams::MIN);
+    let made =
+        Vaults::new(s.store.clone(), keychain.clone(), s.dir.path().join("t2")).with_kdf(KdfParams::MIN);
     let info = made
         .create(s.drive.as_ref(), s.folder("Kept"), "Kept", Passphrase::new(PASS))
         .await
@@ -1022,7 +1023,10 @@ async fn a_failed_read_of_the_keychain_is_not_remembered_as_locked() {
     keychain.failing.store(true, SeqCst);
     let _ = restarted.list().unwrap();
     assert!(
-        !matches!(restarted.keys(&info.id), Ok(_) | Err(wasld::vaults::NoKeys::Locked)),
+        !matches!(
+            restarted.keys(&info.id),
+            Ok(_) | Err(wasld::vaults::NoKeys::Locked)
+        ),
         "a failed read is not a locked vault"
     );
     keychain.failing.store(false, SeqCst);

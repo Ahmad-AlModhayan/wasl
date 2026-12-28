@@ -993,9 +993,9 @@ impl Vaults {
                 "The vault's keys on this computer can't be used ({why}). Lock the vault and unlock it again."
             ))),
             // Passes by itself: the pair waits and tries again.
-            Err(NoKeys::Unavailable(why)) => {
-                Err(EngineError::Drive(wasl_drive::DriveError::KeychainUnavailable(why)))
-            }
+            Err(NoKeys::Unavailable(why)) => Err(EngineError::Drive(
+                wasl_drive::DriveError::KeychainUnavailable(why),
+            )),
         }
     }
 

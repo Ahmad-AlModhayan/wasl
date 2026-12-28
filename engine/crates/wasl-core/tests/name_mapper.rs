@@ -379,7 +379,10 @@ fn a_conflict_copy_of_a_very_long_name_still_fits_on_a_disk() {
     let second = wasl_core::names::numbered_conflict_name(&long, "Pixel", "2026-09-30 14-03", 2);
     for (name, end) in [
         (&first, "م (conflicted copy from Pixel, 2026-09-30 14-03).docx"),
-        (&second, "م (conflicted copy from Pixel, 2026-09-30 14-03, 2).docx"),
+        (
+            &second,
+            "م (conflicted copy from Pixel, 2026-09-30 14-03, 2).docx",
+        ),
     ] {
         assert!(name.len() <= 255 && name.len() >= 253, "{}: {name}", name.len());
         assert!(name.starts_with("aمم") && name.ends_with(end), "{name}");
