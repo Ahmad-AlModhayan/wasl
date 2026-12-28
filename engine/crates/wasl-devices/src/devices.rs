@@ -3014,9 +3014,10 @@ impl Devices {
             if !shared {
                 return Some(outcome(RunStatus::Skipped, Some(NOT_SHARED.into())));
             }
+            // Once, as the hold goes: nothing of the folder was given before, and the others wait for it also
+            // when it is empty here.
+            let _ = s.note_news(&pair.id);
         }
-        // Until now it gave nothing of the folder. Told also when it is empty here: the others wait for it.
-        let _ = s.note_news(&pair.id);
         None
     }
 
