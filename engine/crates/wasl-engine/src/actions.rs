@@ -709,7 +709,7 @@ impl Engine {
             .lock()
             .bin_entry(entry_id)?
             .ok_or_else(|| EngineError::NotFound(format!("bin entry {entry_id}")))?;
-        let pair = self.pair(&b.entry.pair_id)?;
+        let pair = self.bin_pair(&b.entry.pair_id)?;
         match b.entry.side {
             BinSide::Local => {
                 let fs = self.env.local_fs(&pair)?;
@@ -788,7 +788,7 @@ impl Engine {
     /// Undo for the restore snackbar: puts the restored files back into the bin.
     pub async fn undo_bin_restore(&self, restored: &[BinEntry]) -> Result<()> {
         for b in restored {
-            let Ok(pair) = self.pair(&b.entry.pair_id) else {
+            let Ok(pair) = self.bin_pair(&b.entry.pair_id) else {
                 continue;
             };
             match b.entry.side {
@@ -824,7 +824,7 @@ impl Engine {
             let Some(b) = self.store.lock().bin_entry(id)? else {
                 continue;
             };
-            if let Ok(pair) = self.pair(&b.entry.pair_id) {
+            if let Ok(pair) = self.bin_pair(&b.entry.pair_id) {
                 match b.entry.side {
                     BinSide::Local => {
                         let fs = self.env.local_fs(&pair)?;

@@ -83,6 +83,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0018_device_news.sql"),
     include_str!("../migrations/0019_other_parents.sql"),
     include_str!("../migrations/0020_between_devices.sql"),
+    include_str!("../migrations/0021_bin_outlives_folder.sql"),
 ];
 
 /// Schema versions whose migration rebuilds a table other tables point at. SQLite's way: foreign

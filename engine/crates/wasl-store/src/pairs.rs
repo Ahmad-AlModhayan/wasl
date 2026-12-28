@@ -475,16 +475,21 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Removes a pair and everything that belongs to it (baseline, runs, bin entries…), unless an
+    /// Removes a pair and everything that belongs to it (baseline, runs…), unless an
     /// agent's changeset on it is open or held: its rows would go with the pair, and a pair made
     /// again on the same folders would sync the agent's files with no hold (security review M1,
     /// #134). The check is part of the delete statement, so nothing can open a changeset between
     /// the two.
     ///
+    /// Its files in this device's bin stay there for their time, and the pair is kept beside them
+    /// ([`Store::bin_pair`]). What is in Drive's bin is left to Drive: the account may go next.
+    ///
     /// Other devices' offers of the same folder count as declined.
     pub fn delete_pair(&self, pair_id: &str) -> Result<()> {
         let share = self.share_id(pair_id)?;
-        let deleted = self.conn.execute(
+        let pair = self.get_pair(pair_id)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let deleted = tx.execute(
             "DELETE FROM pairs WHERE id = ?1 AND NOT EXISTS (
                  SELECT 1 FROM agent_changesets WHERE pair_id = ?1 AND status IN ('open', 'held'))",
             [pair_id],
@@ -492,6 +497,18 @@ impl Store {
         if deleted == 0 && self.pair_has_agent_changes(pair_id)? {
             return Err(StoreError::AgentChangesPending);
         }
+        if let Some(pair) = pair {
+            tx.execute(
+                "DELETE FROM trash WHERE pair_id = ?1 AND side = ?2",
+                [pair_id, crate::SIDE_DRIVE],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO removed_pairs (id, pair_json)
+                 SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM trash WHERE pair_id = ?1)",
+                [pair_id, &serde_json::to_string(&pair).expect("a pair is JSON")],
+            )?;
+        }
+        tx.commit()?;
         if let Some(share) = share {
             self.decline_offers_of(&share)?;
         }

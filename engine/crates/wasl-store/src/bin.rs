@@ -1,7 +1,7 @@
 //! The recycle bin index: every file Wasl deleted or overwrote, on either side, for 30 days
 //! (SRS FR-F5). The files themselves sit in the local bin folder or in Drive's own bin.
 
-use crate::{Result, Store, to_i64, to_u64};
+use crate::{Pair, Result, Store, StoreError, to_i64, to_u64};
 use rusqlite::{OptionalExtension, Row, params};
 
 pub use wasl_proto::store::{BinEntry, BinSide, NewBinEntry};
@@ -37,6 +37,10 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<BinEntry> {
         },
         version_no: r.get::<_, i64>(13)?.clamp(0, i64::from(u32::MAX)) as u32,
     })
+}
+
+fn removed_pair(json: &str) -> Result<Pair> {
+    serde_json::from_str(json).map_err(|e| StoreError::Corrupt(format!("a removed pair: {e}")))
 }
 
 impl Store {
@@ -101,6 +105,50 @@ impl Store {
     pub fn remove_from_bin(&self, id: &str) -> Result<()> {
         self.conn.execute("DELETE FROM trash WHERE id = ?1", [id])?;
         Ok(())
+    }
+
+    /// The pair a bin entry belongs to, also after it was removed.
+    pub fn bin_pair(&self, pair_id: &str) -> Result<Option<Pair>> {
+        if let Some(pair) = self.get_pair(pair_id)? {
+            return Ok(Some(pair));
+        }
+        self.conn
+            .query_row(
+                "SELECT pair_json FROM removed_pairs WHERE id = ?1",
+                [pair_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|json| removed_pair(&json))
+            .transpose()
+    }
+
+    /// The removed pairs that may still have files in the bin.
+    pub fn removed_pairs(&self) -> Result<Vec<Pair>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT pair_json FROM removed_pairs WHERE id NOT IN (SELECT id FROM pairs) ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.map(|json| removed_pair(&json?)).collect()
+    }
+
+    /// Forgets the removed pairs that have nothing in the bin any more. Not done as the last entry
+    /// goes: a restore can be undone.
+    pub fn forget_removed_pairs(&self) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM removed_pairs WHERE id NOT IN (SELECT pair_id FROM trash)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Whether files in the bin may belong to this pair: it is synced, or was removed with files there.
+    pub fn bin_knows_pair(&self, pair_id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pairs WHERE id = ?1) OR EXISTS (SELECT 1 FROM removed_pairs WHERE id = ?1)",
+            [pair_id],
+            |r| r.get(0),
+        )?)
     }
 
     /// Entries whose retention ended before `now`.

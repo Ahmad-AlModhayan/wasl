@@ -257,7 +257,7 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
     };
     let (before, changesets_before) = before;
     let s = Store::open(&path).unwrap();
-    assert_eq!(20, s.schema_version().unwrap());
+    assert_eq!(21, s.schema_version().unwrap());
     assert_eq!(changesets_before, changeset_rows(s.connection()));
     let mut after = dump(s.connection());
     let changesets = after.remove("oplog_changesets").unwrap();
@@ -325,6 +325,12 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
             "{name}"
         );
     }
+    // Schema v21 keeps the bin when its folder is removed: the same rows in a table without the reference.
+    assert_eq!(
+        before.remove("trash").unwrap().1,
+        after.remove("trash").unwrap().1
+    );
+    assert!(after.remove("removed_pairs").unwrap().1.is_empty());
     // Schema v16 adds pairs.ordered_rules (NULL for every pair stored before it), and v17
     // adds pairs.find_by: automatic for every pair from before it, the rest as it was.
     let (_, old_pairs) = before.remove("pairs").unwrap();

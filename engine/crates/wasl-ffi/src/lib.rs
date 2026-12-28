@@ -313,6 +313,10 @@ impl OnDemandRemotes for AppRemotes {
 }
 
 impl Environment for Env {
+    fn bin_root(&self) -> Option<PathBuf> {
+        Some(PathBuf::from(&self.init.bin_dir))
+    }
+
     fn local_fs(&self, pair: &Pair) -> wasl_engine::Result<Arc<dyn LocalFs>> {
         let bin = PathBuf::from(&self.init.bin_dir).join(&pair.id);
         match pair.storage_mode {
@@ -695,6 +699,11 @@ impl WaslEngine {
 
     pub fn pairs(&self) -> Result<Vec<Pair>, WaslError> {
         Ok(self.engine.store().lock().list_pairs()?)
+    }
+
+    /// Removed pairs that may still have files in the bin: where those came from and go back to.
+    pub fn removed_pairs(&self) -> Result<Vec<Pair>, WaslError> {
+        Ok(self.engine.store().lock().removed_pairs()?)
     }
 
     pub fn pair(&self, id: String) -> Result<Option<Pair>, WaslError> {

@@ -41,6 +41,10 @@ pub trait Environment: Send + Sync {
     fn remote(&self, pair: &Pair) -> Result<Arc<dyn Remote>>;
     /// Network, power and battery right now.
     fn device_state(&self) -> DeviceState;
+    /// The folder that holds each pair's bin, in a folder named by the pair's id.
+    fn bin_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 pub use wasl_proto::engine::{Preview, RunOutcome, Trigger};
@@ -765,6 +769,14 @@ impl Engine {
         self.store
             .lock()
             .get_pair(pair_id)?
+            .ok_or_else(|| EngineError::NotFound(format!("pair {pair_id}")))
+    }
+
+    /// The pair of a bin entry, also after it was removed ([`wasl_store::Store::bin_pair`]).
+    pub(crate) fn bin_pair(&self, pair_id: &str) -> Result<Pair> {
+        self.store
+            .lock()
+            .bin_pair(pair_id)?
             .ok_or_else(|| EngineError::NotFound(format!("pair {pair_id}")))
     }
 
@@ -2209,15 +2221,7 @@ impl Engine {
     fn expired_bin_entries(&self) -> Result<Vec<wasl_store::BinEntry>> {
         let now = self.clock.now_ms();
         let s = self.store.lock();
-        let keep_ms = s
-            .setting("bin_retention_days")?
-            .and_then(|v| count_setting(&v))
-            .map(|days| {
-                i64::try_from(days)
-                    .unwrap_or(i64::MAX)
-                    .saturating_mul(24 * 3600 * 1000)
-            });
-        let Some(keep_ms) = keep_ms else {
+        let Some(keep_ms) = bin_retention(&s)? else {
             return Ok(s.expired_bin_entries(now)?);
         };
         Ok(s.bin_entries(None)?
@@ -2229,6 +2233,41 @@ impl Engine {
             .collect())
     }
 
+    /// Until #205 a removed pair took its bin's list along and left the files, which nothing names now.
+    /// Those are deleted when their time is over: each name starts with when the file was binned.
+    fn clear_left_bins(&self) -> Result<()> {
+        let Some(root) = self.env.bin_root() else {
+            return Ok(());
+        };
+        let keep_ms = bin_retention(&self.store.lock())?.unwrap_or(crate::apply::BIN_RETENTION_MS);
+        let now = self.clock.now_ms();
+        for dir in std::fs::read_dir(root)?.flatten() {
+            // The entry's own type: a link is not followed.
+            if !dir.file_type()?.is_dir()
+                || self
+                    .store
+                    .lock()
+                    .bin_knows_pair(&dir.file_name().to_string_lossy())?
+            {
+                continue;
+            }
+            for file in std::fs::read_dir(dir.path())?.flatten() {
+                let name = file.file_name();
+                let binned = name
+                    .to_str()
+                    .and_then(|n| n.split_once('_'))
+                    .and_then(|(at, _)| at.parse::<i64>().ok());
+                if file.file_type()?.is_file() && binned.is_some_and(|at| at.saturating_add(keep_ms) <= now) {
+                    // One that is in use waits for the next time.
+                    let _ = std::fs::remove_file(file.path());
+                }
+            }
+            // Only when it is empty.
+            let _ = std::fs::remove_dir(dir.path());
+        }
+        Ok(())
+    }
+
     /// Deletes local bin files past their retention and drops expired entries (Drive empties its
     /// own bin). Returns how many entries went.
     pub async fn purge_expired_bin(&self) -> Result<usize> {
@@ -2236,7 +2275,7 @@ impl Engine {
         let mut n = 0;
         for b in expired {
             if b.entry.side == BinSide::Local
-                && let Ok(pair) = self.pair(&b.entry.pair_id)
+                && let Ok(pair) = self.bin_pair(&b.entry.pair_id)
             {
                 let fs = self.env.local_fs(&pair)?;
                 let loc = b.entry.location.clone();
@@ -2247,6 +2286,8 @@ impl Engine {
             self.store.lock().remove_from_bin(&b.entry.id)?;
             n += 1;
         }
+        self.store.lock().forget_removed_pairs()?;
+        let _ = self.clear_left_bins();
         let _ = self.agent_housekeeping();
         // Remote upkeep runs with the purge (vault v2 sweeps unreferenced chunks). Best effort: a
         // locked vault or an unreachable Drive waits for the next purge.
@@ -2264,6 +2305,17 @@ impl Engine {
         }
         Ok(n)
     }
+}
+
+/// How long the person chose to keep files in the bin; `None` without a usable choice.
+fn bin_retention(s: &wasl_store::Store) -> Result<Option<i64>> {
+    Ok(s.setting("bin_retention_days")?
+        .and_then(|v| count_setting(&v))
+        .map(|days| {
+            i64::try_from(days)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(24 * 3600 * 1000)
+        }))
 }
 
 /// Why a path is ignored or synced (SRS FR-A3 `wasl ignore --explain`).
