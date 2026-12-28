@@ -4110,6 +4110,7 @@ dependencies = [
  "time",
  "tokio",
  "wasl-core",
+ "wasl-proto",
  "wiremock",
 ]
 

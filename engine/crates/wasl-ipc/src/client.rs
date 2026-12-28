@@ -54,7 +54,21 @@ impl ClientError {
     }
 }
 
+/// A failure before the service has proven anything: a connection it closed, however the system
+/// says so, is one with nobody there yet.
+fn before_proof(e: io::Error) -> ClientError {
+    use io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    match e.kind() {
+        BrokenPipe | ConnectionReset | UnexpectedEof => ClientError::NotRunning,
+        _ => ClientError::Io(e),
+    }
+}
+
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, RemoteError>>>>>;
+
+/// How often [`Client::connect`] asks a service that closes before answering, and how long apart.
+const CONNECT_TRIES: u32 = 10;
+const CONNECT_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// One authenticated connection. Calls may run concurrently; events go to the receiver from
 /// [`Client::subscribe`].
@@ -85,14 +99,31 @@ impl Client {
     /// client from another release.
     #[doc(hidden)]
     pub async fn connect_with_range(paths: &Paths, range: VersionRange) -> Result<Client, ClientError> {
-        let token = Token::read(&paths.token()).map_err(|_| ClientError::NotRunning)?;
-        let stream = transport::connect(paths)
-            .await
-            .map_err(|_| ClientError::NotRunning)?;
-        Client::handshake(stream, &token, range).await
+        // A service that is starting can close a connection before it has said anything. That
+        // proves nothing either way, so ask again for a moment. A wrong proof is refused at once.
+        let mut tries = 0;
+        loop {
+            let token = Token::read(&paths.token()).map_err(|_| ClientError::NotRunning)?;
+            let stream = transport::connect(paths)
+                .await
+                .map_err(|_| ClientError::NotRunning)?;
+            tries += 1;
+            let done = Client::handshake(stream, &token, range).await;
+            let again = match done {
+                Err(ClientError::NotRunning) => true,
+                // A starting service holds the pipe before it writes its token: with another one
+                // on disk now, what was read was the last start's.
+                Err(ClientError::Untrusted) => Token::read(&paths.token()).is_ok_and(|now| now != token),
+                _ => false,
+            };
+            if !again || tries >= CONNECT_TRIES {
+                return done;
+            }
+            tokio::time::sleep(CONNECT_PAUSE).await;
+        }
     }
 
-    async fn handshake(
+    pub(crate) async fn handshake(
         stream: transport::BoxStream,
         token: &Token,
         ours: VersionRange,
@@ -101,8 +132,11 @@ impl Client {
         let mine = auth::nonce()?;
         writer
             .write(&Opening::Hello(Hello::offering(ours, mine.clone())))
-            .await?;
-        let theirs: DaemonProof = reader.read().await?.ok_or(ClientError::Untrusted)?;
+            .await
+            .map_err(before_proof)?;
+        // Closed with no proof given: nobody to trust or mistrust yet, and nothing more is sent.
+        let proof = reader.read().await.map_err(before_proof)?;
+        let theirs: DaemonProof = proof.ok_or(ClientError::NotRunning)?;
         if !token.verify(auth::DAEMON_ROLE, &mine, &theirs.proof) {
             return Err(ClientError::Untrusted);
         }
@@ -379,6 +413,20 @@ impl Client {
         self.call(Request::Runs {
             pair_id: pair_id.map(Into::into),
             limit,
+            notable: false,
+        })
+        .await
+    }
+    /// [`Client::runs`] without the checks that changed nothing.
+    pub async fn notable_runs(
+        &self,
+        pair_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<RunRecord>, ClientError> {
+        self.call(Request::Runs {
+            pair_id: pair_id.map(Into::into),
+            limit,
+            notable: true,
         })
         .await
     }
@@ -592,10 +640,23 @@ impl Client {
     pub async fn empty_bin(&self) -> Result<u32, ClientError> {
         self.call(Request::EmptyBin).await
     }
+    /// [`Client::empty_bin`] only while the bin holds the items `shown` (by id) and no other.
+    pub async fn empty_bin_shown(&self, shown: Vec<String>) -> Result<u32, ClientError> {
+        let expected = u32::try_from(shown.len()).unwrap_or(u32::MAX);
+        self.call(Request::EmptyBinExpecting {
+            expected,
+            shown: Some(shown),
+        })
+        .await
+    }
     /// [`Client::empty_bin`] only while the bin holds `expected` items
     /// ([`Request::EmptyBinExpecting`]).
     pub async fn empty_bin_expecting(&self, expected: u32) -> Result<u32, ClientError> {
-        self.call(Request::EmptyBinExpecting { expected }).await
+        self.call(Request::EmptyBinExpecting {
+            expected,
+            shown: None,
+        })
+        .await
     }
     pub async fn suggested_folders(&self) -> Result<Vec<SuggestedFolder>, ClientError> {
         self.call(Request::SuggestedFolders).await

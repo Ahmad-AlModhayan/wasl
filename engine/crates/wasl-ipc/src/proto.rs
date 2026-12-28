@@ -376,6 +376,13 @@ pub enum Request {
     Runs {
         pair_id: Option<String>,
         limit: u32,
+        /// Leave out the checks that changed nothing: runs the person did not start (their
+        /// trigger is not `manual`, `preview` or `restore`) that ended as success or skipped with
+        /// `uploaded`, `downloaded`, `exported`, `deleted_local`, `deleted_remote`, `conflicts`,
+        /// `errors`, `renamed`, `folders` and `changed_here` all zero. The limit counts what is
+        /// left. A daemon from before this answers with every run.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        notable: bool,
     },
     RunEvents {
         run_id: String,
@@ -440,6 +447,11 @@ pub enum Request {
     /// nothing rather than emptying blind.
     EmptyBinExpecting {
         expected: u32,
+        /// The ids of the items shown ([`BinEntry`]'s), all of them: one in the bin that isn't
+        /// named refuses the request as a wrong count does. None from an app that sends the
+        /// count alone, and a daemon from before this reads only the count.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shown: Option<Vec<String>>,
     },
     /// The person's own folders a new synced folder could take now, as a list of
     /// [`SuggestedFolder`]: those that exist and break no pair rule.

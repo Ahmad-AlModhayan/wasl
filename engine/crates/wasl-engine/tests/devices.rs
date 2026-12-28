@@ -1268,8 +1268,20 @@ impl Device {
 /// A edits `f.txt` to `on_a`, B to `on_b` a minute later, so A loses, keeps a conflict copy,
 /// and both devices exchange the result.
 async fn a_loses_a_conflict(a: &Device, b: &Device, on_a: &[u8], on_b: &[u8], at: i64) -> PullReport {
-    a.write_at("f.txt", on_a, at);
-    b.write_at("f.txt", on_b, at + 60);
+    a_loses_a_conflict_on("f.txt", a, b, on_a, on_b, at).await
+}
+
+/// [`a_loses_a_conflict`] on the file `rel`.
+async fn a_loses_a_conflict_on(
+    rel: &str,
+    a: &Device,
+    b: &Device,
+    on_a: &[u8],
+    on_b: &[u8],
+    at: i64,
+) -> PullReport {
+    a.write_at(rel, on_a, at);
+    b.write_at(rel, on_b, at + 60);
     a.sync.scan().await.unwrap();
     b.sync.scan().await.unwrap();
     let r = a.pull_from(b).await;
@@ -1326,6 +1338,25 @@ async fn a_second_conflict_lost_by_the_same_device_gets_its_own_copy() {
     for d in [&a, &b] {
         assert!(d.holds(b"lost once") && d.holds(b"lost twice") && d.holds(b"won twice"));
     }
+    assert_eq!(a.files(), b.files());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_numbered_conflict_copy_of_a_very_long_name_still_fits_on_a_disk() {
+    // The number went in after the name was cut to fit, which took it past 255 bytes again.
+    let long = format!("{}.txt", "x".repeat(250));
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write_at(&long, b"base", 0);
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    a_loses_a_conflict_on(&long, &a, &b, b"lost once", b"won once", 100).await;
+    // The same content loses again while its first copy is still there.
+    let r = a_loses_a_conflict_on(&long, &a, &b, b"lost once", b"won twice", 300).await;
+    assert_eq!((1, 0), (r.conflicts, r.deferred), "{r:?}");
+    let names: Vec<String> = a.files().into_keys().collect();
+    assert_eq!(3, names.len(), "{names:?}");
+    assert!(names.iter().all(|n| n.len() <= 255), "{names:?}");
+    assert!(names.iter().any(|n| n.ends_with(" 2).txt")), "{names:?}");
     assert_eq!(a.files(), b.files());
 }
 

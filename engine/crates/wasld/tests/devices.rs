@@ -2208,6 +2208,36 @@ async fn eventually(what: &str, cond: impl Fn() -> bool) {
     panic!("never: {what}");
 }
 
+/// Another member removes the device that is being added while the words show (#188): neither
+/// screen is left waiting, and the device is told why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joiner_removed_while_the_words_show_ends_the_pairing_on_both() {
+    use wasl_ipc::PairingStage::*;
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    let (pa, pb) = (
+        a.daemon.pairing.clone().unwrap(),
+        b.daemon.pairing.clone().unwrap(),
+    );
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    let invite = pa.invite().unwrap();
+    pb.join(invite.code.as_deref().unwrap()).unwrap();
+    assert_eq!(Confirm, until(&a, Confirm).await.stage);
+    assert_eq!(Confirm, until(&b, Confirm).await.stage);
+    // What the news of another member's addition and removal does here.
+    da.add_member(db.public_key(), "Desktop", 1).unwrap();
+    da.remove_member(db.id()).unwrap();
+    // Each person may still answer: the answer changes nothing.
+    let _ = pb.confirm(true);
+    let _ = pa.confirm(true);
+    let (sa, sb) = (until(&a, Failed).await, until(&b, Failed).await);
+    assert_eq!(Some("pair.other"), sa.failure.as_deref(), "{sa:?}");
+    assert_eq!(Some("pair.device_removed"), sb.failure.as_deref(), "{sb:?}");
+    assert_eq!(1, da.members().len());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_removal_and_an_addition_reach_the_other_members() {
     let (a, b, c) = (node("Laptop"), node("Desktop"), node("Tablet"));
@@ -5217,3 +5247,6 @@ async fn a_saved_start_of_the_drive_side_outlives_the_service_and_waits_while_pa
     assert_eq!(1, runs_of(&a));
     schedule.abort();
 }
+
+#[path = "devices/counts.rs"]
+mod counts;

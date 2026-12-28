@@ -454,6 +454,11 @@ struct Rest {
     changed: usize,
     taken: usize,
     summary: PlanSummary,
+    /// For the history, of every round ([`RunStats::renamed`], [`RunStats::folders`] and
+    /// [`RunStats::changed_here`]).
+    renamed: usize,
+    folders: usize,
+    changed_here: usize,
     /// The devices it synced with, and those it couldn't, with why: until a later round can.
     synced_with: HashSet<DeviceId>,
     failed: BTreeMap<DeviceId, (ErrorKind, String)>,
@@ -485,6 +490,9 @@ impl Rest {
         self.summary.download_bytes += r.bytes_fetched;
         self.summary.delete_local += r.deleted as u32;
         self.summary.conflicts += r.conflicts as u32;
+        self.renamed += r.renamed;
+        self.folders += r.folders;
+        self.changed_here += r.restored;
         self.kept_both.extend(r.kept_both.iter().cloned());
     }
 }
@@ -2976,11 +2984,15 @@ impl Devices {
     /// A pair synced only with devices records its runs like a Drive pair (a Drive-and-devices
     /// pair's status comes from its Drive run).
     fn record(&self, pair: &Pair, outcome: &RunOutcome, rest: &Rest, ignored: u32, trigger: Trigger) {
-        if outcome.status == RunStatus::Skipped {
+        let skipped = outcome.status == RunStatus::Skipped;
+        if skipped {
             if outcome.message.as_deref().is_some_and(found_nobody) {
                 self.nobody_to_retry_with(pair, |k| k != ErrorKind::Other);
             }
-            return;
+            // What its scan recorded is counted now or never: no later run finds it changed again.
+            if rest.changed_here == 0 {
+                return;
+            }
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3004,6 +3016,10 @@ impl Devices {
                 ..RunStats::default()
             });
         stats.ignored = ignored;
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        stats.renamed = count(rest.renamed);
+        stats.folders = count(rest.folders);
+        stats.changed_here = count(rest.changed_here);
         if s.start_run(&run_id, &pair.id, trigger.as_str(), now).is_ok() {
             let left_out = rest.clashes.iter().take(MAX_CLASH_EVENTS).map(|name| RunEvent {
                 at: now,
@@ -3035,6 +3051,10 @@ impl Devices {
                 failure,
                 now,
             );
+        }
+        // Only the row: the folder's status stays as a run that was skipped leaves it.
+        if skipped {
+            return;
         }
         let mut st = current.status;
         let passing = |kind: Option<ErrorKind>| kind.is_some_and(ErrorKind::transient);
@@ -3455,6 +3475,10 @@ impl Devices {
             Err(e) => return (failed(e), 0),
         };
         rest.changed += scan.changed;
+        // With Drive too, what changed here is its Drive run's to report, as uploaded or deleted.
+        if pair.route == wasl_core::Route::Devices {
+            rest.changed_here += scan.changed_here;
+        }
         let unread = scan.unread_notes();
         rest.waits |= !unread.is_empty();
         let mut open_here: BTreeSet<String> = scan.unread_files.iter().cloned().collect();

@@ -174,7 +174,7 @@ impl Pairing {
         let short = invitation.enable_short_code().to_string();
         let code = invitation.code().to_qr();
         let expires_at = invitation.expires_at();
-        let host: Arc<dyn PeerService> = Arc::new(Host {
+        let host = Arc::new(Host {
             state: Mutex::new(HostState {
                 invitation: Some(invitation),
                 peer: None,
@@ -190,26 +190,47 @@ impl Pairing {
         });
         *self.session.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.outbox.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        self.devices.open_pairing(host.clone());
-        // The code stops working at its expiry whatever else happens.
+        let service: Arc<dyn PeerService> = host.clone();
+        self.devices.open_pairing(service.clone());
+        // The code stops working at its expiry whatever else happens. It also ends when the group
+        // removes the device that came for it: its connection is closed then, so no round of its
+        // comes to say so.
         let (devices, status, change) = (self.devices.clone(), self.status.clone(), self.on_change.clone());
         let wait = Duration::from_secs(expires_at.saturating_sub(now()));
         tokio::spawn(async move {
-            tokio::time::sleep(wait).await;
-            if devices.pairing_host_is(&host) {
-                devices.close_pairing();
-                let mut st = status.lock().unwrap_or_else(|p| p.into_inner());
-                if matches!(st.stage, PairingStage::Waiting | PairingStage::Confirm) {
-                    st.stage = PairingStage::Failed;
-                    st.code = None;
-                    st.short_code = None;
-                    let key = expired_key(true);
-                    st.failure = Some(key.into());
-                    st.message = Some(words_en(key));
+            let ends = tokio::time::Instant::now() + wait;
+            let key = loop {
+                let left = ends.saturating_duration_since(tokio::time::Instant::now());
+                tokio::time::sleep(left.min(POLL)).await;
+                if !devices.pairing_host_is(&service) {
+                    return;
                 }
-                drop(st);
-                change();
+                let joiner = host
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .peer
+                    .as_ref()
+                    .map(|p| p.0);
+                if joiner.is_some_and(|id| devices.group_removed(&id)) {
+                    break "pair.other";
+                }
+                if tokio::time::Instant::now() >= ends {
+                    break expired_key(true);
+                }
+            };
+            devices.close_pairing();
+            let mut st = status.lock().unwrap_or_else(|p| p.into_inner());
+            if matches!(st.stage, PairingStage::Waiting | PairingStage::Confirm) {
+                st.stage = PairingStage::Failed;
+                st.code = None;
+                st.short_code = None;
+                st.words.clear();
+                st.failure = Some(key.into());
+                st.message = Some(words_en(key));
             }
+            drop(st);
+            change();
         });
         let status = PairingStatus {
             stage: PairingStage::Waiting,
@@ -491,7 +512,12 @@ impl Pairing {
             {
                 Ok(r) => r,
                 Err(e) => {
-                    let key = remote_key(&e);
+                    // A device removed while the words show has its connection closed saying so.
+                    let key = if link.closed_as_removed() {
+                        "pair.device_removed"
+                    } else {
+                        remote_key(&e)
+                    };
                     if key == "pair.device_removed" {
                         let trusted = code_proved
                             || pinned == Some(inviter)
@@ -1057,13 +1083,19 @@ impl PeerService for Host {
             .as_ref()
             .and_then(|(_, n)| n.clone())
             .unwrap_or_else(|| "New device".into());
-        if self.devices.members().iter().any(|d| d.id == paired.id) {
+        let added = if self.devices.members().iter().any(|d| d.id == paired.id) {
             // Added by another device before: the words checked here say it is this person's.
-            self.devices.keep_device(paired.id).map_err(PeerError::Remote)?;
+            self.devices.keep_device(paired.id)
         } else {
-            self.devices
-                .add_member(paired.pk, &name, now())
-                .map_err(PeerError::Remote)?;
+            self.devices.add_member(paired.pk, &name, now()).map(drop)
+        };
+        if let Err(e) = added {
+            // Removed since this round began: the joiner is told that, not just that it failed.
+            return Err(if self.devices.group_removed(&peer) {
+                removed_err()
+            } else {
+                PeerError::Remote(e)
+            });
         }
         if self.active() {
             self.devices.close_pairing();

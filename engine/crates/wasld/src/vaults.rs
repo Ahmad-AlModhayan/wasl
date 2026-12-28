@@ -248,6 +248,10 @@ fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
+/// How long after a failed keychain read showing a vault's state leaves the keychain alone: on
+/// macOS each read can ask the person, again after each refusal.
+const REREAD_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Why a vault's keys are not here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoKeys {
@@ -257,6 +261,8 @@ pub enum NoKeys {
     Locked,
     /// The keychain holds something that is not this vault's keys.
     Damaged(String),
+    /// The keychain can't be read this time.
+    Unavailable(String),
 }
 
 /// The vaults of this computer.
@@ -276,6 +282,8 @@ pub struct Vaults {
     /// has no way to ask whether an entry exists without reading it, so each vault's entry is read
     /// at most once per start for this; unlocking, locking and using the keys keep it current.
     unlocked: Mutex<HashMap<String, bool>>,
+    /// When the keychain last failed to give a vault's entry, until it is read or written.
+    unreadable: Mutex<HashMap<String, tokio::time::Instant>>,
 }
 
 /// A vault view's reads. Locking the vault cuts it off at once: the keys it holds are dropped
@@ -323,6 +331,7 @@ impl Vaults {
             deriving: tokio::sync::Mutex::new(()),
             gates: Mutex::new(Vec::new()),
             unlocked: Mutex::new(HashMap::new()),
+            unreadable: Mutex::new(HashMap::new()),
         }
     }
 
@@ -331,6 +340,16 @@ impl Vaults {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(id.to_owned(), unlocked);
+        self.unreadable().remove(id);
+    }
+
+    fn unreadable(&self) -> std::sync::MutexGuard<'_, HashMap<String, tokio::time::Instant>> {
+        self.unreadable.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn note_unreadable(&self, id: &str) {
+        self.unreadable()
+            .insert(id.to_owned(), tokio::time::Instant::now());
     }
 
     /// Whether the vault's keys are kept here, without reading the secret when it is known.
@@ -339,7 +358,19 @@ impl Vaults {
             return *known;
         }
         // First time since the start: read once, wipe at once, remember the answer.
-        let present = self.keychain.get(id).map(Zeroizing::new).is_some();
+        // A read that failed says nothing about the entry: a later look reads again.
+        if self
+            .unreadable()
+            .get(id)
+            .is_some_and(|at| at.elapsed() < REREAD_AFTER)
+        {
+            return false;
+        }
+        let Ok(stored) = self.keychain.read(id) else {
+            self.note_unreadable(id);
+            return false;
+        };
+        let present = stored.map(Zeroizing::new).is_some();
         self.set_unlocked(id, present);
         present
     }
@@ -401,7 +432,11 @@ impl Vaults {
             .ok()
             .flatten()
             .ok_or(NoKeys::Unknown)?;
-        let stored = self.keychain.get(id).map(Zeroizing::new);
+        let stored = self.keychain.read(id).map_err(|why| {
+            self.note_unreadable(id);
+            NoKeys::Unavailable(why)
+        })?;
+        let stored = stored.map(Zeroizing::new);
         self.set_unlocked(id, stored.is_some());
         let stored = stored.ok_or(NoKeys::Locked)?;
         let damaged = |why: &str| NoKeys::Damaged(why.to_owned());
@@ -985,6 +1020,10 @@ impl Vaults {
             Err(NoKeys::Damaged(why)) => Err(EngineError::Locked(format!(
                 "The vault's keys on this computer can't be used ({why}). Lock the vault and unlock it again."
             ))),
+            // Passes by itself: the pair waits and tries again.
+            Err(NoKeys::Unavailable(why)) => Err(EngineError::Drive(
+                wasl_drive::DriveError::VaultKeysUnavailable(why),
+            )),
         }
     }
 
@@ -1024,6 +1063,12 @@ impl Vaults {
                 format!(
                     "The vault's keys on this computer can't be used ({why}). Lock the vault and unlock it again."
                 ),
+            )),
+            Err(NoKeys::Unavailable(why)) => Err(RemoteError::refused(
+                ErrorKind::Network,
+                "vault.keys_unreadable",
+                Values::default(),
+                wasl_drive::DriveError::VaultKeysUnavailable(why).to_string(),
             )),
         }
     }

@@ -710,3 +710,37 @@ fn history_brought_in_is_not_logged_and_a_restore_has_its_own_word() {
     s.start_run("r", "p", "restore", 1).unwrap();
     assert!(log.tail(usize::MAX).contains("trigger=restore"));
 }
+
+#[test]
+fn a_run_that_renamed_made_folders_or_changed_something_here_is_notable() {
+    let s = store_with(&["p"]);
+    for (at, id, trigger, stats) in [
+        (1, "renamed", "schedule", r#"{"renamed":1}"#),
+        (2, "folders", "instant", r#"{"folders":1}"#),
+        (3, "changed_here", "automation", r#"{"changed_here":1}"#),
+        (4, "restore", "restore", "{}"),
+        // Saved before these were counted.
+        (5, "old", "schedule", r#"{"uploaded":0,"downloaded":0}"#),
+        (
+            6,
+            "quiet",
+            "schedule",
+            r#"{"renamed":0,"folders":0,"changed_here":0}"#,
+        ),
+    ] {
+        s.start_run(id, "p", trigger, at).unwrap();
+        s.finish_run(id, RunStatus::Success, &RunStats::default(), None, at)
+            .unwrap();
+        s.connection()
+            .execute("UPDATE runs SET stats_json = ?1 WHERE id = ?2", [stats, id])
+            .unwrap();
+    }
+    let ids: Vec<String> = s
+        .notable_runs(Some("p"), 100)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(vec!["restore", "changed_here", "folders", "renamed"], ids);
+    assert_eq!(0, s.run("old").unwrap().unwrap().stats.changed_here);
+}

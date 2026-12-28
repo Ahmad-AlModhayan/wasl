@@ -22,6 +22,8 @@ pub const USAGE: u8 = 2;
 pub const NOT_RUNNING: u8 = 3;
 pub const NOT_FOUND: u8 = 4;
 pub const AUTH: u8 = 5;
+/// Ended by Ctrl+C.
+pub const INTERRUPTED: u8 = 130;
 /// `wasl problems` found something for the person to do.
 pub const NEEDS_YOU: u8 = 6;
 
@@ -510,6 +512,29 @@ fn pair_state(ps: &PairState, accounts: &[Account]) -> (String, Tone) {
 
 fn changes(uploaded: u32, downloaded: u32, deleted: u32) -> String {
     t!(Changes, uploaded, downloaded, deleted)
+}
+
+/// [`changes`] of a run in the history, then what else it did, when it did.
+fn run_changes(s: &wasl_proto::RunStats) -> String {
+    let mut text = changes(
+        s.uploaded,
+        s.downloaded + s.exported,
+        s.deleted_local + s.deleted_remote,
+    );
+    let more = [
+        (s.renamed > 0).then(|| t!(ChangesRenamed, s.renamed)),
+        (s.folders > 0).then(|| t!(ChangesFolders, s.folders)),
+        (s.changed_here > 0).then(|| t!(ChangesHere, s.changed_here)),
+    ];
+    for part in more.into_iter().flatten() {
+        text.push_str(if words::lang() == wasl_proto::Lang::Ar {
+            "، "
+        } else {
+            ", "
+        });
+        text.push_str(&part);
+    }
+    text
 }
 
 fn summary_changes(s: &PlanSummary) -> String {
@@ -1731,18 +1756,24 @@ fn pairing_failure(s: &wasl_ipc::PairingStatus) -> Fail {
 }
 
 async fn device_pair(code: Option<&str>, addresses: &[String], yes: bool, json: bool) -> R<u8> {
-    use wasl_ipc::PairingStage;
     // A JSON stream has no room for a question: the agent says yes up front.
     if json && !yes {
         return Err(Fail::new(USAGE, t!(NeedsYes)));
     }
     let c = connect().await?;
-    match code {
-        None => {
-            let s = c.invite_device().await?;
-            if json {
-                pairing_line(&s)?;
-            } else {
+    let start = async {
+        Ok(match code {
+            None => Some(c.invite_device().await?),
+            Some(code) => {
+                c.join_device_at(code, addresses).await?;
+                None
+            }
+        })
+    };
+    let rest = async |invited: Option<wasl_ipc::PairingStatus>| {
+        match invited {
+            Some(s) if json => pairing_line(&s)?,
+            Some(s) => {
                 println!("{}", t!(PairShowCode));
                 println!();
                 println!("    {}", s.short_code.clone().unwrap_or_default());
@@ -1753,24 +1784,89 @@ async fn device_pair(code: Option<&str>, addresses: &[String], yes: bool, json: 
                 println!();
                 println!("{}", t!(PairCodeNext));
             }
+            None if !json => println!("{}", t!(PairReaching)),
+            None => {}
         }
-        Some(code) => {
-            c.join_device_at(code, addresses).await?;
-            if !json {
-                println!("{}", t!(PairReaching));
+        finish_pairing(&c, yes, json).await
+    };
+    let interrupted = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    one_pairing(start, rest, interrupted, cancel_open_pairing).await
+}
+
+/// How long an interrupted command waits for the answer to the request that opens a pairing.
+const START_WAIT: Duration = Duration::from_secs(5);
+
+/// One pairing, from `start` (the request that opens it) to the end of `rest`.
+async fn one_pairing<T>(
+    start: impl Future<Output = R<T>>,
+    rest: impl AsyncFnOnce(T) -> R<u8>,
+    interrupted: impl Future<Output = ()>,
+    cancel: impl AsyncFnOnce(),
+) -> R<u8> {
+    let mut start = std::pin::pin!(start);
+    let mut interrupted = std::pin::pin!(interrupted);
+    let started = tokio::select! {
+        // Ctrl+C is listened for before the request is sent.
+        biased;
+        () = &mut interrupted => {
+            // What the request opens is cancelled once it has answered. A refused one opened
+            // nothing, and one already open is another command's.
+            if !matches!(tokio::time::timeout(START_WAIT, start).await, Ok(Err(_))) {
+                cancel().await;
             }
+            return Ok(INTERRUPTED);
         }
+        started = &mut start => started?,
+    };
+    // The pairing is this command's from here on: whichever way it ends, one still open is
+    // cancelled, or no other could start until the code expires.
+    let end = tokio::select! {
+        end = rest(started) => end,
+        // As a shell reports a command ended by Ctrl+C.
+        () = interrupted => Ok(INTERRUPTED),
+    };
+    cancel().await;
+    end
+}
+
+/// Cancels the pairing if it is still open. On a connection of its own: Ctrl+C may have cut a
+/// request on the command's.
+async fn cancel_open_pairing() {
+    use wasl_ipc::PairingStage::{Confirm, Waiting};
+    let Ok(c) = async { Ok::<_, Fail>(Client::connect(&paths()?).await?) }.await else {
+        return;
+    };
+    if let Ok(s) = c.pairing_status().await
+        && matches!(s.stage, Waiting | Confirm)
+    {
+        let _ = c.cancel_pairing().await;
     }
-    let wait_for = |want: &'static [PairingStage]| {
-        let c = &c;
-        async move {
-            loop {
-                let s = c.pairing_status().await?;
-                if want.contains(&s.stage) || s.stage == PairingStage::Failed {
-                    return Ok::<_, Fail>(s);
-                }
-                tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// [`confirm`] on a thread of its own, so Ctrl+C is heard at the question. Not one of the
+/// runtime's, which it would wait for on the way out.
+async fn confirm_aside(question: String) -> R<bool> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(confirm(&question));
+    });
+    rx.await.unwrap_or(Ok(false))
+}
+
+/// The rest of [`device_pair`]: the words, the answer, and the other device's.
+async fn finish_pairing(c: &Client, yes: bool, json: bool) -> R<u8> {
+    use wasl_ipc::PairingStage;
+    let wait_for = |want: &'static [PairingStage]| async move {
+        loop {
+            let s = c.pairing_status().await?;
+            if want.contains(&s.stage) || s.stage == PairingStage::Failed {
+                return Ok::<_, Fail>(s);
             }
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
     };
     let s = wait_for(&[PairingStage::Confirm]).await?;
@@ -1789,7 +1885,7 @@ async fn device_pair(code: Option<&str>, addresses: &[String], yes: bool, json: 
         println!("    {}", s.words.join("  "));
         println!();
     }
-    let same = yes || confirm(&t!(PairWordsAsk))?;
+    let same = yes || confirm_aside(t!(PairWordsAsk).to_string()).await?;
     let s = c.confirm_pairing(same).await?;
     if !same {
         if !json {
@@ -2370,11 +2466,7 @@ async fn history(pair: Option<String>, limit: u32, json: bool) -> R<u8> {
                 .unwrap_or(&r.pair_id)
                 .to_owned(),
             out::styled(&status, tone),
-            changes(
-                r.stats.uploaded,
-                r.stats.downloaded + r.stats.exported,
-                r.stats.deleted_local + r.stats.deleted_remote,
-            ),
+            run_changes(&r.stats),
             w.as_ref().map(|w| w.text.clone()).unwrap_or_default(),
         ]);
         if let Some(d) = w.as_ref().and_then(|w| w.details.clone()) {
@@ -2918,6 +3010,35 @@ fn service_status() -> R<u8> {
 
 #[cfg(test)]
 mod tests {
+    /// A Ctrl+C that nobody listens for ends the process, and what the request opened stays open.
+    #[tokio::test]
+    async fn ctrl_c_is_heard_from_the_request_that_opens_a_pairing() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        // How the request answers, and how often the pairing is then cancelled.
+        for (opens, cancelled) in [(true, 1), (false, 0)] {
+            let (listening, cancels) = (Cell::new(false), Cell::new(0));
+            let start = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(listening.get(), "nobody hears Ctrl+C yet");
+                if opens {
+                    Ok(())
+                } else {
+                    Err(super::Fail::new(1, "already open".into()))
+                }
+            };
+            let interrupted = async {
+                listening.set(true);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let rest = async |()| panic!("an interrupted command goes no further");
+            let cancel = async || cancels.set(cancels.get() + 1);
+            let end = super::one_pairing(start, rest, interrupted, cancel).await;
+            assert_eq!(Some(super::INTERRUPTED), end.ok());
+            assert_eq!(cancelled, cancels.get(), "opens: {opens}");
+        }
+    }
+
     #[test]
     fn a_note_only_a_newer_daemon_knows_is_shown_as_it_was_sent() {
         let known = wasl_proto::Note::about("note.same_name_on_drive", &["a"], "old").words;

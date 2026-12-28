@@ -31,7 +31,7 @@ getrandom.workspace = true
 clap = { version = "4", features = ["derive"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dirs = "6"
-tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "signal"] }
 
 [dev-dependencies]
 tempfile.workspace = true

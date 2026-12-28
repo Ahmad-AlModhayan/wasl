@@ -1124,10 +1124,15 @@ impl Daemon {
                 self.emit(Event::Changed);
                 ok(())
             }
-            Request::Runs { pair_id, limit } => ok(e
+            Request::Runs {
+                pair_id,
+                limit,
+                notable,
+            } => ok(e
                 .run_history(
                     pair_id.as_deref(),
                     limit.min(1000),
+                    notable,
                     wasl_ipc::server::request_lang().unwrap_or(Lang::En),
                 )
                 .map_err(engine_err)?),
@@ -1204,9 +1209,9 @@ impl Daemon {
                 self.emit(Event::Changed);
                 ok(n)
             }
-            Request::EmptyBinExpecting { expected } => {
+            Request::EmptyBinExpecting { expected, shown } => {
                 let n = e
-                    .empty_bin_expecting(expected)
+                    .empty_bin_expecting(expected, shown.as_deref())
                     .await
                     .map_err(engine_err)?
                     .map_err(|held| {
@@ -1214,7 +1219,9 @@ impl Daemon {
                             ErrorKind::Busy,
                             "refused.bin_changed",
                             Values::default().count(u64::from(held)),
-                            format!("The bin holds {held} item(s), not {expected}; nothing was deleted"),
+                            format!(
+                                "The bin changed since {expected} item(s) were shown and holds {held}; nothing was deleted"
+                            ),
                         )
                     })?;
                 self.emit(Event::Changed);
@@ -1991,7 +1998,9 @@ fn drive_err_ref(d: &DriveError, message: String) -> RemoteError {
     }
     let kind = match d {
         DriveError::Auth { .. } => ErrorKind::Auth,
-        DriveError::Network(_) | DriveError::KeychainUnavailable(_) => ErrorKind::Network,
+        DriveError::Network(_) | DriveError::KeychainUnavailable(_) | DriveError::VaultKeysUnavailable(_) => {
+            ErrorKind::Network
+        }
         DriveError::NotFound(_) => ErrorKind::NotFound,
         _ => ErrorKind::Other,
     };

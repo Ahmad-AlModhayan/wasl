@@ -4,7 +4,10 @@ use crate::auth::{self, ClientProof, DaemonProof, Token};
 use crate::proto::{Behind, VersionRange};
 use crate::{Client, ClientError, Handler, Paths, RemoteError, Server, transport};
 use serde_json::{Value, json};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Nothing;
 
@@ -235,4 +238,133 @@ async fn a_current_client_connects_to_a_hand_built_old_daemon() {
     let c = Client::connect(&paths).await.unwrap();
     assert_eq!("0.3.9", c.daemon_version);
     assert_eq!(1, c.protocol);
+}
+
+/// Answers a client's hello with a proof made with `token`, and says whether the client went on to
+/// send its own.
+async fn answer_hello(stream: transport::BoxStream, token: &Token) -> bool {
+    let (mut reader, mut writer) = transport::split(stream);
+    let hello: Value = reader.read().await.unwrap().unwrap();
+    writer
+        .write(&DaemonProof {
+            proof: token.proof(auth::DAEMON_ROLE, hello["hello"]["nonce"].as_str().unwrap()),
+            nonce: auth::nonce().unwrap(),
+        })
+        .await
+        .unwrap();
+    let proved = reader.read::<ClientProof>().await.ok().flatten().is_some();
+    if proved {
+        writer
+            .write(&json!({"version": "test", "protocol": 2}))
+            .await
+            .unwrap();
+        let _ = reader.read::<Value>().await;
+    }
+    proved
+}
+
+/// A starting service holds the pipe before it writes its token, so a client can have read the
+/// last start's token when the service answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_read_the_last_starts_token_asks_again_with_the_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::at(dir.path());
+    Token::create(&paths.token()).unwrap();
+    let mut listener = transport::Listener::bind(&paths).unwrap();
+    let file = paths.token();
+    let service = tokio::spawn(async move {
+        let first = listener.accept().await.unwrap();
+        let token = Token::create(&file).unwrap();
+        let stale = answer_hello(first, &token).await;
+        let again = listener.accept().await.unwrap();
+        (
+            stale,
+            tokio::spawn(async move { answer_hello(again, &token).await }),
+        )
+    });
+    let c = Client::connect(&paths).await.unwrap();
+    assert_eq!("test", c.daemon_version);
+    let (stale, again) = service.await.unwrap();
+    assert!(!stale, "nothing was proven to a proof that didn't match");
+    drop(c);
+    again.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_without_the_token_is_refused_at_once_and_gets_no_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::at(dir.path());
+    Token::create(&paths.token()).unwrap();
+    let other = Token::create(&dir.path().join("other")).unwrap();
+    let mut listener = transport::Listener::bind(&paths).unwrap();
+    let impostor = tokio::spawn(async move {
+        let proved = answer_hello(listener.accept().await.unwrap(), &other).await;
+        (proved, listener)
+    });
+    let refused = Client::connect(&paths).await.err().unwrap();
+    assert!(matches!(refused, ClientError::Untrusted), "{refused:?}");
+    let (proved, mut listener) = impostor.await.unwrap();
+    assert!(!proved);
+    let asked_again = tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept());
+    assert!(asked_again.await.is_err(), "it isn't asked again");
+}
+
+/// A connection that fails every write with `0`, and has nothing to read.
+struct Failing(std::io::ErrorKind);
+
+impl tokio::io::AsyncRead for Failing {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl tokio::io::AsyncWrite for Failing {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Err(self.0.into()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+async fn shaking(stream: impl transport::Duplex + 'static) -> ClientError {
+    let dir = tempfile::tempdir().unwrap();
+    let token = Token::create(&dir.path().join("token")).unwrap();
+    let done = Client::handshake(Box::new(stream), &token, VersionRange::CURRENT).await;
+    done.err().unwrap()
+}
+
+/// Closing before the proof, however the system says it, is what a starting service does: the
+/// client asks again instead of giving up.
+#[tokio::test]
+async fn a_close_before_the_proof_is_an_early_close_however_it_is_said() {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, PermissionDenied};
+    for kind in [BrokenPipe, ConnectionReset] {
+        let e = shaking(Failing(kind)).await;
+        assert!(matches!(e, ClientError::NotRunning), "{kind:?}: {e:?}");
+    }
+    // Gone before the hello was written.
+    let (mine, theirs) = tokio::io::duplex(1024);
+    drop(theirs);
+    let e = shaking(mine).await;
+    assert!(matches!(e, ClientError::NotRunning), "{e:?}");
+    // Gone in the middle of its proof.
+    let (mine, mut theirs) = tokio::io::duplex(1024);
+    let cut = tokio::spawn(async move {
+        theirs.read_exact(&mut [0]).await.unwrap();
+        theirs.write_all(b"{\"proof\":").await.unwrap();
+    });
+    let e = shaking(mine).await;
+    assert!(matches!(e, ClientError::NotRunning), "{e:?}");
+    cut.await.unwrap();
+    // Any other failure is told as it is.
+    let e = shaking(Failing(PermissionDenied)).await;
+    assert!(matches!(e, ClientError::Io(_)), "{e:?}");
 }

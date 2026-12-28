@@ -313,6 +313,8 @@ pub(crate) struct Prepared {
     pub(crate) unreadable: Vec<String>,
     /// Entries of this device's folder the ignore rules left out ([`RunStats::ignored`]).
     pub(crate) ignored: u32,
+    /// Files renamed here because Drive renamed them ([`RunStats::renamed`]).
+    pub(crate) renamed: u32,
 }
 
 impl Prepared {
@@ -1087,7 +1089,10 @@ impl Engine {
                 Some(reason),
                 Some(summary),
                 None,
-                RunStats::default(),
+                RunStats {
+                    renamed: prepared.renamed,
+                    ..RunStats::default()
+                },
             ));
         }
         {
@@ -1203,6 +1208,7 @@ impl Engine {
         }
         let mut stats = exec.stats.lock().unwrap_or_else(|p| p.into_inner()).clone();
         stats.ignored = prepared.ignored;
+        stats.renamed = prepared.renamed;
         // Files the planner couldn't read count as items that couldn't sync.
         stats.errors = stats
             .errors
@@ -1455,11 +1461,13 @@ impl Engine {
             ));
         }
 
+        let mut renamed = 0;
         if follow_renames {
-            infos.extend(
-                self.follow_drive_renames(pair, &local, &listing.entries, &waiting)
-                    .await?,
-            );
+            let (said, moved) = self
+                .follow_drive_renames(pair, &local, &listing.entries, &waiting)
+                .await?;
+            infos.extend(said);
+            renamed = moved;
         }
         let name_rules = local.name_rules();
         let baseline = self.store.lock().load_baseline(&pair.id)?;
@@ -1947,6 +1955,7 @@ impl Engine {
             input,
             unreadable,
             ignored,
+            renamed,
         })
     }
 
@@ -1966,12 +1975,12 @@ impl Engine {
         local: &Arc<dyn LocalFs>,
         remote: &[RemoteEntry],
         drive_clashes: &[String],
-    ) -> Result<Vec<String>> {
+    ) -> Result<(Vec<String>, u32)> {
         if !matches!(
             pair.method,
             wasl_core::SyncMode::TwoWay | wasl_core::SyncMode::DownloadMirror
         ) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let baseline = self.store.lock().load_baseline(&pair.id)?;
         let name_rules = local.name_rules();
@@ -2050,7 +2059,7 @@ impl Engine {
             moves.push((b, to, e.key.clone()));
         }
         if moves.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let builder = rules_builder(pair);
         let rules_fs = local.clone();
@@ -2112,7 +2121,7 @@ impl Engine {
             done.push((b, to, key));
         }
         if done.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         // A folder Drive respelled (`Docs` → `docs`) is a new folder on a device that keeps both
         // spellings apart: remove the old one once the renames emptied it.
@@ -2152,7 +2161,8 @@ impl Engine {
                 s.remove_baseline(&pair.id, &b.key)?;
             }
         }
-        Ok(vec![format!(
+        let here = done.iter().filter(|(b, to, _)| *to != b.local_rel).count();
+        let said = vec![format!(
             "Followed {} rename(s) made on Drive: {}",
             done.len(),
             done.iter()
@@ -2160,7 +2170,8 @@ impl Engine {
                 .map(|(b, _, key)| format!("{} → {}", b.key, key))
                 .collect::<Vec<_>>()
                 .join(", ")
-        )])
+        )];
+        Ok((said, u32::try_from(here).unwrap_or(u32::MAX)))
     }
 
     fn planner_config(

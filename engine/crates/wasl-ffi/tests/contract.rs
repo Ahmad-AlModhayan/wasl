@@ -210,6 +210,15 @@ async fn the_binding_surface_runs_a_pair_end_to_end() {
             .iter()
             .any(|e| e.action == "UPLOAD")
     );
+    // A check that finds nothing is one of the runs, and not one of the notable ones.
+    let quiet = engine.sync("p".into(), Trigger::Schedule).await;
+    assert_eq!(RunStatus::Success, quiet.status, "{:?}", quiet.message);
+    assert_eq!(3, engine.runs(Some("p".into()), 10).unwrap().len());
+    let notable = engine.notable_runs(Some("p".into()), 2).unwrap();
+    assert_eq!(
+        runs.iter().map(|r| &r.id).collect::<Vec<_>>(),
+        notable.iter().map(|r| &r.id).collect::<Vec<_>>()
+    );
     // The files a run left out come worded for the screen (issue #56): none here, and a run that
     // isn't there is an error, not an empty list.
     assert!(

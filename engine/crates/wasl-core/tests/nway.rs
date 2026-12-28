@@ -600,3 +600,69 @@ fn a_file_read_right_after_it_was_saved_is_read_once_more() {
     index.apply_scan(&[seen(4_000_000_000_000)], 103_000);
     assert!(!index.needs_hash("x.txt", 5, 4_000_000_000_000));
 }
+
+#[test]
+fn the_copy_of_a_very_long_name_still_fits_on_a_disk() {
+    // #175: what is added to the name took it past 255 bytes, and the conflict stayed open.
+    let lost = Version {
+        is_dir: false,
+        deleted: false,
+        hash: Some("aa11bb22cc33".to_owned()),
+        size: 1,
+        mtime: 1,
+        vv: Default::default(),
+        author: 7,
+    };
+    let long = format!("d/a{}.txt", "م".repeat(125));
+    let key = wasl_core::nway::conflict_key(&long, &lost);
+    let name = key.strip_prefix("d/").unwrap();
+    assert!(name.len() <= 255, "{}", name.len());
+    assert!(
+        name.starts_with("aمم") && name.ends_with("م (conflict 0007 aa11bb22).txt"),
+        "{name}"
+    );
+}
+
+/// A dot early in a long name is no extension when keeping it whole leaves no room: the name is
+/// cut. One that fits stays as every version names it.
+#[test]
+fn a_long_ending_after_a_dot_is_cut_only_when_the_copy_would_not_fit() {
+    let lost = Version {
+        is_dir: false,
+        deleted: false,
+        hash: Some("aa11bb22cc33".to_owned()),
+        size: 1,
+        mtime: 1,
+        vv: Default::default(),
+        author: 7,
+    };
+    let tag = " (conflict 0007 aa11bb22)";
+    let fits = "b".repeat(220);
+    let key = wasl_core::nway::conflict_key(&format!("d/a.{fits}"), &lost);
+    assert_eq!(format!("d/a{tag}.{fits}"), key);
+
+    let long = format!("a.{}", "b".repeat(240));
+    let key = wasl_core::nway::conflict_key(&format!("d/{long}"), &lost);
+    let name = key.strip_prefix("d/").unwrap();
+    assert_eq!(format!("{}{tag}", &long[..255 - tag.len()]), name);
+
+    // The number counts too, also where only it makes the ending too long.
+    for ending in [220, 231, 240] {
+        let key = wasl_core::nway::conflict_key(&format!("d/a.{}", "b".repeat(ending)), &lost);
+        let numbered = wasl_core::nway::numbered_conflict_key(&key, 2);
+        let name = numbered.strip_prefix("d/").unwrap();
+        assert!(name.len() <= 255, "{ending}: {}", name.len());
+        assert!(name.contains(" (conflict 0007 aa11bb22 2)"), "{ending}: {name}");
+    }
+    let arabic = wasl_core::nway::conflict_key(&format!("a{}.txt", "م".repeat(125)), &lost);
+    let numbered = wasl_core::nway::numbered_conflict_key(&arabic, 99);
+    assert!(numbered.len() <= 255, "{}", numbered.len());
+    assert!(
+        numbered.ends_with("م (conflict 0007 aa11bb22 99).txt"),
+        "{numbered}"
+    );
+    assert_eq!(
+        "d/f (conflict 0007 aa11bb22 2).txt",
+        wasl_core::nway::numbered_conflict_key("d/f (conflict 0007 aa11bb22).txt", 2)
+    );
+}
