@@ -440,6 +440,11 @@ pub enum Request {
     /// nothing rather than emptying blind.
     EmptyBinExpecting {
         expected: u32,
+        /// The ids of the items shown ([`BinEntry`]'s), all of them: one in the bin that isn't
+        /// named refuses the request as a wrong count does. None from an app that sends the
+        /// count alone, and a daemon from before this reads only the count.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shown: Option<Vec<String>>,
     },
     /// The person's own folders a new synced folder could take now, as a list of
     /// [`SuggestedFolder`]: those that exist and break no pair rule.

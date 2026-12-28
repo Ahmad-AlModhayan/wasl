@@ -592,10 +592,20 @@ impl Client {
     pub async fn empty_bin(&self) -> Result<u32, ClientError> {
         self.call(Request::EmptyBin).await
     }
+    /// [`Client::empty_bin`] only while the bin holds the items `shown` (by id) and no other.
+    pub async fn empty_bin_shown(&self, shown: Vec<String>) -> Result<u32, ClientError> {
+        let expected = u32::try_from(shown.len()).unwrap_or(u32::MAX);
+        self.call(Request::EmptyBinExpecting {
+            expected,
+            shown: Some(shown),
+        })
+        .await
+    }
     /// [`Client::empty_bin`] only while the bin holds `expected` items
     /// ([`Request::EmptyBinExpecting`]).
     pub async fn empty_bin_expecting(&self, expected: u32) -> Result<u32, ClientError> {
-        self.call(Request::EmptyBinExpecting { expected }).await
+        self.call(Request::EmptyBinExpecting { expected, shown: None })
+            .await
     }
     pub async fn suggested_folders(&self) -> Result<Vec<SuggestedFolder>, ClientError> {
         self.call(Request::SuggestedFolders).await

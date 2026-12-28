@@ -1204,9 +1204,9 @@ impl Daemon {
                 self.emit(Event::Changed);
                 ok(n)
             }
-            Request::EmptyBinExpecting { expected } => {
+            Request::EmptyBinExpecting { expected, shown } => {
                 let n = e
-                    .empty_bin_expecting(expected)
+                    .empty_bin_expecting(expected, shown.as_deref())
                     .await
                     .map_err(engine_err)?
                     .map_err(|held| {
@@ -1214,7 +1214,9 @@ impl Daemon {
                             ErrorKind::Busy,
                             "refused.bin_changed",
                             Values::default().count(u64::from(held)),
-                            format!("The bin holds {held} item(s), not {expected}; nothing was deleted"),
+                            format!(
+                                "The bin changed since {expected} item(s) were shown and holds {held}; nothing was deleted"
+                            ),
                         )
                     })?;
                 self.emit(Event::Changed);

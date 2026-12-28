@@ -2383,7 +2383,23 @@ async fn a_bin_that_changed_since_it_was_shown_is_not_emptied() {
     );
     assert_eq!(2, c.bin_entries(None).await.unwrap().len(), "nothing is deleted");
 
-    assert_eq!(2, c.empty_bin_expecting(2).await.unwrap());
+    // As many as were shown, but not the same ones: one went and another came.
+    let ids: Vec<String> = c
+        .bin_entries(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|b| b.entry.id)
+        .collect();
+    let shown = |shown: [&str; 2]| {
+        let request = serde_json::json!({"op": "empty_bin_expecting", "expected": 2, "shown": shown});
+        c.call::<u32>(serde_json::from_value(request).unwrap())
+    };
+    let refused = shown([&ids[0], "gone-since"]).await.unwrap_err();
+    assert_eq!(Some(ErrorKind::Busy), refused.kind(), "{refused}");
+    assert_eq!(2, c.bin_entries(None).await.unwrap().len(), "nothing is deleted");
+
+    assert_eq!(2, shown([&ids[0], &ids[1]]).await.unwrap());
     assert!(c.bin_entries(None).await.unwrap().is_empty());
     c.shutdown().await.unwrap();
 }

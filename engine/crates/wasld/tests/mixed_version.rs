@@ -375,7 +375,10 @@ async fn the_previous_releases_daemon_is_not_asked_what_it_cannot_read() {
         },
         Request::PreviewProgress { id: id() },
         Request::CancelPreview { id: id() },
-        Request::EmptyBinExpecting { expected: 0 },
+        Request::EmptyBinExpecting {
+            expected: 0,
+            shown: None,
+        },
         Request::SuggestedFolders,
         Request::SyncthingFolder {
             folder: old.folder.display().to_string(),

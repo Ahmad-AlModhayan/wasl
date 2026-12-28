@@ -858,7 +858,14 @@ impl Engine {
     /// [`Engine::empty_bin`] only while the bin still holds the `expected` number of items: what
     /// the person was shown. One read decides and names what is deleted, so a file binned while
     /// it empties stays. `Ok(Err(count))`, with nothing deleted, when the bin holds `count`.
-    pub async fn empty_bin_expecting(&self, expected: u32) -> Result<std::result::Result<u32, u32>> {
+    ///
+    /// `shown` names those items, when the caller can: a count alone misses one that came as
+    /// another went. An item that isn't among them keeps everything.
+    pub async fn empty_bin_expecting(
+        &self,
+        expected: u32,
+        shown: Option<&[String]>,
+    ) -> Result<std::result::Result<u32, u32>> {
         let ids: Vec<String> = self
             .store
             .lock()
@@ -867,7 +874,11 @@ impl Engine {
             .map(|b| b.entry.id)
             .collect();
         let held = u32::try_from(ids.len()).unwrap_or(u32::MAX);
-        if held != expected {
+        let unseen = shown.is_some_and(|shown| {
+            let shown: std::collections::HashSet<&String> = shown.iter().collect();
+            ids.iter().any(|id| !shown.contains(id))
+        });
+        if held != expected || unseen {
             return Ok(Err(held));
         }
         Ok(Ok(self.delete_bin_forever(&ids).await?))
