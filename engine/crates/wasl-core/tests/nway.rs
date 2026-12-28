@@ -600,3 +600,22 @@ fn a_file_read_right_after_it_was_saved_is_read_once_more() {
     index.apply_scan(&[seen(4_000_000_000_000)], 103_000);
     assert!(!index.needs_hash("x.txt", 5, 4_000_000_000_000));
 }
+
+#[test]
+fn the_copy_of_a_very_long_name_still_fits_on_a_disk() {
+    // #175: what is added to the name took it past 255 bytes, and the conflict stayed open.
+    let lost = Version {
+        is_dir: false,
+        deleted: false,
+        hash: Some("aa11bb22cc33".to_owned()),
+        size: 1,
+        mtime: 1,
+        vv: Default::default(),
+        author: 7,
+    };
+    let long = format!("d/a{}.txt", "م".repeat(125));
+    let key = wasl_core::nway::conflict_key(&long, &lost);
+    let name = key.strip_prefix("d/").unwrap();
+    assert!(name.len() <= 255, "{}", name.len());
+    assert!(name.starts_with("aمم") && name.ends_with("م (conflict 0007 aa11bb22).txt"), "{name}");
+}

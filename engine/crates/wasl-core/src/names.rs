@@ -304,5 +304,15 @@ fn conflict_name_with(name: &str, device: &str, stamp: &str) -> String {
     };
     // device and stamp come from settings and the clock, not from a checked file name
     let (device, stamp) = (map_chars(device), map_chars(stamp));
-    format!("{base} (conflicted copy from {device}, {stamp}){ext}")
+    with_added(base, &format!(" (conflicted copy from {device}, {stamp})"), ext)
+}
+
+/// `base`, `added` and `ext` as one name within [`MAX_NAME_BYTES`]: only `base` is cut, between
+/// characters, so what tells the copy apart and its extension stay whole.
+pub(crate) fn with_added(base: &str, added: &str, ext: &str) -> String {
+    let mut end = base.len().min(MAX_NAME_BYTES.saturating_sub(added.len() + ext.len()));
+    while !base.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{added}{ext}", &base[..end])
 }

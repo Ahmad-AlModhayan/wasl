@@ -446,10 +446,8 @@ pub fn conflict_key(key: &str, loser: &Version) -> String {
     };
     let content = loser.hash.as_deref().map_or("0", |h| h.get(..8).unwrap_or(h));
     let tag = format!("{:04x} {content}", loser.author & 0xffff);
-    let file = match ext {
-        Some(e) => format!("{stem} (conflict {tag}).{e}"),
-        None => format!("{stem} (conflict {tag})"),
-    };
+    let ext = ext.map_or_else(String::new, |e| format!(".{e}"));
+    let file = crate::names::with_added(stem, &format!(" (conflict {tag})"), &ext);
     match dir {
         Some(d) => format!("{d}/{file}"),
         None => file,

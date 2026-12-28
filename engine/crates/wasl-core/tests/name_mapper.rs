@@ -369,3 +369,19 @@ fn a_mapped_name_is_seen_to_stand_for_another() {
         assert!(!may_stand_for_another(plain), "{plain}");
     }
 }
+
+#[test]
+fn a_conflict_copy_of_a_very_long_name_still_fits_on_a_disk() {
+    // #175: what is added to the name took it past 255 bytes, and the conflict stayed open. Two
+    // bytes to a letter, so the cut has to land between letters.
+    let long = format!("a{}.docx", "م".repeat(124));
+    let first = conflict_name(&long, "Pixel", "2026-09-30 14-03");
+    let second = wasl_core::names::numbered_conflict_name(&long, "Pixel", "2026-09-30 14-03", 2);
+    for (name, end) in [
+        (&first, "م (conflicted copy from Pixel, 2026-09-30 14-03).docx"),
+        (&second, "م (conflicted copy from Pixel, 2026-09-30 14-03, 2).docx"),
+    ] {
+        assert!(name.len() <= 255 && name.len() >= 253, "{}: {name}", name.len());
+        assert!(name.starts_with("aمم") && name.ends_with(end), "{name}");
+    }
+}
