@@ -1436,6 +1436,7 @@ impl Devices {
         // A full answer had no room for more, and one from beyond the home network leaves out the
         // folders kept to it.
         let all = self.on_lan(link) && offers.len() < wasl_net::peer::MAX_OFFERS;
+        self.note_who_has(peer, &offers, all);
         let offers: Vec<NewOffer> = offers
             .into_iter()
             .take(wasl_net::peer::MAX_OFFERS)
@@ -1465,6 +1466,26 @@ impl Devices {
             self.changed();
         }
         Ok(changed)
+    }
+
+    /// What `peer` offers is all it syncs with this device, folders of both included: notes which of this
+    /// device's folders are not there, or are again. `all`: the answer left none out.
+    fn note_who_has(&self, peer: DeviceId, offers: &[wasl_net::Offer], all: bool) {
+        let shares = self.store.lock().shares_offered_to(&peer.to_string());
+        let mut new = false;
+        for share in shares
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|(_, s)| ShareId::from_hex(s))
+        {
+            let has = offers.iter().any(|o| o.share == share);
+            if has || all {
+                new |= self.without.note(share, peer, has);
+            }
+        }
+        if new {
+            self.changed();
+        }
     }
 
     /// Asks the member at the other end of `link` what it is and keeps the answer. One from an

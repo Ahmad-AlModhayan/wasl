@@ -995,10 +995,8 @@ pub fn with_other_way(
     let note = words::render(key, &values, lang, None, &[], &mut |_| {});
     waits_with(&mut status, &note, only_devices, lang);
     // The refusal is why that device isn't there, so "when it is back online" would be wrong.
-    let gone = status.words.key == "folder.waiting_device" || status.words.key == "folder.cant_reach_device";
-    if which == OtherWay::RefusedThere && gone && status.words.values.device.as_deref() == Some(device) {
-        status.words = note.clone();
-        status.short = Some(short_words(&status, lang));
+    if which == OtherWay::RefusedThere {
+        instead_of_away(&mut status, &note, Some(device), lang);
     }
     status.route_note = Some(note);
     status
@@ -1009,6 +1007,15 @@ pub fn with_other_way(
 fn nothing_holds(status: &FolderStatus) -> bool {
     let first = status.wait == Some(WaitReason::Schedule) && status.blocker.is_none();
     status.state == FolderState::Synced || (status.state == FolderState::Waiting && first)
+}
+
+/// A folder that waits for a device to be back online (for `device`, when given) waits with `note` instead.
+fn instead_of_away(status: &mut FolderStatus, note: &Rendered, device: Option<&str>, lang: Lang) {
+    let away = ["folder.waiting_device", "folder.cant_reach_device"].contains(&status.words.key.as_str());
+    if away && device.is_none_or(|d| status.words.values.device.as_deref() == Some(d)) {
+        status.words = note.clone();
+        status.short = Some(short_words(status, lang));
+    }
 }
 
 /// A folder that syncs only between devices and would read synced, or waits for its first sync, waits with
@@ -1043,8 +1050,9 @@ pub fn with_not_there(
 ) -> FolderStatus {
     if let Some(device) = device {
         let values = Values::default().folder(status.name.clone()).device(device);
-        let note = words::render("folder.not_there_yet", &values, lang, None, &[], &mut |_| {});
+        let note = words::render("folder.not_there", &values, lang, None, &[], &mut |_| {});
         waits_with(&mut status, &note, only_devices, lang);
+        instead_of_away(&mut status, &note, None, lang);
     }
     status
 }
@@ -2066,11 +2074,11 @@ mod tests {
             (s.state, s.wait)
         );
         assert_eq!(
-            "Laptop doesn't sync Photos with this device yet. Open Wasl there to add it.",
+            "Laptop doesn't sync Photos with this device. Open Wasl there to add the folder, or to choose this device for it.",
             s.words.text
         );
         assert_eq!(
-            "Laptop لا يزامن Photos مع هذا الجهاز بعد. افتح وصل هناك لإضافته.",
+            "Laptop لا يزامن Photos مع هذا الجهاز. افتح وصل هناك لإضافة المجلد، أو لاختيار هذا الجهاز له.",
             s.in_lang(Lang::Ar).words.text
         );
         assert_eq!(FolderState::Synced, offered(None, true).state);
@@ -2089,11 +2097,14 @@ mod tests {
         };
         let on = DevicePresence::Online;
         assert_eq!("folder.waiting_schedule", first(None, on, None));
-        assert_eq!("folder.not_there_yet", first(None, on, Some("Laptop")));
+        assert_eq!("folder.not_there", first(None, on, Some("Laptop")));
         assert_eq!(
             "folder.waiting_device",
             first(None, DevicePresence::LastSeen, None)
         );
+        // It said so before it went away: "when it is back online" would promise too much.
+        let gone = DevicePresence::LastSeen;
+        assert_eq!("folder.not_there", first(None, gone, Some("Laptop")));
         let held = first(Some(Blocker::Offline), DevicePresence::LastSeen, Some("Laptop"));
         assert_eq!("folder.waiting_no_network", held);
     }
