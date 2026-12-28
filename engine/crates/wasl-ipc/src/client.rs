@@ -56,6 +56,10 @@ impl ClientError {
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, RemoteError>>>>>;
 
+/// How often [`Client::connect`] asks a service that closes before answering, and how long apart.
+const CONNECT_TRIES: u32 = 10;
+const CONNECT_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// One authenticated connection. Calls may run concurrently; events go to the receiver from
 /// [`Client::subscribe`].
 pub struct Client {
@@ -85,11 +89,22 @@ impl Client {
     /// client from another release.
     #[doc(hidden)]
     pub async fn connect_with_range(paths: &Paths, range: VersionRange) -> Result<Client, ClientError> {
-        let token = Token::read(&paths.token()).map_err(|_| ClientError::NotRunning)?;
-        let stream = transport::connect(paths)
-            .await
-            .map_err(|_| ClientError::NotRunning)?;
-        Client::handshake(stream, &token, range).await
+        // A service that is starting can close a connection before it has said anything. That
+        // proves nothing either way, so ask again for a moment. A wrong proof is refused at once.
+        let mut tries = 0;
+        loop {
+            let token = Token::read(&paths.token()).map_err(|_| ClientError::NotRunning)?;
+            let stream = transport::connect(paths)
+                .await
+                .map_err(|_| ClientError::NotRunning)?;
+            tries += 1;
+            match Client::handshake(stream, &token, range).await {
+                Err(ClientError::NotRunning) if tries < CONNECT_TRIES => {
+                    tokio::time::sleep(CONNECT_PAUSE).await;
+                }
+                done => return done,
+            }
+        }
     }
 
     async fn handshake(
@@ -102,7 +117,8 @@ impl Client {
         writer
             .write(&Opening::Hello(Hello::offering(ours, mine.clone())))
             .await?;
-        let theirs: DaemonProof = reader.read().await?.ok_or(ClientError::Untrusted)?;
+        // Closed with no proof given: nobody to trust or mistrust yet, and nothing more is sent.
+        let theirs: DaemonProof = reader.read().await?.ok_or(ClientError::NotRunning)?;
         if !token.verify(auth::DAEMON_ROLE, &mine, &theirs.proof) {
             return Err(ClientError::Untrusted);
         }

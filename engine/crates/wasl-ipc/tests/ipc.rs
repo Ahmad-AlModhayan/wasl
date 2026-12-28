@@ -494,3 +494,26 @@ async fn a_failure_carries_its_entry_in_the_asked_language() {
     assert!(old.entry.is_none());
     let _ = ClientError::Remote(old);
 }
+
+/// A service that is starting can close a connection before saying anything. That proves nothing
+/// about who it is, so it is not reported as a stranger: the client asks again, then says it isn't
+/// there. A wrong proof is still refused (the test above).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_closed_before_any_proof_is_tried_again_and_is_not_a_stranger() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::at(dir.path());
+    Token::create(&paths.token()).unwrap();
+    let mut listener = wasl_ipc::transport::Listener::bind(&paths).unwrap();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = accepted.clone();
+    tokio::spawn(async move {
+        while let Ok(stream) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            let (mut reader, _writer) = wasl_ipc::transport::split(stream);
+            let _ = reader.read::<serde_json::Value>().await;
+        }
+    });
+    let r = Client::connect(&paths).await;
+    assert!(matches!(r, Err(ClientError::NotRunning)), "{:?}", r.err());
+    assert!(accepted.load(Ordering::SeqCst) > 1, "tried again");
+}
