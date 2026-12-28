@@ -1,7 +1,7 @@
 //! The recycle bin index: every file Wasl deleted or overwrote, on either side, for 30 days
 //! (SRS FR-F5). The files themselves sit in the local bin folder or in Drive's own bin.
 
-use crate::{Pair, Result, Store, StoreError, to_i64, to_u64};
+use crate::{Pair, Result, StorageMode, Store, to_i64, to_u64};
 use rusqlite::{OptionalExtension, Row, params};
 
 pub use wasl_proto::store::{BinEntry, BinSide, NewBinEntry};
@@ -39,8 +39,16 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<BinEntry> {
     })
 }
 
-fn removed_pair(json: &str) -> Result<Pair> {
-    serde_json::from_str(json).map_err(|e| StoreError::Corrupt(format!("a removed pair: {e}")))
+const REMOVED: &str = "id, name, local_root, storage_mode";
+
+/// What is kept of a removed pair: enough to put a file back, with the defaults for the rest.
+fn removed_pair(r: &Row<'_>) -> rusqlite::Result<Pair> {
+    let (id, name, root): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+    let mut pair = Pair::new(&id, &name, &root);
+    if r.get::<_, String>(3)? == StorageMode::Saf.as_str() {
+        pair.storage_mode = StorageMode::Saf;
+    }
+    Ok(pair)
 }
 
 impl Store {
@@ -107,29 +115,29 @@ impl Store {
         Ok(())
     }
 
-    /// The pair a bin entry belongs to, also after it was removed.
+    /// The pair a bin entry belongs to. Of a removed one only the id, the name and the folder.
     pub fn bin_pair(&self, pair_id: &str) -> Result<Option<Pair>> {
         if let Some(pair) = self.get_pair(pair_id)? {
             return Ok(Some(pair));
         }
-        self.conn
+        Ok(self
+            .conn
             .query_row(
-                "SELECT pair_json FROM removed_pairs WHERE id = ?1",
+                &format!("SELECT {REMOVED} FROM removed_pairs WHERE id = ?1"),
                 [pair_id],
-                |r| r.get::<_, String>(0),
+                removed_pair,
             )
-            .optional()?
-            .map(|json| removed_pair(&json))
-            .transpose()
+            .optional()?)
     }
 
-    /// The removed pairs that may still have files in the bin.
+    /// The removed pairs that have files in the bin ([`Store::bin_pair`]).
     pub fn removed_pairs(&self) -> Result<Vec<Pair>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT pair_json FROM removed_pairs WHERE id NOT IN (SELECT id FROM pairs) ORDER BY id",
-        )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        rows.map(|json| removed_pair(&json?)).collect()
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {REMOVED} FROM removed_pairs
+             WHERE id IN (SELECT pair_id FROM trash) AND id NOT IN (SELECT id FROM pairs) ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([], removed_pair)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Forgets the removed pairs that have nothing in the bin any more. Not done as the last entry
@@ -142,10 +150,12 @@ impl Store {
         Ok(())
     }
 
-    /// Whether files in the bin may belong to this pair: it is synced, or was removed with files there.
+    /// Whether files in the bin may belong to this pair: it is synced, was removed, or is listed there.
     pub fn bin_knows_pair(&self, pair_id: &str) -> Result<bool> {
         Ok(self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pairs WHERE id = ?1) OR EXISTS (SELECT 1 FROM removed_pairs WHERE id = ?1)",
+            "SELECT EXISTS (SELECT 1 FROM pairs WHERE id = ?1)
+                 OR EXISTS (SELECT 1 FROM removed_pairs WHERE id = ?1)
+                 OR EXISTS (SELECT 1 FROM trash WHERE pair_id = ?1)",
             [pair_id],
             |r| r.get(0),
         )?)

@@ -452,26 +452,40 @@ fn what_a_removed_pair_left_in_this_devices_bin_stays() {
     s.add_to_bin(&binned("1", "a.txt", BinSide::Local, 1)).unwrap();
     // Drive holds its own bin, and the account may be signed out next.
     s.add_to_bin(&binned("2", "b.txt", BinSide::Drive, 2)).unwrap();
-    let before = s.get_pair("p").unwrap();
+    let before = s.get_pair("p").unwrap().unwrap();
     s.delete_pair("p").unwrap();
     s.delete_pair("q").unwrap();
-    let ids: Vec<String> = s
-        .bin_entries(None)
-        .unwrap()
-        .into_iter()
-        .map(|b| b.entry.id)
-        .collect();
-    assert_eq!(vec!["1"], ids);
-    assert_eq!(before, s.bin_pair("p").unwrap());
-    assert!(s.bin_knows_pair("p").unwrap());
-    assert_eq!(vec![before.clone().unwrap()], s.removed_pairs().unwrap());
-    // A pair with nothing in the bin leaves nothing.
+    let ids = |s: &Store| -> Vec<String> {
+        let bin = s.bin_entries(None).unwrap();
+        bin.into_iter().map(|b| b.entry.id).collect()
+    };
+    assert_eq!(vec!["1"], ids(&s));
+    // Its place is kept, and nothing of its account or its Drive folder.
+    let kept = s.bin_pair("p").unwrap().unwrap();
+    assert_eq!(
+        (&before.name, &before.local_root, before.storage_mode),
+        (&kept.name, &kept.local_root, kept.storage_mode)
+    );
+    assert_eq!((None, None), (kept.account_id, kept.drive_folder_id));
+    let removed =
+        |s: &Store| -> Vec<String> { s.removed_pairs().unwrap().into_iter().map(|p| p.id).collect() };
+    assert_eq!(vec!["p"], removed(&s), "only one with files in the bin");
+
+    // A file that was on its way to the bin as its pair went still has its place.
+    s.add_to_bin(&binned("3", "late.txt", BinSide::Local, 3)).unwrap();
+    let mut late = binned("4", "late.txt", BinSide::Local, 4);
+    late.pair_id = "q".into();
+    s.add_to_bin(&late).unwrap();
+    assert_eq!(vec!["p", "q"], removed(&s));
+    s.remove_from_bin("4").unwrap();
+    s.forget_removed_pairs().unwrap();
     assert_eq!(None, s.bin_pair("q").unwrap());
     assert!(!s.bin_knows_pair("q").unwrap());
+
     // The same pair again, as from a backup: the synced one counts, and its bin is its own.
-    s.create_pair(before.as_ref().unwrap()).unwrap();
-    assert!(s.removed_pairs().unwrap().is_empty());
-    assert_eq!(1, s.bin_entries(Some("p")).unwrap().len());
+    s.create_pair(&before).unwrap();
+    assert!(removed(&s).is_empty());
+    assert_eq!(2, s.bin_entries(Some("p")).unwrap().len());
 }
 
 // ---------------------------------------------------------------- settings

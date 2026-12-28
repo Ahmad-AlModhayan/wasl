@@ -712,6 +712,12 @@ impl Engine {
         let pair = self.bin_pair(&b.entry.pair_id)?;
         match b.entry.side {
             BinSide::Local => {
+                // A folder Wasl no longer syncs may be deleted since: it is made again. Only it, so
+                // nothing is put where a drive that isn't connected would be.
+                if pair.storage_mode == wasl_store::StorageMode::Files && self.pair(&b.entry.pair_id).is_err()
+                {
+                    let _ = std::fs::create_dir(&pair.local_root);
+                }
                 let fs = self.env.local_fs(&pair)?;
                 let rel = self.local_rel_of(&pair, &b.entry.key)?;
                 // It may hold an edit that was never synced.
@@ -804,6 +810,10 @@ impl Engine {
                         .await?;
                 }
                 BinSide::Drive => {
+                    // Of a removed pair, only this device's bin is Wasl's.
+                    let Ok(pair) = self.pair(&b.entry.pair_id) else {
+                        continue;
+                    };
                     if let Some(id) = &b.entry.remote_file_id {
                         self.env.remote(&pair)?.trash(id).await?;
                         self.store.lock().add_to_bin(&NewBinEntry {
@@ -817,31 +827,52 @@ impl Engine {
         Ok(())
     }
 
-    /// Irreversible: removes the files for good (Drive files leave Drive's bin too).
+    /// Irreversible: removes the files for good (Drive files leave Drive's bin too). One that can't
+    /// go now (in use, or its account can't be reached) stays listed and keeps no other: the first
+    /// such error is returned at the end.
     pub async fn delete_bin_forever(&self, ids: &[String]) -> Result<u32> {
         let mut n = 0;
+        let mut failed = None;
+        let mut unreachable = std::collections::HashSet::new();
         for id in ids {
             let Some(b) = self.store.lock().bin_entry(id)? else {
                 continue;
             };
-            if let Ok(pair) = self.bin_pair(&b.entry.pair_id) {
-                match b.entry.side {
-                    BinSide::Local => {
-                        let fs = self.env.local_fs(&pair)?;
-                        let loc = b.entry.location.clone();
-                        blocking(&fs, move |fs| fs.purge_from_bin(&loc)).await?;
-                    }
-                    BinSide::Drive => {
-                        if let Some(rid) = &b.entry.remote_file_id {
-                            self.env.remote(&pair)?.delete_permanently(rid).await?;
-                        }
-                    }
+            // Drive isn't asked again for each of a pair's files once it couldn't be reached.
+            let on_drive = b.entry.side == BinSide::Drive;
+            if on_drive && unreachable.contains(&b.entry.pair_id) {
+                continue;
+            }
+            if let Err(e) = self.delete_binned(&b.entry).await {
+                if on_drive {
+                    unreachable.insert(b.entry.pair_id.clone());
                 }
+                failed.get_or_insert(e);
+                continue;
             }
             self.store.lock().remove_from_bin(id)?;
             n += 1;
         }
-        Ok(n)
+        failed.map_or(Ok(n), Err)
+    }
+
+    async fn delete_binned(&self, e: &NewBinEntry) -> Result<()> {
+        let Ok(pair) = self.bin_pair(&e.pair_id) else {
+            return Ok(());
+        };
+        match e.side {
+            BinSide::Local => {
+                let fs = self.env.local_fs(&pair)?;
+                let loc = e.location.clone();
+                blocking(&fs, move |fs| fs.purge_from_bin(&loc)).await?;
+            }
+            BinSide::Drive => {
+                if let Some(rid) = &e.remote_file_id {
+                    self.env.remote(&pair)?.delete_permanently(rid).await?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn empty_bin(&self) -> Result<u32> {

@@ -39,7 +39,7 @@ async fn it_is_listed_under_the_folders_name_and_goes_back_where_it_was() {
     assert!(r.failed.is_empty(), "{:?}", r.failed);
     assert_eq!(Some("v0".to_owned()), w.read("docs/a.txt"));
 
-    // The file that was in its place waits in the bin, and Undo swaps them again.
+    // The file that was in its place waits in the bin. Undo takes the restored one back there too.
     assert_eq!(1, in_bin(&w).len());
     w.engine.undo_bin_restore(&r.restored).await.unwrap();
     assert_eq!(None, w.read("docs/a.txt"));
@@ -79,6 +79,45 @@ async fn its_time_ends_as_for_any_other() {
     assert!(kept.is_none(), "nothing is left of the folder");
 }
 
+#[tokio::test]
+async fn it_goes_back_also_when_its_folder_was_deleted_since() {
+    let w = removed().await;
+    std::fs::remove_dir_all(&w.env.root).unwrap();
+    let r = w.engine.restore_bin_entries(&in_bin(&w)).await.unwrap();
+    assert!(r.failed.is_empty(), "{:?}", r.failed);
+    assert_eq!(Some("v0".to_owned()), w.read("docs/a.txt"));
+}
+
+/// One file that can't be deleted now keeps no other in the bin, and stays listed.
+#[tokio::test]
+async fn one_that_cannot_go_holds_up_no_other() {
+    for purge in [false, true] {
+        let w = World::new();
+        for name in ["a.txt", "b.txt"] {
+            w.write(name, "v0");
+        }
+        w.sync().await;
+        for name in ["a.txt", "b.txt"] {
+            w.put_drive(name, "v1");
+        }
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+        w.engine.store().lock().delete_pair(&w.pair_id).unwrap();
+        let bin = w.engine.store().lock().bin_entries(None).unwrap();
+        // A folder in the place of the first one's file: it can't be deleted as a file.
+        let stuck = w.env.bin.join(&bin[0].entry.location);
+        std::fs::remove_file(&stuck).unwrap();
+        std::fs::create_dir(&stuck).unwrap();
+        if purge {
+            w.clock.advance(31 * DAY);
+            assert_eq!(1, w.engine.purge_expired_bin().await.unwrap());
+        } else {
+            assert!(w.engine.empty_bin().await.is_err(), "it says that not all went");
+        }
+        assert_eq!(vec![bin[0].entry.id.clone()], in_bin(&w));
+        assert_eq!(1, files(&w));
+    }
+}
+
 /// Before #205 the list went with the folder and its files stayed, named by nothing.
 #[tokio::test]
 async fn files_an_earlier_version_left_behind_go_when_their_time_is_over() {
@@ -95,13 +134,14 @@ async fn files_an_earlier_version_left_behind_go_when_their_time_is_over() {
     let imported = place("gone", &format!("{}_import_b.txt", now - 31 * DAY));
     let recent = place("gone", &format!("{}_1_c.txt", now - 29 * DAY));
     let unknown = place("gone", "note.txt");
+    let year = place("gone", "2024_report.txt");
     let ours = place(&w.pair_id, &format!("{}_0_d.txt", now - 31 * DAY));
     let only_old = place("gone-too", &format!("{}_0_e.txt", now - 31 * DAY));
 
     w.engine.purge_expired_bin().await.unwrap();
     assert!(!old.exists() && !imported.exists() && !only_old.parent().unwrap().exists());
     assert!(
-        recent.exists() && unknown.exists(),
+        recent.exists() && unknown.exists() && year.exists(),
         "too young, or not named by the bin"
     );
     assert!(

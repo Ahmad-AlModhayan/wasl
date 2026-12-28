@@ -250,7 +250,11 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
                         ('19a-1', 'docs/b.md', 'docs/b.md', 'added', 0, 3, 2, 'none', 'skipped_changed');
              INSERT INTO device_notes (device_id, known) VALUES ('WASL-0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV', 1);
              INSERT INTO received_offers (share, from_device, name, files, bytes, first_seen, state)
-                 VALUES ('ab', 'WASL-0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV', 'Photos', 2, 10, 7, 'new');",
+                 VALUES ('ab', 'WASL-0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV', 'Photos', 2, 10, 7, 'new');
+             INSERT INTO trash (id, pair_id, side, key, reason, location, version_no, deleted_at, expires_at, size,
+                                account_id, remote_file_id, display_name, pair_name)
+                 VALUES ('b1', 'p', 'local', 'docs/a.md', 'OVERWRITTEN', '1_0_a.md', 3, 4, 5, 6, NULL, NULL, 'a.md', 'Notes'),
+                        ('b2', 'p', 'drive', 'docs/b.md', 'DELETED', '', 1, 7, 8, 9, 'me', 'r2', 'b.md', 'Notes');",
         )
         .unwrap();
         (dump(&conn), changeset_rows(&conn))
@@ -326,10 +330,9 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
         );
     }
     // Schema v21 keeps the bin when its folder is removed: the same rows in a table without the reference.
-    assert_eq!(
-        before.remove("trash").unwrap().1,
-        after.remove("trash").unwrap().1
-    );
+    let kept = after.remove("trash").unwrap().1;
+    assert_eq!(2, kept.len());
+    assert_eq!(before.remove("trash").unwrap().1, kept);
     assert!(after.remove("removed_pairs").unwrap().1.is_empty());
     // Schema v16 adds pairs.ordered_rules (NULL for every pair stored before it), and v17
     // adds pairs.find_by: automatic for every pair from before it, the rest as it was.
