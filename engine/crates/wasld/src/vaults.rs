@@ -257,6 +257,8 @@ pub enum NoKeys {
     Locked,
     /// The keychain holds something that is not this vault's keys.
     Damaged(String),
+    /// The keychain can't be read this time.
+    Unavailable(String),
 }
 
 /// The vaults of this computer.
@@ -339,7 +341,11 @@ impl Vaults {
             return *known;
         }
         // First time since the start: read once, wipe at once, remember the answer.
-        let present = self.keychain.get(id).map(Zeroizing::new).is_some();
+        // A read that failed says nothing about the entry: the next look reads again.
+        let Ok(stored) = self.keychain.read(id) else {
+            return false;
+        };
+        let present = stored.map(Zeroizing::new).is_some();
         self.set_unlocked(id, present);
         present
     }
@@ -401,7 +407,8 @@ impl Vaults {
             .ok()
             .flatten()
             .ok_or(NoKeys::Unknown)?;
-        let stored = self.keychain.get(id).map(Zeroizing::new);
+        let stored = self.keychain.read(id).map_err(NoKeys::Unavailable)?;
+        let stored = stored.map(Zeroizing::new);
         self.set_unlocked(id, stored.is_some());
         let stored = stored.ok_or(NoKeys::Locked)?;
         let damaged = |why: &str| NoKeys::Damaged(why.to_owned());
@@ -985,6 +992,10 @@ impl Vaults {
             Err(NoKeys::Damaged(why)) => Err(EngineError::Locked(format!(
                 "The vault's keys on this computer can't be used ({why}). Lock the vault and unlock it again."
             ))),
+            // Passes by itself: the pair waits and tries again.
+            Err(NoKeys::Unavailable(why)) => {
+                Err(EngineError::Drive(wasl_drive::DriveError::KeychainUnavailable(why)))
+            }
         }
     }
 
@@ -1025,6 +1036,7 @@ impl Vaults {
                     "The vault's keys on this computer can't be used ({why}). Lock the vault and unlock it again."
                 ),
             )),
+            Err(NoKeys::Unavailable(why)) => Err(drive_err(wasl_drive::DriveError::KeychainUnavailable(why))),
         }
     }
 }

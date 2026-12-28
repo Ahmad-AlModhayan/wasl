@@ -982,6 +982,54 @@ async fn showing_whether_a_vault_is_unlocked_does_not_read_its_keys_each_time() 
     assert_eq!(before + 1, gets());
 }
 
+/// A keychain that can't be read while `failing` is set.
+#[derive(Default)]
+struct FailingSecrets {
+    inner: MemorySecrets,
+    failing: std::sync::atomic::AtomicBool,
+}
+
+impl Secrets for FailingSecrets {
+    fn get(&self, account: &str) -> Option<String> {
+        self.read(account).ok().flatten()
+    }
+    fn read(&self, account: &str) -> Result<Option<String>, String> {
+        if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("the service did not answer".into());
+        }
+        self.inner.read(account)
+    }
+    fn set(&self, account: &str, secret: &str) -> Result<(), String> {
+        self.inner.set(account, secret)
+    }
+    fn remove(&self, account: &str) {
+        self.inner.remove(account)
+    }
+}
+
+/// A keychain that fails for a moment leaves no vault looking locked afterwards (#168).
+#[tokio::test]
+async fn a_failed_read_of_the_keychain_is_not_remembered_as_locked() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let s = setup();
+    let keychain = Arc::new(FailingSecrets::default());
+    let made = Vaults::new(s.store.clone(), keychain.clone(), s.dir.path().join("t2")).with_kdf(KdfParams::MIN);
+    let info = made
+        .create(s.drive.as_ref(), s.folder("Kept"), "Kept", Passphrase::new(PASS))
+        .await
+        .unwrap();
+    let restarted = Vaults::new(s.store.clone(), keychain.clone(), s.dir.path().join("t3"));
+    keychain.failing.store(true, SeqCst);
+    let _ = restarted.list().unwrap();
+    assert!(
+        !matches!(restarted.keys(&info.id), Ok(_) | Err(wasld::vaults::NoKeys::Locked)),
+        "a failed read is not a locked vault"
+    );
+    keychain.failing.store(false, SeqCst);
+    assert!(restarted.list().unwrap()[0].unlocked);
+    assert!(restarted.keys(&info.id).is_ok());
+}
+
 #[tokio::test]
 async fn a_v1_vault_is_upgraded_into_a_new_folder_and_the_old_one_is_left_alone() {
     let s = setup();
