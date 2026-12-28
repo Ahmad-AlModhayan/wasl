@@ -559,6 +559,8 @@ pub struct Devices {
     service: Arc<DeviceService>,
     /// Members that refuse this device a folder only for the way it asks, and the way it asked by.
     refused_by: Mutex<HashMap<(String, DeviceId), FindBy>>,
+    /// Members that said they don't sync a folder with this device: not added there, or not any more.
+    without: Without,
     /// Members that said they removed this device ([`Devices::heard_removed`]).
     removed_by: Mutex<HashSet<DeviceId>>,
     /// This device is on a metered network (mobile data): ask peers to compress harder.
@@ -717,8 +719,10 @@ impl Devices {
         }));
         let listening = endpoint.local_addr().ok();
         let addresses = Arc::new(AddressBook::new(store.clone(), cfg.nets.clone(), listening));
+        let without = Without::default();
         endpoint.serve(Arc::new(Gate {
             inner: service.clone(),
+            without: without.clone(),
             addresses: addresses.clone(),
             kind: cfg.kind,
             group: group.clone(),
@@ -735,6 +739,7 @@ impl Devices {
             saved: saved.clone(),
             service: service.clone(),
             refused_by: Mutex::default(),
+            without: without.clone(),
             key,
             default_name: default_name.to_owned(),
             rt,
@@ -1348,9 +1353,22 @@ impl Devices {
                 };
                 // Before what they have: a run may have left something to fetch from a device removed since.
                 let status = wasl_proto::with_no_device(status, only_devices, lang);
+                let without = self.none_has(&status);
+                let status = wasl_proto::with_not_there(status, without.as_deref(), only_devices, lang);
                 self.with_what_they_have(status, &there, only_devices, lang)
             })
             .collect()
+    }
+
+    /// The first of the folder's devices, by name, when every one of them said it doesn't sync the folder
+    /// with this device.
+    fn none_has(&self, status: &FolderStatus) -> Option<String> {
+        let share = self.store.lock().share_id(&status.pair_id).ok().flatten();
+        let share = ShareId::from_hex(&share?)?;
+        let lacks =
+            |p: &FolderPeer| DeviceId::parse(&p.device_id).is_ok_and(|id| self.without.contains(share, id));
+        let first = status.peers.first()?;
+        status.peers.iter().all(lacks).then(|| first.name.clone())
     }
 
     /// Adds which of the devices that are `there` are fetching from this one, and which don't have
@@ -3145,10 +3163,23 @@ impl Devices {
         } else {
             self.refused_by().remove(&key).is_some()
         };
+        // Over the internet it leaves out a folder kept to the home network, which it may well have.
+        if refused {
+            self.note_has(share, link.peer(), true);
+        } else if answer == Some(false) && self.on_lan(&link.link) {
+            self.note_has(share, link.peer(), false);
+        }
         if new {
             self.changed();
         }
         answer
+    }
+
+    /// Notes whether `peer` said it syncs the folder with this device, for the folder's status.
+    fn note_has(&self, share: ShareId, peer: DeviceId, has: bool) {
+        if self.without.note(share, peer, has) {
+            self.changed();
+        }
     }
 
     /// Keeps what the other device said when it closed `link`: which folders it serves another way.
@@ -3384,6 +3415,7 @@ impl Devices {
             let link = RunLink::new(self, link, pair, left);
             match link.shared().await {
                 Ok(s) if s.contains(&share) => {
+                    self.note_has(share, link.peer(), true);
                     if self
                         .refused_by()
                         .remove(&(pair.id.clone(), link.peer()))
@@ -3509,6 +3541,7 @@ impl Devices {
             };
             match shared {
                 Ok(shared) if shared.contains(&share) => {
+                    self.note_has(share, peer, true);
                     self.refused_by().remove(&(pair.id.clone(), peer));
                 }
                 // The person chose another way: the next round goes that way.
@@ -3939,9 +3972,31 @@ impl PeerLink for RunLink<'_> {
     }
 }
 
+/// The folders each member said it doesn't sync with this device, until it has one or asks for it.
+#[derive(Clone, Default)]
+struct Without(Arc<Mutex<HashSet<(ShareId, DeviceId)>>>);
+
+impl Without {
+    /// Notes whether `peer` has the folder. True if that is new.
+    fn note(&self, share: ShareId, peer: DeviceId, has: bool) -> bool {
+        let mut all = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if has {
+            all.remove(&(share, peer))
+        } else {
+            all.insert((share, peer))
+        }
+    }
+
+    fn contains(&self, share: ShareId, peer: DeviceId) -> bool {
+        let all = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        all.contains(&(share, peer))
+    }
+}
+
 /// What the endpoint serves: sync requests for members only, pairing rounds while a code is open.
 struct Gate {
     inner: Arc<DeviceService>,
+    without: Without,
     addresses: Arc<AddressBook>,
     kind: DeviceKind,
     group: Arc<Mutex<GroupOps>>,
@@ -3969,7 +4024,11 @@ impl Gate {
 
     /// Tells the app when a member was refused a folder for its way, or is served it again.
     fn tell_refusals(&self) {
-        if self.inner.refusals_changed() {
+        self.tell_if(self.inner.refusals_changed());
+    }
+
+    fn tell_if(&self, changed: bool) {
+        if changed {
             let told = self.on_change.lock().unwrap_or_else(|p| p.into_inner()).clone();
             if let Some(told) = told {
                 told();
@@ -4009,6 +4068,10 @@ impl PeerService for Gate {
         }
         let page = self.inner.changes_since(peer, pair, since, limit).await;
         self.tell_refusals();
+        if page.is_ok() {
+            // One that fetches the folder has it.
+            self.tell_if(self.without.note(pair, peer, true));
+        }
         page
     }
 
@@ -4119,6 +4182,7 @@ impl PeerService for Gate {
     fn for_remote(&self, remote: SocketAddr) -> Option<Arc<dyn PeerService>> {
         Some(Arc::new(Gate {
             inner: Arc::new(self.inner.from_remote(remote)),
+            without: self.without.clone(),
             addresses: self.addresses.clone(),
             kind: self.kind,
             group: self.group.clone(),
@@ -4546,6 +4610,7 @@ mod tests {
         let no_folder = |_: &Pair| unreachable!("no folder is opened");
         let (came, mut arrivals) = mpsc::unbounded_channel();
         let gate = Gate {
+            without: Without::default(),
             inner: Arc::new(DeviceService::new(store.clone(), no_folder, |_, _, _| {})),
             addresses: book.clone(),
             kind: DeviceKind::Phone,

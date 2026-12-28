@@ -829,7 +829,7 @@ pub struct FolderPeer {
 }
 
 /// Adds the devices a folder is shared with to its status. A folder that syncs only between
-/// devices (`only_devices`: no Drive copy keeps it current) and would read synced waits instead
+/// devices (`only_devices`: no Drive copy keeps it current) and that nothing here holds waits instead
 /// for a device that is offline, and says which one: the one last seen recently first, then one
 /// that can't be reached. A folder that also syncs with Drive stays synced: its Drive copy is
 /// current, and the device catches up when it is back. Either way [`FolderStatus::peers`] lists
@@ -841,7 +841,7 @@ pub fn with_peers(
     lang: Lang,
 ) -> FolderStatus {
     status.peers = peers;
-    if status.state == FolderState::Synced && only_devices {
+    if nothing_holds(&status) && only_devices {
         let named = [DevicePresence::LastSeen, DevicePresence::CantReach]
             .iter()
             .find_map(|s| status.peers.iter().find(|p| p.state == *s));
@@ -1004,9 +1004,17 @@ pub fn with_other_way(
     status
 }
 
-/// A folder that syncs only between devices and would read synced waits with `note` instead.
+/// Whether nothing on this device holds the folder: it is synced, or its first sync hasn't come round and
+/// nothing is said to keep it. What its devices are up to then says more.
+fn nothing_holds(status: &FolderStatus) -> bool {
+    let first = status.wait == Some(WaitReason::Schedule) && status.blocker.is_none();
+    status.state == FolderState::Synced || (status.state == FolderState::Waiting && first)
+}
+
+/// A folder that syncs only between devices and would read synced, or waits for its first sync, waits with
+/// `note` instead.
 fn waits_with(status: &mut FolderStatus, note: &Rendered, only_devices: bool, lang: Lang) {
-    if status.state == FolderState::Synced && only_devices {
+    if nothing_holds(status) && only_devices {
         status.words = note.clone();
         status.state = FolderState::Waiting;
         status.wait = Some(WaitReason::Device);
@@ -1020,6 +1028,22 @@ pub fn with_no_device(mut status: FolderStatus, only_devices: bool, lang: Lang) 
     if status.peers.is_empty() {
         let values = Values::default().folder(status.name.clone());
         let note = words::render("folder.no_other_device", &values, lang, None, &[], &mut |_| {});
+        waits_with(&mut status, &note, only_devices, lang);
+    }
+    status
+}
+
+/// Adds, after [`with_no_device`], that none of the devices the folder is shared with syncs it: `device` is one
+/// of them. It was only offered there so far, or is no longer there.
+pub fn with_not_there(
+    mut status: FolderStatus,
+    device: Option<&str>,
+    only_devices: bool,
+    lang: Lang,
+) -> FolderStatus {
+    if let Some(device) = device {
+        let values = Values::default().folder(status.name.clone()).device(device);
+        let note = words::render("folder.not_there_yet", &values, lang, None, &[], &mut |_| {});
         waits_with(&mut status, &note, only_devices, lang);
     }
     status
@@ -2027,6 +2051,51 @@ mod tests {
         paused.paused = true;
         let own = decide(&facts(&paused));
         assert_eq!(own.words, with_no_device(own.clone(), true, Lang::En).words);
+    }
+
+    #[test]
+    fn a_devices_only_folder_that_is_only_offered_so_far_is_not_up_to_date() {
+        let offered = |device, only| {
+            let peers = vec![peer("Laptop", DevicePresence::Online)];
+            let s = with_peers(decide(&facts(&pair())), peers, only, Lang::En);
+            with_not_there(s, device, only, Lang::En)
+        };
+        let s = offered(Some("Laptop"), true);
+        assert_eq!(
+            (FolderState::Waiting, Some(WaitReason::Device)),
+            (s.state, s.wait)
+        );
+        assert_eq!(
+            "Laptop doesn't sync Photos with this device yet. Open Wasl there to add it.",
+            s.words.text
+        );
+        assert_eq!(
+            "Laptop لا يزامن Photos مع هذا الجهاز بعد. افتح وصل هناك لإضافته.",
+            s.in_lang(Lang::Ar).words.text
+        );
+        assert_eq!(FolderState::Synced, offered(None, true).state);
+        assert_eq!(FolderState::Synced, offered(Some("Laptop"), false).state);
+
+        // A new folder that never synced: what its device is up to, not "the right time". What holds it here
+        // comes first.
+        let mut new = pair();
+        new.status.last_success_at = None;
+        new.status.last_status = None;
+        let first = |blocker, state, device| {
+            let mut f = facts(&new);
+            f.blocker = blocker;
+            let s = with_peers(decide(&f), vec![peer("Laptop", state)], true, Lang::En);
+            with_not_there(s, device, true, Lang::En).words.key
+        };
+        let on = DevicePresence::Online;
+        assert_eq!("folder.waiting_schedule", first(None, on, None));
+        assert_eq!("folder.not_there_yet", first(None, on, Some("Laptop")));
+        assert_eq!(
+            "folder.waiting_device",
+            first(None, DevicePresence::LastSeen, None)
+        );
+        let held = first(Some(Blocker::Offline), DevicePresence::LastSeen, Some("Laptop"));
+        assert_eq!("folder.waiting_no_network", held);
     }
 
     #[test]

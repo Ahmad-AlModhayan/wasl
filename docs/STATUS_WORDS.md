@@ -600,6 +600,14 @@ falling back to English.
 - English: None of your other devices syncs {folder}. Add a device, or choose one for this folder.
 - Arabic: لا يوجد جهاز آخر يزامن {folder}. أضِف جهازًا، أو اختر جهازًا لهذا المجلد.
 
+## `folder.not_there_yet`
+
+- Note: A folder that syncs only between devices, when none of those it is shared with syncs it: it was offered and not added there yet, or removed there. {device} is one of them.
+- Values: folder, device
+- Fix: none
+- English: {device} doesn't sync {folder} with this device yet. Open Wasl there to add it.
+- Arabic: {device} لا يزامن {folder} مع هذا الجهاز بعد. افتح وصل هناك لإضافته.
+
 ## `folder.device_retry`
 
 - Note: A sync between devices was broken off by the connection or by the other device, and Wasl tries again by itself. Details names the device.
