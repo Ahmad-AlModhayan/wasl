@@ -255,6 +255,35 @@ async fn an_imported_bin_file_restores_to_its_folder() {
     }
 }
 
+#[tokio::test]
+async fn the_bin_empties_only_of_what_was_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Notes");
+    std::fs::create_dir_all(&root).unwrap();
+    let e = engine(dir.path());
+    e.create_pair(pair(&root)).unwrap();
+    for id in ["t1", "t2"] {
+        let exported = dir.path().join("x");
+        std::fs::write(&exported, "older").unwrap();
+        let from = Some(exported.to_string_lossy().into_owned());
+        e.import_bin_entry(bin(id, BinSide::Local, &format!("{id}.txt")), from)
+            .unwrap();
+    }
+    let ids: Vec<String> = e
+        .bin_entries(None)
+        .unwrap()
+        .into_iter()
+        .map(|b| b.entry.id)
+        .collect();
+    // One is new since, whether the count gives it away or not.
+    for shown in [vec![ids[0].clone()], vec![ids[0].clone(), "gone".into()]] {
+        assert_eq!(None, e.empty_bin_shown(shown).await.unwrap());
+        assert_eq!(2, e.bin_entries(None).unwrap().len());
+    }
+    assert_eq!(Some(2), e.empty_bin_shown(ids).await.unwrap());
+    assert!(e.bin_entries(None).unwrap().is_empty());
+}
+
 #[test]
 fn a_phone_bin_entry_without_its_file_is_refused_and_unknown_pairs_too() {
     let dir = tempfile::tempdir().unwrap();

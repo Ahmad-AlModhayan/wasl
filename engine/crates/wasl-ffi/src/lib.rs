@@ -992,6 +992,13 @@ impl WaslEngine {
             .run_history(pair_id.as_deref(), limit, false, wasl_proto::Lang::En)?)
     }
 
+    /// [`WaslEngine::runs`] without the checks that changed nothing; the limit counts the rest.
+    pub fn notable_runs(&self, pair_id: Option<String>, limit: u32) -> Result<Vec<RunRecord>, WaslError> {
+        Ok(self
+            .engine
+            .run_history(pair_id.as_deref(), limit, true, wasl_proto::Lang::En)?)
+    }
+
     /// A run's log; the lines Wasl has words for carry them as [`WaslEngine::runs`] does.
     pub fn run_events(&self, run_id: String) -> Result<Vec<RunEvent>, WaslError> {
         Ok(self.engine.run_log(&run_id, wasl_proto::Lang::En)?)
@@ -1114,6 +1121,17 @@ impl WaslEngine {
     /// Irreversible.
     pub async fn empty_bin(&self) -> Result<u32, WaslError> {
         Ok(self.engine.empty_bin().await?)
+    }
+
+    /// Irreversible. [`WaslEngine::empty_bin`] only while the bin holds the items `shown` (by id)
+    /// and no other: how many were deleted, or none, with nothing deleted, when it changed since.
+    pub async fn empty_bin_shown(&self, shown: Vec<String>) -> Result<Option<u32>, WaslError> {
+        let expected = u32::try_from(shown.len()).unwrap_or(u32::MAX);
+        Ok(self
+            .engine
+            .empty_bin_expecting(expected, Some(&shown))
+            .await?
+            .ok())
     }
 
     pub async fn restore_from_bin(&self, entry_id: String) -> Result<(), WaslError> {
