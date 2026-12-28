@@ -1124,10 +1124,15 @@ impl Daemon {
                 self.emit(Event::Changed);
                 ok(())
             }
-            Request::Runs { pair_id, limit } => ok(e
+            Request::Runs {
+                pair_id,
+                limit,
+                notable,
+            } => ok(e
                 .run_history(
                     pair_id.as_deref(),
                     limit.min(1000),
+                    notable,
                     wasl_ipc::server::request_lang().unwrap_or(Lang::En),
                 )
                 .map_err(engine_err)?),

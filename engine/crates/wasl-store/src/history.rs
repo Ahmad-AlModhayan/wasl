@@ -206,6 +206,27 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// [`Store::runs`] without the checks that changed nothing: a run the person didn't start
+    /// that ended as success or skipped with every count at zero. Running ones stay. The limit
+    /// counts what is left.
+    pub fn notable_runs(&self, pair_id: Option<&str>, limit: u32) -> Result<Vec<RunRecord>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, pair_id, trigger, status, stats_json, message, started_at, ended_at, error_kind FROM runs
+             WHERE (?1 IS NULL OR pair_id = ?1) AND NOT (
+                 status IN ('SUCCESS', 'SKIPPED') AND trigger NOT IN ('manual', 'preview')
+                 AND COALESCE(json_extract(stats_json, '$.uploaded'), 0) = 0
+                 AND COALESCE(json_extract(stats_json, '$.downloaded'), 0) = 0
+                 AND COALESCE(json_extract(stats_json, '$.exported'), 0) = 0
+                 AND COALESCE(json_extract(stats_json, '$.deleted_local'), 0) = 0
+                 AND COALESCE(json_extract(stats_json, '$.deleted_remote'), 0) = 0
+                 AND COALESCE(json_extract(stats_json, '$.conflicts'), 0) = 0
+                 AND COALESCE(json_extract(stats_json, '$.errors'), 0) = 0)
+             ORDER BY started_at DESC, rowid DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![pair_id, limit], run_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Closes runs left `RUNNING` by a process that died (SRS FR-B4).
     pub fn close_stale_runs(&self, message: &str, ended_at: i64) -> Result<usize> {
         // A run cut off part way moved files without storing the size: add it up again.

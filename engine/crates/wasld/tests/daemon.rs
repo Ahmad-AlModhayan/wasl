@@ -2909,3 +2909,82 @@ async fn a_patch_takes_the_ordered_rules() {
     c.shutdown().await.unwrap();
     d.handle.await.unwrap().unwrap();
 }
+
+/// History without the automatic checks that changed nothing, which would otherwise push the runs
+/// that did change something past the limit.
+#[tokio::test]
+async fn the_runs_that_matter_can_be_asked_for_alone() {
+    use wasl_proto::{RunStats, RunStatus};
+    let g = google().await;
+    let seed = |s: &wasl_store::Store, root: &std::path::Path| {
+        s.create_pair(&pair(root)).unwrap();
+        // Recent: old runs are removed from the history when the service starts.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let add = |n: i64, id: &str, trigger: &str, status: Option<RunStatus>, stats: RunStats| {
+            let n = now - 60_000 + n;
+            s.start_run(id, "p1", trigger, n).unwrap();
+            if let Some(status) = status {
+                s.finish_run(id, status, &stats, None, n).unwrap();
+            }
+        };
+        let none = RunStats::default;
+        // Each count on its own, then what changed nothing: newer, so a limit taken first would
+        // leave only these.
+        let counts: [(&str, RunStats); 7] = [
+            ("uploaded", RunStats { uploaded: 1, ..none() }),
+            ("downloaded", RunStats { downloaded: 1, ..none() }),
+            ("exported", RunStats { exported: 1, ..none() }),
+            ("deleted_local", RunStats { deleted_local: 1, ..none() }),
+            ("deleted_remote", RunStats { deleted_remote: 1, ..none() }),
+            ("conflicts", RunStats { conflicts: 1, ..none() }),
+            ("errors", RunStats { errors: 1, ..none() }),
+        ];
+        for (n, (id, stats)) in (1..).zip(counts) {
+            add(n, id, "schedule", Some(RunStatus::Success), stats);
+        }
+        add(10, "failed", "schedule", Some(RunStatus::Failed), none());
+        add(11, "by-hand", "manual", Some(RunStatus::Success), none());
+        add(12, "from-preview", "preview", Some(RunStatus::Skipped), none());
+        add(13, "running", "instant", None, none());
+        for (n, trigger) in (20..).zip(["schedule", "instant", "automation"]) {
+            add(n, &format!("quiet-{trigger}"), trigger, Some(RunStatus::Success), none());
+        }
+        add(30, "skipped", "schedule", Some(RunStatus::Skipped), none());
+    };
+    let d = start_timed(&g, true, None, None, Some(&seed as &Seed<'_>), test_timing()).await;
+    let c = Client::connect(&d.paths).await.unwrap();
+    let ids = |request: serde_json::Value| {
+        let c = &c;
+        async move {
+            let runs: Vec<wasl_proto::RunRecord> =
+                c.call(serde_json::from_value(request).unwrap()).await.unwrap();
+            runs.into_iter().map(|r| r.id).collect::<Vec<_>>()
+        }
+    };
+    // Without the field, as before.
+    let all = ids(serde_json::json!({"op": "runs", "pair_id": null, "limit": 4})).await;
+    assert_eq!(vec!["skipped", "quiet-automation", "quiet-instant", "quiet-schedule"], all);
+    let notable = ids(serde_json::json!({"op": "runs", "pair_id": "p1", "limit": 100, "notable": true})).await;
+    assert_eq!(
+        vec![
+            "running",
+            "from-preview",
+            "by-hand",
+            "failed",
+            "errors",
+            "conflicts",
+            "deleted_remote",
+            "deleted_local",
+            "exported",
+            "downloaded",
+            "uploaded"
+        ],
+        notable
+    );
+    let two = ids(serde_json::json!({"op": "runs", "pair_id": null, "limit": 2, "notable": true})).await;
+    assert_eq!(vec!["running", "from-preview"], two, "the limit comes after");
+    c.shutdown().await.unwrap();
+}

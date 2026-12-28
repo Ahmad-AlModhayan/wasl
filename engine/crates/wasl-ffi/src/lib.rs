@@ -989,7 +989,7 @@ impl WaslEngine {
     pub fn runs(&self, pair_id: Option<String>, limit: u32) -> Result<Vec<RunRecord>, WaslError> {
         Ok(self
             .engine
-            .run_history(pair_id.as_deref(), limit, wasl_proto::Lang::En)?)
+            .run_history(pair_id.as_deref(), limit, false, wasl_proto::Lang::En)?)
     }
 
     /// A run's log; the lines Wasl has words for carry them as [`WaslEngine::runs`] does.

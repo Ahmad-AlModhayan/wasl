@@ -376,6 +376,11 @@ pub enum Request {
     Runs {
         pair_id: Option<String>,
         limit: u32,
+        /// Leave out the checks that changed nothing: runs the person did not start that ended
+        /// as success or skipped with nothing moved, deleted, in conflict or failed. The limit
+        /// counts what is left. A daemon from before this answers with every run.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        notable: bool,
     },
     RunEvents {
         run_id: String,

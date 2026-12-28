@@ -31,9 +31,20 @@ impl Engine {
     }
 
     /// The latest runs, newest first, of one pair or of all, each with the words of its outcome.
-    pub fn run_history(&self, pair_id: Option<&str>, limit: u32, lang: Lang) -> Result<Vec<RunRecord>> {
+    /// `notable`: without the checks that changed nothing ([`wasl_store::Store::notable_runs`]).
+    pub fn run_history(
+        &self,
+        pair_id: Option<&str>,
+        limit: u32,
+        notable: bool,
+        lang: Lang,
+    ) -> Result<Vec<RunRecord>> {
         let s = self.store.lock();
-        let mut runs = s.runs(pair_id, limit)?;
+        let mut runs = if notable {
+            s.notable_runs(pair_id, limit)?
+        } else {
+            s.runs(pair_id, limit)?
+        };
         let mut pairs: HashMap<String, Pair> = HashMap::new();
         for run in &runs {
             if !pairs.contains_key(&run.pair_id) {

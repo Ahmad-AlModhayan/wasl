@@ -395,6 +395,20 @@ impl Client {
         self.call(Request::Runs {
             pair_id: pair_id.map(Into::into),
             limit,
+            notable: false,
+        })
+        .await
+    }
+    /// [`Client::runs`] without the checks that changed nothing.
+    pub async fn notable_runs(
+        &self,
+        pair_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<RunRecord>, ClientError> {
+        self.call(Request::Runs {
+            pair_id: pair_id.map(Into::into),
+            limit,
+            notable: true,
         })
         .await
     }

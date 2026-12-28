@@ -441,7 +441,7 @@ impl Handler for Fake {
                     ok(vec![self.account()])
                 }
             }
-            Request::Runs { pair_id, limit } => ok(self
+            Request::Runs { pair_id, limit, .. } => ok(self
                 .run_history
                 .lock()
                 .unwrap()
