@@ -39,6 +39,11 @@ struct Fake {
     offer_with_drive: std::sync::atomic::AtomicBool,
     /// When set, removing a pair is refused.
     delete_refused: std::sync::atomic::AtomicBool,
+    /// When set, a pairing stays waiting for the other device (else the words are shown).
+    pairing_waits: std::sync::atomic::AtomicBool,
+    /// How often the pairing's status was read, and how often it was cancelled.
+    pairing_reads: std::sync::atomic::AtomicUsize,
+    pairing_cancels: std::sync::atomic::AtomicUsize,
     /// Introductions requests, as text (docs/INTRODUCTIONS.md).
     introductions: Mutex<Vec<String>>,
     /// Op-log requests, as JSON.
@@ -79,6 +84,29 @@ struct Fake {
 }
 
 impl Fake {
+    /// The one pairing, open.
+    fn pairing(&self) -> wasl_proto::PairingStatus {
+        let waits = self.pairing_waits.load(std::sync::atomic::Ordering::SeqCst);
+        wasl_proto::PairingStatus {
+            stage: if waits {
+                wasl_proto::PairingStage::Waiting
+            } else {
+                wasl_proto::PairingStage::Confirm
+            },
+            inviting: true,
+            code: Some("WASL:CODE".into()),
+            short_code: Some("AAAA-BBBB".into()),
+            expires_at: None,
+            words: ["one", "two", "three", "four"].map(String::from).to_vec(),
+            peer_name: None,
+            peer_id: None,
+            confirmed_here: false,
+            message: None,
+            failure: None,
+            find_by: wasl_proto::FindBy::Automatic,
+        }
+    }
+
     /// The signed-in account as the daemon reports it now.
     fn account(&self) -> Account {
         let mut a = account();
@@ -803,6 +831,18 @@ impl Handler for Fake {
                 pair_rule: None,
                 entry: None,
             }),
+            Request::InviteDevice { .. } => ok(self.pairing()),
+            Request::JoinDevice { .. } => ok(()),
+            Request::PairingStatus => {
+                self.pairing_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ok(self.pairing())
+            }
+            Request::CancelPairing => {
+                self.pairing_cancels
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ok(())
+            }
             _ => Err(RemoteError {
                 kind: ErrorKind::Unsupported,
                 message: "not in this test".into(),
@@ -1960,6 +2000,54 @@ async fn problems_names_the_failed_folder_with_a_fix_and_an_unreadable_sign_in()
     let r = wasl(d.dir.path(), "en", &["problems"]).await;
     assert!(r.stdout.contains("must sign in again"), "{}", r.stdout);
     assert!(r.stdout.contains("Photos"), "{}", r.stdout);
+}
+
+/// The service keeps a pairing open until it is answered or cancelled, and a second one can't
+/// start meanwhile (#191).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pairing_left_without_an_answer_is_cancelled() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for args in [&["device", "add"][..], &["device", "join", "AAAA-BBBB"]] {
+        let d = start();
+        let r = wasl(d.dir.path(), "en", args).await;
+        assert_eq!(2, r.code, "{args:?}: {}", r.stderr);
+        assert!(r.stderr.contains("add --yes to confirm"), "{}", r.stderr);
+        assert_eq!(1, d.fake.pairing_cancels.load(SeqCst), "{args:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_while_a_pairing_waits_cancels_it() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let d = start();
+    d.fake.pairing_waits.store(true, SeqCst);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wasl"))
+        .args(["device", "add"])
+        .env("WASL_HOME", d.dir.path())
+        .env("WASL_LANG", "en")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Read twice: the command is past its start and waiting.
+    for _ in 0..200 {
+        if d.fake.pairing_reads.load(SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let sent = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = tokio::task::spawn_blocking(move || child.wait().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(Some(130), status.code(), "{status:?}");
+    assert_eq!(1, d.fake.pairing_cancels.load(SeqCst));
 }
 
 #[tokio::test(flavor = "multi_thread")]

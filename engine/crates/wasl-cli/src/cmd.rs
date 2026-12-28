@@ -22,6 +22,8 @@ pub const USAGE: u8 = 2;
 pub const NOT_RUNNING: u8 = 3;
 pub const NOT_FOUND: u8 = 4;
 pub const AUTH: u8 = 5;
+/// Ended by Ctrl+C.
+pub const INTERRUPTED: u8 = 130;
 /// `wasl problems` found something for the person to do.
 pub const NEEDS_YOU: u8 = 6;
 
@@ -1731,7 +1733,6 @@ fn pairing_failure(s: &wasl_ipc::PairingStatus) -> Fail {
 }
 
 async fn device_pair(code: Option<&str>, addresses: &[String], yes: bool, json: bool) -> R<u8> {
-    use wasl_ipc::PairingStage;
     // A JSON stream has no room for a question: the agent says yes up front.
     if json && !yes {
         return Err(Fail::new(USAGE, t!(NeedsYes)));
@@ -1761,8 +1762,45 @@ async fn device_pair(code: Option<&str>, addresses: &[String], yes: bool, json: 
             }
         }
     }
+    // The pairing is this command's from here on: whichever way it ends, one still open is
+    // cancelled, or no other could start until the code expires.
+    let end = tokio::select! {
+        end = finish_pairing(&c, yes, json) => end,
+        // As a shell reports a command ended by Ctrl+C.
+        Ok(()) = tokio::signal::ctrl_c() => Ok(INTERRUPTED),
+    };
+    cancel_open_pairing().await;
+    end
+}
+
+/// Cancels the pairing if it is still open. On a connection of its own: Ctrl+C may have cut a
+/// request on the command's.
+async fn cancel_open_pairing() {
+    use wasl_ipc::PairingStage::{Confirm, Waiting};
+    let Ok(c) = async { Ok::<_, Fail>(Client::connect(&paths()?).await?) }.await else {
+        return;
+    };
+    if let Ok(s) = c.pairing_status().await
+        && matches!(s.stage, Waiting | Confirm)
+    {
+        let _ = c.cancel_pairing().await;
+    }
+}
+
+/// [`confirm`] on a thread of its own, so Ctrl+C is heard at the question. Not one of the
+/// runtime's, which it would wait for on the way out.
+async fn confirm_aside(question: String) -> R<bool> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(confirm(&question));
+    });
+    rx.await.unwrap_or(Ok(false))
+}
+
+/// The rest of [`device_pair`]: the words, the answer, and the other device's.
+async fn finish_pairing(c: &Client, yes: bool, json: bool) -> R<u8> {
+    use wasl_ipc::PairingStage;
     let wait_for = |want: &'static [PairingStage]| {
-        let c = &c;
         async move {
             loop {
                 let s = c.pairing_status().await?;
@@ -1789,7 +1827,7 @@ async fn device_pair(code: Option<&str>, addresses: &[String], yes: bool, json: 
         println!("    {}", s.words.join("  "));
         println!();
     }
-    let same = yes || confirm(&t!(PairWordsAsk))?;
+    let same = yes || confirm_aside(t!(PairWordsAsk).to_string()).await?;
     let s = c.confirm_pairing(same).await?;
     if !same {
         if !json {
