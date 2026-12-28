@@ -1299,13 +1299,15 @@ impl Devices {
         statuses
             .into_iter()
             .map(|status| {
-                let Ok(Some(sharing)) = self.sharing(&status.pair_id) else {
-                    return status;
-                };
                 let pair = self.store.lock().get_pair(&status.pair_id).ok().flatten();
                 let only_devices = pair
                     .as_ref()
                     .is_some_and(|p| p.route == wasl_core::Route::Devices);
+                let sharing = match self.sharing(&status.pair_id) {
+                    Ok(Some(s)) => s,
+                    Ok(None) => return wasl_proto::with_no_device(status, only_devices, lang),
+                    Err(_) => return status,
+                };
                 let peers: Vec<FolderPeer> = devices
                     .iter()
                     .filter(|d| !d.this_device)
@@ -1344,7 +1346,8 @@ impl Devices {
                     }
                     None => status,
                 };
-                self.with_what_they_have(status, &there, only_devices, lang)
+                let status = self.with_what_they_have(status, &there, only_devices, lang);
+                wasl_proto::with_no_device(status, only_devices, lang)
             })
             .collect()
     }

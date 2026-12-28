@@ -89,6 +89,35 @@ async fn a_removed_device_says_so_and_no_longer_waits_for_the_other() {
     }
 }
 
+/// Once the only other device is removed, nothing leaves the folder or comes to it: "up to date" would be wrong
+/// (wasl#198).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_no_other_device_syncs_any_more_says_so() {
+    let (a, b) = pair_up().await;
+    let (da, db) = (
+        a.daemon.devices.clone().unwrap(),
+        b.daemon.devices.clone().unwrap(),
+    );
+    std::fs::write(a.root.join("before.txt"), b"x").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    b.daemon.run("p", Trigger::Manual).await;
+    until("A is up to date", || {
+        folder(&a, Lang::En).state == FolderState::Synced
+    })
+    .await;
+
+    da.remove_member(db.id()).unwrap();
+    let alone = folder(&a, Lang::En);
+    assert_eq!(FolderState::Waiting, alone.state, "{}", alone.words.text);
+    assert_eq!("folder.no_other_device", alone.words.key);
+    assert!(folder(&a, Lang::Ar).words.text.contains("اختر جهازًا"));
+
+    // A sync by hand brings nothing, and changes none of that.
+    std::fs::write(a.root.join("after.txt"), b"y").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    assert_eq!("folder.no_other_device", folder(&a, Lang::En).words.key);
+}
+
 /// After a restart the removed device has a new key and a group of its own. Its folder still says what
 /// happened, until the device is added again.
 #[tokio::test(flavor = "multi_thread")]

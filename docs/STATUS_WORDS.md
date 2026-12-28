@@ -592,6 +592,14 @@ falling back to English.
 - English: None of the devices {folder} syncs with is connected now.
 - Arabic: لا يوجد الآن أي جهاز متصل من الأجهزة التي تتزامن معها {folder}.
 
+## `folder.no_other_device`
+
+- Note: A folder that syncs only between devices, when none of the others has it: it was never shared, or the device that had it was removed.
+- Values: folder
+- Fix: none
+- English: None of your other devices syncs {folder}. Choose a device for it.
+- Arabic: لا يزامن أي من أجهزتك الأخرى {folder}. اختر جهازًا له.
+
 ## `folder.device_retry`
 
 - Note: A sync between devices was broken off by the connection or by the other device, and Wasl tries again by itself. Details names the device.
