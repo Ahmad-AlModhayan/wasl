@@ -2879,7 +2879,7 @@ impl Devices {
             ],
         );
         if whole {
-            self.record(pair, &result, &rest, ignored, trigger);
+            self.record(pair, &result, &rest, ignored, trigger, started.elapsed());
         }
         if dropped {
             // The round that was left out is due as soon as the conditions allow it.
@@ -3026,7 +3026,15 @@ impl Devices {
 
     /// A pair synced only with devices records its runs like a Drive pair (a Drive-and-devices
     /// pair's status comes from its Drive run).
-    fn record(&self, pair: &Pair, outcome: &RunOutcome, rest: &Rest, ignored: u32, trigger: Trigger) {
+    fn record(
+        &self,
+        pair: &Pair,
+        outcome: &RunOutcome,
+        rest: &Rest,
+        ignored: u32,
+        trigger: Trigger,
+        took: Duration,
+    ) {
         let skipped = outcome.status == RunStatus::Skipped;
         if skipped {
             if outcome.message.as_deref().is_some_and(found_nobody) {
@@ -3063,7 +3071,8 @@ impl Devices {
         stats.renamed = count(rest.renamed);
         stats.folders = count(rest.folders);
         stats.changed_here = count(rest.changed_here);
-        if s.start_run(&run_id, &pair.id, trigger.as_str(), now).is_ok() {
+        let began = now - i64::try_from(took.as_millis()).unwrap_or(0);
+        if s.start_run(&run_id, &pair.id, trigger.as_str(), began).is_ok() {
             let left_out = rest.clashes.iter().take(MAX_CLASH_EVENTS).map(|name| RunEvent {
                 at: now,
                 level: EventLevel::Warn,
