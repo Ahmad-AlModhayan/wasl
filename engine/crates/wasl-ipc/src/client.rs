@@ -54,6 +54,16 @@ impl ClientError {
     }
 }
 
+/// A failure before the service has proven anything: a connection it closed, however the system
+/// says so, is one with nobody there yet.
+fn before_proof(e: io::Error) -> ClientError {
+    use io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    match e.kind() {
+        BrokenPipe | ConnectionReset | UnexpectedEof => ClientError::NotRunning,
+        _ => ClientError::Io(e),
+    }
+}
+
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, RemoteError>>>>>;
 
 /// How often [`Client::connect`] asks a service that closes before answering, and how long apart.
@@ -113,7 +123,7 @@ impl Client {
         }
     }
 
-    async fn handshake(
+    pub(crate) async fn handshake(
         stream: transport::BoxStream,
         token: &Token,
         ours: VersionRange,
@@ -122,9 +132,11 @@ impl Client {
         let mine = auth::nonce()?;
         writer
             .write(&Opening::Hello(Hello::offering(ours, mine.clone())))
-            .await?;
+            .await
+            .map_err(before_proof)?;
         // Closed with no proof given: nobody to trust or mistrust yet, and nothing more is sent.
-        let theirs: DaemonProof = reader.read().await?.ok_or(ClientError::NotRunning)?;
+        let proof = reader.read().await.map_err(before_proof)?;
+        let theirs: DaemonProof = proof.ok_or(ClientError::NotRunning)?;
         if !token.verify(auth::DAEMON_ROLE, &mine, &theirs.proof) {
             return Err(ClientError::Untrusted);
         }

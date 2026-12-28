@@ -4,7 +4,10 @@ use crate::auth::{self, ClientProof, DaemonProof, Token};
 use crate::proto::{Behind, VersionRange};
 use crate::{Client, ClientError, Handler, Paths, RemoteError, Server, transport};
 use serde_json::{Value, json};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Nothing;
 
@@ -301,4 +304,64 @@ async fn a_service_without_the_token_is_refused_at_once_and_gets_no_proof() {
     assert!(!proved);
     let asked_again = tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept());
     assert!(asked_again.await.is_err(), "it isn't asked again");
+}
+
+/// A connection that fails every write with `0`, and has nothing to read.
+struct Failing(std::io::ErrorKind);
+
+impl tokio::io::AsyncRead for Failing {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl tokio::io::AsyncWrite for Failing {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Err(self.0.into()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+async fn shaking(stream: impl transport::Duplex + 'static) -> ClientError {
+    let dir = tempfile::tempdir().unwrap();
+    let token = Token::create(&dir.path().join("token")).unwrap();
+    let done = Client::handshake(Box::new(stream), &token, VersionRange::CURRENT).await;
+    done.err().unwrap()
+}
+
+/// Closing before the proof, however the system says it, is what a starting service does: the
+/// client asks again instead of giving up.
+#[tokio::test]
+async fn a_close_before_the_proof_is_an_early_close_however_it_is_said() {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, PermissionDenied};
+    for kind in [BrokenPipe, ConnectionReset] {
+        let e = shaking(Failing(kind)).await;
+        assert!(matches!(e, ClientError::NotRunning), "{kind:?}: {e:?}");
+    }
+    // Gone before the hello was written.
+    let (mine, theirs) = tokio::io::duplex(1024);
+    drop(theirs);
+    let e = shaking(mine).await;
+    assert!(matches!(e, ClientError::NotRunning), "{e:?}");
+    // Gone in the middle of its proof.
+    let (mine, mut theirs) = tokio::io::duplex(1024);
+    let cut = tokio::spawn(async move {
+        theirs.read_exact(&mut [0]).await.unwrap();
+        theirs.write_all(b"{\"proof\":").await.unwrap();
+    });
+    let e = shaking(mine).await;
+    assert!(matches!(e, ClientError::NotRunning), "{e:?}");
+    cut.await.unwrap();
+    // Any other failure is told as it is.
+    let e = shaking(Failing(PermissionDenied)).await;
+    assert!(matches!(e, ClientError::Io(_)), "{e:?}");
 }
