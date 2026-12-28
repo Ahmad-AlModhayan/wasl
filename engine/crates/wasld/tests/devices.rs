@@ -5120,6 +5120,7 @@ async fn two_rounds(answers: &[bool], gone_after: bool) -> wasl_store::RunRecord
     std::fs::write(a.root.join("f.bin"), music(3000, 1)).unwrap();
     a.daemon.run("p", Trigger::Manual).await;
     let d = b.daemon.clone();
+    let clock = std::time::Instant::now();
     let run = tokio::spawn(async move { d.run("p", Trigger::Manual).await });
     asked.notified().await;
     let second = b.daemon.run("p", Trigger::Instant).await;
@@ -5132,7 +5133,13 @@ async fn two_rounds(answers: &[bool], gone_after: bool) -> wasl_store::RunRecord
     assert!(b.root.join("f.bin").exists(), "{out:?}");
     let rows = b.daemon.store.lock().runs(Some("p"), 10).unwrap();
     assert_eq!(1, rows.len(), "{rows:?}");
-    rows.into_iter().next().unwrap()
+    let row = rows.into_iter().next().unwrap();
+    // #202: it was recorded as beginning when it ended.
+    let took = row.ended_at.unwrap() - row.started_at;
+    let at_least = if gone_after { 1600 } else { 0 };
+    let at_most = i64::try_from(clock.elapsed().as_millis()).unwrap();
+    assert!((at_least..=at_most).contains(&took), "{took} of {at_most} ms");
+    row
 }
 
 #[tokio::test(flavor = "multi_thread")]
