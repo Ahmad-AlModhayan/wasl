@@ -1591,6 +1591,30 @@ async fn a_list_that_was_begun_is_given_to_its_end() {
     assert_eq!(Err(wasl_net::PeerError::Gone), list);
 }
 
+/// wasl#126: the edit won over the deletion, and is deleted where it was made before that device has read
+/// of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_came_back_can_be_deleted_before_the_next_sync() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("x.txt", b"text");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    a.pull_from(&b).await;
+    a.write("x.txt", b"edited");
+    a.sync.scan().await.unwrap();
+    std::fs::remove_file(b.root.join("x.txt")).unwrap();
+    b.sync.scan().await.unwrap();
+    b.pull_from(&a).await; // The edit wins over the deletion.
+    assert!(b.files().contains_key("x.txt"));
+    std::fs::remove_file(a.root.join("x.txt")).unwrap();
+    for _ in 0..3 {
+        a.pull_from(&b).await;
+        b.pull_from(&a).await;
+    }
+    assert!(a.files().is_empty(), "it came back");
+    assert!(b.files().is_empty());
+}
+
 // ---------------------------------------------------------------- the apply layer (wasl#17)
 
 /// A link that runs `hook` once, when the first chunk is asked for: after the pull has planned and

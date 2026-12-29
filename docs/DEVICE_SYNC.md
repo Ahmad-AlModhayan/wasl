@@ -180,6 +180,12 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
 - **The version that wins is announced again.** A device whose version wins changes nothing, but
   gives its entry a new `seq`, so the device whose version lost reads it once more. It may have read
   past it while its own version still won, and then replaced or deleted that version.
+- **A deletion that loses to an edit is forgotten**, not merged, when the edit came from what was deleted:
+  the device takes the edit's version as it is. Merged, the file could not be deleted where it was edited
+  before that device had read of the merge: the deletion seemed not to know the file, and it came back
+  (#126). To keep two versions one device makes of a file apart, its counter then goes by the index's `seq`;
+  a deletion has just one more than what it deleted, which is how the others tell what that was. An earlier
+  release still merges, and the devices end the same with one in the group.
 - **Folders.** An edit wins over a deletion, so an edited file brings the folders it is in back on
   every device; the rest of the folder stays deleted. A deleted folder that still holds
   something on one device stays, as a version made after the deletion, and is judged only when

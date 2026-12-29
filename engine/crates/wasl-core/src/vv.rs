@@ -57,6 +57,24 @@ impl VersionVector {
         v
     }
 
+    /// One more change by `id`, whose changes are counted up to at least `n`.
+    pub fn counted(&self, id: ShortId, n: u64) -> Self {
+        let mut v = self.ticked(id);
+        let own = v.0.entry(id).or_insert(n);
+        *own = n.max(*own);
+        v
+    }
+
+    /// This without the last change by `id`.
+    pub fn before_last(&self, id: ShortId) -> Self {
+        let mut v = self.clone();
+        match v.0.get_mut(&id) {
+            Some(n) if *n > 1 => *n -= 1,
+            _ => _ = v.0.remove(&id),
+        }
+        v
+    }
+
     /// Element-wise maximum: a version that has seen everything both have.
     pub fn merge(&mut self, other: &VersionVector) {
         for (k, v) in &other.0 {

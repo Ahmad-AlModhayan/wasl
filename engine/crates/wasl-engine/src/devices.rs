@@ -1844,7 +1844,7 @@ impl DeviceSync {
                         let mut vv = e.version.vv.clone();
                         vv.merge(&v.vv);
                         let mine = Version {
-                            vv: vv.ticked(index.me),
+                            vv: index.ticked(&vv),
                             author: index.me,
                             ..e.version.clone()
                         };
@@ -2764,7 +2764,7 @@ impl DeviceSync {
                     ..e.version.clone()
                 },
                 _ => Version {
-                    vv: base.ticked(index.me),
+                    vv: index.ticked(&base),
                     author: index.me,
                     ..e.version.clone()
                 },
@@ -3153,7 +3153,7 @@ impl DeviceSync {
         }
         report.adopted += 1;
         let ours = index.get(key).map(|l| l.vv.clone()).unwrap_or_default();
-        let folder = live_folder(index.me, &ours.merged(&v.vv), v.mtime);
+        let folder = live_folder(index, &ours.merged(&v.vv), v.mtime);
         record(index, key, folder, 0, 0);
         Ok(())
     }
@@ -3186,7 +3186,7 @@ impl DeviceSync {
                 remember_chunks(&self.store, &self.pair.id, &copy, list).map_err(later)?;
                 let before = index.get(&copy).map(|old| old.vv.clone()).unwrap_or_default();
                 let version = Version {
-                    vv: before.ticked(index.me),
+                    vv: index.ticked(&before),
                     author: index.me,
                     ..v.clone()
                 };
@@ -3423,11 +3423,8 @@ impl DeviceSync {
                 // whatever the index held at that name (an earlier copy's tombstone), so no old
                 // deletion of that name can bin it (#141).
                 let mut v = local.version.clone();
-                v.vv = index
-                    .get(copy)
-                    .map(|old| old.vv.clone())
-                    .unwrap_or_default()
-                    .ticked(index.me);
+                let before = index.get(copy).map(|old| old.vv.clone()).unwrap_or_default();
+                v.vv = index.ticked(&before);
                 v.author = index.me;
                 record_as(index, copy, v, &local);
                 self.copy_chunks(key, copy);
@@ -3807,16 +3804,16 @@ fn record_as(index: &mut Index, key: &str, v: Version, was: &IndexEntry) {
     }
 }
 
-/// A folder that is there, as `me` records it after everything in `seen`.
-fn live_folder(me: ShortId, seen: &VersionVector, mtime: i64) -> Version {
+/// A folder that is there, as this device records it in `index` after everything in `seen`.
+fn live_folder(index: &Index, seen: &VersionVector, mtime: i64) -> Version {
     Version {
         is_dir: true,
         deleted: false,
         hash: None,
         size: 0,
         mtime,
-        vv: seen.ticked(me),
-        author: me,
+        vv: index.ticked(seen),
+        author: index.me,
     }
 }
 
@@ -3826,7 +3823,7 @@ fn live_folder(me: ShortId, seen: &VersionVector, mtime: i64) -> Version {
 fn bring_back_folders(index: &mut Index, key: &str) {
     for (i, _) in key.match_indices('/') {
         if let Some(v) = index.get(&key[..i]).filter(|v| v.deleted) {
-            let folder = live_folder(index.me, &v.vv, v.mtime);
+            let folder = live_folder(index, &v.vv, v.mtime);
             record(index, &key[..i], folder, 0, 0);
         }
     }
