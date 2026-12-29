@@ -5257,3 +5257,100 @@ async fn a_restore_that_fails_never_turns_an_export_into_a_file() {
         }
     }
 }
+
+/// A Google Doc is gone and a real file has its export's name on Drive, but that download fails. The old
+/// export is still an export then: the next sync puts the real file in its place, with no conflict copy.
+/// What the person saved over the export meanwhile is a file of theirs, and is kept beside it (#229).
+#[tokio::test]
+async fn a_failed_download_over_an_old_export_leaves_no_conflict_copy() {
+    for edited in [false, true] {
+        let w = World::new();
+        w.write("other.txt", "o");
+        w.drive.put_google_doc("Sync/Report", GOOGLE_DOC);
+        assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+        let export = w.read("Report.docx").unwrap();
+        assert!(w.drive.trash_path("Sync/Report"));
+        w.put_drive("Report.docx", "real");
+        let broken = DriveError::Io("broke off".into());
+        w.drive.fail_next(Op::Download, broken);
+        let r = w.sync().await;
+        assert_eq!(RunStatus::Partial, r.status, "{:?}", r.message);
+        assert_eq!(Some(&export), w.read("Report.docx").as_ref());
+        if edited {
+            w.write("Report.docx", "edited here");
+        }
+        for _ in 0..2 {
+            let r = w.sync().await;
+            assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+        }
+        assert_eq!(w.local_files(), w.drive_files());
+        let all: Vec<String> = w.local_files().into_values().collect();
+        assert!(all.contains(&"real".to_owned()), "{all:?}");
+        assert_eq!(edited, all.contains(&"edited here".to_owned()), "{all:?}");
+        assert_eq!(2 + usize::from(edited), all.len(), "{all:?}");
+    }
+}
+
+/// 20 Google Docs leave Drive and real files take their exports' names there, in the same or in another
+/// case. Nothing is deleted, so nothing is asked, and the run says where the old exports are (#229).
+#[tokio::test]
+async fn exports_that_real_files_replace_are_named_and_not_asked_about() {
+    // `folds`: how the disk takes a name in another case; `None`, as the one the test runs on does.
+    let phone = Folding {
+        android: true,
+        cannot_tell: false,
+    };
+    let computer = Folding {
+        android: false,
+        ..phone
+    };
+    for (ext, folds) in [
+        ("docx", None),
+        ("DOCX", None),
+        ("DOCX", Some(computer)),
+        ("DOCX", Some(phone)),
+    ] {
+        let w = World::new();
+        *w.env.folding.lock().unwrap() = folds;
+        w.write("other.txt", "o");
+        for i in 0..20 {
+            w.drive.put_google_doc(&format!("Sync/g{i:02}"), GOOGLE_DOC);
+        }
+        assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+        let two_files = folds.is_none() && ext != "docx" && !w.path("G00.DOCX").exists();
+        for i in 0..20 {
+            assert!(w.drive.trash_path(&format!("Sync/g{i:02}")));
+            w.put_drive(&format!("g{i:02}.{ext}"), &format!("real {i}"));
+        }
+        let r = w.sync().await;
+        if two_files {
+            // Where case makes two files, the exports do go.
+            assert_eq!(RunStatus::Blocked, r.status, "{:?}", r.message);
+            continue;
+        }
+        assert_eq!(RunStatus::Success, r.status, "{ext}: {:?}", r.message);
+        let events = w.engine.run_log(&r.run_id, wasl_proto::Lang::Ar).unwrap();
+        let notes: Vec<_> = events.iter().filter_map(|e| e.words.as_ref()).collect();
+        assert_eq!(1, notes.len(), "{ext}: {events:?}");
+        assert!(notes[0].text.starts_with("استُبدلت 20 نسخة"), "{}", notes[0].text);
+        assert_eq!("note.google_copies_replaced", notes[0].key);
+        assert_eq!(Some(20), notes[0].values.count);
+        assert_eq!(20, notes[0].details.as_ref().unwrap().lines().count());
+        let bin = w.engine.store().lock().bin_entries(None).unwrap();
+        assert_eq!(20, bin.len(), "{ext}");
+        assert_eq!(21, w.local_files().len(), "{ext}");
+        for i in 0..20 {
+            assert_eq!(
+                Some(format!("real {i}")),
+                w.read(&format!("g{i:02}.{ext}")),
+                "{ext}"
+            );
+        }
+        let r = w.sync().await;
+        assert_eq!(RunStatus::Success, r.status, "{ext}: {:?}", r.message);
+        assert_eq!(0, r.summary.unwrap().downloads, "{ext}");
+        let events = w.engine.run_log(&r.run_id, wasl_proto::Lang::En).unwrap();
+        assert!(events.iter().all(|e| e.words.is_none()), "{ext}: {events:?}");
+        assert_eq!(21, w.drive_files().len(), "{ext}");
+    }
+}

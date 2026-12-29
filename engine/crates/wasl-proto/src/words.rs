@@ -2830,6 +2830,24 @@ pub const ENTRIES: &[Entry] = &[
         "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are. The folder doesn't save copies of Google files any more, but the old ones are still here.",
     ),
     e(
+        "note.google_copies_replaced",
+        Forms::one_other(
+            "{count} old copy of a Google file was replaced, because a file on Drive now has its name. The old copy is in the recycle bin: {file}",
+            "{count} old copies of Google files were replaced, because files on Drive now have their names. The old copies are in the recycle bin: {file}",
+        ),
+        Forms::six(
+            "لم تُستبدل أي نسخة قديمة من ملفات Google: {file}",
+            "استُبدلت نسخة قديمة واحدة من ملف Google، لأن ملفًا على Drive يحمل اسمها الآن. النسخة القديمة في سلة المحذوفات: {file}",
+            "استُبدلت نسختان قديمتان من ملفات Google، لأن ملفين على Drive يحملان اسميهما الآن. النسختان القديمتان في سلة المحذوفات: {file}",
+            "استُبدلت {count} نسخ قديمة من ملفات Google، لأن ملفات على Drive تحمل أسماءها الآن. النسخ القديمة في سلة المحذوفات: {file}",
+            "استُبدلت {count} نسخة قديمة من ملفات Google، لأن ملفات على Drive تحمل أسماءها الآن. النسخ القديمة في سلة المحذوفات: {file}",
+            "استُبدلت {count} نسخة قديمة من ملفات Google، لأن ملفات على Drive تحمل أسماءها الآن. النسخ القديمة في سلة المحذوفات: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
         "note.google_copy_own_file",
         Forms::one_other(
             "{count} Google file couldn't be put back in its place on Drive. Its copy on this device is an ordinary file of yours from now on, and syncs like one: {file}",

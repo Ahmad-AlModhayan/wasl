@@ -258,8 +258,18 @@ impl Store {
                 &format!("UPDATE pairs SET approve_once = 0 WHERE {kept}"),
                 [&p.id],
             )?;
+            // The same for a yes to Drive's question that no run has begun with.
+            let asks = crate::device_holds::drive_asks(&tx, &p.id)?;
+            if asks {
+                tx.execute("UPDATE pairs SET approve_once = 0 WHERE id = ?1", [&p.id])?;
+            }
             if !moved && p.route == Route::Devices {
                 crate::device_holds::ask_here_instead_of_drive(&tx, &p.id)?;
+                if asks {
+                    // Left there, it would hide the devices' own question, and take the answer to it.
+                    tx.execute("DELETE FROM blocked_plans WHERE pair_id = ?1", [&p.id])?;
+                    tx.execute("UPDATE pairs SET pending_approval = 0 WHERE id = ?1", [&p.id])?;
+                }
             }
             crate::device_holds::forget_kept_yes(&tx, &p.id)?;
         }

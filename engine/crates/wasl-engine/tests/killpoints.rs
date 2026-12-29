@@ -509,13 +509,26 @@ async fn an_export_a_stop_left_behind_and_listed_as_empty_is_never_uploaded() {
     assert!(points.contains(&Point::AfterRename) && points.contains(&Point::BeforeRecord));
 }
 
+/// Drive's `a.txt` (`id`) goes, and the file here with it to the recycle bin; then it is back on both.
+fn binned_before(w: &World, id: &str) {
+    assert!(w.drive.trash_path("Sync/a.txt"));
+    futures_block(w.sync());
+    assert_eq!(None, w.read("a.txt"));
+    assert!(w.drive.restore(id, false));
+    futures_block(w.sync());
+    assert_eq!(Some("mine"), w.read("a.txt").as_deref());
+    assert_eq!(1, w.engine.store().lock().bin_entries(None).unwrap().len());
+    w.clock.advance(60_000);
+}
+
 /// A run stopped before it removed a file here that was gone on Drive. The file is restored on Drive,
 /// and the person edited or renamed the one here meanwhile: that change counts, also where Drive wins a
-/// conflict, as Drive has only what was synced.
+/// conflict, as Drive has only what was synced. So it is when the recycle bin has the file from an
+/// earlier deletion (#228).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_here_after_a_stop_is_not_replaced_by_what_drive_restored() {
     static OLD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-    fn make() -> World {
+    fn make(older: bool) -> World {
         let w = World::with(
             |p| p.conflict_policy = wasl_core::ConflictPolicy::RemoteWins,
             None,
@@ -524,6 +537,9 @@ async fn a_change_here_after_a_stop_is_not_replaced_by_what_drive_restored() {
         w.write("o.txt", "other");
         futures_block(w.sync());
         *OLD.lock().unwrap() = w.drive.id_of("Sync/a.txt").unwrap();
+        if older {
+            binned_before(&w, &OLD.lock().unwrap());
+        }
         assert!(w.drive.trash_path("Sync/a.txt"));
         w
     }
@@ -558,22 +574,33 @@ async fn a_change_here_after_a_stop_is_not_replaced_by_what_drive_restored() {
         assert_eq!(all, seen.local, "{at}");
         assert_eq!(all, seen.drive, "{at}");
     };
-    for_each_kill_point_in(make, edited, |seen| check(seen, "a.txt", "edited here")).await;
-    for_each_kill_point_in(make, renamed, |seen| check(seen, "b.txt", "mine")).await;
-    assert_eq!(2, before, "one stop of each before the file went");
+    for older in [false, true] {
+        for_each_kill_point_in(
+            move || make(older),
+            edited,
+            |seen| check(seen, "a.txt", "edited here"),
+        )
+        .await;
+        for_each_kill_point_in(move || make(older), renamed, |seen| check(seen, "b.txt", "mine")).await;
+    }
+    assert_eq!(4, before, "one stop of each before the file went");
 }
 
 /// A run is stopped once the file here is in the bin. The file is restored on Drive, and a copy of it
-/// with the same time is here under another name: nobody renamed the first, so it stays on Drive.
+/// with the same time is here under another name: nobody renamed the first, so it stays on Drive,
+/// also with an earlier deletion of it in the recycle bin.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_here_is_not_taken_for_a_rename_of_what_a_stopped_run_removed() {
     static OLD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-    fn make() -> World {
+    fn make(older: bool) -> World {
         let w = World::new();
         w.write("a.txt", "mine");
         w.write("o.txt", "other");
         futures_block(w.sync());
         *OLD.lock().unwrap() = w.drive.id_of("Sync/a.txt").unwrap();
+        if older {
+            binned_before(&w, &OLD.lock().unwrap());
+        }
         assert!(w.drive.trash_path("Sync/a.txt"));
         w
     }
@@ -591,7 +618,7 @@ async fn a_copy_here_is_not_taken_for_a_rename_of_what_a_stopped_run_removed() {
             assert!(w.drive.restore(&OLD.lock().unwrap(), false));
         })
     }
-    for_each_kill_point_in(make, stopped, |seen| {
+    let check = |seen: &common::kill::Seen| {
         let at = format!("{} {:?}", seen.index, seen.point);
         assert_eq!(RunStatus::Success, seen.status, "{at}");
         for files in [&seen.local, &seen.drive] {
@@ -603,8 +630,10 @@ async fn a_copy_here_is_not_taken_for_a_rename_of_what_a_stopped_run_removed() {
             assert_eq!(Some("mine"), files.get("copy.txt").map(String::as_str), "{at}");
         }
         assert!(seen.trashed.is_empty(), "{at}: {:?}", seen.trashed);
-    })
-    .await;
+    };
+    for older in [false, true] {
+        for_each_kill_point_in(move || make(older), stopped, check).await;
+    }
 }
 
 /// A file restored on another device takes the name of this device's old export. A run stopped anywhere
@@ -646,6 +675,44 @@ async fn a_stop_never_costs_a_file_that_took_an_old_exports_name() {
                 for files in [seen.world.local_files(), seen.world.drive_files()] {
                     assert_eq!(Some(restored), files.get("Report.docx"), "{at}: {files:?}");
                 }
+            },
+        )
+        .await;
+    }
+}
+
+/// A Google Doc is gone and a real file has its export's name on Drive, in the same case or another. A run
+/// stopped anywhere as that file takes the export's place leaves the one file on both sides (#229).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_while_a_real_file_replaces_an_old_export_leaves_no_copy() {
+    fn make(name: &str) -> World {
+        let w = World::new();
+        *w.env.folding.lock().unwrap() = Some(common::Folding {
+            android: false,
+            cannot_tell: false,
+        });
+        w.write("other.txt", "o");
+        w.drive.put_google_doc("Sync/Report", wasl_core::docs::GOOGLE_DOC);
+        futures_block(w.sync_from_preview());
+        assert!(w.drive.trash_path("Sync/Report"));
+        w.put_drive(name, "real");
+        w
+    }
+    for name in ["Report.docx", "REPORT.DOCX"] {
+        for_each_kill_point(
+            move || make(name),
+            |seen| {
+                let at = format!("{name}, {} {:?}", seen.index, seen.point);
+                let all = map(&[("other.txt", "o"), (name, "real")]);
+                for _ in 0..2 {
+                    let r = futures_block(seen.world.sync());
+                    assert_eq!(RunStatus::Success, r.status, "{at}: {:?}", r.message);
+                    assert_eq!(all, seen.world.drive_files(), "{at}");
+                    assert_eq!(all, seen.world.local_files(), "{at}");
+                }
+                let rows = seen.world.engine.store().lock();
+                let rows = rows.load_baseline(&seen.world.pair_id).unwrap();
+                assert!(rows.values().all(|b| b.export_mime.is_none()), "{at}: {rows:?}");
             },
         )
         .await;

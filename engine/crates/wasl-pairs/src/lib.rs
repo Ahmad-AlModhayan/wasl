@@ -250,7 +250,8 @@ impl Pairs {
     /// and while an agent's changes on it wait (`Engine::update_pair`). A pair on a new vault's
     /// folder is linked first, as when it is created. Moved to another folder on this device it
     /// leaves the ordered rules of the old one behind, unless the save brings others or the new
-    /// folder's `.stignore` says the same ones. Returns whether the pair moved.
+    /// folder's `.stignore` says the same ones; hidden files, which came with those rules, then stay out
+    /// too. Returns whether the pair moved.
     pub async fn update(&self, engine: &Engine, pair: Pair) -> Result<bool, PairError> {
         self.save(engine, pair, false).await
     }
@@ -269,6 +270,9 @@ impl Pairs {
             && rules_stay_behind(engine, b, &pair)
         {
             pair.ordered_rules = Some(Vec::new());
+            // The takeover that brought the rules turned this on, for that folder. In another one it would
+            // send files like `.env` out unseen. Turned on with this very save, it is the person's choice.
+            pair.sync_hidden &= !b.sync_hidden;
         }
         let moved = before.as_ref().is_none_or(|b| {
             (&b.account_id, &b.drive_folder_id, &b.drive_id, &b.vault_id)

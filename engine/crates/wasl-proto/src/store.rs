@@ -119,7 +119,8 @@ pub struct Pair {
     /// is `wasl_ignore::ordered`'s). They come from Syncthing's `.stignore` when a folder is taken
     /// over. `None` in a save leaves the stored ones as they are, so an app that doesn't know them
     /// can't drop them; an empty list clears them. A pair moved to another folder on this device
-    /// loses them, unless the save brings others or that folder's `.stignore` says the same.
+    /// loses them, unless the save brings others or that folder's `.stignore` says the same;
+    /// `sync_hidden`, which came with them, goes off then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ffi", uniffi(default = None))]
     pub ordered_rules: Option<Vec<String>>,

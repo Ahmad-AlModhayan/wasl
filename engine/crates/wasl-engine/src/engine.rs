@@ -1560,11 +1560,19 @@ impl Engine {
             first_error: Mutex::new(None),
             incoming: Mutex::new(HashMap::new()),
             shared_names: Mutex::new(HashMap::new()),
+            old_exports: Mutex::new(HashMap::new()),
+            replaced: Mutex::new(Vec::new()),
             missing,
             several: Default::default(),
             apply,
         });
         exec.execute(&prepared.plan).await;
+        let mut replaced = std::mem::take(&mut *exec.lock(&exec.replaced));
+        if !replaced.is_empty() {
+            own_files_first(&mut replaced, |_| false);
+            let note = wasl_proto::exports_replaced_note(&replaced);
+            self.log_note_at(run_id, EventLevel::Info, &note);
+        }
         active.tracker.update(|p| p.phase = Phase::Finishing);
         if active.cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
@@ -1642,9 +1650,13 @@ impl Engine {
 
     /// [`Self::log`] for a note, with the names it lists.
     pub(crate) fn log_note(&self, run_id: &str, note: &Note) {
+        self.log_note_at(run_id, EventLevel::Warn, note);
+    }
+
+    fn log_note_at(&self, run_id: &str, level: EventLevel, note: &Note) {
         let e = RunEvent {
             at: self.clock.now_ms(),
-            level: EventLevel::Warn,
+            level,
             action: "INFO".to_owned(),
             key: None,
             message: note.text.clone(),
@@ -1957,15 +1969,18 @@ impl Engine {
                 remote_by_key.clone(),
             );
             let on = pair.docs_export && pair.method.downloads();
-            let binned: HashSet<String> = if rows.values().any(own_exports::is_marked) {
+            let binned: HashMap<String, i64> = if rows.values().any(own_exports::is_marked) {
                 let bin = self.store.lock().bin_entries(Some(&pair.id))?;
-                bin.into_iter()
-                    .map(|b| b.entry)
-                    .filter(|b| b.side == wasl_store::BinSide::Local && b.reason == "DELETED")
-                    .map(|b| b.key)
-                    .collect()
+                let mut newest = HashMap::new();
+                for b in bin.into_iter().map(|b| b.entry) {
+                    if b.side == wasl_store::BinSide::Local && b.reason == "DELETED" {
+                        let at = newest.entry(b.key).or_insert(b.deleted_at);
+                        *at = b.deleted_at.max(*at);
+                    }
+                }
+                newest
             } else {
-                HashSet::new()
+                HashMap::new()
             };
             tokio::task::spawn_blocking(move || {
                 (
@@ -2163,6 +2178,7 @@ impl Engine {
             remote: remote_by_key,
             taken,
             asked,
+            respelled: BTreeMap::new(),
         };
         // One that can't be read stays as it is on both sides this time, and is named.
         let unread: HashSet<String> = exports.unread.iter().map(|(k, ..)| k.clone()).collect();
@@ -2411,6 +2427,12 @@ impl Engine {
                             let taken = exports_onto_unseen(fs.as_ref(), &plan, &input);
                             if !taken.is_empty() {
                                 input.taken.extend(taken);
+                                continue;
+                            }
+                            // What goes only by its spelling is replaced, not deleted.
+                            let respelled = exports_respelled(fs.as_ref(), &plan, &input);
+                            if !respelled.is_empty() {
+                                input.respelled.extend(respelled);
                                 continue;
                             }
                             return Ok((plan, known.len(), unreadable, vanished, input));
@@ -2972,6 +2994,39 @@ fn exports_onto_unseen(fs: &dyn LocalFs, plan: &SyncPlan, input: &PlanInput) -> 
     }
     out.retain(|rel| !input.taken.contains(rel));
     out
+}
+
+/// The old exports `plan` deletes whose place a file from Drive takes in the same plan, spelled in another
+/// way that is the same file on this disk: by the local path of that file.
+fn exports_respelled(fs: &dyn LocalFs, plan: &SyncPlan, input: &PlanInput) -> Vec<(String, String)> {
+    let old: HashMap<String, &str> = plan
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            wasl_core::Action::DeleteLocal {
+                key,
+                local_rel,
+                is_dir: false,
+                ..
+            } if input.baseline.get(key).is_some_and(|b| b.export_mime.is_some()) => {
+                Some((name_key(local_rel), local_rel.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    if old.is_empty() {
+        return Vec::new();
+    }
+    let takes_it = |to: &String| {
+        let rel = *old.get(&name_key(to))?;
+        let same = rel != to && fs.is_same_file(rel, to).unwrap_or(false);
+        (same && !input.respelled.contains_key(to)).then(|| (to.clone(), rel.to_owned()))
+    };
+    let downloads = plan.actions.iter().filter_map(|a| match a {
+        wasl_core::Action::Download { local_rel, .. } => Some(local_rel),
+        _ => None,
+    });
+    downloads.filter_map(takes_it).collect()
 }
 
 /// Splits `dups` (names Drive holds more than once in one folder, one of each listed) into the synced

@@ -338,9 +338,11 @@ async fn a_moved_pair_leaves_the_rules_of_its_old_folder_behind() {
     p.ordered_rules = old.clone();
     w.pairs.create(p.clone()).await.unwrap();
 
-    // The folder the save names, the rules it names, and the ones the pair has afterwards.
+    // The folder the save names, the rules it names, and the ones the pair has afterwards. Hidden files
+    // sync as long as the takeover's rules, or new ones, are there.
     for (to, given, kept) in [
         ("old", None, old.clone()),
+        ("old/", old.clone(), old.clone()),
         ("old", old.clone(), old.clone()),
         ("bare", None, rules(&[])),
         ("bare", old.clone(), rules(&[])),
@@ -355,7 +357,22 @@ async fn a_moved_pair_leaves_the_rules_of_its_old_folder_behind() {
         w.pairs.update(&w.engine, edit).await.unwrap();
         let now = w.stored("a");
         assert_eq!(kept, now.ordered_rules, "{to} with {given:?}");
-        assert!(now.sync_hidden, "an option the person sees stays as it is");
+        let left = kept == rules(&[]);
+        assert_eq!(!left, now.sync_hidden, "{to} with {given:?}");
+    }
+
+    // Somebody turned it off after the takeover, and on again with the move: that is their choice. So is one
+    // in a pair that wasn't taken over, or whose rules went earlier.
+    for (hidden, ordered) in [(false, old.clone()), (true, None), (true, rules(&[]))] {
+        let mut from = p.clone();
+        (from.sync_hidden, from.ordered_rules) = (hidden, ordered.clone());
+        w.store.lock().delete_pair("a").unwrap();
+        w.pairs.create(from.clone()).await.unwrap();
+        let mut edit = from;
+        edit.local_root = w.path("bare");
+        edit.sync_hidden = true;
+        w.pairs.update(&w.engine, edit).await.unwrap();
+        assert!(w.stored("a").sync_hidden, "{hidden}, {ordered:?}");
     }
 
     // Another Drive folder is no other place on this device.
@@ -364,4 +381,5 @@ async fn a_moved_pair_leaves_the_rules_of_its_old_folder_behind() {
     edit.drive_folder_id = Some("another".into());
     w.pairs.update(&w.engine, edit).await.unwrap();
     assert_eq!(old, w.stored("a").ordered_rules);
+    assert!(w.stored("a").sync_hidden);
 }

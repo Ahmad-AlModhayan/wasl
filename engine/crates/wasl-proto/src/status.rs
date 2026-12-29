@@ -537,8 +537,9 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
             None,
         );
         status.blocker = Some(b);
-    } else if ran != Some(RunStatus::Success) && st.last_success_at.is_none() {
-        // Never synced yet, and nothing holds it: its first sync hasn't come round.
+    } else if st.last_success_at.is_none() {
+        // Never synced yet, and nothing holds it: its first sync hasn't come round, or no device gave it
+        // anything.
         status.state = FolderState::Waiting;
         status.wait = Some(WaitReason::Schedule);
         status.words = say("folder.waiting_schedule", &values, None);

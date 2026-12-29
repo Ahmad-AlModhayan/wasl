@@ -1133,7 +1133,7 @@ impl<'a> Ctx<'a> {
                 };
             }
         }
-        let written: HashSet<(bool, String)> = self
+        let mut written: HashSet<(bool, String)> = self
             .actions
             .iter()
             .filter_map(|a| match a {
@@ -1144,6 +1144,9 @@ impl<'a> Ctx<'a> {
                 _ => None,
             })
             .collect();
+        let respelled = |rel: &String| self.input.respelled.get(rel).cloned();
+        let old: Vec<String> = written.iter().filter_map(|(_, rel)| respelled(rel)).collect();
+        written.extend(old.into_iter().map(|rel| (false, rel)));
         for a in &mut self.actions {
             if let Action::DeleteLocal {
                 key,

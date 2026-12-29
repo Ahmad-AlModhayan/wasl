@@ -592,6 +592,9 @@ struct Rest {
     /// The devices it synced with, and those it couldn't, with why: until a later round can.
     synced_with: HashSet<DeviceId>,
     failed: BTreeMap<DeviceId, (ErrorKind, String)>,
+    /// A device gave what it has of the folder, in any round. One that waits there, for its conditions
+    /// or its preview, gives nothing: a run with those alone is no sync.
+    given: bool,
     /// The files a program here has open that each device has another version of.
     open_here: BTreeMap<DeviceId, Vec<String>>,
     /// What the last round left for a later run ([`RunStats::waiting`]): the keys, and the devices that
@@ -3382,7 +3385,9 @@ impl Devices {
         }
         st.last_status = Some(outcome.status);
         if outcome.status == RunStatus::Success {
-            st.last_success_at = Some(now);
+            if rest.given {
+                st.last_success_at = Some(now);
+            }
             st.last_error = None;
             st.last_error_kind = None;
             st.consecutive_failures = 0;
@@ -3400,7 +3405,7 @@ impl Devices {
                 (st.last_error, st.last_error_kind) = (None, None);
             }
         } else {
-            if rest.only_clashes {
+            if rest.only_clashes && rest.given {
                 // The other files are in step, and the folder says so.
                 st.last_success_at = Some(now);
             }
@@ -3901,6 +3906,7 @@ impl Devices {
                 break;
             }
             let gave = !matches!(&pulled, Ok(r) if r.waits_there);
+            rest.given |= gave && pulled.is_ok();
             // Names that clash wait for a person, and don't run the folder at every connection.
             let clean = gave && matches!(&pulled, Ok(r) if !r.truncated && r.deferred == r.held);
             if clean {

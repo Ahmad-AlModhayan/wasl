@@ -185,6 +185,31 @@ impl Note {
     }
 }
 
+const EXPORTS_REPLACED: &str = "note.google_copies_replaced";
+
+/// What a run says about the copies of Google files, `names`, that files from Drive replaced.
+pub fn exports_replaced_note(names: &[String]) -> Note {
+    let note = Note::about(EXPORTS_REPLACED, names, "").naming_all(names);
+    Note {
+        text: note.words.text.clone(),
+        ..note
+    }
+}
+
+/// The words of a line [`exports_replaced_note`] left in a run's log, which keeps only the English.
+pub fn logged_note(e: &crate::RunEvent, lang: Lang) -> Option<Rendered> {
+    let names = e.detail.as_deref().filter(|_| e.key.is_none())?;
+    let count = e.message.split(' ').next()?.replace(',', "").parse().ok()?;
+    let first: Vec<&str> = names.lines().take(NOTE_NAMES).collect();
+    let values = Values::default().count(count).file(first.join(", "));
+    let mut words = say(EXPORTS_REPLACED, &values, Lang::En);
+    if words.text != e.message {
+        return None;
+    }
+    words.details = Some(names.to_owned());
+    Some(words.in_lang(lang))
+}
+
 fn and_more(count: u64, lang: Lang) -> String {
     say("note.and_more", &Values::default().count(count), lang).text
 }
@@ -381,5 +406,32 @@ mod tests {
         );
         assert_eq!(Some(".git"), dot_folder("code/.git/refs/head", false));
         assert_eq!(None, dot_folder("code/.gitignore", false));
+    }
+
+    /// The log keeps the English line alone, with its count written "1,234".
+    #[test]
+    fn a_logged_note_is_said_again_in_arabic_however_many_files_it_counts() {
+        for n in [1, 2, 7, 999, 1_000, 1_234_567] {
+            let names: Vec<String> = (0..n.min(200)).map(|i| format!("G{i}.docx")).collect();
+            let mut note = exports_replaced_note(&names);
+            // The names past the first hundred are only counted.
+            let first = names[..names.len().min(NOTE_NAMES)].join(", ");
+            let values = Values::default().count(n).file(first);
+            note.text = say(EXPORTS_REPLACED, &values, Lang::En).text;
+            let line = crate::RunEvent {
+                at: 0,
+                level: crate::EventLevel::Info,
+                action: "INFO".into(),
+                key: None,
+                message: note.text,
+                detail: note.words.details,
+                bytes: 0,
+                words: None,
+                from_device: None,
+                moved_from: None,
+            };
+            let said = logged_note(&line, Lang::Ar).unwrap_or_else(|| panic!("no words for {n}"));
+            assert_eq!(say(EXPORTS_REPLACED, &values, Lang::Ar).text, said.text);
+        }
     }
 }

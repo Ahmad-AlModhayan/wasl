@@ -44,7 +44,7 @@ pub use oplog::{
     file_uri, file_uri_parts, folder_uri, format_rfc3339_utc, inverse_op, move_allowed, outcome_allowed,
     revert_result,
 };
-pub use plan_words::{Note, PlanReason, ReasonWords};
+pub use plan_words::{Note, PlanReason, ReasonWords, exports_replaced_note, logged_note};
 pub use presets::{PRESET_IDS, is_valid_preset_id};
 pub use retry::{RetryInfo, RetryPolicy};
 pub use run::{ErrorKind, RunStatus};

@@ -181,6 +181,10 @@ pub struct PlanInput {
     /// sync of two folders that both have files, if it deletes none.
     #[serde(default)]
     pub started: bool,
+    /// Old exports that a file from Drive replaces under another spelling of the name, by the local path
+    /// of that file: the disk says that both are one file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub respelled: BTreeMap<String, String>,
 }
 
 impl PlanInput {
