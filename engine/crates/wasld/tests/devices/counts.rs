@@ -69,6 +69,169 @@ async fn a_devices_run_counts_what_changed_here_and_what_it_brought() {
     );
 }
 
+/// The newest run's files, as `ACTION path (bytes)` with where each came from.
+fn files(n: &Node) -> Vec<String> {
+    let s = n.daemon.store.lock();
+    let run = s.runs(Some("p"), 1).unwrap().remove(0);
+    let events = s.run_events(&run.id).unwrap();
+    listed(&events)
+}
+
+fn listed(events: &[wasl_store::RunEvent]) -> Vec<String> {
+    let of = |what: &str, v: &Option<String>| v.as_ref().map_or(String::new(), |v| format!(", {what} {v}"));
+    let file = |e: &&wasl_store::RunEvent| ["ADDED", "CHANGED", "MOVED", "REMOVED"].contains(&&*e.action);
+    events
+        .iter()
+        .filter(file)
+        .map(|e| {
+            assert_eq!(wasl_store::EventLevel::Info, e.level);
+            let (was, by) = (of("was", &e.moved_from), of("from", &e.from_device));
+            format!(
+                "{} {} ({}{was}{by})",
+                e.action,
+                e.key.as_deref().unwrap(),
+                e.bytes
+            )
+        })
+        .collect()
+}
+
+/// #211: the history named no file a sync between devices changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_devices_run_lists_the_files_behind_its_counts() {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    put(&a, "one.txt", "one");
+    put(&a, "sub/two.txt", "two");
+    join(&a, &b).await;
+    a.daemon.run("p", Trigger::Manual).await;
+    assert!(files(&a).is_empty(), "the first look at a folder is no change");
+    b.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(
+        [
+            "ADDED one.txt (3, from Laptop)",
+            "ADDED sub/two.txt (3, from Laptop)"
+        ],
+        *files(&b)
+    );
+    rounds(&a, &b).await;
+    assert!(files(&a).is_empty() && files(&b).is_empty(), "nothing changed");
+
+    put(&a, "one.txt", "one, edited");
+    put(&a, "three.txt", "three");
+    std::fs::create_dir(a.root.join("new")).unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(["CHANGED one.txt (11)", "ADDED three.txt (5)"], *files(&a));
+    b.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(
+        [
+            "CHANGED one.txt (11, from Laptop)",
+            "ADDED three.txt (5, from Laptop)"
+        ],
+        *files(&b)
+    );
+    rounds(&a, &b).await;
+
+    std::fs::rename(a.root.join("three.txt"), a.root.join("Three.txt")).unwrap();
+    std::fs::remove_file(a.root.join("one.txt")).unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(
+        ["MOVED Three.txt (5, was three.txt)", "REMOVED one.txt (0)"],
+        *files(&a)
+    );
+    b.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(
+        [
+            "MOVED Three.txt (5, was three.txt, from Laptop)",
+            "REMOVED one.txt (0, from Laptop)"
+        ],
+        *files(&b)
+    );
+
+    // A new name is a new file to the others, and is counted there as one fetched and one deleted.
+    rounds(&a, &b).await;
+    std::fs::rename(a.root.join("Three.txt"), a.root.join("sub/3.txt")).unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(["MOVED sub/3.txt (5, was Three.txt)"], *files(&a));
+    b.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(
+        [
+            "REMOVED Three.txt (0, from Laptop)",
+            "ADDED sub/3.txt (5, from Laptop)"
+        ],
+        *files(&b)
+    );
+
+    // Every run's list is what its counts say; folders are only counted.
+    let mut folders_here = 0;
+    for n in [&a, &b] {
+        let s = n.daemon.store.lock();
+        for run in s.runs(Some("p"), 1000).unwrap() {
+            let events = s.run_events(&run.id).unwrap();
+            // An app that shares its log without file names shows the message.
+            for e in &events {
+                assert!(
+                    ["Added", "Changed", "Moved", "Removed"].contains(&&*e.message),
+                    "{e:?}"
+                );
+            }
+            let count = |here: bool, actions: &[&str]| {
+                let these = events.iter().filter(|e| actions.contains(&&*e.action));
+                these.filter(|e| e.from_device.is_none() == here).count() as u32
+            };
+            let st = &run.stats;
+            assert_eq!(0, st.files_unlisted);
+            assert_eq!(st.downloaded, count(false, &["ADDED", "CHANGED"]), "{run:?}");
+            assert_eq!(st.deleted_local, count(false, &["REMOVED"]), "{run:?}");
+            assert_eq!(st.renamed, count(false, &["MOVED"]), "{run:?}");
+            folders_here += st.changed_here - count(true, &["ADDED", "CHANGED", "MOVED", "REMOVED"]);
+        }
+    }
+    assert_eq!(1, folders_here, "the folder made on the laptop");
+}
+
+/// Both versions are in the folder: that line names the file, and no other one does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_kept_twice_is_not_listed_again() {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    put(&a, "one.txt", "one");
+    join(&a, &b).await;
+    rounds(&a, &b).await;
+    put(&a, "one.txt", "one, of the laptop");
+    put(&b, "one.txt", "one, of the desktop!");
+    rounds(&a, &b).await;
+    let mut kept = 0;
+    for n in [&a, &b] {
+        let s = n.daemon.store.lock();
+        for run in s.runs(Some("p"), 1000).unwrap() {
+            let events = s.run_events(&run.id).unwrap();
+            if events.iter().any(|e| e.action == "KEPT_BOTH") {
+                kept += 1;
+                assert_eq!(1, events.len(), "{events:?}");
+            }
+        }
+    }
+    assert!(kept > 0);
+}
+
+/// What is beyond the limit is only counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_lists_only_so_many_files_and_says_how_many_more() {
+    let a = node("Solo");
+    a.daemon.run("p", Trigger::Instant).await;
+    let more = wasl_engine::MAX_LISTED_FILES + 7;
+    for i in 0..more {
+        put(&a, &format!("d{}/{i}.txt", i % 9), &i.to_string());
+    }
+    a.daemon.run("p", Trigger::Instant).await;
+    assert_eq!(wasl_engine::MAX_LISTED_FILES, files(&a).len());
+    let stats = sum(&a);
+    let last = a.daemon.store.lock().runs(Some("p"), 1).unwrap().remove(0);
+    assert_eq!(
+        (more as u32 + 9, 7),
+        (stats.changed_here, last.stats.files_unlisted)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn files_sent_back_after_another_device_deleted_them_are_counted() {
     let (a, b) = (node("Laptop"), node("Desktop"));
@@ -94,6 +257,10 @@ async fn files_sent_back_after_another_device_deleted_them_are_counted() {
         .unwrap();
     b.daemon.run("p", Trigger::Manual).await;
     assert_eq!(25, sum(&b).changed_here);
+    // They are here as they were, in a version made here for the others.
+    let back = files(&b);
+    assert_eq!(25, back.len(), "{back:?}");
+    assert!(back.contains(&"CHANGED f3.txt (6)".to_owned()), "{back:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -134,6 +301,7 @@ async fn changes_recorded_with_no_device_to_sync_with_are_counted_once() {
     let notable = a.daemon.store.lock().notable_runs(Some("p"), 10).unwrap();
     assert_eq!(1, notable.len(), "{notable:?}");
     assert_eq!(1, notable[0].stats.changed_here);
+    assert_eq!(["CHANGED one.txt (11)"], *files(&a));
     assert_eq!(RunStatus::Skipped, notable[0].status);
     assert_eq!(Some(wasl_devices::NO_PEER), notable[0].message.as_deref());
     // The folder's own status is as a run that found nobody leaves it.

@@ -278,6 +278,10 @@ pub struct RunStats {
     /// that syncs with devices too, and from an older version.
     #[cfg_attr(feature = "ffi", uniffi(default = 0))]
     pub waiting: u32,
+    /// Files a devices run added, changed, moved or removed beyond the ones its log lists
+    /// ([`RunEvent`]). One that changed again in a later round of the run may count twice here.
+    #[cfg_attr(feature = "ffi", uniffi(default = 0))]
+    pub files_unlisted: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -329,7 +333,9 @@ pub struct RunEvent {
     pub at: i64,
     pub level: EventLevel,
     /// `UPLOAD`, `DOWNLOAD`, `EXPORT`, `DELETE_LOCAL`, `DELETE_REMOTE`, `CONFLICT`, `MKDIR`, `SKIP`,
-    /// `ERROR`, `BLOCKED`, `INFO`, as in 1.1.4; `KEPT_BOTH` for a file changed on two devices.
+    /// `ERROR`, `BLOCKED`, `INFO`, as in 1.1.4; `KEPT_BOTH` for a file changed on two devices; and
+    /// `ADDED`, `CHANGED`, `MOVED` or `REMOVED` for each other file a devices run found changed here
+    /// or brought here. Folders have no line of their own.
     pub action: String,
     pub key: Option<String>,
     pub message: String,
@@ -340,6 +346,15 @@ pub struct RunEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ffi", uniffi(default = None))]
     pub words: Option<crate::words::Rendered>,
+    /// The name, as it was then, of the device a devices run got this change from. None for a change
+    /// made on this device, for every other kind of line, and from an older version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub from_device: Option<String>,
+    /// Where a `MOVED` file was before; `key` is where it is now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub moved_from: Option<String>,
 }
 
 impl RunEvent {

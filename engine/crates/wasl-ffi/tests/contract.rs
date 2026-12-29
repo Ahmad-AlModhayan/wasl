@@ -966,6 +966,8 @@ async fn every_run_and_its_log_carry_their_words() {
             detail: None,
             bytes: 0,
             words: None,
+            from_device: None,
+            moved_from: None,
         };
         let gone = line("FILE_GONE", "b.txt was moved");
         store

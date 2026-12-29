@@ -261,7 +261,7 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
     };
     let (before, changesets_before) = before;
     let s = Store::open(&path).unwrap();
-    assert_eq!(21, s.schema_version().unwrap());
+    assert_eq!(22, s.schema_version().unwrap());
     assert_eq!(changesets_before, changeset_rows(s.connection()));
     let mut after = dump(s.connection());
     let changesets = after.remove("oplog_changesets").unwrap();
@@ -329,6 +329,13 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
             "{name}"
         );
     }
+    // Schema v22 adds run_events.from_device and moved_from, NULL for every line from before.
+    let (was, is) = (
+        before.remove("run_events").unwrap().1,
+        after.remove("run_events").unwrap().1,
+    );
+    let with_files = |r: &String| format!("{}, Null, Null]", r.strip_suffix(']').unwrap());
+    assert_eq!(was.iter().map(with_files).collect::<Vec<_>>(), is);
     // Schema v21 keeps the bin when its folder is removed: the same rows in a table without the reference.
     let kept = after.remove("trash").unwrap().1;
     assert_eq!(2, kept.len());

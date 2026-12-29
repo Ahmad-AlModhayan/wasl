@@ -241,6 +241,8 @@ fn runs_and_their_events_round_trip_in_order() {
         detail: (n == 2).then(|| "md5 mismatch".into()),
         bytes: n * 10,
         words: None,
+        from_device: None,
+        moved_from: None,
     };
     s.append_events("r1", &[ev(1), ev(2)]).unwrap();
     s.append_events("r1", &[ev(3)]).unwrap();
@@ -314,6 +316,8 @@ fn old_runs_go_in_small_steps() {
             detail: None,
             bytes: 1,
             words: None,
+            from_device: None,
+            moved_from: None,
         })
         .collect();
     s.append_events("p2", &events).unwrap();
@@ -620,7 +624,7 @@ fn a_v1_database_upgrades_without_losing_its_baseline() {
         .unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(21, s.schema_version().unwrap());
+    assert_eq!(22, s.schema_version().unwrap());
     let p = s.get_pair("p").unwrap().unwrap();
     assert_eq!(
         ("P", true, StorageMode::Files),
@@ -801,4 +805,41 @@ fn a_run_that_renamed_made_folders_or_changed_something_here_is_notable() {
     assert_eq!(vec!["restore", "changed_here", "folders", "renamed"], ids);
     let old = s.run("old").unwrap().unwrap().stats;
     assert_eq!((0, 0), (old.changed_here, old.waiting));
+}
+
+/// #211: the files a sync between devices changed.
+#[test]
+fn a_run_keeps_which_files_changed_and_where_each_came_from() {
+    let mut s = store_with(&["p"]);
+    s.start_run("r", "p", "instant", 5).unwrap();
+    let ev = |action: &str, device: Option<&str>, from: Option<&str>| RunEvent {
+        at: 6,
+        level: EventLevel::Info,
+        action: action.into(),
+        key: Some("new.txt".into()),
+        message: action.into(),
+        detail: None,
+        bytes: 3,
+        words: None,
+        from_device: device.map(Into::into),
+        moved_from: from.map(Into::into),
+    };
+    let events = [
+        ev("ADDED", Some("Desktop"), None),
+        ev("MOVED", None, Some("old.txt")),
+    ];
+    s.append_events("r", &events).unwrap();
+    s.finish_run("r", RunStatus::Success, &RunStats::default(), None, 7)
+        .unwrap();
+    assert_eq!(events.to_vec(), s.run_events("r").unwrap());
+    let all = s.events(Some("p"), false, None, 10).unwrap();
+    assert!(all.iter().all(|e| events.contains(&e.event)), "{all:?}");
+    assert_eq!(2, all.len());
+    // They are no problems, and don't make a run worth showing: its counts do that.
+    assert!(s.events(Some("p"), true, None, 10).unwrap().is_empty());
+    assert!(s.notable_runs(Some("p"), 10).unwrap().is_empty());
+    // They go with their run.
+    while s.prune_runs_step(i64::MAX, 1).unwrap() {}
+    s.prune_runs(i64::MAX).unwrap();
+    assert!(s.events(Some("p"), false, None, 10).unwrap().is_empty());
 }

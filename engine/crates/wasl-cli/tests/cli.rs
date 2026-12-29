@@ -1813,6 +1813,8 @@ fn a_log_with_files_left_out() -> Vec<wasl_proto::RunEvent> {
         detail: None,
         bytes: 0,
         words: None,
+        from_device: None,
+        moved_from: None,
     };
     vec![
         event("UPLOAD", Some("kept.txt"), "uploaded"),

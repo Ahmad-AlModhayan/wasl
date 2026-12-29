@@ -263,7 +263,7 @@ Snapshot, file journal and restore for any folder an agent can reach, synced or 
 - `file_state(pair_id, key, side, is_dir, size, mtime_ns, blake3, md5?, version_vector, drive_id?, drive_version?, local_name?)` (baseline per side)
 - `chunks(blake3, size, refcount)` and `file_chunks(pair_id, key, idx, offset, blake3)`
 - `ignore_hits(pair_id, path, source_file, line, bytes, files)` (cache for the ignored-items view)
-- `runs(id, pair_id, trigger, route_used, status, stats_json, started_at, ended_at)` and `run_events(run_id, level, key, message)`
+- `runs(id, pair_id, trigger, route_used, status, stats_json, started_at, ended_at)` and `run_events(run_id, seq, at, level, action, key, message, detail, bytes, from_device?, moved_from?)`
 - `conflicts(pair_id, key, versions_json, status)`
 - `trash(id, pair_id, side, key, reason, location, version_no, deleted_at, expires_at)`
 - `drive_nodes(account_id, id, parent_id, name, mime, md5, version, app_properties_json)`

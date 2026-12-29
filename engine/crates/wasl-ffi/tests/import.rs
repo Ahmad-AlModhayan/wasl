@@ -101,6 +101,8 @@ fn run(id: &str, status: RunStatus, started: i64) -> ImportedRun {
             detail: None,
             bytes: 3,
             words: None,
+            from_device: None,
+            moved_from: None,
         }],
     }
 }

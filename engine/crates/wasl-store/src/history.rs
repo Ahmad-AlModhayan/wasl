@@ -258,8 +258,8 @@ impl Store {
         )?;
         {
             let mut stmt = tx.prepare_cached(
-                "INSERT INTO run_events (run_id, seq, level, key, message, at, action, detail, bytes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO run_events (run_id, seq, level, key, message, at, action, detail, bytes, from_device, moved_from)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?;
             for e in events {
                 seq += 1;
@@ -272,7 +272,9 @@ impl Store {
                     e.at,
                     e.action,
                     e.detail,
-                    to_i64(e.bytes)
+                    to_i64(e.bytes),
+                    e.from_device,
+                    e.moved_from
                 ])?;
             }
         }
@@ -282,7 +284,8 @@ impl Store {
 
     pub fn run_events(&self, run_id: &str) -> Result<Vec<RunEvent>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT at, level, action, key, message, detail, bytes FROM run_events WHERE run_id = ?1 ORDER BY seq",
+            "SELECT at, level, action, key, message, detail, bytes, from_device, moved_from
+             FROM run_events WHERE run_id = ?1 ORDER BY seq",
         )?;
         let rows = stmt.query_map([run_id], |r| {
             let level: String = r.get(1)?;
@@ -299,6 +302,8 @@ impl Store {
                 detail: r.get(5)?,
                 bytes: to_u64(r.get(6)?),
                 words: None,
+                from_device: r.get(7)?,
+                moved_from: r.get(8)?,
             }
             .worded())
         })?;

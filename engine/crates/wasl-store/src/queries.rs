@@ -27,7 +27,8 @@ pub struct PairEvent {
 }
 
 const EVENT_COLUMNS: &str =
-    "e.run_id, r.pair_id, e.seq, e.at, e.level, e.action, e.key, e.message, e.detail, e.bytes";
+    "e.run_id, r.pair_id, e.seq, e.at, e.level, e.action, e.key, e.message, e.detail, e.bytes,
+     e.from_device, e.moved_from";
 
 fn pair_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<PairEvent> {
     let level: String = r.get(4)?;
@@ -48,6 +49,8 @@ fn pair_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<PairEvent> {
             detail: r.get(8)?,
             bytes: to_u64(r.get(9)?),
             words: None,
+            from_device: r.get(10)?,
+            moved_from: r.get(11)?,
         }
         .worded(),
     })

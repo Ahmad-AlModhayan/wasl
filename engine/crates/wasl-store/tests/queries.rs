@@ -37,6 +37,8 @@ fn ev(at: i64, level: EventLevel, action: &str, key: &str) -> RunEvent {
         detail: None,
         bytes: 0,
         words: None,
+        from_device: None,
+        moved_from: None,
     }
 }
 

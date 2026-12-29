@@ -115,6 +115,8 @@ pub struct ScanChanges {
     pub changed: Vec<String>,
     /// A file that disappeared and one that appeared with the same content: (from, to).
     pub moves: Vec<(String, String)>,
+    /// The ones of `changed` that were files before. What they are now, the index says.
+    pub were_files: HashSet<String>,
 }
 
 impl Index {
@@ -305,6 +307,12 @@ impl Index {
                 }
                 continue;
             }
+            if old
+                .as_ref()
+                .is_some_and(|e| !e.version.deleted && !e.version.is_dir)
+            {
+                changes.were_files.insert(s.key.clone());
+            }
             let base = old.map(|e| e.version.vv).unwrap_or_default();
             let version = Version {
                 is_dir: s.is_dir,
@@ -355,6 +363,9 @@ impl Index {
                     author: me,
                 },
             );
+            if !v.is_dir {
+                changes.were_files.insert(key.clone());
+            }
             changes.changed.push(key);
         }
         changes
