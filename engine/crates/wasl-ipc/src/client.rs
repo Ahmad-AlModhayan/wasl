@@ -69,6 +69,9 @@ type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, 
 /// How often [`Client::connect`] asks a service that closes before answering, and how long apart.
 const CONNECT_TRIES: u32 = 10;
 const CONNECT_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
+/// How long one try waits for the pipe and the handshake. The service gives its side 5 seconds,
+/// so only a holder that stays silent takes this long.
+const HANDSHAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// One authenticated connection. Calls may run concurrently; events go to the receiver from
 /// [`Client::subscribe`].
@@ -104,11 +107,20 @@ impl Client {
         let mut tries = 0;
         loop {
             let token = Token::read(&paths.token()).map_err(|_| ClientError::NotRunning)?;
-            let stream = transport::connect(paths)
-                .await
-                .map_err(|_| ClientError::NotRunning)?;
             tries += 1;
-            let done = Client::handshake(stream, &token, range).await;
+            let done = tokio::time::timeout(HANDSHAKE_WAIT, async {
+                let stream = transport::connect(paths)
+                    .await
+                    .map_err(|_| ClientError::NotRunning)?;
+                Client::handshake(stream, &token, range).await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(ClientError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "wasld did not answer",
+                )))
+            });
             let again = match done {
                 Err(ClientError::NotRunning) => true,
                 // A starting service holds the pipe before it writes its token: with another one
