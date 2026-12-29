@@ -452,6 +452,52 @@ async fn an_approved_pull_that_was_stopped_goes_on_without_another_question() {
     assert_eq!(34, a.there(0..204));
 }
 
+/// wasl#183: a yes is for the deletions it was given to. Files that are put back before they went, and
+/// deleted again, are asked about again, also while the rest of that yes still waits.
+#[tokio::test]
+async fn the_rest_of_a_yes_is_not_for_files_that_were_put_back() {
+    let (a, b) = pair_of(100, true, false).await;
+    b.remove(0..90);
+    b.run(&[&a]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 90);
+    a.approve();
+    b.fill(0..89);
+    b.run(&[]).await;
+    // The last one is being written to as the pull comes to it.
+    a.sync.scan().await.unwrap();
+    std::fs::write(a.root.join(name(89)), b"being written").unwrap();
+    let r = a.sync.pull(&a.link(&b)).await.unwrap();
+    assert!(r.deferred > 0, "{r:?}");
+    assert_eq!(None, a.settle());
+    assert_eq!(90, a.there(0..90));
+
+    b.remove(0..89);
+    b.run(&[]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 89);
+    assert_eq!(90, a.there(0..90));
+}
+
+/// wasl#183: a new question that takes in what is left of a yes counts that too.
+#[tokio::test]
+async fn a_question_with_the_rest_of_a_yes_in_it_counts_all_of_its_files() {
+    let (a, b) = pair_of(300, true, false).await;
+    b.remove(0..160);
+    b.run(&[&a]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 160);
+    a.approve();
+    b.remove(160..290);
+    b.run(&[]).await;
+    a.sync.scan().await.unwrap();
+    std::fs::write(a.root.join(name(0)), b"being written").unwrap();
+    let r = a.sync.pull(&a.link(&b)).await.unwrap();
+    assert!(r.deferred > 0, "{r:?}");
+    let stop = a.settle();
+    let at = wasl_store::StopAt::Device(b.id().to_string());
+    assert_eq!(131, a.store.lock().asked_about("p", &at).unwrap().len());
+    assert_eq!(131, stop.expect("asks").blocked_count);
+    assert_eq!(131, a.there(0..290));
+}
+
 #[tokio::test]
 async fn the_preview_says_what_the_run_does() {
     let (a, b) = pair_of(204, true, false).await;

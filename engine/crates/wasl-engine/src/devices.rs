@@ -1823,6 +1823,11 @@ impl DeviceSync {
                 },
             )
             .await?;
+        // Files of a yes that are there again: that yes says nothing about a later deletion of theirs.
+        let back: Vec<String> = (remote.iter())
+            .filter(|(k, v)| !v.deleted && said.contains(k))
+            .map(|(k, _)| k.clone())
+            .collect();
         if !judged.came.is_empty() {
             self.store.lock().note_came(&self.pair.id, &peer, &judged.came)?;
         }
@@ -2180,6 +2185,13 @@ impl DeviceSync {
         let yes = yes.and_then(|r| r.answered.clone().or(r.stop.clone()));
         // Beside a new question they are asked about once more, with the others.
         let goes_on = !yes_to.is_empty() && (report.stop.is_none() || asked_later);
+        if report.stop.is_some() && stopped.is_none() && !goes_on && !yes_to.is_empty() {
+            // The question counts them too.
+            let (here, asked) = (live_files(&index), count(judged.ask.len() + yes_to.len()));
+            let cfg = guards::GuardConfig::default().still_asking();
+            let all = guards::arriving(&cfg, here, here.saturating_sub(asked), asked);
+            report.stop = all.or(report.stop);
+        }
         let ask = match &report.stop {
             Some(_) if stopped.is_some() => None,
             Some(_) => Some(
@@ -2221,6 +2233,7 @@ impl DeviceSync {
             reading,
             ask,
             used: used.map(|(_, to)| to).collect(),
+            back,
             went_by: answer,
             unfinished: report.deferred > 0,
         };

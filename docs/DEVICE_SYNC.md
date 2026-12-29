@@ -287,7 +287,8 @@ would empty a folder that was synced before, asks once before it does. The limit
   shown after the first has its answer. An answer ends with the run it was given for: a stop or
   a pause before that run carried it out puts the question back, about what is left of it. A run that is cut
   short otherwise (the folder's drive is unplugged, the connection breaks, a program has a file open) keeps
-  the yes for those files, and the next run goes on with it.
+  the yes for those files, and the next run goes on with it. A file that is put back on the other device
+  meanwhile leaves the yes, and one that waits for Drive ends when the way the folder syncs is changed.
 - **Which stop the person saw.** Each stop has an id made from its files (`stop_id`, on the review and on the
   stored stop), and an app sends it back with the answer. If the stop is another one by now, nothing is
   approved or restored, and the answer is `refused.stop_changed`. An app that sends none (0.5.0) answers the
