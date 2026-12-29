@@ -99,9 +99,10 @@ pub fn interval_minutes(pair: &Pair, global: Option<u32>) -> u32 {
 }
 
 /// A pair runs without being asked only once it is on, not paused, and its first plan was seen
-/// (a new pair is held for the preview; one whose Drive side alone waits syncs with devices).
+/// (a new pair is held for the preview; one whose Drive side alone waits syncs with devices). A start that
+/// has not come to its end goes on by itself.
 pub fn runs_on_its_own(pair: &Pair) -> bool {
-    pair.enabled && !pair.paused && (!pair.status.hold_for_preview || pair.status.drive_waits)
+    pair.enabled && !pair.paused && !pair.status.waits_for_preview()
 }
 
 /// Whether a pair's scheduled run is due at `now_ms`.
@@ -932,6 +933,8 @@ mod tests {
         let mut held = pair(5, None);
         held.status.hold_for_preview = true;
         assert!(!due(&held, None, now), "a new pair waits for its preview");
+        held.status.approve_once = true;
+        assert!(due(&held, None, now), "its start stands until it is done");
     }
 
     /// The looks a folder at rest gets: at which second each began, with `answers` as what they find, and

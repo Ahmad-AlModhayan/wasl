@@ -231,6 +231,61 @@ impl Store {
         Ok(())
     }
 
+    /// Drive asks about these files: a yes for the devices that was about them too waits for that answer.
+    pub fn ask_again_here(&self, pair_id: &str, keys: &[String]) -> Result<()> {
+        let mut holds = self.device_holds(pair_id)?;
+        if holds.here_answer != Some(Answer::Approve) {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut left = held(&tx, pair_id, HERE, ANSWERED)?;
+        for k in keys.iter().filter(|k| left.remove(*k)).collect::<Vec<_>>() {
+            tx.prepare_cached(
+                "UPDATE OR REPLACE device_held SET what = ?5 WHERE pair_id = ?1 AND peer = ?2 AND key = ?3 AND what = ?4",
+            )?
+            .execute(params![pair_id, HERE, k, ANSWERED, ASKED])?;
+        }
+        if left.is_empty() {
+            holds.here_answer = None;
+            save(&tx, pair_id, &holds)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A run ended before it did all that Drive's yes was for, and nobody took the yes back: it stands for
+    /// `keys` alone, while the pair is approved (`approve_once`). `question`: what to ask with once it is
+    /// taken back.
+    pub fn keep_yes(&self, pair_id: &str, keys: &[String], question: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        forget(&tx, pair_id, DRIVE, ANSWERED)?;
+        put_held(&tx, pair_id, DRIVE, keys, ANSWERED)?;
+        crate::settings::put(&tx, &kept_key(pair_id), question)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The files of [`Store::keep_yes`], and its question.
+    pub fn kept_yes(&self, pair_id: &str) -> Result<Option<(HashSet<String>, String)>> {
+        let approved: Option<bool> = self
+            .conn
+            .query_row("SELECT approve_once FROM pairs WHERE id = ?1", [pair_id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        match self.setting(&kept_key(pair_id))? {
+            Some(question) if approved == Some(true) => {
+                Ok(Some((held(&self.conn, pair_id, DRIVE, ANSWERED)?, question)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Whatever yes comes next is not the one that was kept.
+    pub fn drop_kept_yes(&self, pair_id: &str) -> Result<()> {
+        forget_kept_yes(&self.conn, pair_id)
+    }
+
     /// The run an answer about what is gone from here was for didn't come to it: the next one asks
     /// again.
     pub fn drop_answer_here(&self, pair_id: &str) -> Result<()> {
@@ -324,6 +379,7 @@ impl Store {
     pub fn put_drive_stop(&self, pair_id: &str, kind: &str, keys: &[String]) -> Result<bool> {
         let id = name_stop(&format!("{DRIVE} {kind}"), &keys.iter().cloned().collect());
         let same = self.shown_id(pair_id)?.as_deref() == Some(id.as_str());
+        self.drop_kept_yes(pair_id)?;
         put_asked_about(&self.conn, pair_id, DRIVE, keys)?;
         self.set_stop_id(pair_id, &id)?;
         Ok(same)
@@ -331,6 +387,7 @@ impl Store {
 
     /// The folder has no Drive part any more: nothing of it waits.
     pub fn drop_drive_stop(&self, pair_id: &str) -> Result<()> {
+        self.drop_kept_yes(pair_id)?;
         forget(&self.conn, pair_id, DRIVE, ASKED)?;
         forget(&self.conn, pair_id, DRIVE, UNSEEN)
     }
@@ -476,6 +533,18 @@ impl Store {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+/// The settings row of [`Store::keep_yes`].
+fn kept_key(pair_id: &str) -> String {
+    format!("kept_yes:{pair_id}")
+}
+
+pub(crate) fn forget_kept_yes(conn: &Connection, pair_id: &str) -> Result<()> {
+    if conn.execute("DELETE FROM settings WHERE key = ?1", [kept_key(pair_id)])? > 0 {
+        forget(conn, pair_id, DRIVE, ANSWERED)?;
+    }
+    Ok(())
 }
 
 /// The name of a stop: the same files at the same place have the same one.

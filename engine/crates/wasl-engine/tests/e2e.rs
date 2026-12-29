@@ -1471,8 +1471,8 @@ async fn begin<F: Future<Output = wasl_engine::RunOutcome> + Unpin>(w: &World, r
     assert!(w.engine.is_running(&w.pair_id) && w.pair().status.approve_once);
 }
 
-/// A phone stops its worker, which drops the run, and presses stop here, in either order. The system may
-/// also end the worker by itself. What is left of an agreed deletion is asked about each time.
+/// A phone stops its worker, which drops the run, and presses stop here, in either order. What is left of an
+/// agreed deletion is asked about both ways.
 #[tokio::test]
 async fn a_dropped_run_asks_about_the_rest_of_a_mass_deletion() {
     for (before, all) in [(true, false), (true, true), (false, false), (false, true)] {
@@ -1490,11 +1490,15 @@ async fn a_dropped_run_asks_about_the_rest_of_a_mass_deletion() {
         drop(run);
         let left = w.drive_files().len();
         assert!(left > 5, "dropped before the last one: {left}");
-        assert!(asked_about(&w).is_some(), "stopped before: {before}, all: {all}");
+        assert_eq!(
+            before,
+            asked_about(&w).is_some(),
+            "stopped before: {before}, all: {all}"
+        );
         if !before {
             stop();
         }
-        assert!(asked_about(&w).is_some());
+        assert!(asked_about(&w).is_some() && !w.pair().status.approve_once);
         assert_eq!(Some(RunStatus::Cancelled), w.pair().status.last_status);
         let next = w.engine.sync(&w.pair_id, Trigger::Schedule).await;
         assert_eq!((RunStatus::Blocked, left), (next.status, w.drive_files().len()));
@@ -1503,6 +1507,133 @@ async fn a_dropped_run_asks_about_the_rest_of_a_mass_deletion() {
         assert_eq!(RunStatus::Success, w.sync().await.status);
         assert_eq!((5, None), (w.drive_files().len(), asked_about(&w)));
     }
+}
+
+/// The system ends a phone's worker when the Wi-Fi goes, and starts it again later. Nobody took the yes
+/// back: it stands for the files that are left, and for no other.
+#[tokio::test]
+async fn a_yes_stands_for_what_a_dropped_run_left() {
+    for (more, restart) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut w = Arc::into_inner(asks_about_25_of_30().await).unwrap();
+        w.engine.approve_once(&w.pair_id).unwrap();
+        let mut run = Box::pin(w.sync());
+        until_left(&w, 9, &mut run).await;
+        drop(run);
+        let left = w.drive_files().len();
+        assert!(left > 5, "dropped before the last one: {left}");
+        assert_eq!(None, asked_about(&w), "the yes was given");
+        if restart {
+            w.reopen(None);
+        }
+        if more {
+            w.remove("f25.txt");
+        }
+        let next = w.engine.sync(&w.pair_id, Trigger::Schedule).await;
+        if more {
+            assert_eq!((RunStatus::Blocked, left), (next.status, w.drive_files().len()));
+            assert_eq!(Some(left as u32 - 4), asked_about(&w));
+            let next = w.engine.sync(&w.pair_id, Trigger::Schedule).await;
+            assert_eq!((RunStatus::Blocked, left), (next.status, w.drive_files().len()));
+        } else {
+            assert_eq!((RunStatus::Success, 5), (next.status, w.drive_files().len()));
+            assert_eq!((None, false), (asked_about(&w), w.pair().status.approve_once));
+        }
+    }
+}
+
+/// The same for the start of a first sync, also with the guard off.
+#[tokio::test]
+async fn a_start_stands_for_what_a_dropped_first_sync_left() {
+    for (guard, then) in [
+        (true, "goes on"),
+        (false, "goes on"),
+        (true, "more"),
+        (false, "more"),
+        (false, "looked at"),
+        (true, "stop"),
+        (false, "stop"),
+        (false, "stop all"),
+        (false, "turned round"),
+    ] {
+        let what = format!("guard: {guard}, {then}");
+        let slow = |inner| {
+            Arc::new(Slow {
+                inner,
+                delay: Duration::from_millis(40),
+                hang_downloads: false,
+                hang_listing: false,
+            }) as Arc<dyn wasl_engine::Remote>
+        };
+        let w = World::with(
+            |p| {
+                p.status.hold_for_preview = true;
+                p.method = SyncMode::UploadMirror;
+                p.mass_delete_guard = guard;
+            },
+            Some(Box::new(slow)),
+        );
+        w.write("mine.txt", "mine");
+        for i in 0..30 {
+            w.put_drive(&format!("old{i}.txt"), "old");
+        }
+        w.engine.preview(&w.pair_id).await.unwrap();
+        let mut run = Box::pin(w.sync_from_preview());
+        until_left(&w, 24, &mut run).await;
+        drop(run);
+        let left = w.drive_files().len();
+        assert!(
+            !w.pair().status.waits_for_preview() && asked_about(&w).is_none(),
+            "{what}"
+        );
+        match then {
+            "more" | "looked at" => {
+                w.put_drive("new.txt", "new");
+            }
+            "stop" => w.engine.cancel(&w.pair_id),
+            "stop all" => w.engine.cancel_all(),
+            "turned round" => {
+                let mut pair = w.pair();
+                pair.method = SyncMode::DownloadMirror;
+                w.engine.update_pair(&pair).unwrap();
+            }
+            _ => {}
+        }
+        if then == "looked at" {
+            // Seeing the new one in a preview is no yes to it.
+            w.engine.preview(&w.pair_id).await.unwrap();
+        }
+        let next = w.engine.sync(&w.pair_id, Trigger::Schedule).await;
+        let (status, files) = match then {
+            "goes on" => (RunStatus::Success, 1),
+            "more" | "looked at" => (RunStatus::Blocked, left + 1),
+            _ => (RunStatus::Skipped, left),
+        };
+        assert_eq!((status, files), (next.status, w.drive_files().len()), "{what}");
+        assert_eq!(
+            status != RunStatus::Success,
+            w.pair().status.hold_for_preview,
+            "{what}"
+        );
+        if status == RunStatus::Skipped {
+            assert!(w.pair().status.waits_for_preview(), "{what}");
+            assert_eq!(1, w.local_files().len(), "{what}");
+        }
+    }
+}
+
+/// The app closes: that is no stop, and the yes of a run that is on stands.
+#[tokio::test]
+async fn closing_takes_no_yes_back() {
+    let mut w = Arc::into_inner(asks_about_25_of_30().await).unwrap();
+    w.engine.approve_once(&w.pair_id).unwrap();
+    let mut run = Box::pin(w.sync());
+    until_left(&w, 9, &mut run).await;
+    w.engine.close();
+    assert_eq!(RunStatus::Cancelled, run.await.status);
+    assert!(w.drive_files().len() > 5);
+    w.reopen(None);
+    let next = w.engine.sync(&w.pair_id, Trigger::Schedule).await;
+    assert_eq!((RunStatus::Success, 5), (next.status, w.drive_files().len()));
 }
 
 /// Without an agreed deletion under way, a dropped run changes no question and no yes.

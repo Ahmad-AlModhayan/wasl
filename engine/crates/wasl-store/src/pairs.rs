@@ -249,6 +249,15 @@ impl Store {
             )
             .optional()?;
         let moved = before.as_ref().is_some_and(|b| repointed(b, p));
+        if moved || before.as_ref().is_some_and(|b| b.method != p.method) {
+            // A yes a dropped run left was to deletions on the other side, or in another folder.
+            let kept = "id = ?1 AND EXISTS (SELECT 1 FROM settings WHERE key = 'kept_yes:' || pairs.id)";
+            tx.execute(
+                &format!("UPDATE pairs SET approve_once = 0 WHERE {kept}"),
+                [&p.id],
+            )?;
+            crate::device_holds::forget_kept_yes(&tx, &p.id)?;
+        }
         if !moved {
             save_options(&tx, p)?;
             if p.route != Route::DriveAndDevices {
@@ -561,6 +570,7 @@ impl Store {
         }
         self.remove_setting(&folder_bytes_key(pair_id))?;
         self.note_preview(pair_id, false)?;
+        self.drop_kept_yes(pair_id)?;
         crate::devices::forget_what_peers_have(&self.conn, pair_id)?;
         forget_drive_marks(&self.conn, pair_id)
     }
@@ -585,8 +595,13 @@ impl Store {
 
     /// Marks the pair's next run as approved, leaving the rest of its status as it is.
     pub fn set_approve_once(&self, pair_id: &str) -> Result<()> {
-        self.conn
-            .execute("UPDATE pairs SET approve_once = 1 WHERE id = ?1", [pair_id])?;
+        let new = self.conn.execute(
+            "UPDATE pairs SET approve_once = 1 WHERE id = ?1 AND approve_once = 0",
+            [pair_id],
+        )?;
+        if new > 0 {
+            self.drop_kept_yes(pair_id)?;
+        }
         Ok(())
     }
 
@@ -594,7 +609,7 @@ impl Store {
     pub fn take_approval_back(&self, pair_id: &str) -> Result<()> {
         self.conn
             .execute("UPDATE pairs SET approve_once = 0 WHERE id = ?1", [pair_id])?;
-        Ok(())
+        self.drop_kept_yes(pair_id)
     }
 
     /// The person's yes to the stop that is shown; `stop`: which one they saw ([`Store::shown_id`]). Returns
@@ -665,6 +680,9 @@ impl Store {
                 s.hold_for_preview,
             ],
         )?;
+        if !s.approve_once {
+            self.drop_kept_yes(pair_id)?;
+        }
         if !(s.hold_for_preview && s.drive_waits) {
             self.remove_setting(&drive_waits_key(pair_id))?;
         }

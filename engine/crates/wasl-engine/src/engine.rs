@@ -95,6 +95,8 @@ struct Active {
     cancel: Arc<CancelToken>,
     tracker: Arc<Tracker>,
     agreed: Mutex<Option<Agreed>>,
+    /// The person stopped it. Its `cancel` is also set when the app closes, or when it hangs.
+    pressed: AtomicBool,
 }
 
 /// The deletions a person's yes let a run make, and what they were judged on: a stop in the middle of
@@ -111,6 +113,26 @@ struct Agreed {
     counts: GuardInput,
 }
 
+/// What is left of an [`Agreed`] when its run ends early.
+struct Rest {
+    keys: Vec<String>,
+    first: Option<bool>,
+    /// The stop to ask with. `None` while the guard is off.
+    question: Option<PlanSummary>,
+}
+
+/// A first sync that isn't done is held for its preview, as before its start. `first`:
+/// [`Agreed::first`].
+fn hold_again(s: &Store, pair_id: &str, st: &mut wasl_store::PairStatus, first: Option<bool>) -> Result<()> {
+    if let Some(only_drive) = first {
+        (st.hold_for_preview, st.drive_waits) = (true, only_drive);
+        if only_drive {
+            s.mark_drive_waits(pair_id)?;
+        }
+    }
+    Ok(())
+}
+
 /// One preview as others see it: the step it is on and the files read so far, and its stop.
 #[derive(Clone)]
 pub struct PreviewWatch(Arc<Active>);
@@ -122,6 +144,7 @@ impl PreviewWatch {
             cancel,
             tracker: Arc::new(Tracker::new(pair_id, "", listener)),
             agreed: Mutex::default(),
+            pressed: AtomicBool::new(false),
         }))
     }
 
@@ -173,8 +196,8 @@ impl Drop for PreviewGuard<'_> {
 /// Frees the pair when its run ends, and closes the run when the caller drops it midway: Android
 /// stops a sync worker by dropping its call (seen on a phone, 2026-10-29: a run stayed "Syncing"
 /// for two hours and every later sync of the pair was skipped as already running). A stop may come
-/// before the drop or after it, or not at all (the system ends the worker), so what is left of an
-/// agreed deletion is asked about here, whatever ended the run.
+/// before the drop or after it, or not at all (the system ends the worker): see
+/// [`Engine::settle_yes`].
 struct RunGuard<'a> {
     engine: &'a Engine,
     pair: &'a Pair,
@@ -197,7 +220,7 @@ impl Drop for RunGuard<'_> {
         if !self.finished {
             // Work still on a blocking thread sees the flag and stops.
             self.active.cancel.cancel();
-            self.engine.ask_after_stop(self.pair, self.run_id, self.active);
+            self.engine.settle_yes(self.pair, self.run_id, self.active);
             self.engine.close_run(
                 self.pair,
                 self.run_id,
@@ -619,38 +642,62 @@ impl Engine {
     pub fn cancel(&self, pair_id: &str) {
         self.stop_waiting(|id| id == pair_id);
         self.device_runs().stop(pair_id);
+        let active = || {
+            let map = self.active.lock().unwrap_or_else(|p| p.into_inner());
+            map.get(pair_id).cloned()
+        };
+        // Before the store is asked: see [`Engine::settle_yes`].
+        if let Some(a) = active() {
+            a.pressed.store(true, Ordering::SeqCst);
+        }
         let s = self.store.lock();
+        // One that a dropped run left has its run no more, also while that one still lets go of the folder.
+        let left = self.take_yes_back(&s, pair_id).unwrap_or(false);
         let _ = s.drop_waiting_start(pair_id);
-        self.take_yes_back(&s, pair_id);
         // A run takes an answer back that it didn't come to. Without one, the answer waits for a device that
         // is away, or a folder that isn't there: the question is there again at once.
-        if !self.pair_locks().is_held(pair_id)
-            && s.take_answers_back(pair_id).unwrap_or(false)
-            && let Ok(Some(pair)) = s.get_pair(pair_id)
-        {
-            let _ = crate::devices::settle_stop(&s, &pair, &PlanSummary::default(), self.clock.now_ms());
+        if left || !self.pair_locks().is_held(pair_id) {
+            let _ = self.take_answers_back(&s, pair_id);
         }
         drop(s);
         // Also one that began just now, with the answer in its hands.
         self.device_runs().stop(pair_id);
-        if let Some(a) = self.active.lock().unwrap_or_else(|p| p.into_inner()).get(pair_id) {
+        if let Some(a) = active() {
+            a.pressed.store(true, Ordering::SeqCst);
             a.cancel.cancel();
         }
     }
 
-    /// Stops everything that is on, each run as [`Engine::cancel`] does. A yes that waits for a run that
-    /// has not begun stays: the app also calls this when it closes.
+    /// Stops every pair as [`Engine::cancel`] does, and the previews.
     pub fn cancel_all(&self) {
         self.stop_waiting(|_| true);
         self.device_runs().stop_all();
-        let running: Vec<(String, Arc<Active>)> = {
-            let active = self.active.lock().unwrap_or_else(|p| p.into_inner());
-            active.iter().map(|(id, a)| (id.clone(), a.clone())).collect()
-        };
-        for (pair_id, a) in running {
-            self.take_yes_back(&self.store.lock(), &pair_id);
+        let pairs = self.store.lock().list_pairs().unwrap_or_default();
+        let mut ids: HashSet<String> = pairs.into_iter().map(|p| p.id).collect();
+        ids.extend(
+            self.active
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .keys()
+                .cloned(),
+        );
+        for id in &ids {
+            self.cancel(id);
+        }
+        self.end_previews();
+    }
+
+    /// Ends what is on because the app closes. Nobody stopped anything: a yes that was given stands, for
+    /// the files that are left.
+    pub fn close(&self) {
+        for a in self.active.lock().unwrap_or_else(|p| p.into_inner()).values() {
             a.cancel.cancel();
         }
+        self.device_runs().stop_all();
+        self.end_previews();
+    }
+
+    fn end_previews(&self) {
         for a in self.previews.lock().unwrap_or_else(|p| p.into_inner()).values() {
             a.cancel.cancel();
         }
@@ -764,10 +811,20 @@ impl Engine {
         if s.get_pair(pair_id)?.is_none() {
             return Err(EngineError::NotFound(format!("pair {pair_id}")));
         }
+        self.start_from_preview(&s, pair_id)?;
         match s.approve_shown(pair_id, stop_id)? {
             true => Ok(()),
             false => Err(EngineError::said("refused.stop_changed", Default::default())),
         }
+    }
+
+    /// The person starts from a preview they saw after a run was dropped: what that one left of its yes is
+    /// over with. Without a new preview it stands, also when the app only tries the start again.
+    fn start_from_preview(&self, s: &Store, pair_id: &str) -> Result<()> {
+        if self.previewed().contains_key(pair_id) && s.blocked_plan(pair_id)?.is_none() {
+            s.drop_kept_yes(pair_id)?;
+        }
+        Ok(())
     }
 
     /// The yes that waits for `pair_id`'s next run, with the files it is for.
@@ -775,6 +832,9 @@ impl Engine {
         let s = self.store.lock();
         if !s.get_pair(pair_id)?.is_some_and(|p| p.status.approve_once) {
             return Ok(None);
+        }
+        if let Some((files, _)) = s.kept_yes(pair_id)? {
+            return Ok(Some(Approval::Files(files)));
         }
         // Only a start from the preview still has one here.
         if let Some(seen) = self.previewed().get(pair_id) {
@@ -800,11 +860,23 @@ impl Engine {
         }))
     }
 
-    /// A stop takes back the yes to deletions that no run has used up.
-    fn take_yes_back(&self, s: &Store, pair_id: &str) {
-        if self.yes_to_deletions(s, pair_id).unwrap_or(false) {
-            let _ = s.take_approval_back(pair_id);
+    /// A stop takes back the yes to deletions that no run has used up. Returns whether it was one that a
+    /// dropped run left.
+    fn take_yes_back(&self, s: &Store, pair_id: &str) -> Result<bool> {
+        if let Some((keys, question)) = s.kept_yes(pair_id)? {
+            let st = s.get_pair(pair_id)?.map(|p| p.status).unwrap_or_default();
+            let rest = Rest {
+                keys: keys.into_iter().collect(),
+                first: st.hold_for_preview.then_some(st.drive_waits),
+                question: serde_json::from_str(&question).unwrap_or_default(),
+            };
+            self.ask_about(s, pair_id, &rest)?;
+            return Ok(true);
         }
+        if self.yes_to_deletions(s, pair_id)? {
+            s.take_approval_back(pair_id)?;
+        }
+        Ok(false)
     }
 
     /// Whether a yes that no run has used up lets Drive's part of the folder delete files: one to the stop
@@ -819,24 +891,53 @@ impl Engine {
         Ok(stop || (pair.status.hold_for_preview && !s.preview_deletes_nothing(pair_id)?))
     }
 
-    /// [`Self::ask_about_the_rest`], for a run that is about to be closed.
-    fn ask_after_stop(&self, pair: &Pair, run_id: &str, active: &Active) {
-        if let Err(e) = self.ask_about_the_rest(&pair.id, active) {
+    /// What becomes of the person's yes when a run ends before it did all it was for. After a stop every
+    /// part of it that is left is taken back, for Drive and for the devices, and the folder asks again. When
+    /// the run was dropped, or the app closes, nobody took it back: it stands for what is left.
+    fn settle_yes(&self, pair: &Pair, run_id: &str, active: &Active) {
+        if let Err(e) = self.end_or_keep_yes(&pair.id, active) {
             self.log(run_id, EventLevel::Error, "ERROR", &e.to_string());
         }
     }
 
-    /// After a stop in the middle of deletions the person had agreed to: the question is there again,
-    /// about the rest, however few they are. A first sync also waits for its preview again: that is all
-    /// there is to ask with while the guard is off, and turning it off is no answer.
-    fn ask_about_the_rest(&self, pair_id: &str, active: &Active) -> Result<()> {
-        use wasl_core::Action;
+    fn end_or_keep_yes(&self, pair_id: &str, active: &Active) -> Result<()> {
         let agreed = active.agreed.lock().unwrap_or_else(|p| p.into_inner()).take();
-        let Some(agreed) = agreed else { return Ok(()) };
         let s = self.store.lock();
-        let Some(mut st) = s.get_pair(pair_id)?.map(|p| p.status) else {
+        let rest = match agreed {
+            Some(agreed) => self.rest_of(&s, pair_id, agreed)?,
+            None => None,
+        };
+        // Read under the store's lock: a stop says so before it takes that lock, so it is either seen here
+        // or finds what is kept below.
+        if active.pressed.load(Ordering::SeqCst) {
+            self.take_answers_back(&s, pair_id)?;
+            return rest.map_or(Ok(()), |rest| self.ask_about(&s, pair_id, &rest));
+        }
+        let (Some(rest), Some(mut st)) = (rest, s.get_pair(pair_id)?.map(|p| p.status)) else {
             return Ok(());
         };
+        st.approve_once = true;
+        hold_again(&s, pair_id, &mut st, rest.first)?;
+        s.set_pair_status(pair_id, &st)?;
+        let question = serde_json::to_string(&rest.question).unwrap_or_default();
+        s.keep_yes(pair_id, &rest.keys, &question)?;
+        Ok(())
+    }
+
+    /// The devices' part of a yes ends with a stop as well.
+    fn take_answers_back(&self, s: &Store, pair_id: &str) -> Result<()> {
+        if s.take_answers_back(pair_id)?
+            && let Some(pair) = s.get_pair(pair_id)?
+        {
+            crate::devices::settle_stop(s, &pair, &PlanSummary::default(), self.clock.now_ms())?;
+        }
+        Ok(())
+    }
+
+    /// The deletions the person agreed to that weren't made, and the question about them, however few they
+    /// are. `None`: nothing is left to ask about.
+    fn rest_of(&self, s: &Store, pair_id: &str, agreed: Agreed) -> Result<Option<Rest>> {
+        use wasl_core::Action;
         let binned: HashSet<String> = s
             .bin_entries(Some(pair_id))?
             .into_iter()
@@ -844,13 +945,13 @@ impl Engine {
             .map(|b| b.entry.key)
             .collect();
         let mut counts = agreed.counts;
-        let mut left = Vec::new();
+        let mut keys = Vec::new();
         for a in &agreed.deletes {
             let key = a.key();
             let done = binned.contains(key)
                 || (agreed.known.contains(key) && s.baseline_entry(pair_id, key)?.is_none());
             if !done {
-                left.push(key.to_owned());
+                keys.push(key.to_owned());
                 continue;
             }
             let (deletes, files) = match a {
@@ -866,42 +967,48 @@ impl Engine {
                 *n = n.saturating_sub(1);
             }
         }
-        if left.is_empty() {
-            return Ok(());
-        }
-        st.approve_once = false;
-        if let Some(only_drive) = agreed.first {
-            st.hold_for_preview = true;
-            st.drive_waits = only_drive;
-            if only_drive {
-                s.mark_drive_waits(pair_id)?;
-            }
-        }
         let guards = GuardConfig {
             first_merge_guard: false,
             ..agreed.guards.still_asking()
         };
-        let Some(block) = wasl_core::guards::evaluate(&guards, &counts) else {
-            if agreed.first.is_some() {
-                s.set_pair_status(pair_id, &st)?;
-            }
+        let question = wasl_core::guards::evaluate(&guards, &counts).map(|block| {
+            let words =
+                wasl_core::guards::held(&block, counts.delete_local_files, counts.delete_remote_files);
+            let mut summary = PlanSummary {
+                delete_local: counts.delete_local_files,
+                delete_remote: counts.delete_remote_files,
+                local_files: counts.local_files,
+                remote_files: counts.remote_files,
+                ..PlanSummary::default()
+            };
+            crate::devices::stopped_by(&mut summary, (block, words));
+            summary
+        });
+        let first = agreed.first;
+        let asks = !keys.is_empty() && (first.is_some() || question.is_some());
+        Ok(asks.then_some(Rest {
+            keys,
+            first,
+            question,
+        }))
+    }
+
+    /// The question is there again, about the rest. A first sync also waits for its preview again: that is
+    /// all there is to ask with while the guard is off, and turning it off is no answer.
+    fn ask_about(&self, s: &Store, pair_id: &str, rest: &Rest) -> Result<()> {
+        let Some(mut st) = s.get_pair(pair_id)?.map(|p| p.status) else {
             return Ok(());
         };
-        let words = wasl_core::guards::held(&block, counts.delete_local_files, counts.delete_remote_files);
-        let mut summary = PlanSummary {
-            delete_local: counts.delete_local_files,
-            delete_remote: counts.delete_remote_files,
-            local_files: counts.local_files,
-            remote_files: counts.remote_files,
-            ..PlanSummary::default()
-        };
-        crate::devices::stopped_by(&mut summary, (block, words));
-        let reason = summary.blocked_reason.clone().unwrap_or_default();
-        let json = serde_json::to_string(&summary).unwrap_or_default();
-        s.put_blocked_plan(pair_id, &reason, &json, self.clock.now_ms())?;
-        s.put_drive_stop(pair_id, &format!("{:?}", summary.blocked_kind), &left)?;
-        s.change_device_holds(pair_id, |h| h.shown = None)?;
-        st.pending_approval = true;
+        st.approve_once = false;
+        hold_again(s, pair_id, &mut st, rest.first)?;
+        if let Some(summary) = &rest.question {
+            let reason = summary.blocked_reason.clone().unwrap_or_default();
+            let json = serde_json::to_string(summary).unwrap_or_default();
+            s.put_blocked_plan(pair_id, &reason, &json, self.clock.now_ms())?;
+            s.put_drive_stop(pair_id, &format!("{:?}", summary.blocked_kind), &rest.keys)?;
+            s.change_device_holds(pair_id, |h| h.shown = None)?;
+            st.pending_approval = true;
+        }
         s.set_pair_status(pair_id, &st)?;
         Ok(())
     }
@@ -939,6 +1046,8 @@ impl Engine {
             .map(|a| a.key().to_owned())
             .collect();
         s.end_drive_stop(pair_id, prepared.settles(), prepared.back())?;
+        // Asked about now, so the devices wait for the answer too.
+        s.ask_again_here(pair_id, &going)?;
         let same = s.put_drive_stop(pair_id, &format!("{:?}", summary.blocked_kind), &going)?;
         s.change_device_holds(pair_id, |h| h.shown = None)?;
         let mut st = s.get_pair(pair_id)?.map(|p| p.status).unwrap_or_default();
@@ -1076,6 +1185,7 @@ impl Engine {
             cancel: Arc::new(CancelToken::default()),
             tracker: Arc::new(Tracker::new(pair_id, &run_id, self.listener.clone())),
             agreed: Mutex::default(),
+            pressed: AtomicBool::new(false),
         });
         {
             let mut map = self.active.lock().unwrap_or_else(|p| p.into_inner());
@@ -1120,6 +1230,11 @@ impl Engine {
             {
                 return skipped(&e.to_string(), None);
             }
+        }
+        if trigger == Trigger::Preview
+            && let Err(e) = self.start_from_preview(&self.store.lock(), pair_id)
+        {
+            return skipped(&e.to_string(), None);
         }
         if trigger == Trigger::Preview && !pair.status.approve_once {
             // Starting from the preview is the approval the first sync waits for.
@@ -1236,7 +1351,7 @@ impl Engine {
         };
         drop(watchdog);
         if status == RunStatus::Cancelled && !stalled.load(Ordering::SeqCst) {
-            self.ask_after_stop(pair, run_id, active);
+            self.settle_yes(pair, run_id, active);
         }
         let (status, message, kind) = if stalled.load(Ordering::SeqCst) && status == RunStatus::Cancelled {
             (
@@ -1314,6 +1429,7 @@ impl Engine {
             {
                 let agreed = prepared.agreed(guard_config(&s, pair)?, &before, self.clock.now_ms());
                 let asked = agreed.first.is_some()
+                    || s.kept_yes(&pair.id)?.is_some()
                     || s.blocked_plan(&pair.id)?.is_some()
                     || wasl_core::guards::evaluate(&agreed.guards, &agreed.counts).is_some();
                 if asked && !agreed.deletes.is_empty() {
@@ -2417,6 +2533,8 @@ impl Engine {
             docs_format: pair.docs_format,
             guards: GuardConfig {
                 approved_once: approve,
+                // The start of a first sync is a yes to what its preview showed, whatever the guard says.
+                mass_delete_guard: pair.mass_delete_guard || (approve && pair.status.hold_for_preview),
                 ..guard_config(&s, pair)?
             },
             name_rules,

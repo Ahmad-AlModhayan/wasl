@@ -1792,6 +1792,134 @@ async fn a_yes_for_drive_covers_only_what_was_shown() {
     assert_eq!(114, on_drive(&drive).len());
 }
 
+/// A yes for Drive is one for the devices too, and both go the same way when its run is dropped: taken back
+/// with a stop, whichever comes first, and standing without one. Never is a file deleted anywhere while the
+/// question about it is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_run_keeps_the_yes_or_takes_it_back_on_both_sides() {
+    for (stop, more) in [
+        ("before", false),
+        ("after", false),
+        ("all before", false),
+        ("all after", false),
+        ("none", false),
+        ("none", true),
+    ] {
+        let what = format!("stop: {stop}, more: {more}");
+        let (a, b, drive) = two().await;
+        a.fill(100);
+        settle(&a, &b).await;
+        a.add_drive(&drive).await.unwrap();
+        a.ok(Trigger::Preview).await;
+        settle(&a, &b).await;
+        a.remove(60);
+        a.stops().await;
+        a.approve();
+        drive.slow_trash(std::time::Duration::from_millis(20));
+        {
+            let mut run = Box::pin(a.run(Trigger::Manual));
+            let some = async {
+                while on_drive(&drive).len() > 90 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = some => {}
+                r = &mut run => panic!("{what}: it ended first: {r:?}"),
+            }
+            match stop {
+                "before" => a.engine.cancel("p"),
+                "all before" => a.engine.cancel_all(),
+                _ => {}
+            }
+        }
+        match stop {
+            "after" => a.engine.cancel("p"),
+            "all after" => a.engine.cancel_all(),
+            _ => {}
+        }
+        let left = on_drive(&drive).len();
+        assert!(left > 40, "{what}: dropped before the last one: {left}");
+        assert_eq!(stop != "none", a.pair().status.pending_approval, "{what}");
+        if more {
+            a.remove_from(60, 61);
+        }
+        if stop == "none" && !more {
+            a.ok(Trigger::Schedule).await;
+            a.asks_nothing();
+            b.ok(Trigger::Schedule).await;
+            assert_eq!((40, 40), (on_drive(&drive).len(), b.files().len()), "{what}");
+            continue;
+        }
+        for _ in 0..2 {
+            let asked = a.stops().await.blocked_count as usize;
+            assert_eq!(left - 40 + usize::from(more), asked, "{what}");
+            b.run(Trigger::Schedule).await;
+            assert_eq!(left, on_drive(&drive).len(), "{what}");
+            // With no stop, what Drive has done already the devices may do too.
+            let there = b.files().len();
+            assert!(if more { there >= left } else { there == 100 }, "{what}: {there}");
+        }
+        a.approve();
+        if stop != "none" {
+            // What Drive had done was not in its question. The other devices still have those.
+            let asked = a.stops().await;
+            assert_eq!(Some(wasl_core::BlockSide::Devices), asked.blocked_side, "{what}");
+            assert_eq!(100 - left, asked.blocked_count as usize, "{what}");
+            b.run(Trigger::Schedule).await;
+            assert_eq!((40, 40 + 100 - left), (on_drive(&drive).len(), b.files().len()));
+            a.approve();
+        }
+        a.ok(Trigger::Manual).await;
+        a.asks_nothing();
+        b.ok(Trigger::Manual).await;
+        let rest = 40 - usize::from(more);
+        assert_eq!((rest, rest), (on_drive(&drive).len(), b.files().len()), "{what}");
+    }
+}
+
+/// The same once Drive's part is through and the devices have theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_dropped_in_the_devices_part_keeps_the_yes_or_takes_it_back() {
+    for stop in ["before", "after", "none"] {
+        let (a, b, drive) = two().await;
+        a.fill(100);
+        settle(&a, &b).await;
+        a.add_drive(&drive).await.unwrap();
+        a.ok(Trigger::Preview).await;
+        settle(&a, &b).await;
+        a.remove(60);
+        a.stops().await;
+        a.approve();
+        let mut run = Box::pin(a.run(Trigger::Manual));
+        let devices_turn = async {
+            while on_drive(&drive).len() > 40 || a.engine.is_running("p") {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = devices_turn => {}
+            r = &mut run => panic!("{stop}: it ended first: {r:?}"),
+        }
+        if stop == "before" {
+            a.engine.cancel("p");
+        }
+        drop(run);
+        if stop == "after" {
+            a.engine.cancel("p");
+        }
+        let r = a.run(Trigger::Schedule).await;
+        b.run(Trigger::Schedule).await;
+        let (status, there) = match stop {
+            "none" => (RunStatus::Success, 40),
+            _ => (RunStatus::Blocked, 100),
+        };
+        assert_eq!((status, there), (r.status, b.files().len()), "{stop}: {r:?}");
+    }
+}
+
 /// Files held for the person stay held on Drive too, however few are left of them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_from_drive_does_not_turn_into_a_yes() {
