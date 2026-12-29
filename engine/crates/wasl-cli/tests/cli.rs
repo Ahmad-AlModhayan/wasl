@@ -83,6 +83,10 @@ struct Fake {
     run_history: Mutex<Vec<wasl_proto::RunRecord>>,
     /// When set, creating a pair is refused by this pair rule, as the daemon words it.
     pair_refusal: Mutex<Option<wasl_proto::Rendered>>,
+    /// Every change asked of a pair, as (id, the changed fields).
+    patched: Mutex<Vec<(String, serde_json::Value)>>,
+    /// When set, a change to a pair is refused.
+    patch_refused: std::sync::atomic::AtomicBool,
     /// The events every run in the history has in its log: `Request::RunItems` words them as the
     /// daemon does (the run's folder is Work).
     run_log: Mutex<Vec<wasl_proto::RunEvent>>,
@@ -689,6 +693,39 @@ impl Handler for Fake {
             }
             Request::CreatePair { pair, .. } => {
                 *self.created.lock().unwrap() = Some(pair);
+                ok(())
+            }
+            Request::SyncthingFolder { folder, .. } => {
+                use wasl_proto::syncthing::{SyncthingFolder, SyncthingRuleProblem, SyncthingRuleReason};
+                assert!(
+                    Path::new(&folder).join(".stignore").is_file(),
+                    "asked of {folder}"
+                );
+                ok(SyncthingFolder {
+                    is_syncthing: true,
+                    rules: vec!["!/Podcasts/keep.mp3".into(), "/Podcasts".into()],
+                    problems: vec![SyncthingRuleProblem {
+                        file: ".stignore".into(),
+                        line: 2,
+                        text: "(?d)/Podcasts".into(),
+                        reason: SyncthingRuleReason::KeepsIgnored,
+                        carried: true,
+                        words: wasl_proto::words::render(
+                            "syncthing.keeps_ignored",
+                            &wasl_proto::words::Values::default(),
+                            wasl_proto::Lang::En,
+                            None,
+                            &[],
+                            &mut |_| {},
+                        ),
+                    }],
+                })
+            }
+            Request::PatchPair { .. } if self.patch_refused.load(std::sync::atomic::Ordering::SeqCst) => {
+                Err(RemoteError::new(ErrorKind::Other, "disk is full"))
+            }
+            Request::PatchPair { id, changes, .. } => {
+                self.patched.lock().unwrap().push((id, changes));
                 ok(())
             }
             Request::SetPaused { id, paused, .. } => {
@@ -2391,6 +2428,51 @@ async fn offers_are_listed_accepted_and_declined() {
         ],
         *d.fake.introductions.lock().unwrap()
     );
+}
+
+/// A folder Syncthing kept: its skip rules come with it, hidden files sync as they did, and a line
+/// that isn't carried over as written is named (#217).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_syncthing_kept_brings_its_skip_rules() {
+    let d = start();
+    let local = tempfile::tempdir().unwrap();
+    let folder = local.path().join("Music");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join(".stignore"), "!/Podcasts/keep.mp3\n(?d)/Podcasts\n").unwrap();
+    let r = wasl(
+        d.dir.path(),
+        "en",
+        &["pair", "add", folder.to_str().unwrap(), "Music"],
+    )
+    .await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    let p = d.fake.created.lock().unwrap().clone().unwrap();
+    let rules = vec!["!/Podcasts/keep.mp3".to_owned(), "/Podcasts".to_owned()];
+    assert_eq!(Some(rules.clone()), p.ordered_rules);
+    assert!(p.sync_hidden);
+    for said in ["2", "Syncthing", ".stignore line 2: (?d)/Podcasts"] {
+        assert!(r.stdout.contains(said), "{said}: {}", r.stdout);
+    }
+
+    let accept = ["device", "accept", "0011", folder.to_str().unwrap()];
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert_eq!(
+        vec![(
+            "new-pair".to_owned(),
+            serde_json::json!({ "ordered_rules": rules, "sync_hidden": true })
+        )],
+        *d.fake.patched.lock().unwrap()
+    );
+    assert!(r.stdout.contains(".stignore line 2"), "{}", r.stdout);
+
+    // Rules that could not be saved are said, and the command doesn't claim success.
+    d.fake
+        .patch_refused
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert_ne!(0, r.code);
+    assert!(r.stderr.contains("skip rules were not saved"), "{}", r.stderr);
 }
 
 /// A folder that also syncs with Drive on the other device says so once it is taken here, where it

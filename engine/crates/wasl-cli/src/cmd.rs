@@ -4,6 +4,7 @@ use crate::out::{self, Tone, paint};
 use crate::{AccountCmd, BinCmd, Cmd, DaemonCmd, DeviceCmd, PairCmd, ServiceCmd, Target, VaultCmd, ViewCmd};
 use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wasl_cli::{i18n, service, t, words};
@@ -11,6 +12,7 @@ use wasl_ipc::{
     Account, Client, ClientError, DaemonStatus, ErrorKind, Event, LocalChangeKind, Overall, PairState, Paths,
     RemoteError,
 };
+use wasl_proto::syncthing::SyncthingFolder;
 use wasl_proto::{
     Action, BinSide, Pair, Phase, PlanSummary, Progress, Route, RunOutcome, RunStatus, SyncMode, Trigger,
 };
@@ -991,6 +993,12 @@ async fn pair_add(
     pair.honor_gitignore = rules.gitignore;
     pair.presets = rules.presets;
     pair.sync_hidden = rules.hidden;
+    let syncthing = syncthing_rules(&c, &folder).await?;
+    if let Some(found) = &syncthing {
+        pair.ordered_rules = Some(found.rules.clone()).filter(|r| !r.is_empty());
+        // Syncthing syncs hidden files, and they stay in step.
+        pair.sync_hidden = true;
+    }
     let now = out::now_ms();
     pair.created_at = now;
     pair.updated_at = now;
@@ -1010,6 +1018,9 @@ async fn pair_add(
         "{}",
         t!(PairAdded, pair.name, folders(&pair), method_label(method))
     );
+    if let Some(found) = &syncthing {
+        say_syncthing(found);
+    }
     if to.all_devices {
         println!("{}", t!(PairForAll, pair.name, names_of(&devices)));
         if !waiting.is_empty() {
@@ -1020,6 +1031,36 @@ async fn pair_add(
     }
     println!("{}", t!(PairAddedNext, pair.name));
     Ok(OK)
+}
+
+/// What Syncthing's `.stignore` in `folder` becomes, when the folder is one Syncthing kept.
+async fn syncthing_rules(c: &wasl_ipc::Client, folder: &Path) -> R<Option<SyncthingFolder>> {
+    // A folder with neither mark is not asked about, so an older service still takes it.
+    if !folder.join(".stignore").exists() && !folder.join(".stfolder").exists() {
+        return Ok(None);
+    }
+    let found = c
+        .syncthing_folder(&folder.to_string_lossy(), words::lang())
+        .await?;
+    Ok(Some(found).filter(|f| f.is_syncthing))
+}
+
+fn say_syncthing(found: &SyncthingFolder) {
+    println!("{}", t!(SyncthingCarried, found.rules.len()));
+    if found.problems.is_empty() {
+        return;
+    }
+    println!("{}", t!(SyncthingNotCarried));
+    for p in &found.problems {
+        let file = i18n::clean(&p.file);
+        match p.line {
+            0 => println!("{}", t!(SyncthingFile, file, p.words.text)),
+            line => println!(
+                "{}",
+                t!(SyncthingLine, file, line, i18n::clean(&p.text), p.words.text)
+            ),
+        }
+    }
 }
 
 async fn pair_add_drive(reference: &str, drive_path: &str, account: Option<&str>, create: bool) -> R<u8> {
@@ -1684,9 +1725,27 @@ async fn device_accept(reference: &str, folder: &str, from: Option<&str>, name: 
     let c = connect().await?;
     let o = find_offer(&c, reference, from).await?;
     let root = std::path::absolute(folder).map_err(|e| Fail::new(USAGE, e.to_string()))?;
+    let syncthing = syncthing_rules(&c, &root).await?;
+    // A folder that has a pair here already joins the offer, and keeps its own rules.
+    let had: Vec<String> = match &syncthing {
+        Some(_) => c.pairs().await?.into_iter().map(|p| p.id).collect(),
+        None => Vec::new(),
+    };
     let pair = c
         .accept_offer(&o.share, &o.from_device, &root.to_string_lossy(), name)
         .await?;
+    let syncthing = syncthing.filter(|_| !had.contains(&pair.id));
+    if let Some(found) = &syncthing {
+        // The new pair waits for its preview, so nothing moves before its rules are in.
+        let mut changes = serde_json::json!({ "sync_hidden": true });
+        if !found.rules.is_empty() {
+            changes["ordered_rules"] = serde_json::json!(found.rules);
+        }
+        if let Err(e) = c.patch_pair_in(&pair.id, changes, words::lang()).await {
+            eprintln!("{}", t!(SyncthingNotSaved, i18n::clean(&pair.name)));
+            return Err(e.into());
+        }
+    }
     println!(
         "{}",
         t!(
@@ -1696,6 +1755,9 @@ async fn device_accept(reference: &str, folder: &str, from: Option<&str>, name: 
             pair.id
         )
     );
+    if let Some(found) = &syncthing {
+        say_syncthing(found);
+    }
     if o.with_drive && pair.route == wasl_proto::Route::Devices {
         let from = Values::default().device(i18n::clean(&o.from_name));
         println!("{}", words::say("folder.drive_kept_by", &from, None).text);
