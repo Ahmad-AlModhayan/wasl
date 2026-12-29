@@ -73,6 +73,11 @@ pub struct IndexPage {
     /// "not said": a device from before this field neither sends nor reads it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waits_for_preview: bool,
+    /// The answering device's folder waits for its own conditions (only on Wi-Fi, while charging), so it
+    /// gives nothing of it now. A device from before this field neither sends nor reads it: to that one
+    /// the page has no news, and it is told when there is some.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_for_conditions: bool,
     /// The positions in `entries` of the deletions a person agreed to when Wasl stopped to ask,
     /// on the answering device or on one it got them from. The device that reads them doesn't ask
     /// about these again. A device from before this field neither sends nor reads it.

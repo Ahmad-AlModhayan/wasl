@@ -571,6 +571,28 @@ pub struct SlowOpens {
     pub stuck: Mutex<Vec<String>>,
     /// Places nothing can be put back to from the bin.
     pub no_way_back: Mutex<Vec<String>>,
+    /// Set to have who reads a file by its path wait for another reader before it is done with it.
+    pub together: Mutex<Option<Arc<Together>>>,
+}
+
+/// Two readers of files, each of which is done once both have begun. One that has to wait too long was alone.
+#[derive(Default)]
+pub struct Together {
+    begun: Mutex<usize>,
+    more: std::sync::Condvar,
+    pub alone: AtomicBool,
+}
+
+struct Reader(Arc<Together>);
+impl Drop for Reader {
+    fn drop(&mut self) {
+        let begun = self.0.begun.lock().unwrap();
+        let wait = Duration::from_secs(5);
+        let (_begun, late) = self.0.more.wait_timeout_while(begun, wait, |n| *n < 2).unwrap();
+        if late.timed_out() {
+            self.0.alone.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 fn busy(files: &Mutex<Vec<String>>, rel: &str) -> std::io::Result<()> {
@@ -708,7 +730,13 @@ impl LocalFs for SlowOpenFs {
         if let Some(copy) = self.slow.copy(&self.inner, rel)? {
             return Ok(copy);
         }
-        self.inner.readable_path(rel)
+        let mut readable = self.inner.readable_path(rel)?;
+        if let Some(together) = self.slow.together.lock().unwrap().clone() {
+            *together.begun.lock().unwrap() += 1;
+            together.more.notify_all();
+            readable.guard = Some(Box::new(Reader(together)));
+        }
+        Ok(readable)
     }
     fn staging_path(&self, rel: &str) -> std::io::Result<PathBuf> {
         self.inner.staging_path(rel)

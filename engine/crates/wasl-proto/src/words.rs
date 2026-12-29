@@ -972,6 +972,16 @@ pub const ENTRIES: &[Entry] = &[
         "A folder that syncs only between devices, when every other device that has it still waits for its first preview to be started. {device} is one of them.",
     ),
     e(
+        "folder.held_there",
+        Forms::single(
+            "{folder} will sync when its conditions on {device} are met, such as Wi-Fi or charging.",
+        ),
+        Forms::single("ستتم مزامنة {folder} عندما تتحقق شروطه على {device}، مثل Wi-Fi أو الشحن."),
+        None,
+        &[Folder, Device],
+        "A folder that syncs only between devices, when a connected device sends nothing of it because the conditions set there (Wi-Fi, charging, battery, VPN) don't hold now. {device} is that device's name.",
+    ),
+    e(
         "folder.device_retry",
         Forms::single("Wasl couldn't finish syncing {folder} with another device. It will try again soon."),
         Forms::single("لم يتمكن وصل من إكمال مزامنة {folder} مع جهاز آخر. سيحاول مجددًا قريبًا."),
@@ -2980,6 +2990,18 @@ pub const ENTRIES: &[Entry] = &[
         Some(Retry),
         &[Device],
         "A line under a preview between devices when this device has no files in the folder: the other device still waits for its own preview, so what it has isn't known here. {device} is its name.",
+    ),
+    e(
+        "wait.conditions_there",
+        Forms::single(
+            "{device} waits until this folder's conditions there are met, such as Wi-Fi or charging, so its files aren't listed here yet.",
+        ),
+        Forms::single(
+            "ينتظر {device} أن تتحقق شروط هذا المجلد لديه، مثل Wi-Fi أو الشحن، لذلك لا تظهر ملفاته هنا بعد.",
+        ),
+        Some(Retry),
+        &[Device],
+        "A line under a preview between devices: the other device sends nothing of the folder while the conditions set there (Wi-Fi, charging, battery, VPN) don't hold, so what it has isn't known here. {device} is its name.",
     ),
     e(
         "wait.not_compared_yet",

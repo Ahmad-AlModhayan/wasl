@@ -85,6 +85,8 @@ pub struct ReadingNote {
     pub ask: Option<Vec<String>>,
     /// Files that came ([`Store::note_came`]) and whose old name is gone now.
     pub used: Vec<String>,
+    /// Files the person's answer was about that are on the other device again: it says nothing more of them.
+    pub back: Vec<String>,
     /// The answer the pull went by.
     pub went_by: Option<Answer>,
     /// Some of it wasn't done (the run was stopped, say) and is read again: what came is remembered, as
@@ -590,6 +592,26 @@ fn kept_key(pair_id: &str) -> String {
     format!("kept_yes:{pair_id}")
 }
 
+/// The folder doesn't sync with Drive any more: the files whose yes still waited for that are asked about
+/// for the devices, however few they are.
+pub(crate) fn ask_here_instead_of_drive(conn: &Connection, pair_id: &str) -> Result<()> {
+    if !conn
+        .prepare_cached("SELECT 1 FROM settings WHERE key = ?1")?
+        .exists([kept_key(pair_id)])?
+    {
+        return Ok(());
+    }
+    let keys: Vec<String> = held(conn, pair_id, DRIVE, ANSWERED)?.into_iter().collect();
+    leave_out(conn, pair_id, &keys)?;
+    put_held(conn, pair_id, HERE, &keys, ASKED)?;
+    let mut holds = load(conn, pair_id)?;
+    if holds.here_answer.is_some() && held(conn, pair_id, HERE, ANSWERED)?.is_empty() {
+        holds.here_answer = None;
+        save(conn, pair_id, &holds)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn forget_kept_yes(conn: &Connection, pair_id: &str) -> Result<()> {
     if conn.execute("DELETE FROM settings WHERE key = ?1", [kept_key(pair_id)])? > 0 {
         forget(conn, pair_id, DRIVE, ANSWERED)?;
@@ -770,6 +792,12 @@ pub(crate) fn put_reading(conn: &Connection, pair_id: &str, peer: &str, note: Re
             "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND key = ?3 AND what = ?4",
         )?
         .execute(params![pair_id, peer, k, CAME])?;
+    }
+    for k in &note.back {
+        conn.prepare_cached(
+            "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND key = ?3 AND what = ?4",
+        )?
+        .execute(params![pair_id, peer, k, ANSWERED])?;
     }
     if let Some(ask) = &note.ask {
         put_asked_about(conn, pair_id, peer, ask)?;

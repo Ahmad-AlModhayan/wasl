@@ -352,6 +352,64 @@ async fn a_file_read_through_a_copy_is_copied_once_to_take_its_parts() {
     assert_eq!(0, std::fs::read_dir(copies.path()).unwrap().count());
 }
 
+/// wasl#167: the device that sends such a file made a copy of all of it for each part it was asked for. One is
+/// kept for a short time, and is gone after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_read_through_a_copy_is_copied_once_to_send_its_parts() {
+    let copies = tempfile::tempdir().unwrap();
+    let opens = common::SlowOpens::copying(copies.path());
+    let (mut a, b) = (Device::build(1, None, Disk::Saved(opens.clone())), Device::new(2));
+    let fs = a.fs.clone();
+    a.service = Arc::new(
+        DeviceService::new(a.store.clone(), move |_| Ok(fs.clone()), |_, _, _| {})
+            .with_copies_for(Duration::from_secs(1)),
+    );
+    let mut big = noise(24 * MB, 5);
+    a.write("video.mov", &big);
+    a.sync.scan().await.unwrap();
+    let before = opens.copies.load(Ordering::SeqCst);
+    b.pull_from(&a).await;
+    assert_eq!(a.files(), b.files());
+    assert_eq!(1, opens.copies.load(Ordering::SeqCst) - before);
+
+    // Saved again at once: the parts are those of the new file.
+    big[12 * MB] ^= 0xff;
+    a.write("video.mov", &big);
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    assert!(a.files() == b.files());
+
+    for _ in 0..100 {
+        if std::fs::read_dir(copies.path()).unwrap().count() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the copy stays");
+}
+
+/// Parts of one file that needs no copy are read side by side.
+#[tokio::test(flavor = "multi_thread")]
+async fn parts_of_a_plain_file_do_not_wait_for_each_other() {
+    let opens = Arc::new(common::SlowOpens::default());
+    let (a, b) = (Device::build(1, None, Disk::Saved(opens.clone())), Device::new(2));
+    a.write("video.mov", &noise(24 * MB, 5));
+    a.sync.scan().await.unwrap();
+    let link = b.link_to(&a);
+    let page = link.changes_since(SHARE, 0, 10).await.unwrap();
+    let hash = page.entries[0].1.hash.clone().unwrap();
+    let hash: wasl_chunk::Hash = *blake3::Hash::from_hex(hash).unwrap().as_bytes();
+    let list = link.chunk_list(SHARE, "video.mov", hash).await.unwrap();
+    let together = Arc::new(common::Together::default());
+    *opens.together.lock().unwrap() = Some(together.clone());
+    let (one, two) = tokio::join!(
+        link.chunk(SHARE, list.chunks[0].hash),
+        link.chunk(SHARE, list.chunks[1].hash)
+    );
+    assert!(one.is_ok() && two.is_ok());
+    assert!(!together.alone.load(Ordering::SeqCst), "one read after the other");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_moved_file_costs_no_transfer_and_a_deletion_goes_to_the_bin() {
     let (a, b) = (Device::new(1), Device::new(2));
@@ -1034,6 +1092,7 @@ impl PeerService for Endless {
             next_since: since + limit as u64,
             more: true,
             waits_for_preview: false,
+            waits_for_conditions: false,
             asked: Vec::new(),
         })
     }
@@ -1507,6 +1566,111 @@ async fn a_pull_counts_only_what_it_changed_here() {
     a.sync.scan().await.unwrap();
     let r = b.pull_from(&a).await;
     assert_eq!((0, 1), (r.received, r.deleted), "{r:?}");
+}
+
+/// Keeps the folder from the others while it is set.
+#[derive(Default)]
+struct Kept(std::sync::atomic::AtomicBool);
+
+impl wasl_engine::Holding for Kept {
+    fn holds(&self, _: &Pair, _: DeviceId) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// wasl#216: the conditions of `a`'s folder stop holding in the middle of what `b` fetches. What came stays,
+/// the rest waits, nothing goes and nothing fails; `b` is any release, as all it has to know is an empty page
+/// and a part that is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_is_kept_midway_gives_the_rest_later() {
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    let kept = Arc::new(Kept::default());
+    let fs = a.fs.clone();
+    a.service = Arc::new(
+        DeviceService::new(a.store.clone(), move |_| Ok(fs.clone()), |_, _, _| {}).with_holding(kept.clone()),
+    );
+    a.write("old.txt", b"old");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+
+    a.write("big.bin", &noise(3_000_000, 5));
+    std::fs::remove_file(a.root.join("old.txt")).unwrap();
+    a.sync.scan().await.unwrap();
+    let leaves = kept.clone();
+    let link = HookLink {
+        inner: b.link_to(&a),
+        hook: Mutex::new(Some(Box::new(move || leaves.0.store(true, Ordering::SeqCst)))),
+    };
+    let r = b.sync.pull(&link).await.unwrap();
+    assert!(r.deferred > 0, "it waits: {r:?}");
+    assert!(!b.files().contains_key("big.bin"));
+
+    b.write("mine.txt", b"mine");
+    b.sync.scan().await.unwrap();
+    let before = b.files();
+    let r = b.pull_from(&a).await;
+    assert_eq!((0, 0), (r.taken, r.deferred), "{r:?}");
+    assert_eq!(before, b.files(), "nothing goes");
+
+    kept.0.store(false, Ordering::SeqCst);
+    b.pull_from(&a).await;
+    assert_eq!(Some(&noise(3_000_000, 5)), b.files().get("big.bin"));
+    assert!(!b.files().contains_key("old.txt"));
+}
+
+/// Half of a list can have a file that moved as deleted and not where it went, so a list that was begun is
+/// given to its end. A new one isn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_was_begun_is_given_to_its_end() {
+    let mut a = Device::new(1);
+    let kept = Arc::new(Kept::default());
+    let fs = a.fs.clone();
+    a.service = Arc::new(
+        DeviceService::new(a.store.clone(), move |_| Ok(fs.clone()), |_, _, _| {}).with_holding(kept.clone()),
+    );
+    for n in 0..5 {
+        a.write(&format!("{n}.txt"), b"text");
+    }
+    a.sync.scan().await.unwrap();
+    let link = Device::new(2).link_to(&a);
+    let first = link.changes_since(SHARE, 0, 2).await.unwrap();
+    assert!(first.more);
+    kept.0.store(true, Ordering::SeqCst);
+    let second = link.changes_since(SHARE, first.next_since, 2).await.unwrap();
+    assert_eq!((2, false), (second.entries.len(), second.waits_for_conditions));
+    let again = link.changes_since(SHARE, 0, 2).await.unwrap();
+    assert_eq!(
+        (0, true, false),
+        (again.entries.len(), again.waits_for_conditions, again.more)
+    );
+    let hash = *blake3::hash(b"text").as_bytes();
+    assert_eq!(Err(wasl_net::PeerError::Gone), link.chunk(SHARE, hash).await);
+    let list = link.chunk_list(SHARE, "0.txt", hash).await;
+    assert_eq!(Err(wasl_net::PeerError::Gone), list);
+}
+
+/// wasl#126: the edit won over the deletion, and is deleted where it was made before that device has read
+/// of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_came_back_can_be_deleted_before_the_next_sync() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write("x.txt", b"text");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    a.pull_from(&b).await;
+    a.write("x.txt", b"edited");
+    a.sync.scan().await.unwrap();
+    std::fs::remove_file(b.root.join("x.txt")).unwrap();
+    b.sync.scan().await.unwrap();
+    b.pull_from(&a).await; // The edit wins over the deletion.
+    assert!(b.files().contains_key("x.txt"));
+    std::fs::remove_file(a.root.join("x.txt")).unwrap();
+    for _ in 0..3 {
+        a.pull_from(&b).await;
+        b.pull_from(&a).await;
+    }
+    assert!(a.files().is_empty(), "it came back");
+    assert!(b.files().is_empty());
 }
 
 // ---------------------------------------------------------------- the apply layer (wasl#17)

@@ -181,6 +181,77 @@ async fn a_folder_the_other_device_does_not_have_says_so_until_it_does() {
     assert_eq!("folder.not_there", folder(&a, Lang::En).words.key);
 }
 
+/// Three devices: one said it doesn't have the folder and is away. The folder doesn't wait for it, as nothing
+/// would come of that (wasl#198). It does wait for one that has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_does_not_wait_for_a_device_that_does_not_have_it() {
+    let (a, b) = pair_up().await;
+    let c = node("Phone");
+    let of = |n: &Node| n.daemon.devices.clone().unwrap();
+    let (da, db, dc) = (of(&a), of(&b), of(&c));
+    c.daemon.store.lock().remove_share_id("p").unwrap();
+    da.add_member(dc.public_key(), "Phone", 1).unwrap();
+    dc.join(&da.group_ops(), &da.public_key()).unwrap();
+    da.connect(dc.local_addr().unwrap()).await.unwrap();
+    std::fs::write(a.root.join("first.txt"), b"x").unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    b.daemon.run("p", Trigger::Manual).await;
+    da.exchange_groups().await;
+    assert_eq!(2, folder(&a, Lang::En).peers.len());
+
+    let away = async |other: &Arc<wasl_devices::Devices>, name: &str| {
+        other.close();
+        da.end_usual_connection(&other.id());
+        until("it is away", || {
+            let peers = folder(&a, Lang::En).peers;
+            peers
+                .iter()
+                .any(|p| p.name == name && p.state != DevicePresence::Online)
+        })
+        .await;
+    };
+    away(&dc, "Phone").await;
+    let en = folder(&a, Lang::En);
+    assert_eq!(FolderState::Synced, en.state, "{}", en.words.text);
+    assert_eq!(2, en.peers.len(), "it is still listed");
+    away(&db, "Desktop").await;
+    let en = folder(&a, Lang::En);
+    assert_eq!(FolderState::Waiting, en.state, "{}", en.words.text);
+    assert_eq!(
+        Some("Desktop"),
+        en.words.values.device.as_deref(),
+        "{}",
+        en.words.text
+    );
+}
+
+/// A folder kept to the home network, and its device connected over the internet only: nothing of it goes
+/// there, so it isn't up to date (wasl#198).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_kept_to_the_home_network_says_that_its_device_is_not_there() {
+    let (a, b) = both_at("203.0.113.9", false);
+    std::fs::write(a.root.join("first.txt"), b"x").unwrap();
+    // Another folder of the two may use the internet, so the connection stays.
+    for n in [&a, &b] {
+        let mut far = Pair::new("far", "Far", n.root.with_file_name("far").to_str().unwrap());
+        (far.route, far.reach) = (wasl_core::Route::Devices, wasl_core::Reach::LanAndInternet);
+        let s = n.daemon.store.lock();
+        s.create_pair(&far).unwrap();
+        s.set_share_id("far", &wasl_net::ShareId([8; 16]).to_hex())
+            .unwrap();
+    }
+    let of = |n: &Node| {
+        let all = n.daemon.folder_statuses(Lang::En).unwrap();
+        all.into_iter().find(|f| f.pair_id == "p").unwrap()
+    };
+    a.daemon.run("p", Trigger::Manual).await;
+    link(&a, &b, wasl_devices::LinkPath::Punched).await;
+    let en = of(&a);
+    assert_eq!("folder.none_at_home", en.words.key, "{}", en.words.text);
+    assert_eq!(FolderState::Waiting, en.state);
+    assert!(en.find_by.is_automatic(), "what was chosen stays as it is");
+}
+
 /// A folder that waits for its preview gives its list to nobody. A device that starts first, and has none of the
 /// files, isn't up to date: its preview and its status name the device to start the folder on (wasl#208).
 #[tokio::test(flavor = "multi_thread")]

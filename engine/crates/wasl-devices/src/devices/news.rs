@@ -69,7 +69,8 @@ impl Devices {
                 continue;
             };
             // Nothing of a folder is given before it is started: told now, the other would read nothing.
-            if !syncs(&pair) || pair.status.waits_for_preview() {
+            // Nor while its conditions hold it: told when they are met, by the run they start, or soon after.
+            if !syncs(&pair) || pair.status.waits_for_preview() || self.conditions.keeps(&pair) {
                 continue;
             }
             let Some(link) = self.link_for(id, &pair) else {
@@ -79,6 +80,7 @@ impl Devices {
                 // Dropped after, not before: a stop in between tells it twice, not never.
                 Ok(Ok(())) => {
                     let _ = self.store.lock().device_told(&pair_id, &device, n);
+                    self.conditions.told(&pair_id, id);
                 }
                 _ => return,
             }

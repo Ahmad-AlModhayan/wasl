@@ -287,6 +287,11 @@ impl Store {
         put_news(&self.conn, pair_id, EVERYONE, false)
     }
 
+    /// `device` alone is to be told of it: it was refused what it asked for.
+    pub fn note_news_for(&self, pair_id: &str, device: &str) -> Result<()> {
+        put_news(&self.conn, pair_id, device, false)
+    }
+
     /// `device` was told of the pair's news up to `n`; what came up since then stays.
     pub fn device_told(&self, pair_id: &str, device: &str, n: i64) -> Result<()> {
         self.conn.execute(
