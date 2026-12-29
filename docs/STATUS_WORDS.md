@@ -1483,8 +1483,8 @@ falling back to English.
 - Note: The system keychain, where a vault's keys are kept, could not be read this time.
 - Values: none
 - Fix: `retry`
-- English: The system's keychain couldn't be read just now, so this vault's keys can't be used. Wasl tries again later.
-- Arabic: تعذّرت قراءة سلسلة مفاتيح النظام الآن، فلا يمكن استخدام مفاتيح هذه الخزنة. سيعيد وصل المحاولة لاحقًا.
+- English: The system's keychain couldn't be read just now, so this vault's keys can't be used. Try again in a moment.
+- Arabic: تعذّرت قراءة سلسلة مفاتيح النظام الآن، فلا يمكن استخدام مفاتيح هذه الخزنة. أعد المحاولة بعد قليل.
 
 ## `vault.check_failed`
 

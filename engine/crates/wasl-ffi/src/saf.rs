@@ -84,7 +84,7 @@ fn free_bytes(_path: &Path) -> Option<u64> {
 }
 
 fn megabytes(bytes: u64) -> String {
-    format!("{} MB", bytes.div_ceil(1024 * 1024))
+    format!("{} MB", bytes.div_ceil(1_000_000))
 }
 
 impl SafFs {

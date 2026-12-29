@@ -6,8 +6,8 @@
 //! [`wasl_vfs::Hydrator::pin`] / [`wasl_vfs::Hydrator::unpin`] and to hydrating / dehydrating
 //! the placeholder.
 //!
-//! The Cloud Filter API is called through the `windows` crate. This is the only Wasl crate where
-//! `unsafe` is allowed; it is kept to thin wrappers in `win::cf`, `volume` and `pipe`, and the two callbacks in
+//! The Cloud Filter API is called through the `windows` crate. `unsafe` is allowed in this crate
+//! (and in `wasl-cli`'s `detached`, which starts the service); it is kept to thin wrappers in `win::cf`, `volume`, `pipe` and `handles`, and the two callbacks in
 //! `win::fetch`, each block with its safety reasoning.
 //! On other platforms the crate builds, and every entry point returns [`Error::Unsupported`].
 //!
@@ -27,6 +27,8 @@ mod win;
 #[cfg(windows)]
 pub use win::{OnDemandRoot, is_sync_root, registered_sync_roots, unregister_sync_root};
 
+#[cfg(windows)]
+pub mod handles;
 #[cfg(windows)]
 pub mod pipe;
 #[cfg(windows)]

@@ -118,6 +118,9 @@ async fn up(root: Option<PathBuf>, wasld: Option<PathBuf>) -> R<String> {
             .map_err(|e| e.to_string())?
             .with_file_name(format!("wasld{}", std::env::consts::EXE_SUFFIX)),
     };
+    // The daemons stay up after this program ends and must not hold the pipes it answers on (#159).
+    #[cfg(windows)]
+    wasl_vfs_windows::handles::keep_std_handles();
     let mut devices = Vec::new();
     for name in ["a", "b"] {
         let d = start(&wasld, &root, name)?;

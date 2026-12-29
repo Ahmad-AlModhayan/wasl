@@ -3014,8 +3014,11 @@ async fn the_runs_that_matter_can_be_asked_for_alone() {
     );
     let notable =
         ids(serde_json::json!({"op": "runs", "pair_id": "p1", "limit": 100, "notable": true})).await;
+    // The start of the service closed the run left open as cancelled, so the first good check
+    // after it is listed too (#195).
     assert_eq!(
         vec![
+            "quiet-schedule",
             "running",
             "from-preview",
             "by-hand",
@@ -3031,6 +3034,6 @@ async fn the_runs_that_matter_can_be_asked_for_alone() {
         notable
     );
     let two = ids(serde_json::json!({"op": "runs", "pair_id": null, "limit": 2, "notable": true})).await;
-    assert_eq!(vec!["running", "from-preview"], two, "the limit comes after");
+    assert_eq!(vec!["quiet-schedule", "running"], two, "the limit comes after");
     c.shutdown().await.unwrap();
 }

@@ -4,15 +4,18 @@ use crate::out::{self, Tone, paint};
 use crate::{AccountCmd, BinCmd, Cmd, DaemonCmd, DeviceCmd, PairCmd, ServiceCmd, Target, VaultCmd, ViewCmd};
 use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use wasl_cli::{i18n, service, t, words};
+use wasl_cli::{detached, i18n, service, t, words};
 use wasl_ipc::{
     Account, Client, ClientError, DaemonStatus, ErrorKind, Event, LocalChangeKind, Overall, PairState, Paths,
     RemoteError,
 };
+use wasl_proto::syncthing::SyncthingFolder;
 use wasl_proto::{
-    Action, BinSide, Pair, Phase, PlanSummary, Progress, Route, RunOutcome, RunStatus, SyncMode, Trigger,
+    Action, BinEntry, BinSide, Pair, Phase, PlanSummary, Progress, Route, RunOutcome, RunStatus, SyncMode,
+    Trigger,
 };
 use wasl_proto::{Rendered, Values};
 
@@ -327,6 +330,42 @@ pub fn find_pair<'a>(pairs: &'a [Pair], reference: &str) -> R<&'a Pair> {
             let list: Vec<String> = candidates
                 .iter()
                 .map(|p| format!("  {}  {}", p.id, p.name))
+                .collect();
+            Err(Fail::new(USAGE, t!(AmbiguousPair, reference, list.join("\n"))))
+        }
+    }
+}
+
+/// The id of the removed folder `reference` names among the bin's `entries`, matched as
+/// [`find_pair`] matches a folder.
+fn removed_in_bin(entries: &[BinEntry], reference: &str) -> R<Option<String>> {
+    let lower = reference.to_lowercase();
+    let mut all: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|b| {
+            let name = b.entry.pair_name.as_deref().unwrap_or_default();
+            (b.entry.pair_id.as_str(), name)
+        })
+        .collect();
+    all.sort_unstable();
+    all.dedup_by_key(|(id, _)| *id);
+    if let Some((id, _)) = all.iter().find(|(id, _)| *id == reference) {
+        return Ok(Some((*id).to_owned()));
+    }
+    let mut found: Vec<_> = all
+        .iter()
+        .filter(|(_, name)| name.to_lowercase() == lower)
+        .collect();
+    if found.is_empty() && reference.chars().count() >= 4 {
+        found = all.iter().filter(|(id, _)| id.starts_with(reference)).collect();
+    }
+    match found.as_slice() {
+        [] => Ok(None),
+        [(id, _)] => Ok(Some((*id).to_owned())),
+        many => {
+            let list: Vec<String> = many
+                .iter()
+                .map(|(id, name)| format!("  {id}  {}", i18n::clean(name)))
                 .collect();
             Err(Fail::new(USAGE, t!(AmbiguousPair, reference, list.join("\n"))))
         }
@@ -962,6 +1001,21 @@ async fn pair_add(
     }
     // Before anything is made, so that a wrong name leaves nothing behind.
     let shared = to.all_devices || !to.with.is_empty();
+    // As for a service that can't share a folder with devices: asked only after the Drive folder
+    // was made, it would leave that folder behind.
+    let share_since = wasl_ipc::Request::SharePairWith {
+        id: String::new(),
+        share: None,
+        all: false,
+        devices: Vec::new(),
+    }
+    .since();
+    if shared && c.protocol < share_since {
+        return Err(ClientError::NeedsUpdate {
+            behind: wasl_ipc::Behind::Peer,
+        }
+        .into());
+    }
     let (devices, waiting) = if to.all_devices {
         other_devices(&c).await?
     } else {
@@ -973,6 +1027,8 @@ async fn pair_add(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| folder.display().to_string())
     });
+    // Asked before a Drive folder is made: a failure here leaves nothing behind.
+    let syncthing = syncthing_rules(&c, &folder).await?;
     let root = folder.display().to_string();
     let mut pair = Pair::new(&new_id()?, &name, &root);
     if let Some(drive_path) = &to.drive_path {
@@ -991,6 +1047,11 @@ async fn pair_add(
     pair.honor_gitignore = rules.gitignore;
     pair.presets = rules.presets;
     pair.sync_hidden = rules.hidden;
+    if let Some(found) = &syncthing {
+        pair.ordered_rules = Some(found.rules.clone()).filter(|r| !r.is_empty());
+        // Syncthing syncs hidden files, and they stay in step.
+        pair.sync_hidden = true;
+    }
     let now = out::now_ms();
     pair.created_at = now;
     pair.updated_at = now;
@@ -1010,6 +1071,9 @@ async fn pair_add(
         "{}",
         t!(PairAdded, pair.name, folders(&pair), method_label(method))
     );
+    if let Some(found) = &syncthing {
+        say_syncthing(found);
+    }
     if to.all_devices {
         println!("{}", t!(PairForAll, pair.name, names_of(&devices)));
         if !waiting.is_empty() {
@@ -1020,6 +1084,36 @@ async fn pair_add(
     }
     println!("{}", t!(PairAddedNext, pair.name));
     Ok(OK)
+}
+
+/// What Syncthing's `.stignore` in `folder` becomes, when the folder is one Syncthing kept.
+async fn syncthing_rules(c: &wasl_ipc::Client, folder: &Path) -> R<Option<SyncthingFolder>> {
+    // A folder with neither mark is not asked about, so an older service still takes it.
+    if !folder.join(".stignore").exists() && !folder.join(".stfolder").exists() {
+        return Ok(None);
+    }
+    let found = c
+        .syncthing_folder(&folder.to_string_lossy(), words::lang())
+        .await?;
+    Ok(Some(found).filter(|f| f.is_syncthing))
+}
+
+fn say_syncthing(found: &SyncthingFolder) {
+    println!("{}", t!(SyncthingCarried, found.rules.len()));
+    if found.problems.is_empty() {
+        return;
+    }
+    println!("{}", t!(SyncthingNotCarried));
+    for p in &found.problems {
+        let file = i18n::clean(&p.file);
+        match p.line {
+            0 => println!("{}", t!(SyncthingFile, file, p.words.text)),
+            line => println!(
+                "{}",
+                t!(SyncthingLine, file, line, i18n::clean(&p.text), p.words.text)
+            ),
+        }
+    }
 }
 
 async fn pair_add_drive(reference: &str, drive_path: &str, account: Option<&str>, create: bool) -> R<u8> {
@@ -1227,6 +1321,18 @@ async fn pair_preview(reference: &str, limit: usize, start: bool) -> R<u8> {
     let notes = in_words(&pv.notes, &pv.note_words);
     for n in notes.iter().filter(|n| !warnings.contains(n)).chain(&pv.infos) {
         println!("{}", t!(Note, n));
+    }
+    // Every item a note is about, which the apps list in its details.
+    if words::details_wanted() {
+        for details in pv
+            .note_words
+            .iter()
+            .filter_map(|w| w.in_lang(words::lang()).details)
+        {
+            for name in details.lines() {
+                println!("  {}", i18n::clean(name));
+            }
+        }
     }
     let lines: Vec<(String, String, String)> = pv
         .plan
@@ -1684,9 +1790,37 @@ async fn device_accept(reference: &str, folder: &str, from: Option<&str>, name: 
     let c = connect().await?;
     let o = find_offer(&c, reference, from).await?;
     let root = std::path::absolute(folder).map_err(|e| Fail::new(USAGE, e.to_string()))?;
+    let syncthing = syncthing_rules(&c, &root).await?;
+    // A folder that has a pair here already joins the offer, and keeps its own rules.
+    let had: Vec<String> = match &syncthing {
+        Some(_) => c.pairs().await?.into_iter().map(|p| p.id).collect(),
+        None => Vec::new(),
+    };
     let pair = c
         .accept_offer(&o.share, &o.from_device, &root.to_string_lossy(), name)
         .await?;
+    let joined = had.contains(&pair.id);
+    let kept_own = joined
+        && syncthing
+            .as_ref()
+            .is_some_and(|f| !f.rules.is_empty() && pair.ordered_rules.as_ref() != Some(&f.rules));
+    let syncthing = syncthing.filter(|_| !joined);
+    if let Some(found) = &syncthing {
+        // The new pair waits for its preview, so nothing moves before its rules are in.
+        let mut changes = serde_json::json!({ "sync_hidden": true });
+        if !found.rules.is_empty() {
+            changes["ordered_rules"] = serde_json::json!(found.rules);
+        }
+        if let Err(e) = c.patch_pair_in(&pair.id, changes, words::lang()).await {
+            // Taken back, so that accepting again starts over, with the rules.
+            let name = i18n::clean(&pair.name);
+            match c.delete_pair(&pair.id).await {
+                Ok(()) => eprintln!("{}", t!(SyncthingTakenBack, name)),
+                Err(_) => eprintln!("{}", t!(SyncthingNotSaved, name)),
+            }
+            return Err(e.into());
+        }
+    }
     println!(
         "{}",
         t!(
@@ -1696,6 +1830,12 @@ async fn device_accept(reference: &str, folder: &str, from: Option<&str>, name: 
             pair.id
         )
     );
+    if let Some(found) = &syncthing {
+        say_syncthing(found);
+    }
+    if kept_own {
+        println!("{}", t!(SyncthingKeptOwn, i18n::clean(&pair.name)));
+    }
     if o.with_drive && pair.route == wasl_proto::Route::Devices {
         let from = Values::default().device(i18n::clean(&o.from_name));
         println!("{}", words::say("folder.drive_kept_by", &from, None).text);
@@ -2281,9 +2421,9 @@ async fn view_list(json: bool) -> R<u8> {
             view_state(s),
             t!(
                 CacheUse,
-                out::size(s.cache_used),
-                out::size(v.cache_limit),
-                out::size(s.pinned_bytes)
+                out::binary_size(s.cache_used),
+                out::binary_size(v.cache_limit),
+                out::binary_size(s.pinned_bytes)
             ),
         ]);
     }
@@ -2605,7 +2745,8 @@ struct HistoryRun {
 
 /// How a run ended, in the catalogue's words: a failed or partial one says why (the engine's own
 /// words when its folder status kept them, else the cause the history holds), a stopped one says it
-/// waits for the person. The rest need no sentence; their result column says it.
+/// waits for the person. A skipped one whose message is one the catalogue knows says why it did not
+/// start. The rest need no sentence; their result column says it.
 fn run_words(
     r: &wasl_proto::RunRecord,
     folder: &str,
@@ -2631,6 +2772,8 @@ fn run_words(
             &Values::default().folder(folder),
             None,
         )),
+        RunStatus::Skipped => wasl_proto::words::not_started_key(raw)
+            .map(|key| words::say_quiet(key, &Values::default().folder(folder), Some(raw))),
         _ => None,
     }
 }
@@ -2848,7 +2991,12 @@ async fn bin_list(pair: Option<String>, limit: Option<u32>, json: bool) -> R<u8>
     let c = connect().await?;
     let pairs = c.pairs().await?;
     let only = match &pair {
-        Some(r) => Some(find_pair(&pairs, r)?.id.clone()),
+        Some(r) => Some(match find_pair(&pairs, r) {
+            Ok(p) => p.id.clone(),
+            // A removed folder is known only by what its files in the bin say of it.
+            Err(e) if e.code == NOT_FOUND => removed_in_bin(&c.bin_entries(None).await?, r)?.ok_or(e)?,
+            Err(e) => return Err(e),
+        }),
         None => None,
     };
     let mut entries = c.bin_entries(only.as_deref()).await?;
@@ -2920,32 +3068,25 @@ async fn bin_empty(yes: bool) -> R<u8> {
 
 // ------------------------------------------------------------------- daemon, service
 
+/// A service that holds its pipe and doesn't answer: hung, not gone.
+fn unanswered(e: &ClientError) -> bool {
+    matches!(e, ClientError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut)
+}
+
 async fn daemon_start() -> R<u8> {
     let paths = paths()?;
-    if let Ok(c) = Client::connect(&paths).await {
-        println!("{}", t!(DaemonAlreadyRunning, c.daemon_version));
-        return Ok(OK);
+    match Client::connect(&paths).await {
+        Ok(c) => {
+            println!("{}", t!(DaemonAlreadyRunning, c.daemon_version));
+            return Ok(OK);
+        }
+        // Something holds the pipe and says nothing: a second service could not take it.
+        Err(e) if unanswered(&e) => return Err(e.into()),
+        Err(_) => {}
     }
     let exe = service::find_daemon().ok_or_else(|| Fail::new(GENERAL, t!(DaemonNotFound)))?;
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| Fail::new(GENERAL, t!(DaemonSpawnFailed, exe.display(), e)))?;
+    let mut child =
+        detached::start(&exe).map_err(|e| Fail::new(GENERAL, t!(DaemonSpawnFailed, exe.display(), e)))?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if let Ok(c) = Client::connect(&paths).await {
@@ -2971,7 +3112,7 @@ async fn daemon_stop() -> R<u8> {
     drop(c);
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if Client::connect(&paths).await.is_err() {
+        if Client::connect(&paths).await.is_err_and(|e| !unanswered(&e)) {
             println!("{}", t!(DaemonStopped));
             return Ok(OK);
         }
