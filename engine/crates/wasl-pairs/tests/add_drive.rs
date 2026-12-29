@@ -2264,6 +2264,98 @@ async fn a_yes_that_waits_for_drive_ends_when_the_folder_leaves_drive() {
     assert_eq!(40, b.files().len());
 }
 
+/// The same with a yes no run has begun with yet, for both ways to change how the folder syncs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_no_run_has_used_ends_when_the_folder_syncs_another_way() {
+    for leaves_drive in [false, true] {
+        let (a, b, drive) = two().await;
+        a.fill(100);
+        settle(&a, &b).await;
+        a.add_drive(&drive).await.unwrap();
+        a.ok(Trigger::Preview).await;
+        settle(&a, &b).await;
+        a.remove(60);
+        a.stops().await;
+        a.approve();
+        assert!(a.pair().status.approve_once);
+        let mut pair = a.pair();
+        if leaves_drive {
+            pair.route = Route::Devices;
+        } else {
+            pair.method = SyncMode::UploadMirror;
+        }
+        a.pairs.update(&a.engine, pair).await.unwrap();
+        let r = a.run(Trigger::Schedule).await;
+        assert_eq!(RunStatus::Blocked, r.status, "leaves: {leaves_drive}, {r:?}");
+        assert_eq!(60, r.summary.unwrap().blocked_count, "leaves: {leaves_drive}");
+        assert!(a.pair().status.pending_approval, "leaves: {leaves_drive}");
+        b.run(Trigger::Schedule).await;
+        assert_eq!(100, b.files().len(), "leaves: {leaves_drive}");
+        assert_eq!(100, on_drive(&drive).len(), "leaves: {leaves_drive}");
+        a.approve();
+        a.ok(Trigger::Manual).await;
+        b.run(Trigger::Schedule).await;
+        assert_eq!(40, b.files().len(), "leaves: {leaves_drive}");
+    }
+}
+
+/// Files are gone from Drive, which asks about them, and the folder then leaves Drive, with or without a
+/// yes: they are all here and on the other device, so there is nothing left to ask, and they stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_about_files_gone_from_drive_ends_when_the_folder_leaves_drive() {
+    for says_yes in [false, true] {
+        let (a, b, drive) = two().await;
+        a.fill(100);
+        settle(&a, &b).await;
+        a.add_drive(&drive).await.unwrap();
+        a.ok(Trigger::Preview).await;
+        settle(&a, &b).await;
+        for i in 0..60 {
+            assert!(drive.trash_path(&format!("Photos/f{i}.txt")));
+        }
+        a.stops().await;
+        if says_yes {
+            a.approve();
+        }
+        let mut pair = a.pair();
+        pair.route = Route::Devices;
+        a.pairs.update(&a.engine, pair).await.unwrap();
+        for _ in 0..2 {
+            a.ok(Trigger::Schedule).await;
+            b.run(Trigger::Schedule).await;
+            a.asks_nothing();
+            assert_eq!((100, 100), (a.files().len(), b.files().len()), "yes: {says_yes}");
+        }
+    }
+}
+
+/// A new name or schedule is not another way to sync: the yes stays, cut off half way or not used yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_stays_when_only_the_name_or_the_schedule_changes() {
+    for cut_off in [true, false] {
+        let (a, _b, drive) = if cut_off {
+            a_yes_cut_off(true).await
+        } else {
+            let (a, b, drive) = two().await;
+            a.fill(100);
+            settle(&a, &b).await;
+            a.add_drive(&drive).await.unwrap();
+            a.ok(Trigger::Preview).await;
+            settle(&a, &b).await;
+            a.remove(60);
+            a.stops().await;
+            a.approve();
+            (a, b, drive)
+        };
+        let mut pair = a.pair();
+        pair.name = "Another name".into();
+        pair.interval_minutes = 77;
+        a.pairs.update(&a.engine, pair).await.unwrap();
+        a.ok(Trigger::Manual).await;
+        assert_eq!(40, on_drive(&drive).len(), "cut off: {cut_off}");
+    }
+}
+
 /// The sign-in ends in the middle of Drive's deletions. That run keeps no yes, and its devices part makes
 /// none of the rest: with or without a stop, Drive asks about them.
 #[tokio::test(flavor = "multi_thread")]

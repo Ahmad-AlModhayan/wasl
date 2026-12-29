@@ -610,16 +610,32 @@ fn kept_key(pair_id: &str) -> String {
     format!("kept_yes:{pair_id}")
 }
 
-/// The folder doesn't sync with Drive any more: the files whose yes still waited for that are asked about
-/// for the devices, however few they are.
+/// Whether the question the folder waits with is Drive's own, answered or not.
+pub(crate) fn drive_asks(conn: &Connection, pair_id: &str) -> Result<bool> {
+    let stopped = conn
+        .prepare_cached("SELECT 1 FROM blocked_plans WHERE pair_id = ?1")?
+        .exists([pair_id])?;
+    Ok(stopped && load(conn, pair_id)?.shown.is_none())
+}
+
+/// The folder doesn't sync with Drive any more: the files Drive asked about, or whose yes still waited for
+/// it, are asked about for the devices, however few they are.
 pub(crate) fn ask_here_instead_of_drive(conn: &Connection, pair_id: &str) -> Result<()> {
-    if !conn
+    let kept = conn
         .prepare_cached("SELECT 1 FROM settings WHERE key = ?1")?
-        .exists([kept_key(pair_id)])?
-    {
+        .exists([kept_key(pair_id)])?;
+    let mut keys = HashSet::new();
+    if kept {
+        keys.extend(held(conn, pair_id, DRIVE, ANSWERED)?);
+    }
+    if drive_asks(conn, pair_id)? {
+        keys.extend(held(conn, pair_id, DRIVE, ASKED)?);
+        forget(conn, pair_id, DRIVE, ASKED)?;
+    }
+    if keys.is_empty() {
         return Ok(());
     }
-    let keys: Vec<String> = held(conn, pair_id, DRIVE, ANSWERED)?.into_iter().collect();
+    let keys: Vec<String> = keys.into_iter().collect();
     leave_out(conn, pair_id, &keys)?;
     put_held(conn, pair_id, HERE, &keys, ASKED)?;
     let mut holds = load(conn, pair_id)?;
