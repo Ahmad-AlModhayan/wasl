@@ -167,6 +167,13 @@ async fn a_devices_run_lists_the_files_behind_its_counts() {
         let s = n.daemon.store.lock();
         for run in s.runs(Some("p"), 1000).unwrap() {
             let events = s.run_events(&run.id).unwrap();
+            // An app that shares its log without file names shows the message.
+            for e in &events {
+                assert!(
+                    ["Added", "Changed", "Moved", "Removed"].contains(&&*e.message),
+                    "{e:?}"
+                );
+            }
             let count = |here: bool, actions: &[&str]| {
                 let these = events.iter().filter(|e| actions.contains(&&*e.action));
                 these.filter(|e| e.from_device.is_none() == here).count() as u32

@@ -448,14 +448,14 @@ struct Retry {
     at: tokio::time::Instant,
 }
 
-/// A file's line in English, for an app that doesn't know its action.
-fn file_message(f: &wasl_engine::FileRow) -> String {
-    match (f.action, &f.moved_from) {
-        (FileAction::Moved, Some(from)) => format!("Moved from {from}"),
-        (FileAction::Moved, None) => "Moved".into(),
-        (FileAction::Added, _) => "Added".into(),
-        (FileAction::Changed, _) => "Changed".into(),
-        (FileAction::Removed, _) => "Removed".into(),
+/// A file's line in English, for an app that doesn't know its action. It names no file: an app that shares its
+/// log without file names leaves out `key` and `moved_from`, and shows this.
+fn file_message(action: FileAction) -> &'static str {
+    match action {
+        FileAction::Moved => "Moved",
+        FileAction::Added => "Added",
+        FileAction::Changed => "Changed",
+        FileAction::Removed => "Removed",
     }
 }
 
@@ -3147,21 +3147,26 @@ impl Devices {
                 moved_from: None,
             });
             // A file kept twice has its line already.
-            let files = rest.files.rows().filter(|(key, _)| !kept.contains(key));
+            let files = rest
+                .files
+                .rows()
+                .into_iter()
+                .filter(|(key, _)| !kept.contains(key));
             let files = files.map(|(key, f)| RunEvent {
                 at: now,
                 level: EventLevel::Info,
                 action: f.action.as_str().into(),
                 key: Some(key.to_owned()),
-                message: file_message(f),
+                message: file_message(f.action).into(),
                 detail: None,
                 bytes: f.bytes,
                 words: None,
-                from_device: f.from_device.clone(),
-                moved_from: f.moved_from.clone(),
+                from_device: f.from_device,
+                moved_from: f.moved_from,
             });
-            let events: Vec<RunEvent> = left_out.chain(kept_both).chain(files).collect();
-            let _ = s.append_events(&run_id, &events);
+            // What needs the person first, on its own: the list of files can't take it along when it fails.
+            let _ = s.append_events(&run_id, &left_out.chain(kept_both).collect::<Vec<_>>());
+            let _ = s.append_events(&run_id, &files.collect::<Vec<_>>());
             let failure = outcome.error_kind.filter(|_| outcome.status == RunStatus::Failed);
             let _ = s.finish_run_with_kind(
                 &run_id,
@@ -3686,7 +3691,7 @@ impl Devices {
                 }
             }
             // As it is called now: it may be removed while its files come.
-            let name = self.names_of(&[peer]).device.unwrap_or_default();
+            let name = self.names_of(&[peer]).device.unwrap_or_else(|| peer.to_string());
             let pulled = sync.pull(link).await;
             if run.is_stopped() {
                 rest.lacks |= match pulled {

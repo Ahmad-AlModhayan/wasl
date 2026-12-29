@@ -341,8 +341,10 @@ events, one for each file, with level `INFO`:
 - A file moved on another device to a really different name arrives as a new file and a deletion, so it is
   an `ADDED` and a `REMOVED`, as in the counts. Only a change of case or accents is a `MOVED` there.
 - A file kept twice has its `KEPT_BOTH` event and no other.
+- `message` is the action in English and names no file: `key` and `moved_from` do.
 - The first look at a folder lists nothing. Files the first sync brings are `ADDED`.
-- At most 2,000 files are listed for a run; `RunStats.files_unlisted` says how many more there were. The
+- At most 2,000 files are listed for a run; `RunStats.files_unlisted` says how many more there were. A
+  file that changes in two rounds past that limit can count twice. The
   events go with their run when the history is cleaned up, and their names are never in the log file or
   the diagnostics report.
 
