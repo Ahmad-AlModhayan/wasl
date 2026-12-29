@@ -3784,6 +3784,19 @@ fn stand_in(slot: Slot, lang: Lang) -> &'static str {
     }
 }
 
+/// `n` as the apps write it, in both languages: Western digits, a comma between each three.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
+}
+
 fn fill(template: &str, values: &Values, lang: Lang) -> String {
     let mut out = String::with_capacity(template.len() + 24);
     let mut rest = template;
@@ -3797,7 +3810,7 @@ fn fill(template: &str, values: &Values, lang: Lang) -> String {
                     Slot::Folder => values.folder.clone(),
                     Slot::File => values.file.clone(),
                     Slot::Device => values.device.clone(),
-                    Slot::Count => values.count.map(|c| c.to_string()),
+                    Slot::Count => values.count.map(grouped),
                     Slot::Other => values.other.clone(),
                 };
                 out.push_str(&v.unwrap_or_else(|| stand_in(slot, lang).to_owned()));
@@ -4056,6 +4069,23 @@ mod tests {
 
     fn quiet() -> impl FnMut(String) {
         |_| {}
+    }
+
+    /// As both apps write a number: a title said "2,456" above a sentence that said "2456" (#214).
+    #[test]
+    fn a_large_number_is_written_in_groups_of_three() {
+        let said = |n, lang| fill("{count} x", &Values::default().count(n), lang);
+        for (n, text) in [
+            (0, "0"),
+            (999, "999"),
+            (1000, "1,000"),
+            (2456, "2,456"),
+            (1_234_567, "1,234,567"),
+        ] {
+            for lang in [Lang::En, Lang::Ar] {
+                assert_eq!(format!("{text} x"), said(n, lang));
+            }
+        }
     }
 
     #[test]

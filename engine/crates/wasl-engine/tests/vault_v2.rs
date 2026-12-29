@@ -159,6 +159,7 @@ async fn put(
             parent_id: parent,
             existing_id: existing,
             mtime_ms: 1_760_000_123_000,
+            size: None,
             session_key: None,
         },
         &|_| {},

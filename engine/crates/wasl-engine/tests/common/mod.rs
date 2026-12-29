@@ -565,6 +565,8 @@ pub struct SlowOpens {
     /// Somebody saving a file right before the next one is put in place, or right after it.
     pub before_swap: Mutex<Option<Save>>,
     pub after_swap: Mutex<Option<Save>>,
+    /// Files listed as empty though they aren't, as Android may go on listing one it has just written (#214).
+    pub listed_empty: Mutex<Vec<String>>,
 }
 
 pub type Save = Box<dyn FnOnce() + Send>;
@@ -606,6 +608,14 @@ impl SlowOpens {
         Ok(Some(wasl_fs::ReadablePath::copy(copy.0.clone(), Box::new(copy))))
     }
 
+    /// `e`, at `rel`, as the disk lists it.
+    fn listed(&self, rel: &str, mut e: wasl_fs::FsEntry) -> wasl_fs::FsEntry {
+        if self.listed_empty.lock().unwrap().iter().any(|l| l == rel) {
+            e.size = 0;
+        }
+        e
+    }
+
     fn check(&self, rel: &str) -> std::io::Result<()> {
         if self.denied.lock().unwrap().iter().any(|d| d == rel) {
             return Err(std::io::Error::new(
@@ -634,6 +644,20 @@ struct SlowOpenFs {
     slow: Arc<SlowOpens>,
 }
 
+impl SlowOpenFs {
+    /// `seen` with the size `inner` lists, which knows nothing of [`SlowOpens::listed_empty`].
+    fn seen(&self, rel: &str, seen: &wasl_fs::FsEntry) -> std::io::Result<wasl_fs::FsEntry> {
+        let mut seen = seen.clone();
+        if self.slow.listed_empty.lock().unwrap().iter().any(|l| l == rel)
+            && let Some(e) = self.inner.stat(rel)?
+        {
+            assert_eq!(0, seen.size, "{rel} is listed as empty");
+            seen.size = e.size;
+        }
+        Ok(seen)
+    }
+}
+
 impl LocalFs for SlowOpenFs {
     fn list(&self, dir: &str) -> std::io::Result<Vec<wasl_fs::FsEntry>> {
         if dir.is_empty()
@@ -647,10 +671,15 @@ impl LocalFs for SlowOpenFs {
             }
             *left -= 1;
         }
-        self.inner.list(dir)
+        let rel = |e: &wasl_fs::FsEntry| match dir {
+            "" => e.name.clone(),
+            _ => format!("{dir}/{}", e.name),
+        };
+        let listing = self.inner.list(dir)?.into_iter();
+        Ok(listing.map(|e| self.slow.listed(&rel(&e), e)).collect())
     }
     fn stat(&self, rel: &str) -> std::io::Result<Option<wasl_fs::FsEntry>> {
-        self.inner.stat(rel)
+        Ok(self.inner.stat(rel)?.map(|e| self.slow.listed(rel, e)))
     }
     fn open_read(&self, rel: &str) -> std::io::Result<Box<dyn std::io::Read + Send>> {
         std::thread::sleep(self.slow.delay);
@@ -696,13 +725,15 @@ impl LocalFs for SlowOpenFs {
         copy: Option<&str>,
     ) -> std::io::Result<Option<wasl_fs::FsEntry>> {
         run(&self.slow.before_swap);
-        let r = self.inner.install_over(staged, rel, mtime_ms, seen, copy);
+        let r = self
+            .inner
+            .install_over(staged, rel, mtime_ms, &self.seen(rel, seen)?, copy);
         run(&self.slow.after_swap);
         r
     }
     fn bin_unless_saved(&self, rel: &str, seen: &wasl_fs::FsEntry) -> std::io::Result<Option<String>> {
         run(&self.slow.before_swap);
-        self.inner.bin_unless_saved(rel, seen)
+        self.inner.bin_unless_saved(rel, &self.seen(rel, seen)?)
     }
     fn bin_copy(&self, rel: &str) -> std::io::Result<Option<String>> {
         self.inner.bin_copy(rel)

@@ -282,6 +282,52 @@ async fn an_edit_in_a_large_file_sends_only_the_changed_chunks() {
     assert_eq!(1, b.bin_count(), "the old version is in the bin");
 }
 
+/// Android may go on listing a file it has just written as empty, though all of it is there (#214). Such a
+/// file always looked changed here: what other devices did to it never reached this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_listed_with_a_wrong_size_still_takes_changes_and_deletions() {
+    let opens = Arc::new(common::SlowOpens::default());
+    let (a, b) = (Device::new(1), Device::build(2, None, Disk::Saved(opens.clone())));
+    let old = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+    for name in ["gone.txt", "edited.txt", "moved.txt", "stays.txt"] {
+        a.write(name, name.as_bytes());
+        filetime::set_file_mtime(a.root.join(name), old).unwrap();
+    }
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    *opens.listed_empty.lock().unwrap() = ["gone.txt", "edited.txt", "moved.txt", "stays.txt"]
+        .map(String::from)
+        .to_vec();
+
+    let first = b.sync.scan().await.unwrap();
+    assert_eq!(
+        (4, 0),
+        (first.hashed, first.changed_here),
+        "read once, and nothing new"
+    );
+    assert_eq!(0, b.sync.scan().await.unwrap().hashed, "and not at every scan");
+    // What the others are told is still the content.
+    let back = Device::new(3);
+    back.pull_from(&b).await;
+    assert_eq!(a.files(), back.files());
+
+    std::fs::remove_file(a.root.join("gone.txt")).unwrap();
+    std::fs::rename(a.root.join("moved.txt"), a.root.join("new name.txt")).unwrap();
+    a.write("edited.txt", b"a longer text than before");
+    a.sync.scan().await.unwrap();
+    let r = b.pull_from(&a).await;
+    assert_eq!(0, r.deferred);
+    assert_eq!(a.files(), b.files());
+
+    // One that is saved here is a change all the same.
+    b.write("stays.txt", b"saved on B");
+    let r = a.pull_from(&b).await;
+    assert_eq!(0, r.taken, "B has not looked yet");
+    assert_eq!(1, b.sync.scan().await.unwrap().changed_here);
+    a.pull_from(&b).await;
+    assert_eq!(b"saved on B".to_vec(), a.files()["stays.txt"]);
+}
+
 /// A device that can read its files only through copies (a folder chosen in Android's picker) made
 /// one copy of the whole old file for each part it took from it.
 #[tokio::test(flavor = "multi_thread")]

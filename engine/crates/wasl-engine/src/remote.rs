@@ -63,6 +63,8 @@ pub struct UploadSpec<'a> {
     /// Replace this file's content instead of creating a new file.
     pub existing_id: Option<&'a str>,
     pub mtime_ms: i64,
+    /// How many bytes there were when the file was read last, if it was ([`wasl_drive::UploadRequest::size`]).
+    pub size: Option<u64>,
     /// Key for a resumable session; a changed file must get a different key.
     pub session_key: Option<&'a str>,
 }

@@ -650,6 +650,7 @@ impl Executor {
                         existing_id: replace.as_deref(),
                         mtime_ms: fresh.as_ref().unwrap_or(local).mtime,
                         // A second attempt starts over: the first one's session finished.
+                        size: Some(hash.size),
                         session_key: (attempt == 1).then_some(session_key.as_str()),
                     },
                     &progress,

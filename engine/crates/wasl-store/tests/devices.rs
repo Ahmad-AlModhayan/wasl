@@ -21,6 +21,7 @@ fn file(key: &str, hash: &str, mtime: i64) -> Scanned {
         key: key.into(),
         is_dir: false,
         size: 3,
+        listed: 3,
         mtime,
         hash: Some(hash.into()),
     }
@@ -147,6 +148,7 @@ fn chunk_lists_and_locations() {
         key: "big.bin".into(),
         is_dir: false,
         size: 15,
+        listed: 15,
         mtime: 1,
         hash: Some("08".repeat(32)),
     };

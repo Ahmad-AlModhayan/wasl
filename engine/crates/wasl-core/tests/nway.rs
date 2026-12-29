@@ -88,6 +88,7 @@ impl Device {
                     key: k.clone(),
                     is_dir: true,
                     size: 0,
+                    listed: 0,
                     mtime: 0,
                     hash: None,
                 },
@@ -95,6 +96,7 @@ impl Device {
                     key: k.clone(),
                     is_dir: false,
                     size: c.len() as u64,
+                    listed: c.len() as u64,
                     mtime: *t,
                     hash: Some(c.clone()),
                 },
@@ -351,6 +353,7 @@ fn a_move_is_detected_by_content() {
         key: k.into(),
         is_dir: false,
         size: 3,
+        listed: 3,
         mtime: 5,
         hash: Some("h1".into()),
     };
@@ -369,6 +372,7 @@ fn a_touch_without_a_content_change_is_not_a_new_version() {
         key: "t.txt".into(),
         is_dir: false,
         size: 3,
+        listed: 3,
         mtime: t,
         hash: Some("h".into()),
     };
@@ -494,6 +498,7 @@ fn a_tombstone_ages_from_when_the_delete_was_seen() {
         key: "old.txt".into(),
         is_dir: false,
         size: 1,
+        listed: 1,
         mtime: 1_000,
         hash: Some("h".into()),
     };
@@ -538,6 +543,7 @@ fn a_version_recorded_with_a_wrong_size_is_made_again() {
         key: "x.txt".into(),
         is_dir: false,
         size,
+        listed: size,
         mtime: 100,
         hash: Some("ab".repeat(32)),
     };
@@ -587,6 +593,7 @@ fn a_file_read_right_after_it_was_saved_is_read_once_more() {
         key: "x.txt".into(),
         is_dir: false,
         size: 5,
+        listed: 5,
         mtime,
         hash: Some("ab".repeat(32)),
     };
@@ -665,4 +672,39 @@ fn a_long_ending_after_a_dot_is_cut_only_when_the_copy_would_not_fit() {
         "d/f (conflict 0007 aa11bb22 2).txt",
         wasl_core::nway::numbered_conflict_key("d/f (conflict 0007 aa11bb22).txt", 2)
     );
+}
+
+/// Android may go on showing the size a file had when it was made, 0, after all of it is there (#214).
+#[test]
+fn a_file_listed_with_a_wrong_size_is_known_by_what_the_disk_shows() {
+    let read = Scanned {
+        key: "x.txt".into(),
+        is_dir: false,
+        size: 33,
+        listed: 0,
+        mtime: 100,
+        hash: Some("ab".repeat(32)),
+    };
+    let mut index = Index::new(1);
+    index.apply_scan(
+        &[Scanned {
+            listed: 33,
+            ..read.clone()
+        }],
+        60_000,
+    );
+    assert!(
+        index
+            .apply_scan(std::slice::from_ref(&read), 61_000)
+            .changed
+            .is_empty(),
+        "the same content is no new version"
+    );
+    let e = &index.entries["x.txt"];
+    assert_eq!((33, 0), (e.version.size, e.local_size));
+    assert_eq!(Some(33), index.listed_otherwise("x.txt", 0, 100).map(|v| v.size));
+    // Any other size or time is a change, and a file listed rightly is none.
+    assert!(index.listed_otherwise("x.txt", 5, 100).is_none());
+    assert!(index.listed_otherwise("x.txt", 0, 101).is_none());
+    assert_eq!(1, Index::new(2).apply_scan(&[read], 60_000).changed.len());
 }
