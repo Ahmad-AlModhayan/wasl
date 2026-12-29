@@ -149,6 +149,21 @@ pub fn size(bytes: u64) -> String {
     wasl_proto::size_text(bytes)
 }
 
+/// The space of a view in units of 1024, as the desktop window shows it and `--cache-limit` reads it.
+pub fn binary_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut v = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while v >= 1024.0 && unit + 1 < UNITS.len() {
+        v /= 1024.0;
+        unit += 1;
+    }
+    format!("{v:.1} {}", UNITS[unit])
+}
+
 /// Shortens a long id for tables; `wasl` accepts any unique prefix of 4+ characters.
 pub fn short_id(id: &str) -> String {
     id.chars().take(8).collect()

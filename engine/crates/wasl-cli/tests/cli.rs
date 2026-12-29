@@ -2259,7 +2259,7 @@ async fn views_are_listed_added_pinned_and_removed() {
         line.contains("12 files") && line.contains("/home/me/Archive"),
         "{line}"
     );
-    assert!(line.contains("314.6 MB of 21.5 GB (104.9 MB kept)"), "{line}");
+    assert!(line.contains("300.0 MB of 20.0 GB (100.0 MB kept)"), "{line}");
     assert!(
         r.stdout.contains("notes.txt"),
         "local changes are reported: {}",

@@ -2421,9 +2421,9 @@ async fn view_list(json: bool) -> R<u8> {
             view_state(s),
             t!(
                 CacheUse,
-                out::size(s.cache_used),
-                out::size(v.cache_limit),
-                out::size(s.pinned_bytes)
+                out::binary_size(s.cache_used),
+                out::binary_size(v.cache_limit),
+                out::binary_size(s.pinned_bytes)
             ),
         ]);
     }
