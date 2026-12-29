@@ -71,6 +71,8 @@ struct State {
     calls: BTreeMap<String, u32>,
     /// Content bytes received by uploads and sent by downloads.
     bytes_up: u64,
+    /// [`UploadSpec::size`] of each upload.
+    sizes_told: Vec<Option<u64>>,
     bytes_down: u64,
     /// A listing that lags behind Drive, as Drive's change list does for a few seconds.
     lagging: Option<HashMap<String, Node>>,
@@ -325,6 +327,11 @@ impl MemoryRemote {
     /// Content bytes uploaded so far (file contents written by uploads).
     pub fn bytes_uploaded(&self) -> u64 {
         self.st().bytes_up
+    }
+
+    /// How long each uploaded file was said to be, in the order they came.
+    pub fn sizes_told(&self) -> Vec<Option<u64>> {
+        self.st().sizes_told.clone()
     }
 
     /// Content bytes downloaded so far (downloads and revision downloads).
@@ -646,6 +653,7 @@ impl Remote for MemoryRemote {
         progress(content.len() as u64);
         let mut s = self.st();
         s.bytes_up += content.len() as u64;
+        s.sizes_told.push(spec.size);
         let t = tick(&mut s);
         let id = match spec.existing_id {
             Some(id) => {

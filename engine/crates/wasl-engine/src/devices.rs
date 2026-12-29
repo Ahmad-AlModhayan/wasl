@@ -1477,7 +1477,7 @@ impl DeviceSync {
                 if e.seq == 0 || e.version.deleted || gone_here.contains(k) || self.held(&clashing, k) {
                     continue;
                 }
-                let here = local_entry(&self.lp(k), &e.version, e.local_size, e.local_mtime);
+                let here = local_entry(&self.lp(k), &e.version, e.local_mtime);
                 match live.get(k.as_str()) {
                     // It has another version: ours is newer, or both changed and ours is kept.
                     Some(v) if !v.deleted => {
@@ -1661,18 +1661,18 @@ impl DeviceSync {
                 Action::MkdirLocal { .. } | Action::MkdirRemote { .. } => s.mkdirs += 1,
                 Action::DeleteLocal { key, .. } => {
                     s.delete_local += 1;
-                    sizes.insert(key.clone(), mine(key).map_or(0, |e| e.local_size));
+                    sizes.insert(key.clone(), mine(key).map_or(0, |e| e.version.size));
                 }
                 Action::DeleteRemote { key, .. } => {
                     s.delete_remote += 1;
                     if let Some(e) = mine(key) {
-                        sizes.insert(key.clone(), e.local_size);
+                        sizes.insert(key.clone(), e.version.size);
                     }
                 }
                 Action::Skip { key, .. } => {
                     s.skips += 1;
                     if let Some(e) = mine(key) {
-                        sizes.insert(key.clone(), e.local_size);
+                        sizes.insert(key.clone(), e.version.size);
                     }
                 }
                 _ => {}
@@ -3604,11 +3604,11 @@ pub fn same_names_note<S: AsRef<str>>(clashes: impl IntoIterator<Item = S>) -> S
     wasl_proto::words::names_clash_message(&names)
 }
 
-fn local_entry(rel: &str, v: &Version, size: u64, mtime: i64) -> LocalEntry {
+fn local_entry(rel: &str, v: &Version, mtime: i64) -> LocalEntry {
     LocalEntry {
         rel: rel.to_owned(),
         is_dir: v.is_dir,
-        size,
+        size: v.size,
         mtime,
     }
 }
@@ -4813,7 +4813,7 @@ pub fn held_deletions(s: &Store, pair_id: &str) -> Result<Option<crate::Deletion
         summary,
         blocked: true,
     };
-    let size = |a: &Action| entry(a.key()).map_or(0, |e| e.local_size);
+    let size = |a: &Action| entry(a.key()).map_or(0, |e| e.version.size);
     Ok(Some(crate::DeletionReview {
         stop_id: s.shown_id(pair_id)?,
         ..crate::review(&plan, size, true)

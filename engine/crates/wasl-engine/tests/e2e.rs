@@ -2350,6 +2350,29 @@ async fn the_sync_after_a_preview_reuses_its_hashes() {
     );
 }
 
+/// Android may go on listing a file it has just written as empty, though all of it is there (#214).
+#[tokio::test]
+async fn a_file_listed_as_empty_goes_up_with_the_size_it_was_read_with() {
+    let w = World::new();
+    let lists = Arc::new(SlowOpens::default());
+    *lists.listed_empty.lock().unwrap() = vec!["new.txt".into()];
+    *w.env.slow_opens.lock().unwrap() = Some(lists.clone());
+    w.write("new.txt", "all of it");
+    let r = w.sync().await;
+    assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    assert_eq!(vec![Some(9)], w.drive.sizes_told());
+    let stats = w.engine.store().lock().runs(Some(&w.pair_id), 1).unwrap()[0]
+        .stats
+        .clone();
+    assert_eq!((1, 9), (stats.uploaded, stats.bytes_up));
+
+    // Nor is it another file once the disk lists it rightly.
+    lists.listed_empty.lock().unwrap().clear();
+    let again = w.sync().await;
+    assert!(again.summary.unwrap().is_empty(), "nothing left to do");
+    assert_eq!(1, w.drive.sizes_told().len());
+}
+
 /// On a phone, 2026-10-29: two .xlsx files stopped a run with "Drive reported md5 … but the
 /// device file hashes to …", which left the user nothing to do.
 #[tokio::test]

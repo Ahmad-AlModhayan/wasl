@@ -6,7 +6,7 @@ use crate::{CIPHER_PART_SUFFIX, PART_SUFFIX, own_name};
 use filetime::FileTime;
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -195,6 +195,35 @@ macro_rules! moment {
     ($point:literal) => {};
 }
 
+/// Copies all of `from` to `to`. The system's own copy may end at the size the disk lists, and Android may
+/// list an old one (wasl#214): what comes after it is copied too.
+fn copy_whole(from: &Path, to: &Path) -> io::Result<()> {
+    let copied = fs::copy(from, to)?;
+    copy_from(from, to, copied)
+}
+
+/// Adds to `to` what `from` has after its first `at` bytes.
+fn copy_from(from: &Path, to: &Path, at: u64) -> io::Result<()> {
+    let mut src = fs::File::open(from)?;
+    src.seek(SeekFrom::Start(at))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut dst = None;
+    loop {
+        let n = match src.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if dst.is_none() {
+            dst = Some(fs::OpenOptions::new().append(true).open(to)?);
+        }
+        if let Some(dst) = &mut dst {
+            dst.write_all(&buf[..n])?;
+        }
+    }
+}
+
 /// How [`move_file`] ended.
 #[derive(PartialEq)]
 enum Moved {
@@ -222,7 +251,7 @@ fn move_file(from: &Path, to: &Path, seen: Option<&FsEntry>) -> io::Result<Moved
         return Ok(Moved::Saved);
     }
     // On disk before the original goes, and nothing half copied stays.
-    if let Err(e) = fs::copy(from, to).and_then(|_| flush_file(to)) {
+    if let Err(e) = copy_whole(from, to).and_then(|_| flush_file(to)) {
         let _ = fs::remove_file(to);
         return Err(e);
     }
@@ -797,7 +826,7 @@ impl LocalFs for StdFs {
                 // A second name for the same bytes: the install renames a new file over `src`, and
                 // the old content lives on under the bin's name. A copy where links aren't allowed.
                 if fs::hard_link(&src, &target).is_err()
-                    && let Err(e) = fs::copy(&src, &target).and_then(|_| flush_file(&target))
+                    && let Err(e) = copy_whole(&src, &target).and_then(|_| flush_file(&target))
                 {
                     let _ = fs::remove_file(&target);
                     return Err(e);
@@ -821,7 +850,7 @@ impl LocalFs for StdFs {
         }
         // The bin is on another volume: a copy next to the place first, then the name.
         let part = self.staging_path(rel)?;
-        let done = fs::copy(&binned, &part).and_then(|_| move_new(&part, &target));
+        let done = copy_whole(&binned, &part).and_then(|_| move_new(&part, &target));
         if done.is_err() {
             let _ = fs::remove_file(&part);
             return done;
@@ -932,6 +961,22 @@ mod tests {
             fs::write(&new, text).unwrap();
             fs::rename(new, p).unwrap();
         }
+    }
+
+    /// The system's copy may end at the size the disk lists, which can be an old one (#214).
+    #[test]
+    fn a_copy_that_ended_early_is_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("a.bin"), dir.path().join("b.bin"));
+        let all: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+        fs::write(&from, &all).unwrap();
+        for early in [0, 4096, all.len()] {
+            fs::write(&to, &all[..early]).unwrap();
+            copy_from(&from, &to, early as u64).unwrap();
+            assert!(fs::read(&to).unwrap() == all, "ended after {early}");
+        }
+        copy_whole(&from, &to).unwrap();
+        assert!(fs::read(&to).unwrap() == all);
     }
 
     #[test]
