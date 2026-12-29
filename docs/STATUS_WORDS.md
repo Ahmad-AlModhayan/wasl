@@ -2216,6 +2216,20 @@ falling back to English.
 - Arabic (many): بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن مكانها لنسخ حفظها وصل من ملفات Google، ومحتواها الآن مختلف. تبقى هنا كما هي. إن كان أحدها ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}
 - Arabic (other): بقي {count} ملف على هذا الجهاز دون مزامنة، لأن مكانها لنسخ حفظها وصل من ملفات Google، ومحتواها الآن مختلف. تبقى هنا كما هي. إن كان أحدها ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}
 
+## `note.google_copies_replaced`
+
+- Note: A line in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): {count} old copy of a Google file was replaced, because a file on Drive now has its name. The old copy is in the recycle bin: {file}
+- English (other): {count} old copies of Google files were replaced, because files on Drive now have their names. The old copies are in the recycle bin: {file}
+- Arabic (zero): لم تُستبدل أي نسخة قديمة من ملفات Google: {file}
+- Arabic (one): استُبدلت نسخة قديمة واحدة من ملف Google، لأن ملفًا على Drive يحمل اسمها الآن. النسخة القديمة في سلة المحذوفات: {file}
+- Arabic (two): استُبدلت نسختان قديمتان من ملفات Google، لأن ملفين على Drive يحملان اسميهما الآن. النسختان القديمتان في سلة المحذوفات: {file}
+- Arabic (few): استُبدلت {count} نسخ قديمة من ملفات Google، لأن ملفات على Drive تحمل أسماءها الآن. النسخ القديمة في سلة المحذوفات: {file}
+- Arabic (many): استُبدلت {count} نسخة قديمة من ملفات Google، لأن ملفات على Drive تحمل أسماءها الآن. النسخ القديمة في سلة المحذوفات: {file}
+- Arabic (other): استُبدلت {count} نسخة قديمة من ملفات Google، لأن ملفات على Drive تحمل أسماءها الآن. النسخ القديمة في سلة المحذوفات: {file}
+
 ## `note.google_copy_own_file`
 
 - Note: A line in the report of a restore. {file} is up to five names, separated by commas; {count} is how many there are.

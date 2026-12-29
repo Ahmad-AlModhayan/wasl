@@ -1126,6 +1126,56 @@ async fn a_question_about_a_device_stays_while_that_device_gives_nothing() {
     }
 }
 
+/// A run that got nothing, as the only other device gives nothing for now, is not a sync: the folder's last
+/// sync is the one before it, or none. It is no failure either, and the folder is due as after any run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_was_given_nothing_does_not_count_as_a_sync() {
+    for synced_before in [true, false] {
+        for by_preview in [false, true] {
+            let what = format!("synced before: {synced_before}, preview: {by_preview}");
+            let phone = node("Phone", Route::Devices);
+            std::fs::write(phone.root.join("mine.txt"), b"mine").unwrap();
+            phone.run(Trigger::Instant).await;
+            if !synced_before {
+                gives(&phone, by_preview, false);
+            }
+            let laptop = with_a_peer(&phone).await;
+            if synced_before {
+                laptop.run(Trigger::Instant).await;
+                assert!(laptop.has("mine.txt"), "{what}");
+                gives(&phone, by_preview, false);
+            }
+            let last = || laptop.saved().status.last_success_at;
+            let before = last();
+            assert_eq!(synced_before, before.is_some(), "{what}");
+            for trigger in [Trigger::Schedule, Trigger::Manual] {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                let began = wasl_engine::Clock::now_ms(&wasl_engine::SystemClock);
+                let r = laptop.run(trigger).await;
+                assert_eq!(RunStatus::Success, r.outcome.status, "{what}: {r:?}");
+                let st = laptop.saved().status;
+                assert_eq!(before, st.last_success_at, "{what}");
+                assert!(st.last_run_at.is_some_and(|at| at >= began), "{what}: {st:?}");
+                assert_eq!((0, None), (st.consecutive_failures, st.last_error), "{what}");
+                assert_eq!(FolderState::Waiting, told(&laptop).state, "{what}");
+            }
+            // Without what the other device said, the folder says no more than it knows.
+            let alone = laptop.engine.folder_statuses(Lang::En, &|_| None, &mut |_| ());
+            let alone = alone.unwrap().remove(0);
+            let state = match synced_before {
+                true => FolderState::Synced,
+                false => FolderState::Waiting,
+            };
+            assert_eq!((state, before), (alone.state, alone.last_synced_at), "{what}");
+            gives(&phone, by_preview, true);
+            laptop.run(Trigger::Instant).await;
+            assert!(laptop.has("mine.txt"), "{what}");
+            assert!(last() > before, "{what}");
+            assert_eq!(FolderState::Synced, told(&laptop).state, "{what}");
+        }
+    }
+}
+
 /// The answer given while the other device gives nothing is carried out once it does.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_about_a_device_that_gives_nothing_is_kept_for_when_it_does() {
