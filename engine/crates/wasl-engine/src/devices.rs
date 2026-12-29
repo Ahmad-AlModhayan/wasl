@@ -213,6 +213,19 @@ pub struct DeviceSync {
     run: Option<Arc<DeviceRun>>,
     #[cfg(any(test, feature = "test-support"))]
     fault: Option<Arc<crate::fault::FaultPlan>>,
+    #[cfg(any(test, feature = "test-support"))]
+    before_scan_saved: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// The person's answer about what is gone from here, and the files it is for: the rest is judged like any
+/// other.
+fn answer_here(s: &wasl_store::Store, pair_id: &str) -> Result<(Option<Answer>, HashSet<String>)> {
+    let answer = s.device_holds(pair_id)?.here_answer;
+    let said = match answer {
+        Some(_) => s.answered_about(pair_id, &StopAt::Here)?,
+        None => HashSet::new(),
+    };
+    Ok((answer, said))
 }
 
 impl DeviceSync {
@@ -243,6 +256,8 @@ impl DeviceSync {
             run: None,
             #[cfg(any(test, feature = "test-support"))]
             fault: None,
+            #[cfg(any(test, feature = "test-support"))]
+            before_scan_saved: None,
         }
     }
 
@@ -276,6 +291,13 @@ impl DeviceSync {
         if let Some(run) = &self.run {
             f(run);
         }
+    }
+
+    /// Test seam: what happens elsewhere between a scan's look at the folder and its save.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn before_scan_saved(mut self, happens: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.before_scan_saved = Some(happens);
+        self
     }
 
     /// Test seam: stops a pull where `fault` says, as if the process had died there.
@@ -454,6 +476,9 @@ impl DeviceSync {
                 reverse.entry(local).or_insert_with(|| k.clone());
             }
         }
+        #[cfg(any(test, feature = "test-support"))]
+        let before_saved = self.before_scan_saved.clone();
+        let run = self.run.clone();
         let (report, rules, gone) = tokio::task::spawn_blocking(move || {
             let _hold = hold;
             let key_of = |rel: &str| reverse.get(rel).cloned().unwrap_or_else(|| rel.to_owned());
@@ -654,15 +679,12 @@ impl DeviceSync {
             // it leaves an answer to the run.
             let (answer, said) = match &watch {
                 Some(_) => (None, HashSet::new()),
-                None => {
-                    let s = store.lock();
-                    match s.device_holds(&pair_id)?.here_answer {
-                        // Only for what the person was asked about; the rest is judged like any other.
-                        Some(a) => (Some(a), s.answered_about(&pair_id, &StopAt::Here)?),
-                        None => (None, HashSet::new()),
-                    }
-                }
+                None => answer_here(&store.lock(), &pair_id)?,
             };
+            let went_by = (answer, said.clone());
+            // Drive has its part of a yes still to do. Used here, that would no longer ask about these files
+            // once the person takes the yes back: they are held until Drive is done with them.
+            let for_drive = store.lock().waits_for_drive(&pair_id)?;
             let (gone, mut gone_folders) = index.gone(&scanned);
             // What Wasl took away itself is no deletion to ask about: a copy the person chose against, and a
             // version put aside for another one that is still to come.
@@ -677,6 +699,8 @@ impl DeviceSync {
             let (own, gone): (Vec<String>, Vec<String>) = gone
                 .into_iter()
                 .partition(|k| aside_for.contains(k) || against.contains(k));
+            let (for_drive, gone): (Vec<String>, Vec<String>) =
+                gone.into_iter().partition(|k| for_drive.contains(k));
             let (said, gone): (Vec<String>, Vec<String>) = gone.into_iter().partition(|k| said.contains(k));
             let asking = store.lock().waiting(&pair_id)?;
             let mut unseen: Vec<String> = asking.intersection(&as_before).cloned().collect();
@@ -693,6 +717,7 @@ impl DeviceSync {
                 restored = said.iter().cloned().chain::<Vec<String>>(back).collect();
                 index.start_over(&restored, me);
             }
+            let mut wait: Vec<String> = for_drive.clone();
             if !gone.is_empty() {
                 let mut cfg = crate::engine::guard_config(&store.lock(), &pair)?;
                 // One the person was asked about waits for them, however few are left.
@@ -705,22 +730,26 @@ impl DeviceSync {
                 } else {
                     0
                 };
-                let before = live_files(&index).saturating_sub(count(agreed + own.len()));
+                let settled = count(agreed + own.len() + for_drive.len());
+                let before = live_files(&index).saturating_sub(settled);
                 if guards::gone_here(&cfg, before, count(there.count()), count(gone.len())).is_some() {
-                    let holding: HashSet<&str> = gone.iter().flat_map(|k| above(k)).collect();
-                    let folders = gone_folders.iter().filter(|k| holding.contains(k.as_str()));
-                    held = gone.iter().chain(folders).cloned().collect();
-                    scanned.extend(held.iter().filter_map(|k| {
-                        let e = index.entries.get(k)?;
-                        Some(Scanned {
-                            key: k.clone(),
-                            is_dir: e.version.is_dir,
-                            size: e.local_size,
-                            mtime: e.local_mtime,
-                            hash: None,
-                        })
-                    }));
+                    wait.extend(gone);
                 }
+            }
+            if !wait.is_empty() {
+                let holding: HashSet<&str> = wait.iter().flat_map(|k| above(k)).collect();
+                let folders = gone_folders.iter().filter(|k| holding.contains(k.as_str()));
+                held = wait.iter().chain(folders).cloned().collect();
+                scanned.extend(held.iter().filter_map(|k| {
+                    let e = index.entries.get(k)?;
+                    Some(Scanned {
+                        key: k.clone(),
+                        is_dir: e.version.is_dir,
+                        size: e.local_size,
+                        mtime: e.local_mtime,
+                        hash: None,
+                    })
+                }));
             }
             // Taken for there, but not seen: what is held, and what couldn't be looked at.
             unseen.extend(held.iter().cloned());
@@ -758,8 +787,18 @@ impl DeviceSync {
             if let Some(e) = crate::support::root_gone(fs.as_ref()) {
                 return Err(e.into());
             }
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(happens) = before_saved {
+                happens();
+            }
             {
                 let mut s = store.lock();
+                // The answer was taken back while the folder was looked at: nothing it was used for counts,
+                // and the next scan looks again without it. A stop says so before it takes this lock.
+                let taken_back = run.is_some_and(|r| r.is_stopped()) || answer_here(&s, &pair_id)? != went_by;
+                if answer.is_some() && taken_back {
+                    return Err(EngineError::Cancelled);
+                }
                 let before = s.setting(&rules_key)?;
                 // Saved by every scan: without it this is the first, and what it found was there.
                 if before.is_some() {
@@ -830,6 +869,8 @@ impl DeviceSync {
             let said = s.answered_about(&self.pair.id, &StopAt::Here)?;
             keys.retain(|k| !said.contains(k));
         }
+        let for_drive = s.waits_for_drive(&self.pair.id)?;
+        keys.retain(|k| !for_drive.contains(k));
         let left = files(&keys);
         let before = live_files(&index).saturating_sub(all - left);
         let cfg = crate::engine::guard_config(&s, &self.pair)?.still_asking();

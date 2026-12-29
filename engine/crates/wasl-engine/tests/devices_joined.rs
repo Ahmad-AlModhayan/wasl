@@ -847,3 +847,52 @@ async fn a_choice_undone_before_a_sync_excuses_no_deletion() {
         assert_eq!(Some(31), a.asked(), "{choice:?}");
     }
 }
+
+/// The person stops the folder while a scan goes by their yes, before anything of it is saved: the yes is
+/// taken back all the same, whether its run still goes on or was dropped. Nothing is told to the others.
+#[tokio::test]
+async fn a_yes_taken_back_while_a_scan_goes_by_it_does_not_count() {
+    for run_goes_on in [true, false] {
+        let (a, b) = pair_of(60, true, true).await;
+        a.remove(0..30);
+        a.run(&b).await;
+        assert_eq!(Some(30), a.asked());
+        a.answer(true);
+        let (runs, store) = (a.service.runs().clone(), a.store.clone());
+        let stop = move || {
+            if run_goes_on {
+                runs.stop("p");
+            } else {
+                assert!(store.lock().take_answers_back("p").unwrap());
+            }
+        };
+        let sync = DeviceSync::new(
+            a.store.clone(),
+            a.fs.clone(),
+            a.pair.clone(),
+            SHARE,
+            a.key.id(),
+            Arc::new(SystemClock),
+        )
+        .in_run(Arc::new(a.service.runs().begin("p", true)))
+        .before_scan_saved(Arc::new(stop));
+        let scanned = sync.scan().await;
+        // As the service does it when a run was stopped.
+        {
+            let s = a.store.lock();
+            s.take_answers_back("p").unwrap();
+            settle_stop(&s, &a.pair, &PlanSummary::default(), 1).unwrap();
+        }
+        assert_eq!(Some(30), a.asked(), "the run goes on: {run_goes_on}");
+        assert!(matches!(scanned, Err(EngineError::Cancelled)), "{scanned:?}");
+        for _ in 0..2 {
+            a.run(&b).await;
+            b.run(&a).await;
+            assert_eq!((60, Some(30)), (b.there(0..60), a.asked()));
+        }
+        a.answer(true);
+        a.run(&b).await;
+        b.run(&a).await;
+        assert_eq!((30, None), (b.there(0..60), a.asked()));
+    }
+}

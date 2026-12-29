@@ -2144,3 +2144,155 @@ async fn a_yes_after_a_start_from_an_old_preview_is_enough() {
     a.asks_nothing();
     assert_eq!(1, on_drive(&drive).len());
 }
+
+/// 60 of 100 files are gone from here and Drive's question about them has its yes, but the run for it ended
+/// early: dropped, or signed out on the way.
+async fn a_yes_cut_off(drops: bool) -> (Node, Node, Arc<MemoryRemote>) {
+    let (a, b, drive) = two().await;
+    a.fill(100);
+    settle(&a, &b).await;
+    a.add_drive(&drive).await.unwrap();
+    a.ok(Trigger::Preview).await;
+    settle(&a, &b).await;
+    a.remove(60);
+    a.stops().await;
+    a.approve();
+    drive.slow_trash(std::time::Duration::from_millis(20));
+    let mut run = Box::pin(a.run(Trigger::Manual));
+    let some = async {
+        while on_drive(&drive).len() > 90 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = some => {}
+        r = &mut run => panic!("it ended first: {r:?}"),
+    }
+    if drops {
+        drop(run);
+    } else {
+        drive.fail_next(
+            wasl_engine::Op::Trash,
+            DriveError::Auth {
+                message: "signed out".into(),
+                user_action_required: true,
+            },
+        );
+        let r = run.await;
+        assert_ne!(RunStatus::Success, r.status);
+    }
+    assert!(on_drive(&drive).len() > 60);
+    (a, b, drive)
+}
+
+fn no_network(drive: &MemoryRemote) {
+    drive.fail_next(wasl_engine::Op::List, DriveError::Network("no network".into()));
+}
+
+/// Drive is out of reach when the next run comes, and the devices are not: they leave the files that still
+/// wait for Drive alone, so a stop takes back the yes for all of them, and nothing deletes one unasked.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_devices_use_no_yes_that_still_waits_for_drive() {
+    for (stop, devices) in [
+        ("stop", true),
+        ("all", true),
+        ("none", true),
+        ("stop", false),
+        ("none", false),
+    ] {
+        let what = format!("{stop}, devices: {devices}");
+        let (a, b, drive) = a_yes_cut_off(true).await;
+        let left = on_drive(&drive).len();
+        for _ in 0..2 {
+            no_network(&drive);
+            let part = devices.then_some(&*a.devices);
+            let r = a.pairs.run(&a.engine, part, "p", Trigger::Schedule).await;
+            assert_eq!(Some(RunStatus::Failed), r.drive.map(|d| d.status), "{what}");
+            b.run(Trigger::Schedule).await;
+            assert!(b.files().len() >= left, "{what}");
+        }
+        match stop {
+            "stop" => a.engine.cancel("p"),
+            "all" => a.engine.cancel_all(),
+            _ => {
+                let about = a
+                    .store
+                    .lock()
+                    .asked_about("p", &wasl_store::StopAt::Here)
+                    .unwrap();
+                assert!(
+                    about.len() <= 100 - left,
+                    "{what}: asked about what Drive goes on with"
+                );
+                a.run(Trigger::Schedule).await;
+                assert_eq!(40, on_drive(&drive).len(), "{what}");
+                continue;
+            }
+        }
+        assert!(a.pair().status.pending_approval, "{what}");
+        for _ in 0..3 {
+            assert_eq!(left - 40, a.stops().await.blocked_count as usize, "{what}");
+            b.run(Trigger::Schedule).await;
+            assert_eq!(left, on_drive(&drive).len(), "{what}");
+            assert!(b.files().len() >= left, "{what}");
+        }
+        a.approve();
+        a.run(Trigger::Manual).await;
+        assert_eq!(40, on_drive(&drive).len(), "{what}");
+    }
+}
+
+/// The sign-in ends in the middle of Drive's deletions. That run keeps no yes, and its devices part makes
+/// none of the rest: with or without a stop, Drive asks about them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_devices_agree_to_nothing_that_drive_failed_to_delete() {
+    for stop in [false, true] {
+        let (a, b, drive) = a_yes_cut_off(false).await;
+        let left = on_drive(&drive).len();
+        if stop {
+            a.engine.cancel("p");
+        }
+        for _ in 0..2 {
+            assert_eq!(left - 40, a.stops().await.blocked_count as usize, "stop: {stop}");
+            b.run(Trigger::Schedule).await;
+            assert_eq!(left, on_drive(&drive).len(), "stop: {stop}");
+            assert!(b.files().len() >= left, "stop: {stop}");
+        }
+    }
+}
+
+/// The person said yes when the devices asked, while Drive was out of reach, and the devices have done it. A
+/// stop takes back what is left of that yes: Drive's part.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_takes_back_what_drive_has_not_done_of_a_yes_for_the_devices() {
+    for (gone, stop) in [(60, true), (3, true), (60, false)] {
+        let (a, b, drive) = two().await;
+        a.fill(100);
+        settle(&a, &b).await;
+        a.add_drive(&drive).await.unwrap();
+        a.ok(Trigger::Preview).await;
+        settle(&a, &b).await;
+        a.remove(60);
+        no_network(&drive);
+        a.run(Trigger::Schedule).await;
+        a.approve();
+        no_network(&drive);
+        a.run(Trigger::Schedule).await;
+        b.run(Trigger::Schedule).await;
+        assert_eq!((100, 40), (on_drive(&drive).len(), b.files().len()));
+        for i in gone..60 {
+            assert!(drive.trash_path(&format!("Photos/f{i}.txt")));
+        }
+        if stop {
+            a.engine.cancel("p");
+            for _ in 0..2 {
+                a.stops().await;
+                assert_eq!(40 + gone, on_drive(&drive).len());
+            }
+            a.approve();
+        }
+        a.ok(Trigger::Schedule).await;
+        assert_eq!(40, on_drive(&drive).len());
+    }
+}

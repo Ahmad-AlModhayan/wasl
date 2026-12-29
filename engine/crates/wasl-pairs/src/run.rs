@@ -132,7 +132,11 @@ impl Pairs {
     pub fn start_waits(&self, engine: &Engine, pair_id: &str) -> bool {
         let s = self.store.lock();
         let waits = matches!(s.get_pair(pair_id), Ok(Some(p)) if p.enabled && p.status.only_drive_waits());
-        waits && engine.pair_locks().is_held(pair_id) && s.set_approve_once(pair_id).is_ok()
+        waits
+            && engine.pair_locks().is_held(pair_id)
+            && s.set_approve_once(pair_id).is_ok()
+            // For what its preview showed, also when its run comes after a restart.
+            && engine.start_from_preview(&s, pair_id).is_ok()
     }
 
     /// Runs the pair once by its route: through Drive, with the connected devices, or both, Drive
