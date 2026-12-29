@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod detached;
 pub mod i18n;
 pub mod service;
 pub mod words;

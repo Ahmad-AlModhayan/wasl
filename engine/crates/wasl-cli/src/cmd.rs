@@ -7,7 +7,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use wasl_cli::{i18n, service, t, words};
+use wasl_cli::{detached, i18n, service, t, words};
 use wasl_ipc::{
     Account, Client, ClientError, DaemonStatus, ErrorKind, Event, LocalChangeKind, Overall, PairState, Paths,
     RemoteError,
@@ -3085,25 +3085,8 @@ async fn daemon_start() -> R<u8> {
         Err(_) => {}
     }
     let exe = service::find_daemon().ok_or_else(|| Fail::new(GENERAL, t!(DaemonNotFound)))?;
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| Fail::new(GENERAL, t!(DaemonSpawnFailed, exe.display(), e)))?;
+    let mut child =
+        detached::start(&exe).map_err(|e| Fail::new(GENERAL, t!(DaemonSpawnFailed, exe.display(), e)))?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if let Ok(c) = Client::connect(&paths).await {
