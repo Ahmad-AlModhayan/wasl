@@ -75,13 +75,14 @@ fn runs_stored_before_the_migration_read_with_no_kind_and_the_store_opens() {
              ALTER TABLE conflicts DROP COLUMN both_here; ALTER TABLE conflicts DROP COLUMN awaited;
              DROP INDEX device_index_asked;
              ALTER TABLE device_index DROP COLUMN asked;
-             DROP TABLE removed_pairs; DROP TABLE device_holds; DROP TABLE device_held; ALTER TABLE blocked_plans DROP COLUMN stop_id;",
+             DROP TABLE removed_pairs; DROP TABLE device_holds; DROP TABLE device_held; ALTER TABLE blocked_plans DROP COLUMN stop_id;
+             ALTER TABLE run_events DROP COLUMN from_device; ALTER TABLE run_events DROP COLUMN moved_from;",
         )
         .unwrap();
         conn.pragma_update(None, "user_version", 13).unwrap();
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(21, s.schema_version().unwrap());
+    assert_eq!(22, s.schema_version().unwrap());
     let old = s.run("old").unwrap().unwrap();
     assert_eq!(RunStatus::Failed, old.status);
     assert_eq!(Some("The network dropped"), old.message.as_deref());
