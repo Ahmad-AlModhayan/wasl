@@ -231,10 +231,110 @@ impl Store {
         Ok(())
     }
 
+    /// Drive asks about these files: a yes for the devices that was about them too waits for that answer.
+    pub fn ask_again_here(&self, pair_id: &str, keys: &[String]) -> Result<()> {
+        let mut holds = self.device_holds(pair_id)?;
+        if holds.here_answer != Some(Answer::Approve) {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut left = held(&tx, pair_id, HERE, ANSWERED)?;
+        for k in keys.iter().filter(|k| left.remove(*k)).collect::<Vec<_>>() {
+            tx.prepare_cached(
+                "UPDATE OR REPLACE device_held SET what = ?5 WHERE pair_id = ?1 AND peer = ?2 AND key = ?3 AND what = ?4",
+            )?
+            .execute(params![pair_id, HERE, k, ANSWERED, ASKED])?;
+        }
+        if left.is_empty() {
+            holds.here_answer = None;
+            save(&tx, pair_id, &holds)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A run ended before it did all that Drive's yes was for, and nobody took the yes back: it stands for
+    /// `keys` alone, while the pair is approved (`approve_once`). `question`: what to ask with once it is
+    /// taken back.
+    pub fn keep_yes(&self, pair_id: &str, keys: &[String], question: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        forget(&tx, pair_id, DRIVE, ANSWERED)?;
+        put_held(&tx, pair_id, DRIVE, keys, ANSWERED)?;
+        crate::settings::put(&tx, &kept_key(pair_id), question)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The files of [`Store::keep_yes`], and its question.
+    pub fn kept_yes(&self, pair_id: &str) -> Result<Option<(HashSet<String>, String)>> {
+        let approved: Option<bool> = self
+            .conn
+            .query_row("SELECT approve_once FROM pairs WHERE id = ?1", [pair_id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        match self.setting(&kept_key(pair_id))? {
+            Some(question) if approved == Some(true) => {
+                Ok(Some((held(&self.conn, pair_id, DRIVE, ANSWERED)?, question)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The files whose yes still waits for Drive: the devices part neither uses that yes nor asks about them.
+    pub fn waits_for_drive(&self, pair_id: &str) -> Result<HashSet<String>> {
+        Ok(self
+            .kept_yes(pair_id)?
+            .map(|(files, _)| files)
+            .unwrap_or_default())
+    }
+
+    /// Drive failed to delete these: the devices don't go by the yes for them either. They are judged as any
+    /// other file that is gone.
+    pub fn not_agreed_here(&self, pair_id: &str, keys: &[String]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        leave_out(&tx, pair_id, keys)?;
+        let mut holds = load(&tx, pair_id)?;
+        if holds.here_answer.is_some() && held(&tx, pair_id, HERE, ANSWERED)?.is_empty() {
+            holds.here_answer = None;
+            save(&tx, pair_id, &holds)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The person stopped the folder. Deletions they agreed to for the devices that Drive still has to make
+    /// are agreed to no more: Drive asks about them, however few they are.
+    pub fn doubt_agreed(&self, pair_id: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let left = "pair_id = ?1 AND asked = 1 AND deleted = 1
+             AND key IN (SELECT key FROM file_state WHERE pair_id = ?1)";
+        tx.execute(
+            &format!(
+                "INSERT OR IGNORE INTO device_held (pair_id, peer, key, what)
+                 SELECT ?1, ?2, key, ?3 FROM device_index WHERE {left}"
+            ),
+            params![pair_id, DRIVE, UNSEEN],
+        )?;
+        tx.execute(
+            &format!("UPDATE device_index SET asked = 0 WHERE {left}"),
+            [pair_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whatever yes comes next is not the one that was kept.
+    pub fn drop_kept_yes(&self, pair_id: &str) -> Result<()> {
+        forget_kept_yes(&self.conn, pair_id)
+    }
+
     /// The run an answer about what is gone from here was for didn't come to it: the next one asks
     /// again.
     pub fn drop_answer_here(&self, pair_id: &str) -> Result<()> {
+        let for_drive: Vec<String> = self.waits_for_drive(pair_id)?.into_iter().collect();
         let tx = self.conn.unchecked_transaction()?;
+        leave_out(&tx, pair_id, &for_drive)?;
         let mut holds = load(&tx, pair_id)?;
         holds.here_answer = None;
         save(&tx, pair_id, &holds)?;
@@ -246,7 +346,10 @@ impl Store {
     /// The person stopped the run: every answer it didn't carry out ends, wherever the files are, and the
     /// questions are there again. Returns whether there was one.
     pub fn take_answers_back(&self, pair_id: &str) -> Result<bool> {
+        // A yes of Drive's that stands (the app closed) goes on: nothing is asked about its files.
+        let for_drive: Vec<String> = self.waits_for_drive(pair_id)?.into_iter().collect();
         let tx = self.conn.unchecked_transaction()?;
+        leave_out(&tx, pair_id, &for_drive)?;
         let mut holds = load(&tx, pair_id)?;
         let mut any = holds.here_answer.take().is_some();
         if any {
@@ -288,6 +391,8 @@ impl Store {
             save(&tx, pair_id, &holds)?;
         }
         tx.commit()?;
+        // Also what the run saved after the stop was pressed.
+        self.doubt_agreed(pair_id)?;
         Ok(any)
     }
 
@@ -324,6 +429,7 @@ impl Store {
     pub fn put_drive_stop(&self, pair_id: &str, kind: &str, keys: &[String]) -> Result<bool> {
         let id = name_stop(&format!("{DRIVE} {kind}"), &keys.iter().cloned().collect());
         let same = self.shown_id(pair_id)?.as_deref() == Some(id.as_str());
+        self.drop_kept_yes(pair_id)?;
         put_asked_about(&self.conn, pair_id, DRIVE, keys)?;
         self.set_stop_id(pair_id, &id)?;
         Ok(same)
@@ -331,6 +437,7 @@ impl Store {
 
     /// The folder has no Drive part any more: nothing of it waits.
     pub fn drop_drive_stop(&self, pair_id: &str) -> Result<()> {
+        self.drop_kept_yes(pair_id)?;
         forget(&self.conn, pair_id, DRIVE, ASKED)?;
         forget(&self.conn, pair_id, DRIVE, UNSEEN)
     }
@@ -478,6 +585,18 @@ impl Store {
     }
 }
 
+/// The settings row of [`Store::keep_yes`].
+fn kept_key(pair_id: &str) -> String {
+    format!("kept_yes:{pair_id}")
+}
+
+pub(crate) fn forget_kept_yes(conn: &Connection, pair_id: &str) -> Result<()> {
+    if conn.execute("DELETE FROM settings WHERE key = ?1", [kept_key(pair_id)])? > 0 {
+        forget(conn, pair_id, DRIVE, ANSWERED)?;
+    }
+    Ok(())
+}
+
 /// The name of a stop: the same files at the same place have the same one.
 fn name_stop(at: &str, keys: &HashSet<String>) -> String {
     let mut sorted: Vec<&String> = keys.iter().collect();
@@ -570,6 +689,17 @@ fn forget(conn: &Connection, pair_id: &str, peer: &str, what: i64) -> Result<()>
         "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?3",
         params![pair_id, peer, what],
     )?;
+    Ok(())
+}
+
+/// The answer about what is gone from here is not about `keys`.
+fn leave_out(conn: &Connection, pair_id: &str, keys: &[String]) -> Result<()> {
+    for k in keys {
+        conn.prepare_cached(
+            "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?3 AND key = ?4",
+        )?
+        .execute(params![pair_id, HERE, ANSWERED, k])?;
+    }
     Ok(())
 }
 

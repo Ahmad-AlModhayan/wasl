@@ -70,6 +70,37 @@ impl PairRun {
     }
 }
 
+/// A run of a pair, also one whose caller drops it: a stop takes back what is left of the person's answers
+/// for the devices, whichever part was on. Without one (the app closes, the system ends a worker) they
+/// stand, as Drive's do.
+struct Stopped<'a> {
+    pairs: &'a Pairs,
+    pair_id: &'a str,
+    stop: std::sync::Arc<wasl_engine::CancelToken>,
+    finished: bool,
+}
+
+impl Stopped<'_> {
+    fn take_answers_back(&self) {
+        let s = self.pairs.store.lock();
+        if self.stop.is_cancelled()
+            && s.take_answers_back(self.pair_id).unwrap_or(false)
+            && let Ok(Some(pair)) = s.get_pair(self.pair_id)
+        {
+            let nothing = wasl_core::PlanSummary::default();
+            let _ = wasl_engine::settle_stop(&s, &pair, &nothing, SystemClock.now_ms());
+        }
+    }
+}
+
+impl Drop for Stopped<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.take_answers_back();
+        }
+    }
+}
+
 impl Pairs {
     /// Runs the devices part of a pair alone, for an app that runs Drive's itself. Turned off, or
     /// paused and not started by the person, it doesn't run.
@@ -101,7 +132,11 @@ impl Pairs {
     pub fn start_waits(&self, engine: &Engine, pair_id: &str) -> bool {
         let s = self.store.lock();
         let waits = matches!(s.get_pair(pair_id), Ok(Some(p)) if p.enabled && p.status.only_drive_waits());
-        waits && engine.pair_locks().is_held(pair_id) && s.set_approve_once(pair_id).is_ok()
+        waits
+            && engine.pair_locks().is_held(pair_id)
+            && s.set_approve_once(pair_id).is_ok()
+            // For what its preview showed, also when its run comes after a restart.
+            && engine.start_from_preview(&s, pair_id).is_ok()
     }
 
     /// Runs the pair once by its route: through Drive, with the connected devices, or both, Drive
@@ -117,18 +152,19 @@ impl Pairs {
         pair_id: &str,
         trigger: Trigger,
     ) -> PairRun {
+        let mut part = Stopped {
+            pairs: self,
+            pair_id,
+            stop: engine.stop_pressed(pair_id),
+            finished: false,
+        };
         let done = self.run_parts(engine, devices, pair_id, trigger).await;
+        part.finished = true;
         // A start that takes its turn after a run of the devices still has its run to come.
         let waits = done.outcome.message.as_deref() == Some(DRIVE_STARTS_NEXT);
         if done.outcome.status == RunStatus::Cancelled {
             // Whichever part was on: the devices part takes its own back ([`Devices::sync_pair`]).
-            let s = self.store.lock();
-            if let Ok(Some(pair)) = s.get_pair(pair_id)
-                && s.take_answers_back(pair_id).unwrap_or(false)
-            {
-                let nothing = wasl_core::PlanSummary::default();
-                let _ = wasl_engine::settle_stop(&s, &pair, &nothing, SystemClock.now_ms());
-            }
+            part.take_answers_back();
         } else if (done.devices.is_none() || done.waits_for_devices) && !waits {
             let pair = self.store.lock().get_pair(pair_id);
             if let Ok(Some(pair)) = pair {

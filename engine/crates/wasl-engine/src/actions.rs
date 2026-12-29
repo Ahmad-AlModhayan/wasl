@@ -8,8 +8,9 @@ use crate::error::{EngineError, Result};
 use crate::executor::Executor;
 use crate::missing::Missing;
 use crate::support::{CancelToken, Tracker, new_id};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use wasl_core::names::conflict_name;
+use wasl_core::names::{added_name, conflict_name};
 use wasl_core::paths::{name_of, parent_of};
 use wasl_core::planner::mapped_local_rel_with;
 use wasl_core::{Action, PlanInput, PlanSummary, RunStatus, SyncPlan};
@@ -641,15 +642,16 @@ impl Engine {
             Some(dot) if dot > 0 => name.split_at(dot),
             _ => (name, ""),
         };
+        let named = |added: &str| added_name(base, added, ext);
         let stamp = crate::support::stamp_utc(at);
-        let mut copy = join(parent_of(&rel), &format!("{base} (version {stamp}){ext}"));
+        let mut copy = join(parent_of(&rel), &named(&format!(" (version {stamp})")));
         let mut n = 2;
         loop {
             let c = copy.clone();
             if blocking(&fs, move |fs| fs.stat(&c)).await?.is_none() {
                 break;
             }
-            copy = join(parent_of(&rel), &format!("{base} (version {stamp}) ({n}){ext}"));
+            copy = join(parent_of(&rel), &named(&format!(" (version {stamp}) ({n})")));
             n += 1;
         }
         match version {
@@ -739,20 +741,28 @@ impl Engine {
 
     /// Makes the folder of a removed pair again when it was deleted since, for `rel` to go back to.
     /// Only the folder itself, so nothing is put where a drive that isn't connected would be. And
-    /// not while the folder of a synced pair is missing: this may be that folder or lead to it, and
-    /// with one file in it again, the pair's next sync would read all the others as deleted.
+    /// not while the folder of a synced pair is missing that this is, holds or is in: with one file
+    /// in it again, the pair's next sync would read all the others as deleted. Nor in an empty folder
+    /// that the folder of a synced pair is missing from too: that is how a drive that is out leaves the
+    /// place it is mounted at. One picked from another app has no path to make here, so nothing is asked
+    /// about it.
     fn place_of_removed(&self, pair: &Pair, rel: &str) -> Result<()> {
         let root = std::path::Path::new(&pair.local_root);
         if root.join(rel).parent().is_some_and(std::path::Path::is_dir) {
             return Ok(());
         }
-        let missing =
-            |p: &Pair| wasl_core::paths::comparable(&p.local_root).is_none_or(|folder| !folder.is_dir());
-        if self.store.lock().list_pairs()?.iter().any(missing) {
-            return Err(EngineError::FolderMissing(format!(
-                "The folder {} isn't there",
-                pair.local_root
-            )));
+        let place = real_place(root);
+        let empty = there_of(&place).filter(|at| *at != place && is_empty(at));
+        let missing = self.store.lock().list_pairs()?.into_iter().find(|p| {
+            wasl_core::paths::comparable(&p.local_root).is_some_and(|theirs| {
+                let at = real_place(&theirs);
+                !theirs.is_dir() && (near(&at, &place) || (empty.is_some() && there_of(&at) == empty))
+            })
+        });
+        if let Some(p) = missing {
+            let folder = wasl_proto::words::Values::default().folder(&p.name);
+            let words = wasl_proto::words::english("error.folder_missing", &folder);
+            return Err(EngineError::FolderMissing(words));
         }
         let _ = std::fs::create_dir(root);
         Ok(())
@@ -942,6 +952,45 @@ impl Engine {
     pub fn conflict_copy_name(&self, name: &str) -> String {
         conflict_name(name, &self.config.device_name, &self.clock.stamp())
     }
+}
+
+/// Where `path` is or would be made: what is there of it with its links followed, also a link to
+/// something that is gone, then the rest as it is written.
+fn real_place(path: &Path) -> PathBuf {
+    let mut path = path.to_path_buf();
+    // As many links in a row as Linux follows. Two that lead to each other lead nowhere.
+    'links: for _ in 0..40 {
+        for at in path.ancestors() {
+            let rest = path.strip_prefix(at).unwrap_or(Path::new(""));
+            if let Ok(there) = at.canonicalize() {
+                return there.join(rest);
+            }
+            if let Ok(to) = std::fs::read_link(at) {
+                path = at.parent().unwrap_or(at).join(to).join(rest);
+                continue 'links;
+            }
+        }
+        break;
+    }
+    path
+}
+
+/// The nearest folder of `place` that is there.
+fn there_of(place: &Path) -> Option<&Path> {
+    place.ancestors().find(|at| at.is_dir())
+}
+
+/// Whether a folder holds nothing at all. One that can't be read isn't known to.
+fn is_empty(folder: &Path) -> bool {
+    std::fs::read_dir(folder).is_ok_and(|mut inside| inside.next().is_none())
+}
+
+/// Whether two places are one, or one is in the other. Names that differ only in capitals or accents
+/// count as one: on many disks they are.
+fn near(a: &Path, b: &Path) -> bool {
+    let key = |p: &Path| PathBuf::from(wasl_core::identity::name_key(&p.to_string_lossy()));
+    let (a, b) = (key(a), key(b));
+    a.starts_with(&b) || b.starts_with(&a)
 }
 
 /// How long a restore waits for a run of the folder to end.

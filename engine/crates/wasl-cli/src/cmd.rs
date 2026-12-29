@@ -525,6 +525,7 @@ fn run_changes(s: &wasl_proto::RunStats) -> String {
         (s.renamed > 0).then(|| t!(ChangesRenamed, s.renamed)),
         (s.folders > 0).then(|| t!(ChangesFolders, s.folders)),
         (s.changed_here > 0).then(|| t!(ChangesHere, s.changed_here)),
+        (s.waiting > 0).then(|| t!(ChangesWaiting, s.waiting)),
     ];
     for part in more.into_iter().flatten() {
         text.push_str(if words::lang() == wasl_proto::Lang::Ar {

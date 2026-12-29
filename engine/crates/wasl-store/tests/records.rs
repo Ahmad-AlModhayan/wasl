@@ -799,5 +799,6 @@ fn a_run_that_renamed_made_folders_or_changed_something_here_is_notable() {
         .map(|r| r.id)
         .collect();
     assert_eq!(vec!["restore", "changed_here", "folders", "renamed"], ids);
-    assert_eq!(0, s.run("old").unwrap().unwrap().stats.changed_here);
+    let old = s.run("old").unwrap().unwrap().stats;
+    assert_eq!((0, 0), (old.changed_here, old.waiting));
 }

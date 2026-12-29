@@ -464,6 +464,9 @@ struct Rest {
     failed: BTreeMap<DeviceId, (ErrorKind, String)>,
     /// The files a program here has open that each device has another version of.
     open_here: BTreeMap<DeviceId, Vec<String>>,
+    /// What the last round left for a later run ([`RunStats::waiting`]): the keys, and the devices that
+    /// have more than one pull reads.
+    left: (HashSet<String>, usize),
     /// Something was brought here, in any round.
     moved: bool,
     /// The last round left a file that a program here has open.
@@ -494,6 +497,12 @@ impl Rest {
         self.folders += r.folders;
         self.changed_here += r.restored;
         self.kept_both.extend(r.kept_both.iter().cloned());
+        self.left.0.extend(r.later.iter().cloned());
+        self.left.1 += usize::from(r.truncated);
+    }
+
+    fn waiting(&self) -> usize {
+        self.left.0.len() + self.left.1
     }
 }
 
@@ -3087,6 +3096,7 @@ impl Devices {
         stats.renamed = count(rest.renamed);
         stats.folders = count(rest.folders);
         stats.changed_here = count(rest.changed_here);
+        stats.waiting = count(rest.waiting());
         let began = now - i64::try_from(took.as_millis()).unwrap_or(0);
         if s.start_run(&run_id, &pair.id, trigger.as_str(), began).is_ok() {
             let left_out = rest.clashes.iter().take(MAX_CLASH_EVENTS).map(|name| RunEvent {
@@ -3579,7 +3589,7 @@ impl Devices {
             .into_iter()
             .map(|l| RunLink::new(self, l, pair, left))
             .collect();
-        let mut deferred = 0;
+        rest.left = Default::default();
         let mut clashes: Vec<String> = Vec::new();
         let mut changed_since_planned: Vec<String> = Vec::new();
         for link in &links {
@@ -3684,6 +3694,7 @@ impl Devices {
                     }
                     if cut {
                         (r.deferred, r.held) = (0, 0);
+                        r.later.clear();
                         r.open_here.clear();
                     }
                     rest.count(&r);
@@ -3692,7 +3703,6 @@ impl Devices {
                     rest.waits |= r.deferred > r.held;
                     rest.lacks |= r.truncated || r.deferred > r.held;
                     rest.more |= r.truncated && r.deferred == 0;
-                    deferred += r.deferred + usize::from(r.truncated);
                     clashes.extend(r.clashes);
                     changed_since_planned.extend(r.changed_since_planned);
                 }
@@ -3748,10 +3758,9 @@ impl Devices {
             rest.changed,
             rest.taken,
             rest.synced_with.len(),
-            if deferred > 0 {
-                format!(", {deferred} waiting for the next run")
-            } else {
-                String::new()
+            match rest.waiting() {
+                0 => String::new(),
+                n => format!(", {n} waiting for the next run"),
             }
         );
         let mut summary = rest.summary.clone();

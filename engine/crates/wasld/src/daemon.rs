@@ -1785,7 +1785,7 @@ impl Daemon {
             // Handled by the IPC server itself.
             Request::Subscribe { .. } => ok(()),
             Request::Shutdown => {
-                e.cancel_all();
+                e.close();
                 self.emit(Event::ShuttingDown);
                 self.shutdown.notify_one();
                 ok(())

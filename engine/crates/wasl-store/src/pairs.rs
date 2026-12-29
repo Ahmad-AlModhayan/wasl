@@ -4,6 +4,7 @@ use crate::{
     Result, SIDE_LOCAL, Store, StoreError, mode_str, parse_mode, parse_policy, policy_str, to_i64, to_u64,
 };
 use rusqlite::{OptionalExtension, Row, params};
+use std::collections::HashSet;
 use wasl_core::{DocsFormat, ErrorKind, Reach, Route, RunStatus};
 
 pub use wasl_proto::store::{Pair, PairStatus, StorageMode};
@@ -44,6 +45,15 @@ pub(crate) fn drive_waits_key(pair_id: &str) -> String {
 fn first_drive_key(pair_id: &str) -> String {
     format!("drive_first:{pair_id}")
 }
+
+/// The settings row with what the last preview of a pair would delete ([`Store::note_preview`]).
+fn preview_key(pair_id: &str) -> String {
+    format!("preview_deletes:{pair_id}")
+}
+
+/// What that row names: the folders and the way they sync, as they were for the preview. NULL, which
+/// matches nothing, without a Drive folder.
+const PREVIEWED: &str = "(method || '|' || drive_folder_id || '|' || local_root)";
 
 /// Drops what says that Drive was added to a pair beside its devices.
 pub(crate) fn forget_drive_marks(conn: &rusqlite::Connection, pair_id: &str) -> Result<()> {
@@ -238,6 +248,15 @@ impl Store {
             )
             .optional()?;
         let moved = before.as_ref().is_some_and(|b| repointed(b, p));
+        if moved || before.as_ref().is_some_and(|b| b.method != p.method) {
+            // A yes a dropped run left was to deletions on the other side, or in another folder.
+            let kept = "id = ?1 AND EXISTS (SELECT 1 FROM settings WHERE key = 'kept_yes:' || pairs.id)";
+            tx.execute(
+                &format!("UPDATE pairs SET approve_once = 0 WHERE {kept}"),
+                [&p.id],
+            )?;
+            crate::device_holds::forget_kept_yes(&tx, &p.id)?;
+        }
         if !moved {
             save_options(&tx, p)?;
             if p.route != Route::DriveAndDevices {
@@ -353,15 +372,61 @@ impl Store {
             )?;
         }
         if shared && !before.status.waits_for_preview() {
-            tx.execute(
-                &format!(
-                    "INSERT INTO settings (key, value) SELECT ?2, {DRIVE_WAITS_FOR} FROM pairs WHERE id = ?1"
-                ),
-                [&p.id, &key],
-            )?;
+            self.mark_drive_waits(&p.id)?;
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Only the Drive side of the pair waits for its preview, while the pair is held for one: it goes on
+    /// syncing with its devices ([`PairStatus::drive_waits`]). Says nothing of a pair without a share.
+    pub fn mark_drive_waits(&self, pair_id: &str) -> Result<()> {
+        self.conn.execute(
+            &format!(
+                "INSERT OR REPLACE INTO settings (key, value) SELECT ?2, {DRIVE_WAITS_FOR} FROM pairs
+                 WHERE id = ?1 AND {DRIVE_WAITS_FOR} IS NOT NULL"
+            ),
+            [pair_id, &drive_waits_key(pair_id)],
+        )?;
+        Ok(())
+    }
+
+    /// Keeps what the last preview of a pair would delete, also over a restart: its start is a yes to that
+    /// and to nothing else. A row of `settings`, as for a Drive side that waits.
+    pub fn note_preview(&self, pair_id: &str, deletes: &HashSet<String>) -> Result<()> {
+        match self.previewed_as(pair_id)? {
+            Some(of) => {
+                let row = serde_json::to_string(&(of, deletes)).expect("names are JSON");
+                self.set_setting(&preview_key(pair_id), &row)
+            }
+            None => self.forget_preview(pair_id),
+        }
+    }
+
+    pub fn forget_preview(&self, pair_id: &str) -> Result<()> {
+        self.remove_setting(&preview_key(pair_id))
+    }
+
+    /// What the last preview of the pair, as it is now, would delete ([`Store::note_preview`]). `None` when
+    /// that isn't known.
+    pub fn previewed(&self, pair_id: &str) -> Result<Option<HashSet<String>>> {
+        let row = self.setting(&preview_key(pair_id))?;
+        let row = row.and_then(|r| serde_json::from_str::<(String, HashSet<String>)>(&r).ok());
+        let now = self.previewed_as(pair_id)?;
+        Ok(row.filter(|(of, _)| now.as_ref() == Some(of)).map(|(_, d)| d))
+    }
+
+    /// The folders and the direction a preview is of.
+    fn previewed_as(&self, pair_id: &str) -> Result<Option<String>> {
+        let of = self
+            .conn
+            .query_row(
+                &format!("SELECT {PREVIEWED} FROM pairs WHERE id = ?1"),
+                [pair_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(of.flatten())
     }
 
     /// Whether Drive was added to a pair that syncs with devices ([`Store::add_drive`]) and no run
@@ -511,6 +576,8 @@ impl Store {
             self.decline_offers_of(&share)?;
         }
         self.remove_setting(&folder_bytes_key(pair_id))?;
+        self.forget_preview(pair_id)?;
+        self.drop_kept_yes(pair_id)?;
         crate::devices::forget_what_peers_have(&self.conn, pair_id)?;
         forget_drive_marks(&self.conn, pair_id)
     }
@@ -535,9 +602,21 @@ impl Store {
 
     /// Marks the pair's next run as approved, leaving the rest of its status as it is.
     pub fn set_approve_once(&self, pair_id: &str) -> Result<()> {
-        self.conn
-            .execute("UPDATE pairs SET approve_once = 1 WHERE id = ?1", [pair_id])?;
+        let new = self.conn.execute(
+            "UPDATE pairs SET approve_once = 1 WHERE id = ?1 AND approve_once = 0",
+            [pair_id],
+        )?;
+        if new > 0 {
+            self.drop_kept_yes(pair_id)?;
+        }
         Ok(())
+    }
+
+    /// Takes back a yes no run has used up yet, leaving the rest of the pair's status as it is.
+    pub fn take_approval_back(&self, pair_id: &str) -> Result<()> {
+        self.conn
+            .execute("UPDATE pairs SET approve_once = 0 WHERE id = ?1", [pair_id])?;
+        self.drop_kept_yes(pair_id)
     }
 
     /// The person's yes to the stop that is shown; `stop`: which one they saw ([`Store::shown_id`]). Returns
@@ -608,6 +687,9 @@ impl Store {
                 s.hold_for_preview,
             ],
         )?;
+        if !s.approve_once {
+            self.drop_kept_yes(pair_id)?;
+        }
         if !(s.hold_for_preview && s.drive_waits) {
             self.remove_setting(&drive_waits_key(pair_id))?;
         }

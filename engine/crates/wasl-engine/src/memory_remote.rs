@@ -97,6 +97,7 @@ impl Node {
 
 pub struct MemoryRemote {
     state: Mutex<State>,
+    trash_takes: Mutex<std::time::Duration>,
 }
 
 impl Default for MemoryRemote {
@@ -110,6 +111,11 @@ fn md5_hex(bytes: &[u8]) -> String {
 }
 
 impl MemoryRemote {
+    /// How long each deletion takes from now on, so a run can be ended between two of them.
+    pub fn slow_trash(&self, takes: std::time::Duration) {
+        *self.trash_takes.lock().unwrap_or_else(|p| p.into_inner()) = takes;
+    }
+
     /// An empty Drive with a root folder.
     pub fn new() -> MemoryRemote {
         let mut s = State {
@@ -133,7 +139,10 @@ impl MemoryRemote {
                 properties: BTreeMap::new(),
             },
         );
-        MemoryRemote { state: Mutex::new(s) }
+        MemoryRemote {
+            state: Mutex::new(s),
+            trash_takes: Mutex::default(),
+        }
     }
 
     fn st(&self) -> std::sync::MutexGuard<'_, State> {
@@ -796,6 +805,10 @@ impl Remote for MemoryRemote {
     }
 
     async fn trash(&self, id: &str) -> Result<()> {
+        let takes = *self.trash_takes.lock().unwrap_or_else(|p| p.into_inner());
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
         self.enter(Op::Trash, None)?;
         let mut s = self.st();
         let n = s

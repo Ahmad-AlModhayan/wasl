@@ -802,6 +802,27 @@ async fn a_yes_ends_with_a_run_that_is_stopped_in_drives_part() {
     assert_eq!((101, vec![ASKS.to_owned()]), (count(&a), a.asks()));
 }
 
+/// #196: a yes to a deletion on Google Drive, and a stop while Drive's part is on. The next run asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_about_drive_ends_with_the_run_that_is_stopped() {
+    let (a, _peer) = a_hundred(Route::DriveAndDevices).await;
+    a.run(Trigger::Manual).await;
+    let on_drive = || a.env.remote.files().len();
+    let all = on_drive();
+    assert!(all >= 100, "{all}");
+    a.remove(0..60);
+    assert_eq!(RunStatus::Blocked, a.run(Trigger::Schedule).await.outcome.status);
+    let id = a.stop_id().unwrap();
+    a.engine.approve_once("p").unwrap();
+    let engine = a.engine.clone();
+    *a.env.during_drive.lock().unwrap() = Some(Box::new(move || engine.cancel("p")));
+    let r = a.run(Trigger::Manual).await;
+    assert_eq!(RunStatus::Cancelled, r.outcome.status, "{r:?}");
+    assert_eq!((Some(id), vec![ASKS.to_owned()]), (a.stop_id(), a.asks()));
+    assert_eq!(RunStatus::Blocked, a.run(Trigger::Schedule).await.outcome.status);
+    assert_eq!(all, on_drive());
+}
+
 /// `a` asks and fetches a big file; the person says yes, and stops the run. The next one asks again.
 async fn stopped_after_a_yes(a: &Arc<Node>, peer: &Node) {
     let id = a.stop_id().unwrap();
