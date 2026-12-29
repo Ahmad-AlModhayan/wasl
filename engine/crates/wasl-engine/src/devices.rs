@@ -135,6 +135,8 @@ pub struct PullReport {
     pub open_here: Vec<String>,
     /// Of `deferred`, the ones that wait for a person to rename one of [`PullReport::clashes`].
     pub held: usize,
+    /// The keys of the others.
+    pub later: Vec<String>,
     /// The peer had more changes than one pull collects ([`MAX_PULL_ENTRIES`]); the next pull
     /// continues from where this one stopped.
     pub truncated: bool,
@@ -1949,6 +1951,9 @@ impl DeviceSync {
                 // Between two steps: what is done is saved below, and the rest is read again.
                 report.stopped = true;
                 report.deferred += 1 + todo.len() + waited.len();
+                let rest = todo.iter().map(|(s, _)| s).chain(&waited);
+                let rest = std::iter::once(&step).chain(rest);
+                report.later.extend(rest.map(|s| step_key(s).to_owned()));
                 break;
             }
             let key = step_key(&step).to_owned();
@@ -2055,6 +2060,7 @@ impl DeviceSync {
                     if why == Deferred::Later && self.held_open(&rel) {
                         report.open_here.push(rel);
                     }
+                    report.later.push(key);
                 }
                 // Something the peer got wrong: skipped for good, it does not hold back the rest.
                 (Err(Deferred::Never), _) => report.rejected += 1,
@@ -2403,6 +2409,9 @@ impl DeviceSync {
                 let out = held || any_of(&waiting);
                 report.held += usize::from(held);
                 report.deferred += usize::from(out);
+                if out && !held {
+                    report.later.push(step_key(s).to_owned());
+                }
                 !out
             });
         }
@@ -4632,7 +4641,7 @@ fn live_files(index: &Index) -> u32 {
 }
 
 /// Says in `s` that `stop` holds the sync.
-fn stopped_by(s: &mut PlanSummary, (block, words): Stop) {
+pub(crate) fn stopped_by(s: &mut PlanSummary, (block, words): Stop) {
     s.blocked_reason = Some(block.reason);
     s.blocked_kind = Some(block.kind);
     s.blocked_side = block.side;

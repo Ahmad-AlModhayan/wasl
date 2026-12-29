@@ -419,7 +419,9 @@ fn decide_folder(platform: Platform, facts: &Facts, lang: Lang, log: &mut dyn Fn
         status.state = FolderState::Syncing;
         status.words = say("folder.syncing", &values, None);
     }
-    if st.drive_start_waits() && !pair.paused {
+    // After a run that failed the start still stands, and what failed is what there is to say.
+    let failed = ran == Some(RunStatus::Failed) && !facts.running;
+    if st.drive_start_waits() && !pair.paused && !failed {
         // Said at once: the devices' run it waits for can be a long one.
         if !facts.running {
             status.state = FolderState::Waiting;
@@ -1473,6 +1475,51 @@ mod tests {
         assert_eq!(vec!["error.network"], keys(&s));
         assert_eq!(Some(crate::words::Fix::Retry), s.needs_you[0].fix);
         assert_eq!(None, s.retry);
+    }
+
+    /// #197: the folder said it was starting with Google Drive, and nothing asked for the person.
+    #[test]
+    fn a_start_with_drive_whose_run_failed_says_what_failed() {
+        let mut p = pair();
+        p.route = crate::Route::DriveAndDevices;
+        (p.status.hold_for_preview, p.status.drive_waits) = (true, true);
+        p.status.approve_once = true;
+        assert_eq!("folder.drive_starts_next", decide(&facts(&p)).words.key);
+
+        p.status.last_run_at = Some(5_000);
+        p.status.last_status = Some(RunStatus::Failed);
+        p.status.last_error_kind = Some(ErrorKind::NotFound);
+        p.status.consecutive_failures = 1;
+        let s = decide(&facts(&p));
+        assert_eq!(
+            (FolderState::NeedsYou, vec!["error.not_found"]),
+            (s.state, keys(&s))
+        );
+
+        // A passing cause is tried again, as for any other folder, and then given up.
+        p.status.last_error_kind = Some(ErrorKind::Network);
+        let s = decide(&facts(&p));
+        assert_eq!(
+            (FolderState::Waiting, Some(WaitReason::NoNetwork)),
+            (s.state, s.wait)
+        );
+        assert_eq!("folder.waiting_no_network", s.words.key);
+        assert!(s.retry.is_some());
+        p.status.consecutive_failures = retry::MAX_TRIES;
+        let s = decide(&facts(&p));
+        assert_eq!(
+            (FolderState::NeedsYou, vec!["error.network"]),
+            (s.state, keys(&s))
+        );
+
+        // The start is on again.
+        let mut f = facts(&p);
+        f.running = true;
+        let s = decide(&f);
+        assert_eq!(
+            (FolderState::Syncing, "folder.drive_starts_next"),
+            (s.state, s.words.key.as_str())
+        );
     }
 
     #[test]

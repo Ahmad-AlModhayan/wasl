@@ -203,6 +203,7 @@ messages! {
     ChangesRenamed => "{0} renamed", "أعيدت تسمية {0}";
     ChangesFolders => "{0} new folder(s)", "مجلدات جديدة {0}";
     ChangesHere => "{0} changed here", "تغيّر هنا {0}";
+    ChangesWaiting => "{0} left for the next sync", "بقي للمزامنة التالية {0}";
 
     StateOn => "On", "يعمل";
     StateOff => "Off", "معطّل";

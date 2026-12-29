@@ -540,6 +540,13 @@ impl Store {
         Ok(())
     }
 
+    /// Takes back a yes no run has used up yet, leaving the rest of the pair's status as it is.
+    pub fn take_approval_back(&self, pair_id: &str) -> Result<()> {
+        self.conn
+            .execute("UPDATE pairs SET approve_once = 0 WHERE id = ?1", [pair_id])?;
+        Ok(())
+    }
+
     /// The person's yes to the stop that is shown; `stop`: which one they saw ([`Store::shown_id`]). Returns
     /// whether that is still the one, otherwise nothing is approved. One between devices is answered for
     /// its own files; Drive's part of the folder gets no approval from that. Without a stop there is

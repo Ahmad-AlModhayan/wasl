@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use wasl_core::conditions::{Blocker, DeviceState, blocker};
-use wasl_core::guards::GuardConfig;
+use wasl_core::guards::{GuardConfig, GuardInput};
 use wasl_core::identity::{adopt_drive_identity, name_key, same_name, same_name_or_under};
 use wasl_core::planner::{SIZE_LIMIT_SKIP, mapped_local_rel_with, over_size_limit};
 use wasl_core::{
@@ -94,6 +94,17 @@ pub use wasl_store::RACY_MS;
 struct Active {
     cancel: Arc<CancelToken>,
     tracker: Arc<Tracker>,
+    agreed: Mutex<Option<Agreed>>,
+}
+
+/// The deletions a person's yes let a run make, and what they were judged on: a stop in the middle of
+/// them asks about the rest.
+struct Agreed {
+    deletes: Vec<wasl_core::Action>,
+    /// The ones that were synced before.
+    known: HashSet<String>,
+    guards: GuardConfig,
+    counts: GuardInput,
 }
 
 /// One preview as others see it: the step it is on and the files read so far, and its stop.
@@ -106,6 +117,7 @@ impl PreviewWatch {
         PreviewWatch(Arc::new(Active {
             cancel,
             tracker: Arc::new(Tracker::new(pair_id, "", listener)),
+            agreed: Mutex::default(),
         }))
     }
 
@@ -328,6 +340,46 @@ impl Prepared {
         let deleted: HashSet<&str> = deleted.map(|a| a.key()).collect();
         let back = self.back();
         move |k| deleted.contains(k) || back(k)
+    }
+
+    /// The deletions of the plan that the person was asked about, judged by `guards`. One that was agreed
+    /// to for the devices was no question here.
+    fn agreed(&self, guards: GuardConfig) -> Agreed {
+        use wasl_core::Action;
+        let (input, plan) = (&self.input, &self.plan);
+        let deletes: Vec<Action> = plan
+            .actions
+            .iter()
+            .filter(|a| match a {
+                Action::DeleteRemote { key, .. } => !input.asked.contains(key),
+                a => a.is_delete(),
+            })
+            .cloned()
+            .collect();
+        let count = |on_drive: bool| {
+            let files = deletes.iter().filter(|a| match a {
+                Action::DeleteLocal { is_dir, .. } => !on_drive && !is_dir,
+                Action::DeleteRemote { is_dir, .. } => on_drive && !is_dir,
+                _ => false,
+            });
+            files.count() as u32
+        };
+        Agreed {
+            counts: GuardInput {
+                baseline_files: input.baseline.values().filter(|b| !b.is_dir).count() as u32,
+                local_files: plan.summary.local_files,
+                remote_files: plan.summary.remote_files,
+                delete_local_files: count(false),
+                delete_remote_files: count(true),
+            },
+            known: deletes
+                .iter()
+                .map(|a| a.key().to_owned())
+                .filter(|k| input.baseline.contains_key(k))
+                .collect(),
+            guards,
+            deletes,
+        }
     }
 
     /// Whether both sides have the file.
@@ -553,12 +605,16 @@ impl Engine {
         }
     }
 
-    /// Stops a pair's run, and a start of it that waits. Files done so far stay synced.
+    /// Stops a pair's run, and a start of it that waits. Files done so far stay synced. A yes to many
+    /// deletions ends with it, and the folder asks again.
     pub fn cancel(&self, pair_id: &str) {
         self.stop_waiting(|id| id == pair_id);
         self.device_runs().stop(pair_id);
         let s = self.store.lock();
         let _ = s.drop_waiting_start(pair_id);
+        if self.yes_to_deletions(&s, pair_id).unwrap_or(false) {
+            let _ = s.take_approval_back(pair_id);
+        }
         // A run takes an answer back that it didn't come to. Without one, the answer waits for a device that
         // is away, or a folder that isn't there: the question is there again at once.
         if !self.pair_locks().is_held(pair_id)
@@ -724,6 +780,84 @@ impl Engine {
         Ok(Some(if first { Approval::All } else { Approval::Start }))
     }
 
+    /// Whether a yes that no run has used up lets Drive's part of the folder delete files: one to the stop
+    /// that is shown, or the start of a first sync, unless its preview showed that it deletes nothing.
+    fn yes_to_deletions(&self, s: &Store, pair_id: &str) -> Result<bool> {
+        let pair = s.get_pair(pair_id)?;
+        let Some(pair) = pair.filter(|p| p.status.approve_once && p.route != wasl_core::Route::Devices)
+        else {
+            return Ok(false);
+        };
+        let stop = s.blocked_plan(pair_id)?.is_some() && s.device_holds(pair_id)?.shown.is_none();
+        let deletes_nothing = || self.previewed().get(pair_id).is_some_and(HashSet::is_empty);
+        Ok(stop || (pair.status.hold_for_preview && !deletes_nothing()))
+    }
+
+    /// After a stop in the middle of deletions the person had agreed to: the question is there again,
+    /// about the rest, however few they are. `started`: when the run began.
+    fn ask_about_the_rest(&self, pair_id: &str, active: &Active, started: i64) -> Result<()> {
+        use wasl_core::Action;
+        let agreed = active.agreed.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let Some(agreed) = agreed else { return Ok(()) };
+        let s = self.store.lock();
+        let Some(mut st) = s.get_pair(pair_id)?.map(|p| p.status) else {
+            return Ok(());
+        };
+        let binned: HashSet<String> = s
+            .bin_entries(Some(pair_id))?
+            .into_iter()
+            .filter(|b| b.entry.deleted_at >= started)
+            .map(|b| b.entry.key)
+            .collect();
+        let mut counts = agreed.counts;
+        let mut left = Vec::new();
+        for a in &agreed.deletes {
+            let key = a.key();
+            let done = binned.contains(key)
+                || (agreed.known.contains(key) && s.baseline_entry(pair_id, key)?.is_none());
+            if !done {
+                left.push(key.to_owned());
+                continue;
+            }
+            let (deletes, files) = match a {
+                Action::DeleteLocal { is_dir: false, .. } => {
+                    (&mut counts.delete_local_files, &mut counts.local_files)
+                }
+                Action::DeleteRemote { is_dir: false, .. } => {
+                    (&mut counts.delete_remote_files, &mut counts.remote_files)
+                }
+                _ => continue,
+            };
+            for n in [deletes, files, &mut counts.baseline_files] {
+                *n = n.saturating_sub(1);
+            }
+        }
+        let guards = GuardConfig {
+            first_merge_guard: false,
+            ..agreed.guards.still_asking()
+        };
+        let Some(block) = wasl_core::guards::evaluate(&guards, &counts) else {
+            return Ok(());
+        };
+        let words = wasl_core::guards::held(&block, counts.delete_local_files, counts.delete_remote_files);
+        let mut summary = PlanSummary {
+            delete_local: counts.delete_local_files,
+            delete_remote: counts.delete_remote_files,
+            local_files: counts.local_files,
+            remote_files: counts.remote_files,
+            ..PlanSummary::default()
+        };
+        crate::devices::stopped_by(&mut summary, (block, words));
+        let reason = summary.blocked_reason.clone().unwrap_or_default();
+        let json = serde_json::to_string(&summary).unwrap_or_default();
+        s.put_blocked_plan(pair_id, &reason, &json, self.clock.now_ms())?;
+        s.put_drive_stop(pair_id, &format!("{:?}", summary.blocked_kind), &left)?;
+        s.change_device_holds(pair_id, |h| h.shown = None)?;
+        st.pending_approval = true;
+        s.set_pair_status(pair_id, &st)?;
+        Ok(())
+    }
+
     fn previewed(&self) -> std::sync::MutexGuard<'_, HashMap<String, HashSet<String>>> {
         self.previewed.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -883,6 +1017,7 @@ impl Engine {
         let active = Arc::new(Active {
             cancel: Arc::new(CancelToken::default()),
             tracker: Arc::new(Tracker::new(pair_id, &run_id, self.listener.clone())),
+            agreed: Mutex::default(),
         });
         {
             let mut map = self.active.lock().unwrap_or_else(|p| p.into_inner());
@@ -1039,6 +1174,12 @@ impl Engine {
             }
         };
         drop(watchdog);
+        if status == RunStatus::Cancelled
+            && !stalled.load(Ordering::SeqCst)
+            && let Err(e) = self.ask_about_the_rest(&pair.id, active, started)
+        {
+            self.log(run_id, EventLevel::Error, "ERROR", &e.to_string());
+        }
         let (status, message, kind) = if stalled.load(Ordering::SeqCst) && status == RunStatus::Cancelled {
             (
                 RunStatus::Failed,
@@ -1110,6 +1251,14 @@ impl Engine {
         {
             // The plan may run: an approval is used up, and a stop that no longer applies clears itself.
             let s = self.store.lock();
+            if matches!(approval, Some(Approval::Files(_) | Approval::All)) {
+                let agreed = prepared.agreed(guard_config(&s, pair)?);
+                let asked = s.blocked_plan(&pair.id)?.is_some()
+                    || wasl_core::guards::evaluate(&agreed.guards, &agreed.counts).is_some();
+                if asked && !agreed.deletes.is_empty() {
+                    *active.agreed.lock().unwrap_or_else(|p| p.into_inner()) = Some(agreed);
+                }
+            }
             let shown = approval.and_then(Approval::files).unwrap_or_default();
             self.previewed().remove(&pair.id);
             s.end_drive_stop(&pair.id, prepared.settles(), prepared.back())?;

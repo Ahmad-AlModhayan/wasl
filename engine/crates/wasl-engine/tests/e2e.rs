@@ -1337,6 +1337,113 @@ async fn a_big_deletion_on_drive_is_not_asked_about_one_file_after_another() {
 
 // ---------------------------------------------------------------- safety guards
 
+/// A folder of 30 files, 25 of them deleted here, stopped to ask about that. Drive answers slowly.
+async fn asks_about_25_of_30() -> Arc<World> {
+    let slow = |inner| {
+        Arc::new(Slow {
+            inner,
+            delay: Duration::from_millis(40),
+            hang_downloads: false,
+            hang_listing: false,
+        }) as Arc<dyn wasl_engine::Remote>
+    };
+    let w = Arc::new(World::with(|_| {}, Some(Box::new(slow))));
+    for i in 0..30 {
+        w.write(&format!("f{i:02}.txt"), "x");
+    }
+    w.sync().await;
+    for i in 0..25 {
+        w.remove(&format!("f{i:02}.txt"));
+    }
+    assert_eq!(RunStatus::Blocked, w.sync().await.status);
+    w
+}
+
+/// How many files the question that is shown is about.
+fn asked_about(w: &World) -> Option<u32> {
+    let (_, json, _) = w.engine.store().lock().blocked_plan(&w.pair_id).unwrap()?;
+    let plan: wasl_core::PlanSummary = serde_json::from_str(&json).unwrap();
+    w.pair().status.pending_approval.then_some(plan.blocked_count)
+}
+
+/// #196: a yes stayed after a stop, and the next run that began by itself deleted.
+#[tokio::test]
+async fn a_stop_takes_back_a_yes_to_a_mass_deletion() {
+    let w = asks_about_25_of_30().await;
+    w.engine.approve_once(&w.pair_id).unwrap();
+    w.engine.cancel(&w.pair_id);
+    assert_eq!(Some(25), asked_about(&w), "the question is there at once");
+    let next = w.engine.sync(&w.pair_id, Trigger::Schedule).await;
+    assert_eq!((RunStatus::Blocked, 30), (next.status, w.drive_files().len()));
+
+    w.engine.approve_once(&w.pair_id).unwrap();
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert_eq!(5, w.drive_files().len(), "a new yes is good");
+}
+
+/// The same when some of it is done: the question is about the rest, however few that are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_in_the_middle_of_a_mass_deletion_asks_about_the_rest() {
+    for left_most in [24, 4] {
+        let w = asks_about_25_of_30().await;
+        w.engine.approve_once(&w.pair_id).unwrap();
+        let run = {
+            let w = w.clone();
+            tokio::spawn(async move { w.sync().await })
+        };
+        while w.drive_files().len() > 5 + left_most {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        w.engine.cancel(&w.pair_id);
+        assert_eq!(RunStatus::Cancelled, run.await.unwrap().status);
+        let left = w.drive_files().len();
+        assert!(left > 5, "stopped before the last one: {left}");
+        let asked = asked_about(&w).expect("the question is there at once") as usize;
+        // One was on its way when it stopped.
+        assert!((left - 5..=left - 5 + 8).contains(&asked), "{asked} of {left}");
+
+        let next = w.engine.sync(&w.pair_id, Trigger::Schedule).await;
+        assert_eq!((RunStatus::Blocked, left), (next.status, w.drive_files().len()));
+        assert_eq!(Some(left as u32 - 5), asked_about(&w));
+        w.engine.approve_once(&w.pair_id).unwrap();
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+        assert_eq!((5, None), (w.drive_files().len(), asked_about(&w)));
+    }
+}
+
+/// A first sync that deletes files is started from its preview: that is the yes, and a stop ends it too.
+/// One whose preview showed no deletion goes on by itself, as before.
+#[tokio::test]
+async fn a_stop_takes_back_a_start_whose_preview_showed_deletions() {
+    for mirror in [true, false] {
+        let w = World::with(
+            |p| {
+                p.status.hold_for_preview = true;
+                if mirror {
+                    p.method = SyncMode::UploadMirror;
+                }
+            },
+            None,
+        );
+        w.write("mine.txt", "mine");
+        for i in 0..30 {
+            w.put_drive(&format!("old{i}.txt"), "old");
+        }
+        w.engine.preview(&w.pair_id).await.unwrap();
+        w.engine.approve_once(&w.pair_id).unwrap();
+        w.engine.cancel(&w.pair_id);
+        assert_eq!(mirror, w.pair().status.waits_for_preview());
+        let next = w.engine.sync(&w.pair_id, Trigger::Schedule).await;
+        let status = if mirror {
+            RunStatus::Skipped
+        } else {
+            RunStatus::Success
+        };
+        assert_eq!(status, next.status, "{next:?}");
+        assert_eq!(30 + usize::from(!mirror), w.drive_files().len());
+    }
+}
+
 #[tokio::test]
 async fn a_mass_deletion_stops_until_approved_once() {
     let w = World::new();
@@ -3209,6 +3316,32 @@ async fn a_real_docx_arriving_next_to_an_exported_doc_takes_its_name() {
         "{:?}",
         w.local_files().keys()
     );
+}
+
+/// #175: a document with a title near what a disk takes was refused on every run. Two that are cut to one
+/// name are told apart, and both keep their names.
+#[tokio::test]
+async fn google_docs_with_very_long_titles_arrive_and_keep_their_names() {
+    let w = World::new();
+    let start = "b".repeat(251);
+    for end in ["one", "two"] {
+        w.drive.put_google_doc(&format!("Sync/{start}{end}"), GOOGLE_DOC);
+    }
+    let on_drive = w.drive_files();
+    let r = w.sync().await;
+    assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    let names: Vec<String> = w.local_files().into_keys().collect();
+    assert_eq!(2, names.len());
+    assert!(
+        names[0].len() <= 255 && names[0].ends_with("b (Google Doc).docx"),
+        "{names:?}"
+    );
+    assert_eq!(format!("{}.docx", &start[..250]), names[1]);
+    for _ in 0..2 {
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+        assert_eq!(names, w.local_files().into_keys().collect::<Vec<_>>());
+        assert_eq!(on_drive, w.drive_files(), "no export goes back up");
+    }
 }
 
 /// #139, a file only on the device: a never-synced `Report.docx` here keeps its name and uploads;

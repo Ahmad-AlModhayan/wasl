@@ -259,9 +259,8 @@ impl Walk<'_> {
     }
 
     fn file(&self, src: &Path, target: &Path, dir_id: &DirId, enc: &str) -> Result<u64, Reason> {
-        let mut tmp = target.as_os_str().to_owned();
-        tmp.push(PARTIAL);
-        let tmp = std::path::PathBuf::from(tmp);
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        let tmp = target.with_file_name(partial_name(&name));
         let r = match self.keys {
             Unlocked::V1(k) => VaultCipher::new(k).decrypt_file(src, &tmp).map_err(reason),
             Unlocked::V2(k) => match Placement::from_encrypted(dir_id, enc) {
@@ -302,6 +301,19 @@ impl Walk<'_> {
         f.sync_all().map_err(|e| Reason::Io(e.to_string()))?;
         Ok(n)
     }
+}
+
+/// The longest name, in UTF-8 bytes, that every disk takes.
+const MAX_NAME_BYTES: usize = 255;
+
+/// What the file `name` is called until it is whole. A long one is cut to fit on a disk; one file is
+/// written at a time, so two that are cut to one name don't meet.
+fn partial_name(name: &str) -> String {
+    let mut end = name.len().min(MAX_NAME_BYTES - PARTIAL.len());
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{PARTIAL}", &name[..end])
 }
 
 fn reason(e: CryptoError) -> Reason {
@@ -346,4 +358,41 @@ fn join(rel: &str, name: &str) -> String {
 
 fn display(rel: &str) -> String {
     if rel.is_empty() { ".".into() } else { rel.into() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #175: a file is written under its name and an ending first, and a disk refused that for a name of
+    /// more than 242 bytes. An encrypted name that long fits on no disk so far, so this starts after it.
+    #[test]
+    fn a_file_with_the_longest_name_is_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (plain, sealed) = (tmp.path().join("plain"), tmp.path().join("sealed"));
+        std::fs::write(&plain, b"text").unwrap();
+        let keys = Unlocked::V1(VaultKeys::new([1; 32], [2; 32]));
+        let Unlocked::V1(k) = &keys else { unreachable!() };
+        VaultCipher::new(k).encrypt_file(&plain, &sealed).unwrap();
+        let out = tmp.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let walk = Walk {
+            root: tmp.path(),
+            keys: &keys,
+            overwrite: false,
+            summary: Summary::default(),
+            on_event: &mut |_| {},
+        };
+        for name in ["b".repeat(242), "b".repeat(243), "b".repeat(255)] {
+            let target = out.join(&name);
+            let n = walk.file(&sealed, &target, &DirId::ROOT, "sealed");
+            assert_eq!(Ok(4), n, "{}", name.len());
+            assert_eq!(b"text".to_vec(), std::fs::read(&target).unwrap());
+        }
+        assert_eq!(
+            3,
+            std::fs::read_dir(&out).unwrap().count(),
+            "nothing else is left"
+        );
+    }
 }

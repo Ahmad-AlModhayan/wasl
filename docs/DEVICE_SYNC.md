@@ -298,7 +298,8 @@ would empty a folder that was synced before, asks once before it does. The limit
   deletion doesn't count it, and passes the mark on. A file that is back loses its mark.
 - **With Drive too.** The same files missing here are one question, Drive's: with its yes, the files Drive's
   run deletes are the ones the devices are told of. Drive's yes too is for the files it asked
-  about: if more went missing before the run, it asks again. A yes to a stop between devices is none for Drive's
+  about: if more went missing before the run, it asks again. A stop or a pause ends it as above, and so it does
+  the start of a first sync whose preview showed deletions. A yes to a stop between devices is none for Drive's
   part of the folder, which leaves the marked deletions out of its own count, and only those. A mark counts
   for the file Drive synced last: one that somebody puts back on Drive is asked about again. Files restored
   after Drive's stop are newer than any deletion a device still brings.

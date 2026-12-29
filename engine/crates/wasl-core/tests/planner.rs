@@ -9,7 +9,7 @@ use wasl_core::docs::{
     is_export_name,
 };
 use wasl_core::guards::GuardConfig;
-use wasl_core::names::NameRules;
+use wasl_core::names::{NameRules, to_local_name};
 use wasl_core::paths::{name_of, parent_of};
 use wasl_core::planner::{export_local_rel, mapped_local_rel, over_size_limit};
 use wasl_core::{
@@ -2310,6 +2310,49 @@ fn path_helpers() {
     assert_eq!(0, wasl_core::guards::pct(3, 0));
     assert_eq!(33, wasl_core::guards::pct(1, 3));
     assert_eq!(100, wasl_core::guards::pct(4, 4));
+}
+
+/// #175: the title was cut to what a disk takes, and the ending went on after that, so the document was
+/// refused on every run.
+#[test]
+fn the_export_of_a_google_file_with_a_very_long_title_fits_on_a_disk() {
+    let docx = export_target(GOOGLE_DOC, false).unwrap();
+    // Two bytes to a letter in some, so the cut has to land between letters.
+    for title in [
+        "b".repeat(251),
+        "b".repeat(300),
+        format!("a{}", "م".repeat(126)),
+        "م".repeat(200),
+    ] {
+        let start = title.chars().take(100).collect::<String>();
+        let fits = |name: &str, end: &str| {
+            assert!(name.len() <= 255 && name.len() >= 253, "{}: {name}", name.len());
+            assert!(name.starts_with(&start) && name.ends_with(end), "{name}");
+        };
+        fits(&export_local_rel("", &title, docx, NameRules::PORTABLE), ".docx");
+        let local = to_local_name(&title);
+        for (n, end) in [
+            (1, " (Google Doc).docx"),
+            (2, " (Google Doc 2).docx"),
+            (123, " (Google Doc 123).docx"),
+        ] {
+            let name = export_distinct_name(&local, GOOGLE_DOC, docx, n);
+            fits(&name, end);
+            // Read back, or the export would get another name on every run.
+            assert!(is_export_distinct_name(&name, &local, GOOGLE_DOC, docx), "{name}");
+        }
+    }
+    // One that fits is as it was.
+    let long = "b".repeat(250);
+    let titled = format!("{long}.docx");
+    for title in [&long, &titled] {
+        assert_eq!(titled, export_local_rel("", title, docx, NameRules::PORTABLE));
+    }
+    let long = "b".repeat(255 - " (Google Doc).docx".len());
+    assert_eq!(
+        format!("{long} (Google Doc).docx"),
+        export_distinct_name(&long, GOOGLE_DOC, docx, 1)
+    );
 }
 
 #[test]

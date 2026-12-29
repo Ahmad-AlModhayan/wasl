@@ -3671,14 +3671,37 @@ async fn history_counts_renames_new_folders_and_changes_made_here() {
     let d = start();
     let mut run = run_record("r1", PHOTOS, RunStatus::Success, "done");
     (run.stats.renamed, run.stats.folders, run.stats.changed_here) = (2, 1, 3);
+    run.stats.waiting = 4;
     *d.fake.run_history.lock().unwrap() = vec![run];
     for (lang, words) in [
-        ("en", ["2 renamed", "1 new folder(s)", "3 changed here"]),
-        ("ar", ["أعيدت تسمية 2", "مجلدات جديدة 1", "تغيّر هنا 3"]),
+        (
+            "en",
+            [
+                "2 renamed",
+                "1 new folder(s)",
+                "3 changed here",
+                "4 left for the next sync",
+            ],
+        ),
+        (
+            "ar",
+            [
+                "أعيدت تسمية 2",
+                "مجلدات جديدة 1",
+                "تغيّر هنا 3",
+                "بقي للمزامنة التالية 4",
+            ],
+        ),
     ] {
         let r = wasl(d.dir.path(), lang, &["history"]).await;
         for w in words {
             assert!(r.stdout.contains(w), "{lang}: {w} in {}", r.stdout);
         }
     }
+    let r = wasl(d.dir.path(), "en", &["history", "--json"]).await;
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    assert!(
+        r.stdout.contains("\"waiting\":4") || r.stdout.contains("\"waiting\": 4"),
+        "{v}"
+    );
 }

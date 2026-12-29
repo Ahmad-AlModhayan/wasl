@@ -114,6 +114,97 @@ async fn it_makes_no_folder_that_a_synced_pair_misses() {
     assert_eq!(1, r.restored.len());
 }
 
+/// #207: a folder that is missing somewhere else, or one that Android's picker chose from another app, kept
+/// every file of every removed folder in the bin.
+#[tokio::test]
+async fn it_goes_back_while_a_folder_that_has_nothing_to_do_with_it_is_missing() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    let missing = elsewhere.path().join("Music");
+    // Next to it, with a name that starts the same.
+    let beside = |w: &World| {
+        let mut name = w.env.root.file_name().unwrap().to_owned();
+        name.push("-2");
+        w.env.root.with_file_name(name)
+    };
+    for n in 0..4 {
+        let w = removed().await;
+        let other = match n {
+            0 => missing.to_str().unwrap().to_owned(),
+            1 => beside(&w).to_str().unwrap().to_owned(),
+            2 => "content://com.example.provider/tree/42".to_owned(),
+            _ => "content://com.android.externalstorage.documents/tree/primary%3AMusic".to_owned(),
+        };
+        let store = w.engine.store();
+        store
+            .lock()
+            .create_pair(&Pair::new("other", "Other", &other))
+            .unwrap();
+        std::fs::remove_dir_all(&w.env.root).unwrap();
+        let r = w.engine.restore_bin_entries(&in_bin(&w)).await.unwrap();
+        assert!(r.failed.is_empty(), "{other}: {:?}", r.failed);
+        assert_eq!(Some("v0".to_owned()), w.read("docs/a.txt"), "{other}");
+    }
+}
+
+/// The words name the folder that is missing, not the removed one.
+#[tokio::test]
+async fn a_refusal_names_the_folder_that_is_missing() {
+    let w = removed().await;
+    let inside = w.env.root.join("docs");
+    let elsewhere = w.env.root.with_file_name("Music");
+    {
+        let store = w.engine.store().lock();
+        for (id, name, folder) in [("m", "Music", &elsewhere), ("p", "Papers", &inside)] {
+            let pair = Pair::new(id, name, folder.to_str().unwrap());
+            store.create_pair(&pair).unwrap();
+        }
+    }
+    std::fs::remove_dir_all(&inside).unwrap();
+    let r = w.engine.restore_bin_entries(&in_bin(&w)).await.unwrap();
+    let values = wasl_proto::words::Values::default().folder("Papers");
+    let says = wasl_proto::words::english("error.folder_missing", &values);
+    assert_eq!(says, r.failed[0].message);
+}
+
+/// A synced folder that is reached through a link is the same folder under another name, also when it is
+/// spelled in other letters.
+#[tokio::test]
+async fn it_makes_no_folder_that_a_synced_pair_misses_under_another_name() {
+    for spelled in [false, true] {
+        let w = removed().await;
+        let elsewhere = tempfile::tempdir().unwrap();
+        let link = elsewhere.path().join("link");
+        let synced = if spelled {
+            let name = w.env.root.file_name().unwrap().to_str().unwrap().to_uppercase();
+            w.env.root.with_file_name(name)
+        } else if link_dir(&w.env.root, &link) {
+            link
+        } else {
+            continue;
+        };
+        let store = w.engine.store();
+        let pair = Pair::new("again", "Again", synced.to_str().unwrap());
+        store.lock().create_pair(&pair).unwrap();
+        std::fs::remove_dir_all(&w.env.root).unwrap();
+        let r = w.engine.restore_bin_entries(&in_bin(&w)).await.unwrap();
+        assert_eq!((0, 1), (r.restored.len(), r.failed.len()), "{synced:?}");
+        assert!(!w.env.root.exists(), "{synced:?}");
+    }
+}
+
+/// A link to a folder. False where this system doesn't let one be made.
+fn link_dir(to: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(to, link).is_ok();
+    // A junction needs no rights of its own.
+    #[cfg(windows)]
+    return std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([link, to])
+        .output()
+        .is_ok_and(|o| o.status.success());
+}
+
 /// One file that can't be deleted now keeps no other in the bin, and stays listed.
 #[tokio::test]
 async fn one_that_cannot_go_holds_up_no_other() {

@@ -237,6 +237,36 @@ async fn versions_merge_drive_revisions_and_local_copies_and_restore() {
     assert!(again.entries.iter().any(|e| e.keep_forever));
 }
 
+/// #175: what is added to the name took it past 255 bytes, and no copy could be saved.
+#[tokio::test]
+async fn a_copy_of_a_version_of_a_file_with_the_longest_name_is_saved() {
+    let w = World::new();
+    let name = format!("{}.txt", "b".repeat(251));
+    w.write(&name, "v1 device");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    w.write(&name, "v2 device");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    let versions = w.engine.file_versions(&w.pair_id, &name).await.unwrap();
+    let oldest = versions
+        .entries
+        .iter()
+        .rfind(|e| e.source == VersionSource::Device);
+    let oldest = oldest.unwrap().version.clone();
+    let mut copies = Vec::new();
+    for end in [").txt", ") (2).txt"] {
+        let copy = w
+            .engine
+            .save_version_copy(&w.pair_id, &name, &oldest, 1_760_000_000_000)
+            .await
+            .unwrap();
+        assert!(copy.len() == 255 && copy.ends_with(end), "{}: {copy}", copy.len());
+        assert!(copy.contains("b (version "), "{copy}");
+        assert_eq!(Some("v1 device".into()), w.read(&copy));
+        copies.push(copy);
+    }
+    assert_ne!(copies[0], copies[1]);
+}
+
 // ---------------------------------------------------------------- recycle bin
 
 #[tokio::test]

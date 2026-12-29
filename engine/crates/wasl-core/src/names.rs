@@ -307,6 +307,16 @@ fn conflict_name_with(name: &str, device: &str, stamp: &str) -> String {
     with_added(base, &format!(" (conflicted copy from {device}, {stamp})"), ext)
 }
 
+/// `stem`, `added` and `ext` as one name a disk takes. An extension that leaves no room is none:
+/// the whole name is cut. Only then, so that a name that fits is the same on every version.
+pub fn added_name(stem: &str, added: &str, ext: &str) -> String {
+    let file = with_added(stem, added, ext);
+    if file.len() <= MAX_NAME_BYTES {
+        return file;
+    }
+    with_added(&format!("{stem}{ext}"), added, "")
+}
+
 /// `base`, `added` and `ext` as one name within [`MAX_NAME_BYTES`]: only `base` is cut, between
 /// characters, so what tells the copy apart and its extension stay whole.
 pub(crate) fn with_added(base: &str, added: &str, ext: &str) -> String {

@@ -25,6 +25,7 @@
 //!   then the larger hash wins), which every participant computes the same way; the losing
 //!   content is kept like any conflict's.
 
+use crate::names::added_name;
 use crate::vv::{Causality, ShortId, VersionVector};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -447,7 +448,7 @@ pub fn conflict_key(key: &str, loser: &Version) -> String {
     let content = loser.hash.as_deref().map_or("0", |h| h.get(..8).unwrap_or(h));
     let tag = format!("{:04x} {content}", loser.author & 0xffff);
     let ext = ext.map_or_else(String::new, |e| format!(".{e}"));
-    let file = fit(stem, &format!(" (conflict {tag})"), &ext);
+    let file = added_name(stem, &format!(" (conflict {tag})"), &ext);
     match dir {
         Some(d) => format!("{d}/{file}"),
         None => file,
@@ -467,21 +468,11 @@ pub fn numbered_conflict_key(copy: &str, n: u32) -> String {
     });
     // Every conflict key has its tag.
     let (stem, tag, ext) = parts.unwrap_or((name, " (conflict", ""));
-    let file = fit(stem, &format!("{tag} {n})"), ext);
+    let file = added_name(stem, &format!("{tag} {n})"), ext);
     match dir {
         Some(d) => format!("{d}/{file}"),
         None => file,
     }
-}
-
-/// `stem`, `added` and `ext` as one name a disk takes. An extension that leaves no room is none:
-/// the whole name is cut. Only then, so that a name that fits is the same on every version.
-fn fit(stem: &str, added: &str, ext: &str) -> String {
-    let file = crate::names::with_added(stem, added, ext);
-    if file.len() <= crate::names::MAX_NAME_BYTES {
-        return file;
-    }
-    crate::names::with_added(&format!("{stem}{ext}"), added, "")
 }
 
 /// Records `ours` as it is, so its sequence number is new and the others read it again.

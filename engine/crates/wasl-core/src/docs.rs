@@ -1,5 +1,7 @@
 //! Export targets for Google-native documents (SRS FR-C9).
 
+use crate::names::with_added;
+
 /// The format a Google document is exported to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ExportTarget {
@@ -79,12 +81,13 @@ pub fn export_stem(name: &str, prefer_pdf: bool) -> Option<&str> {
         })
 }
 
-/// Local file name for an exported doc: `Budget 2026.xlsx`. An existing extension is not duplicated.
+/// Local file name for an exported doc: `Budget 2026.xlsx`. An existing extension is not duplicated. A
+/// title too long for a disk is cut before the extension.
 pub fn export_local_name(name: &str, target: ExportTarget) -> String {
     if name.to_lowercase().ends_with(&format!(".{}", target.extension)) {
         name.to_owned()
     } else {
-        format!("{name}.{}", target.extension)
+        with_added(name, "", &format!(".{}", target.extension))
     }
 }
 
@@ -116,25 +119,34 @@ fn export_name_stem(name: &str, target: ExportTarget) -> String {
 /// file's: `Report (Google Doc).docx` for `n` 1, then `Report (Google Doc 2).docx`, so a Google
 /// file and a real file never share a name.
 pub fn export_distinct_name(name: &str, google_mime: &str, target: ExportTarget, n: u32) -> String {
-    let stem = export_name_stem(name, target);
     let kind = google_kind(google_mime);
-    match n {
-        0 | 1 => format!("{stem} ({kind}).{}", target.extension),
-        n => format!("{stem} ({kind} {n}).{}", target.extension),
-    }
+    let added = match n {
+        0 | 1 => format!(" ({kind})"),
+        n => format!(" ({kind} {n})"),
+    };
+    with_added(
+        &export_name_stem(name, target),
+        &added,
+        &format!(".{}", target.extension),
+    )
 }
 
 /// Whether `file_name` is one of the [`export_distinct_name`]s of this Google file.
 pub fn is_export_distinct_name(file_name: &str, name: &str, google_mime: &str, target: ExportTarget) -> bool {
-    let head = format!("{} ({}", export_name_stem(name, target), google_kind(google_mime));
-    let tail = format!(").{}", target.extension);
-    file_name
-        .strip_prefix(&head)
-        .and_then(|rest| rest.strip_suffix(&tail))
-        .is_some_and(|n| {
+    let kind = format!(" ({}", google_kind(google_mime));
+    let ext = format!(".{}", target.extension);
+    let number = file_name
+        .strip_suffix(&format!("){ext}"))
+        .and_then(|rest| rest.rsplit_once(&kind))
+        .map(|(_, n)| n)
+        .filter(|n| {
             n.is_empty()
                 || n.strip_prefix(' ').is_some_and(|d| {
                     !d.is_empty() && !d.starts_with('0') && d.bytes().all(|b| b.is_ascii_digit())
                 })
-        })
+        });
+    // Made again rather than taken apart: the title may have been cut to make room.
+    number.is_some_and(|n| {
+        file_name == with_added(&export_name_stem(name, target), &format!("{kind}{n})"), &ext)
+    })
 }

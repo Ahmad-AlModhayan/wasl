@@ -534,6 +534,7 @@ impl Remote for Slow {
         self.inner.create_folder(parent_id, name).await
     }
     async fn trash(&self, id: &str) -> wasl_drive::Result<()> {
+        tokio::time::sleep(self.delay).await;
         self.inner.trash(id).await
     }
     async fn untrash(&self, id: &str) -> wasl_drive::Result<()> {

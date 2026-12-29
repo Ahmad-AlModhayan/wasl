@@ -144,3 +144,45 @@ async fn changes_recorded_with_no_device_to_sync_with_are_counted_once() {
     a.daemon.run("p", Trigger::Manual).await;
     assert_eq!(1, rows().len(), "nothing new, so nothing to say");
 }
+
+/// #204: only the English end of the run's note said that files were left for the next run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_devices_run_counts_what_it_leaves_for_the_next_one() {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    put(&a, "one.txt", "one");
+    join(&a, &b).await;
+    rounds(&a, &b).await;
+    let newest = |n: &Node| n.daemon.store.lock().runs(Some("p"), 1).unwrap().remove(0);
+    let last = newest(&b);
+    assert_eq!(
+        (RunStatus::Success, 0),
+        (last.status, last.stats.waiting),
+        "{last:?}"
+    );
+
+    // It knows of two more, and they are gone from the other device before they are fetched.
+    put(&a, "two.txt", "two");
+    put(&a, "three.txt", "three");
+    a.daemon.run("p", Trigger::Manual).await;
+    for name in ["two.txt", "three.txt"] {
+        std::fs::remove_file(a.root.join(name)).unwrap();
+    }
+    b.daemon.run("p", Trigger::Manual).await;
+    let last = newest(&b);
+    assert_eq!(
+        (RunStatus::Success, 2),
+        (last.status, last.stats.waiting),
+        "{last:?}"
+    );
+
+    put(&a, "two.txt", "two");
+    put(&a, "three.txt", "three");
+    rounds(&a, &b).await;
+    let last = newest(&b);
+    assert!(b.root.join("three.txt").exists());
+    assert_eq!(
+        (RunStatus::Success, 0),
+        (last.status, last.stats.waiting),
+        "{last:?}"
+    );
+}

@@ -272,6 +272,12 @@ pub struct RunStats {
     /// its Drive run's to report. The first look at a folder counts nothing.
     #[cfg_attr(feature = "ffi", uniffi(default = 0))]
     pub changed_here: u32,
+    /// Files and folders another device has that a devices run left for a later one: that device had
+    /// not finished with them, or this one was using them. More than one run reads at a time counts as
+    /// one. Names that clash are not in it: they wait for a person. 0 for a Drive run, also of a folder
+    /// that syncs with devices too, and from an older version.
+    #[cfg_attr(feature = "ffi", uniffi(default = 0))]
+    pub waiting: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
