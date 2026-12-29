@@ -95,7 +95,7 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const OPLOG_ANSWER_MAX: usize = wasl_ipc::transport::MAX_LINE - 1024;
 
 /// How long a start waits for the data folder. A service that was asked to stop answers nobody any
-/// more, but holds the folder while it says goodbye to the other devices: at most half a second.
+/// more, but holds the folder while it says goodbye to the other devices: usually well under a second.
 const LET_GO: Duration = Duration::from_secs(2);
 
 /// [`Store::open`], asked again for [`LET_GO`] while another service holds the folder, so that a
