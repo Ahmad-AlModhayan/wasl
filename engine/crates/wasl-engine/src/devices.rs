@@ -4194,12 +4194,7 @@ pub(crate) fn local_path(fs: &dyn LocalFs, key: &str) -> String {
         .join("/")
 }
 
-/// Reads one chunk from a local file.
-fn read_at(fs: &dyn LocalFs, at: &ChunkLocation) -> io::Result<Vec<u8>> {
-    read_chunk(&fs.readable_path(&local_path(fs, &at.file))?, at)
-}
-
-/// [`read_at`] for the many chunks of one file put together: a file that can only be read through a
+/// Reads the many chunks of one file put together: a file that can only be read through a
 /// copy is copied once, not once for each chunk. Whoever puts the file together checks each chunk's
 /// hash, so a file that changes meanwhile is noticed as before.
 fn chunks_of(fs: &dyn LocalFs) -> impl FnMut(&ChunkLocation) -> io::Result<Vec<u8>> + '_ {
@@ -4225,6 +4220,158 @@ fn read_chunk(readable: &ReadablePath, at: &ChunkLocation) -> io::Result<Vec<u8>
     let mut buf = vec![0u8; at.len as usize];
     f.read_exact(&mut buf)?;
     Ok(buf)
+}
+
+/// How long a copy of a file that can only be read through one stays after the last part another device asked
+/// for: each part is a request of its own.
+const COPY_STAYS: std::time::Duration = std::time::Duration::from_secs(30);
+/// How much room the copies that aren't read just now may take together. The one in use may be larger.
+const COPIES_ROOM: u64 = 512 << 20;
+
+/// The copies parts of files are sent from ([`ReadablePath::copied`]), each kept for a short time. What an app
+/// that was closed leaves is deleted as any other copy is, when the folder is opened again.
+struct KeptCopies {
+    files: Mutex<CopiedFiles>,
+    stays: std::time::Duration,
+    /// A task looks after them until none is left.
+    watched: std::sync::atomic::AtomicBool,
+}
+
+/// The files read now or lately, by pair and path, each with its copy if it needs one.
+type CopiedFiles = HashMap<(String, String), Arc<Mutex<Option<KeptCopy>>>>;
+
+struct KeptCopy {
+    /// The file it was made of, as its folder listed it.
+    size: u64,
+    mtime: i64,
+    readable: ReadablePath,
+    used: std::time::Instant,
+}
+
+impl KeptCopies {
+    fn new(stays: std::time::Duration) -> Arc<Self> {
+        Arc::new(Self {
+            files: Mutex::default(),
+            stays,
+            watched: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn files(&self) -> std::sync::MutexGuard<'_, CopiedFiles> {
+        self.files.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The part `at` of a file, if it has `hash`. Requests for one file wait for each other while it is copied;
+    /// those for others don't.
+    fn read(
+        self: &Arc<Self>,
+        fs: &dyn LocalFs,
+        pair_id: &str,
+        at: &ChunkLocation,
+        hash: &Hash,
+    ) -> Option<Vec<u8>> {
+        let rel = local_path(fs, &at.file);
+        let id = (pair_id.to_owned(), rel.clone());
+        let file = self.files().entry(id.clone()).or_default().clone();
+        let mut kept = file.lock().unwrap_or_else(|p| p.into_inner());
+        let is = |bytes: &Vec<u8>| blake3::hash(bytes).as_bytes() == hash;
+        let now = || fs.stat(&rel).ok().flatten();
+        if let Some(copy) = kept.as_mut()
+            && let Some(now) = now()
+            && (copy.size, copy.mtime) == (now.size, now.mtime_ms)
+            && let Some(bytes) = read_chunk(&copy.readable, at).ok().filter(is)
+        {
+            copy.used = std::time::Instant::now();
+            return Some(bytes);
+        }
+        // Deleted before another is made: a phone may not have room for both.
+        *kept = None;
+        let readable = fs.readable_path(&rel).or_else(|e| match e.kind() {
+            io::ErrorKind::StorageFull => {
+                self.drop_unused(|_| true);
+                fs.readable_path(&rel)
+            }
+            _ => Err(e),
+        });
+        let bytes = readable
+            .as_ref()
+            .ok()
+            .and_then(|r| read_chunk(r, at).ok())
+            .filter(is);
+        let copy = readable.ok().filter(|r| r.copied && bytes.is_some());
+        // Looked at after the copy was made: should it have been saved in between, a part of it has another
+        // hash than is asked for, and it is copied again.
+        match copy.and_then(|c| Some((c, now()?))) {
+            Some((readable, now)) => {
+                *kept = Some(KeptCopy {
+                    size: now.size,
+                    mtime: now.mtime_ms,
+                    readable,
+                    used: std::time::Instant::now(),
+                });
+                self.make_room(now.size);
+                drop(kept);
+                self.watch();
+            }
+            None => {
+                drop(kept);
+                self.drop_unused(|copy| copy.is_none());
+            }
+        }
+        bytes
+    }
+
+    /// Forgets the files nobody reads now that `goes` says so of.
+    fn drop_unused(&self, goes: impl Fn(Option<&KeptCopy>) -> bool) {
+        self.files().retain(|_, file| match file.try_lock() {
+            Ok(copy) => !goes(copy.as_ref()),
+            Err(_) => true,
+        });
+    }
+
+    /// The copies used longest ago go, until the others fit beside one of `size`.
+    fn make_room(&self, size: u64) {
+        let mut others: Vec<(std::time::Instant, u64)> = Vec::new();
+        for file in self.files().values() {
+            others.extend(
+                file.try_lock()
+                    .ok()
+                    .and_then(|c| c.as_ref().map(|c| (c.used, c.size))),
+            );
+        }
+        others.sort_by_key(|(used, _)| std::cmp::Reverse(*used));
+        let mut room = COPIES_ROOM.saturating_sub(size);
+        for (used, size) in others {
+            match room.checked_sub(size) {
+                Some(rest) => room = rest,
+                None => return self.drop_unused(|copy| copy.is_some_and(|c| c.used <= used)),
+            }
+        }
+    }
+
+    /// Deletes each copy once no part was asked for in a while.
+    fn watch(self: &Arc<Self>) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return self.drop_unused(|_| true);
+        };
+        if self.watched.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let (me, stays) = (Arc::downgrade(self), self.stays);
+        rt.spawn(async move {
+            loop {
+                tokio::time::sleep(stays / 2).await;
+                let Some(me) = me.upgrade() else { return };
+                me.drop_unused(|copy| copy.is_none_or(|c| c.used.elapsed() >= stays));
+                // Under the lock a new one is put in with: it is either seen here or starts another task.
+                let files = me.files();
+                if files.is_empty() {
+                    me.watched.store(false, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+            }
+        });
+    }
 }
 
 /// Chunks of the pair's local files, as the store's chunk table places them.
@@ -4304,6 +4451,7 @@ pub struct DeviceService {
     refusals_changed: Arc<std::sync::atomic::AtomicBool>,
     /// What the other devices fetch and have.
     runs: DeviceRuns,
+    copies: Arc<KeptCopies>,
     /// Without it nothing holds a folder.
     holding: Option<Arc<dyn Holding>>,
 }
@@ -4381,6 +4529,7 @@ impl DeviceService {
             refused: Arc::default(),
             refusals_changed: Arc::default(),
             runs: DeviceRuns::default(),
+            copies: KeptCopies::new(COPY_STAYS),
             holding: None,
         }
     }
@@ -4395,6 +4544,12 @@ impl DeviceService {
     /// again whether it still goes a way its folder takes.
     pub fn with_saves(mut self, saved: Arc<tokio::sync::watch::Sender<()>>) -> Self {
         self.saved = saved;
+        self
+    }
+
+    /// Keeps a file's copy for `stays` after the last part sent of it (tests; [`COPY_STAYS`] otherwise).
+    pub fn with_copies_for(mut self, stays: std::time::Duration) -> Self {
+        self.copies = KeptCopies::new(stays);
         self
     }
 
@@ -4445,6 +4600,7 @@ impl DeviceService {
             refused: self.refused.clone(),
             refusals_changed: self.refusals_changed.clone(),
             runs: self.runs.clone(),
+            copies: self.copies.clone(),
             holding: self.holding.clone(),
         }
     }
@@ -4699,6 +4855,7 @@ impl PeerService for DeviceService {
             .lock()
             .locate_chunks(&pair.id, &hash)
             .map_err(|e| PeerError::Remote(e.to_string()))?;
+        let (copies, pair_id) = (self.copies.clone(), pair.id.clone());
         let found = tokio::task::spawn_blocking(move || {
             for r in rows {
                 let at = ChunkLocation {
@@ -4707,9 +4864,7 @@ impl PeerService for DeviceService {
                     len: u32::try_from(r.len).unwrap_or(u32::MAX),
                 };
                 // The file may have changed since it was chunked: send only what still matches.
-                if let Ok(bytes) = read_at(fs.as_ref(), &at)
-                    && *blake3::hash(&bytes).as_bytes() == hash
-                {
+                if let Some(bytes) = copies.read(fs.as_ref(), &pair_id, &at, &hash) {
                     return Ok(bytes);
                 }
             }

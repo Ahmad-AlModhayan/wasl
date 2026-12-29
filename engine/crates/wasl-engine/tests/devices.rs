@@ -352,6 +352,42 @@ async fn a_file_read_through_a_copy_is_copied_once_to_take_its_parts() {
     assert_eq!(0, std::fs::read_dir(copies.path()).unwrap().count());
 }
 
+/// wasl#167: the device that sends such a file made a copy of all of it for each part it was asked for. One is
+/// kept for a short time, and is gone after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_read_through_a_copy_is_copied_once_to_send_its_parts() {
+    let copies = tempfile::tempdir().unwrap();
+    let opens = common::SlowOpens::copying(copies.path());
+    let (mut a, b) = (Device::build(1, None, Disk::Saved(opens.clone())), Device::new(2));
+    let fs = a.fs.clone();
+    a.service = Arc::new(
+        DeviceService::new(a.store.clone(), move |_| Ok(fs.clone()), |_, _, _| {})
+            .with_copies_for(Duration::from_secs(1)),
+    );
+    let mut big = noise(24 * MB, 5);
+    a.write("video.mov", &big);
+    a.sync.scan().await.unwrap();
+    let before = opens.copies.load(Ordering::SeqCst);
+    b.pull_from(&a).await;
+    assert_eq!(a.files(), b.files());
+    assert_eq!(1, opens.copies.load(Ordering::SeqCst) - before);
+
+    // Saved again at once: the parts are those of the new file.
+    big[12 * MB] ^= 0xff;
+    a.write("video.mov", &big);
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    assert!(a.files() == b.files());
+
+    for _ in 0..100 {
+        if std::fs::read_dir(copies.path()).unwrap().count() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the copy stays");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_moved_file_costs_no_transfer_and_a_deletion_goes_to_the_bin() {
     let (a, b) = (Device::new(1), Device::new(2));
