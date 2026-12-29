@@ -94,6 +94,24 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// [`wasl_ipc::transport::MAX_LINE`] less room for the frame around it.
 const OPLOG_ANSWER_MAX: usize = wasl_ipc::transport::MAX_LINE - 1024;
 
+/// How long a start waits for the data folder. A service that was asked to stop answers nobody any
+/// more, but holds the folder while it says goodbye to the other devices: at most half a second.
+const LET_GO: Duration = Duration::from_secs(2);
+
+/// [`Store::open`], asked again for [`LET_GO`] while another service holds the folder, so that a
+/// start right after a stop works.
+fn open_store(db: &std::path::Path) -> wasl_store::Result<Store> {
+    let until = std::time::Instant::now() + LET_GO;
+    loop {
+        match Store::open(db) {
+            Err(wasl_store::StoreError::AlreadyOpen { .. }) if std::time::Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Notes a start that stops part way. Why goes to stderr only: it can name a path.
 struct StartFailed(Option<wasl_store::Log>);
 
@@ -117,7 +135,7 @@ impl Daemon {
         std::fs::create_dir_all(&cfg.data_dir).map_err(|e| e.to_string())?;
         // Opening the store first: only the daemon that holds the data folder writes its log.
         let log = wasl_store::Log::in_dir(cfg.data_dir.join(crate::LOG_DIR));
-        let store = Store::open(cfg.data_dir.join("wasl.db")).map_err(|e| {
+        let store = open_store(&cfg.data_dir.join("wasl.db")).map_err(|e| {
             if !matches!(e, wasl_store::StoreError::AlreadyOpen { .. }) {
                 log.event("error.open_database", &[]);
             }
