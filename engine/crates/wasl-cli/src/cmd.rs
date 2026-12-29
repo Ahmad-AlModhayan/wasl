@@ -3068,11 +3068,21 @@ async fn bin_empty(yes: bool) -> R<u8> {
 
 // ------------------------------------------------------------------- daemon, service
 
+/// A service that holds its pipe and doesn't answer: hung, not gone.
+fn unanswered(e: &ClientError) -> bool {
+    matches!(e, ClientError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut)
+}
+
 async fn daemon_start() -> R<u8> {
     let paths = paths()?;
-    if let Ok(c) = Client::connect(&paths).await {
-        println!("{}", t!(DaemonAlreadyRunning, c.daemon_version));
-        return Ok(OK);
+    match Client::connect(&paths).await {
+        Ok(c) => {
+            println!("{}", t!(DaemonAlreadyRunning, c.daemon_version));
+            return Ok(OK);
+        }
+        // Something holds the pipe and says nothing: a second service could not take it.
+        Err(e) if unanswered(&e) => return Err(e.into()),
+        Err(_) => {}
     }
     let exe = service::find_daemon().ok_or_else(|| Fail::new(GENERAL, t!(DaemonNotFound)))?;
     let mut cmd = std::process::Command::new(&exe);
@@ -3119,7 +3129,7 @@ async fn daemon_stop() -> R<u8> {
     drop(c);
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if Client::connect(&paths).await.is_err() {
+        if Client::connect(&paths).await.is_err_and(|e| !unanswered(&e)) {
             println!("{}", t!(DaemonStopped));
             return Ok(OK);
         }

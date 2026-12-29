@@ -3972,3 +3972,60 @@ async fn a_previews_note_names_every_item_behind_details() {
         assert!(listed, "{name}: {}", r.stdout);
     }
 }
+
+/// A service that stops answering but keeps its pipe: what `daemon` commands see of a hung one.
+struct Hangs;
+
+#[async_trait::async_trait]
+impl Handler for Hangs {
+    async fn handle(&self, request: Request) -> Result<serde_json::Value, RemoteError> {
+        if let Request::Shutdown = request {
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                // The service's one thread: nothing more is answered.
+                std::thread::sleep(Duration::from_secs(60));
+            });
+        }
+        ok(())
+    }
+}
+
+/// [`Hangs`] on a thread of its own, hung from the start when `at_once`.
+fn hung_service(home: &Path, at_once: bool) {
+    let paths = Paths::at(home);
+    let (bound, ready) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = Server::bind(&paths, Arc::new(Hangs), "test").unwrap();
+            bound.send(()).unwrap();
+            if at_once {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            let _ = server.serve().await;
+        });
+    });
+    ready.recv().unwrap();
+}
+
+/// A service that did not stop, and holds its pipe in silence, is not reported as stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_service_is_not_reported_as_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    hung_service(dir.path(), false);
+    let r = wasl(dir.path(), "en", &["daemon", "stop"]).await;
+    assert_ne!(0, r.code, "{}", r.stdout);
+}
+
+/// Nor is a second one started beside it: the connection's failure is said.
+#[tokio::test(flavor = "multi_thread")]
+async fn start_does_not_start_a_second_service_beside_a_hung_one() {
+    let dir = tempfile::tempdir().unwrap();
+    hung_service(dir.path(), true);
+    let r = wasl(dir.path(), "en", &["daemon", "start"]).await;
+    assert_ne!(0, r.code, "{}", r.stdout);
+    assert!(r.stderr.contains("Lost the connection to Wasl"), "{}", r.stderr);
+}
