@@ -5,8 +5,12 @@
 use crate::support::{Copies, HashCache};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use wasl_core::docs::export_target;
 use wasl_core::identity::name_key;
-use wasl_core::{BaselineEntry, LocalEntry, RemoteEntry};
+use wasl_core::names::NameRules;
+use wasl_core::paths::{name_of, parent_of};
+use wasl_core::planner::{export_local_rel, mapped_local_rel_with};
+use wasl_core::{BaselineEntry, LocalEntry, PlanInput, RemoteEntry};
 use wasl_fs::LocalFs;
 
 /// The device time in the record of an export that is about to take a name that was free. The record
@@ -99,6 +103,70 @@ pub(crate) fn look(
         } else {
             out.edited.push(b.local_rel.clone());
         }
+    }
+    out
+}
+
+/// Records of exports whose Google file is in another place of the pair now, by the key they had: with the
+/// key of the new place, so that the next export goes there and takes the old one away. Read as a
+/// deletion and a new Google file, a folder of them renamed on Drive would ask about every one (#84).
+///
+/// `input` has the records and their local names, `left` says which keys this run leaves out. A file at
+/// the new place already (another device brought it) leaves a record as it is.
+pub(crate) fn moved(
+    input: &PlanInput,
+    remote: &BTreeMap<String, RemoteEntry>,
+    scanned: &[LocalEntry],
+    prefer_pdf: bool,
+    rules: NameRules,
+    left: impl Fn(&str) -> bool,
+) -> Vec<(String, BaselineEntry)> {
+    let gone = input
+        .baseline
+        .values()
+        .filter(|b| b.export_mime.is_some() && !remote.contains_key(&b.key) && !left(&b.key));
+    let mut by_id: HashMap<&str, Vec<&BaselineEntry>> = HashMap::new();
+    for b in gone {
+        if let Some(id) = b.remote_id.as_deref() {
+            by_id.entry(id).or_default().push(b);
+        }
+    }
+    if by_id.is_empty() {
+        return Vec::new();
+    }
+    let here: HashSet<String> = scanned.iter().map(|e| name_key(&e.rel)).collect();
+    let mut places: HashMap<&str, Vec<&RemoteEntry>> = HashMap::new();
+    for r in remote.values().filter(|r| by_id.contains_key(r.id.as_str())) {
+        places.entry(r.id.as_str()).or_default().push(r);
+    }
+    let mut out = Vec::new();
+    for (id, rows) in by_id {
+        // In several places, nothing tells which of them this one became.
+        let (&[b], Some(&[r])) = (rows.as_slice(), places.get(id).map(Vec::as_slice)) else {
+            continue;
+        };
+        let target = r
+            .google_mime
+            .as_deref()
+            .and_then(|m| export_target(m, prefer_pdf));
+        let Some(target) = target else { continue };
+        let mapped = mapped_local_rel_with(&r.key, input, rules);
+        let goes_to = name_key(&export_local_rel(
+            parent_of(&mapped),
+            name_of(&r.key),
+            target,
+            rules,
+        ));
+        if left(&r.key)
+            || input.baseline.contains_key(&r.key)
+            // Another spelling of its name is followed with the other files'.
+            || name_key(&r.key) == name_key(&b.key)
+            || (here.contains(&goes_to) && goes_to != name_key(&b.local_rel))
+        {
+            continue;
+        }
+        let key = r.key.clone();
+        out.push((b.key.clone(), BaselineEntry { key, ..b.clone() }));
     }
     out
 }

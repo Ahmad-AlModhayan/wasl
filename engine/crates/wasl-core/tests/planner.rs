@@ -2428,3 +2428,61 @@ fn a_distinct_export_name_says_what_kind_of_google_file_it_is_and_counts_up() {
         docx
     ));
 }
+
+// ------------------------------------------------------------------ one local path, two items
+
+/// The Google file is gone and a real file on Drive has its export's name: the file comes down, and the
+/// export's record goes instead of the file at that path.
+#[test]
+fn a_file_that_takes_an_exports_path_is_not_deleted_in_the_same_plan() {
+    for m in [SyncMode::TwoWay, SyncMode::DownloadMirror, SyncMode::DownloadOnly] {
+        for replaced in [false, true] {
+            let mut on_drive = vec![remote("notes.docx")];
+            if replaced {
+                on_drive.push(remote("notes"));
+            }
+            let c = PlannerConfig {
+                guards: guarded(1, 1).guards,
+                ..mode(m)
+            };
+            let r = plan(c, vec![export_state()], vec![export_copy()], on_drive);
+            r.assert_none("DeleteLocal");
+            assert_eq!("notes", r.single("Forget").key(), "{m:?}");
+            assert_eq!("notes.docx", r.single("Download").local_rel(), "{m:?}");
+            assert_eq!(0, r.summary().delete_local, "{m:?}");
+            assert!(r.summary().sample_deletes.is_empty(), "{m:?}");
+            assert!(!r.plan.blocked, "{m:?}: nothing to ask about");
+        }
+    }
+}
+
+/// The same for files and folders whose Drive names this disk gives one local name. One changed here
+/// goes back to Drive, and nothing is written over it.
+#[test]
+fn an_item_that_lands_on_a_gone_ones_path_is_not_deleted_with_it() {
+    let was = || state("aux.txt").local_rel("aux_.txt");
+    let here = || local("aux.txt").rel("aux_.txt");
+    let new = || remote("aux_.txt").md5(Some("h2"));
+    let r = plan(cfg(), vec![was()], vec![here()], vec![new()]);
+    r.assert_only(&["Forget", "Download"]);
+    assert_eq!("aux.txt", r.single("Forget").key());
+
+    let edited = here().size(7).hash("h7");
+    let r = plan(cfg(), vec![was()], vec![edited], vec![new()]);
+    r.assert_none("Download");
+    assert_eq!("aux.txt", r.single("Upload").key());
+    assert_eq!("aux_.txt", r.single("Skip").key());
+    assert_eq!((0, 0, 1), {
+        let s = r.summary();
+        (s.downloads, s.download_bytes, s.skips)
+    });
+
+    let was = dir_state("aux").local_rel("aux_");
+    let r = plan(
+        cfg(),
+        vec![was],
+        vec![local("aux").rel("aux_").dir()],
+        vec![remote("aux_").dir()],
+    );
+    r.assert_only(&["MkdirLocal", "Forget"]);
+}

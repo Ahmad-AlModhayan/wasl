@@ -606,3 +606,82 @@ async fn a_copy_here_is_not_taken_for_a_rename_of_what_a_stopped_run_removed() {
     })
     .await;
 }
+
+/// A file restored on another device takes the name of this device's old export. A run stopped anywhere
+/// here, and the runs after it, leave the file on both sides.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_never_costs_a_file_that_took_an_old_exports_name() {
+    fn make(edited_there: bool) -> World {
+        let a = World::new();
+        a.write("other.txt", "o");
+        a.drive.put_google_doc("Sync/Report", wasl_core::docs::GOOGLE_DOC);
+        let b = a.another_device(None);
+        futures_block(a.sync_from_preview());
+        futures_block(b.sync_from_preview());
+        let id = a.drive.id_of("Sync/Report").unwrap();
+        futures_block(wasl_engine::Remote::delete_permanently(&*a.drive, &id)).unwrap();
+        // The other device's copy becomes a file of the person's own.
+        a.engine
+            .store()
+            .lock()
+            .remove_baseline(&a.pair_id, "Report")
+            .unwrap();
+        if edited_there {
+            a.write("Report.docx", "an edit");
+        }
+        futures_block(a.sync());
+        assert!(b.drive_files().contains_key("Report.docx"));
+        b
+    }
+    for edited_there in [false, true] {
+        for_each_kill_point(
+            move || make(edited_there),
+            |seen| {
+                let at = format!("edited: {edited_there}, {} {:?}", seen.index, seen.point);
+                for _ in 0..2 {
+                    let r = futures_block(seen.world.sync());
+                    assert_eq!(RunStatus::Success, r.status, "{at}");
+                }
+                let restored = &seen.drive_before["Report.docx"];
+                for files in [seen.world.local_files(), seen.world.drive_files()] {
+                    assert_eq!(Some(restored), files.get("Report.docx"), "{at}: {files:?}");
+                }
+            },
+        )
+        .await;
+    }
+}
+
+/// A Google file's folder gets another name on Drive. A run stopped anywhere while the export follows
+/// leaves one export, and none on Drive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_while_an_export_follows_its_google_file_leaves_one() {
+    fn make() -> World {
+        let w = World::new();
+        w.write("other.txt", "o");
+        w.drive
+            .put_google_doc("Sync/Old/One", wasl_core::docs::GOOGLE_DOC);
+        futures_block(w.sync_from_preview());
+        assert!(w.drive.move_path("Sync/Old", "Sync/New"));
+        w
+    }
+    for_each_kill_point(make, |seen| {
+        let at = format!("{} {:?}", seen.index, seen.point);
+        for _ in 0..2 {
+            let r = futures_block(seen.world.sync());
+            assert_eq!(RunStatus::Success, r.status, "{at}");
+        }
+        let names = |files: std::collections::BTreeMap<String, String>| files.into_keys().collect::<Vec<_>>();
+        assert_eq!(
+            vec!["New/One.docx", "other.txt"],
+            names(seen.world.local_files()),
+            "{at}"
+        );
+        assert_eq!(
+            vec!["New/One", "other.txt"],
+            names(seen.world.drive_files()),
+            "{at}"
+        );
+    })
+    .await;
+}

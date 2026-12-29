@@ -102,6 +102,9 @@ pub(crate) struct Executor {
     /// Local names this plan's downloads write, by their `name_key`. An export moving off one of them
     /// leaves the old file to that download, which bins it as it installs (#139).
     pub incoming: Mutex<HashMap<String, String>>,
+    /// The local names that more than one record holds as the deletions begin, by their `name_key`: the
+    /// key and the local name of each.
+    pub shared_names: Mutex<HashMap<String, Vec<(String, String)>>>,
     /// What to ask Drive about before it is deleted here.
     pub missing: Missing,
     /// Held while an item that is in several places of the pair is uploaded: an edit made in another
@@ -180,6 +183,11 @@ impl Executor {
         }
         // 4. deletions, deepest first, in order
         self.tracker.update(|p| p.phase = Phase::Deleting);
+        if let Err(e) = self.find_shared_names(plan) {
+            // Without them nothing tells whether a deletion would take another item along.
+            *self.lock(&self.fatal) = Some(e);
+            return self.flush();
+        }
         let mut answers = self.ask_about_missing().await;
         for a in plan.actions.iter().filter(|a| a.is_delete()) {
             if self.stopped() {
@@ -1223,10 +1231,55 @@ impl Executor {
         Ok(())
     }
 
+    /// Fills [`Executor::shared_names`] when `plan` deletes something here.
+    fn find_shared_names(&self, plan: &SyncPlan) -> Result<()> {
+        if !plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::DeleteLocal { .. }))
+        {
+            return Ok(());
+        }
+        let mut names: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for (key, b) in self.store.lock().load_baseline(&self.pair.id)? {
+            names
+                .entry(name_key(&b.local_rel))
+                .or_default()
+                .push((key, b.local_rel));
+        }
+        names.retain(|_, items| items.len() > 1);
+        *self.lock(&self.shared_names) = names;
+        Ok(())
+    }
+
+    /// Whether what is at `local_rel` is another item's than `key`'s, by the records as they are now: this
+    /// run may have put it there. Two spellings are one item where the disk folds names.
+    async fn is_anothers(&self, key: &str, local_rel: &str) -> Result<bool> {
+        let shared = self
+            .lock(&self.shared_names)
+            .get(&name_key(local_rel))
+            .cloned()
+            .unwrap_or_default();
+        for (other, at) in shared.into_iter().filter(|(k, _)| k != key) {
+            if self.store.lock().baseline_entry(&self.pair.id, &other)?.is_none() {
+                continue;
+            }
+            let rel = local_rel.to_owned();
+            if !self.fs(move |fs| Ok(two_files(fs, &rel, &at))).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The record says first that Drive no longer has the item: a run stopped before the record goes
     /// must not leave one that reads as deleted by a person here, or the item goes to Drive's bin
     /// should somebody have restored it there meanwhile (#99).
     async fn delete_local(&self, key: &str, local_rel: &str, is_dir: bool, reason: &str) -> Result<()> {
+        if self.is_anothers(key, local_rel).await? {
+            // The plan keeps such items apart; this is the last look, whatever it missed.
+            return Ok(self.store.lock().remove_baseline(&self.pair.id, key)?);
+        }
         let was = self.store.lock().baseline_entry(&self.pair.id, key)?;
         self.store.lock().mark_gone_on_drive(&self.pair.id, key)?;
         let deleted = self.delete_marked(key, local_rel, is_dir, reason).await;

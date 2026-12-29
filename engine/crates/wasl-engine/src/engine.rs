@@ -1559,6 +1559,7 @@ impl Engine {
             fatal: Mutex::new(None),
             first_error: Mutex::new(None),
             incoming: Mutex::new(HashMap::new()),
+            shared_names: Mutex::new(HashMap::new()),
             missing,
             several: Default::default(),
             apply,
@@ -1993,6 +1994,30 @@ impl Engine {
         }
         base_input.baseline = baseline.clone();
         base_input.local_rel_by_key = local_rel_by_key.clone();
+        if pair.docs_export && pair.method.downloads() {
+            let moved = own_exports::moved(
+                &base_input,
+                &remote_by_key,
+                &scan.entries,
+                pair.docs_format == wasl_core::DocsFormat::Pdf,
+                name_rules,
+                |k| ignored_or_under(&scan.rules, k) || exports.unread.iter().any(|(u, ..)| u == k),
+            );
+            for (old, row) in moved {
+                if follow_renames {
+                    let mut s = self.store.lock();
+                    s.put_baseline(&pair.id, &row)?;
+                    s.remove_baseline(&pair.id, &old)?;
+                }
+                baseline.remove(&old);
+                local_rel_by_key.remove(&old);
+                key_by_local_rel.insert(row.local_rel.clone(), row.key.clone());
+                local_rel_by_key.insert(row.key.clone(), row.local_rel.clone());
+                baseline.insert(row.key.clone(), row);
+            }
+            base_input.baseline = baseline.clone();
+            base_input.local_rel_by_key = local_rel_by_key.clone();
+        }
         let key_of = keys_with(key_by_local_rel.clone());
         if !(pair.docs_export && pair.method.downloads()) && !exports.edited.is_empty() {
             // A pair that exports says what becomes of each in the plan.

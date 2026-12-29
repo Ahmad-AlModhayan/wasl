@@ -2848,6 +2848,24 @@ pub const ENTRIES: &[Entry] = &[
         "A line in the report of a restore. {file} is up to five names, separated by commas; {count} is how many there are.",
     ),
     e(
+        "note.google_copy_goes_mirror",
+        Forms::one_other(
+            "{count} Google file couldn't be put back in its place on Drive. This folder mirrors Drive, so the next sync moves its copy on this device to the recycle bin. To keep it, copy it out of the folder first: {file}",
+            "{count} Google files couldn't be put back in their place on Drive. This folder mirrors Drive, so the next sync moves their copies on this device to the recycle bin. To keep them, copy them out of the folder first: {file}",
+        ),
+        Forms::six(
+            "لم تتعذّر إعادة أي ملف Google إلى مكانه على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخته على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}",
+            "تعذّرت إعادة ملف Google واحد إلى مكانه على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخته على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}",
+            "تعذّرت إعادة ملفَي Google إلى مكانهما على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسختيهما على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بهما، انسخهما خارج المجلد أولًا: {file}",
+            "تعذّرت إعادة {count} ملفات Google إلى أماكنها على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخها على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}",
+            "تعذّرت إعادة {count} ملفًا من ملفات Google إلى أماكنها على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخها على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}",
+            "تعذّرت إعادة {count} ملف من ملفات Google إلى أماكنها على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخها على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line in the report of a restore. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
         "note.google_copy_own_file_bin",
         Forms::one_other(
             "{count} Google file couldn't be put back in its place on Drive, and may still be in Drive's bin. Its copy on this device is an ordinary file of yours from now on, and syncs like one. If you restore the Google file on Drive yourself, Wasl saves a new copy beside the old one: {file}",

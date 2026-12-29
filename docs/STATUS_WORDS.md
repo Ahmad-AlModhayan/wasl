@@ -2230,6 +2230,20 @@ falling back to English.
 - Arabic (many): تعذّرت إعادة {count} ملفًا من ملفات Google إلى أماكنها على Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها: {file}
 - Arabic (other): تعذّرت إعادة {count} ملف من ملفات Google إلى أماكنها على Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها: {file}
 
+## `note.google_copy_goes_mirror`
+
+- Note: A line in the report of a restore. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): {count} Google file couldn't be put back in its place on Drive. This folder mirrors Drive, so the next sync moves its copy on this device to the recycle bin. To keep it, copy it out of the folder first: {file}
+- English (other): {count} Google files couldn't be put back in their place on Drive. This folder mirrors Drive, so the next sync moves their copies on this device to the recycle bin. To keep them, copy them out of the folder first: {file}
+- Arabic (zero): لم تتعذّر إعادة أي ملف Google إلى مكانه على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخته على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}
+- Arabic (one): تعذّرت إعادة ملف Google واحد إلى مكانه على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخته على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}
+- Arabic (two): تعذّرت إعادة ملفَي Google إلى مكانهما على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسختيهما على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بهما، انسخهما خارج المجلد أولًا: {file}
+- Arabic (few): تعذّرت إعادة {count} ملفات Google إلى أماكنها على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخها على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}
+- Arabic (many): تعذّرت إعادة {count} ملفًا من ملفات Google إلى أماكنها على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخها على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}
+- Arabic (other): تعذّرت إعادة {count} ملف من ملفات Google إلى أماكنها على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخها على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}
+
 ## `note.google_copy_own_file_bin`
 
 - Note: A line in the report of a restore. {file} is up to five names, separated by commas; {count} is how many there are.

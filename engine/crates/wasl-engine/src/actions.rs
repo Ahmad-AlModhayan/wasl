@@ -220,6 +220,7 @@ impl Engine {
             fatal: Mutex::new(None),
             first_error: Mutex::new(None),
             incoming: Mutex::new(Default::default()),
+            shared_names: Mutex::new(Default::default()),
             missing,
         });
         exec.execute(&plan).await;
@@ -310,9 +311,30 @@ impl Engine {
         let mut google_files = Vec::new();
         // The files the person was asked about; what went missing since is a question of its own.
         let asked = self.store.lock().drive_stop(pair_id)?;
-        let wanted = p.plan.actions.iter();
-        for a in wanted.filter(|a| asked.is_empty() || asked.contains(a.key())) {
+        // An export that was edited since is asked about by its Google file's key still.
+        let exports: std::collections::HashMap<String, String> = {
+            let rows = self.store.lock().load_baseline(pair_id)?;
+            let exports = rows.into_values().filter(|b| b.export_mime.is_some());
+            exports.map(|b| (b.local_rel, b.key)).collect()
+        };
+        let of_an_export = |rel: &String| exports.get(rel).is_some_and(|k| asked.contains(k));
+        let mirrors = pair.method == wasl_core::SyncMode::DownloadMirror;
+        // Copies the next sync of a folder that mirrors Drive takes away all the same.
+        let mut goes = Vec::new();
+        let wanted = p.plan.actions.iter().filter(|a| {
+            asked.is_empty()
+                || asked.contains(a.key())
+                || match a {
+                    Action::DeleteLocal { local_rel, .. } => of_an_export(local_rel),
+                    Action::Download { local_rel, .. } => mirrors && of_an_export(local_rel),
+                    _ => false,
+                }
+        });
+        for a in wanted {
             match a {
+                Action::Download { local_rel, .. } if mirrors && of_an_export(local_rel) => {
+                    goes.push(local_rel.clone());
+                }
                 // Gone from the device, still on Drive: bring it back down.
                 Action::DeleteRemote {
                     key, is_dir: true, ..
@@ -372,16 +394,16 @@ impl Engine {
         let mut google_back = 0;
         let (mut ordinary, mut in_bin) = (Vec::new(), Vec::new());
         for b in &google_files {
-            match google_file_back(&p, b).await {
+            let may_be_in_bin = match google_file_back(&p, b).await {
                 Ok(GoogleFile::Back) => {
                     google_back += 1;
                     continue;
                 }
-                Ok(GoogleFile::MayBeInBin) => in_bin.push(b.local_rel.clone()),
-                Ok(GoogleFile::Elsewhere) => ordinary.push(b.local_rel.clone()),
+                Ok(GoogleFile::MayBeInBin) => true,
+                Ok(GoogleFile::Elsewhere) => false,
                 // Drive can't be reached now: the next sync asks about it again.
                 Err(_) => continue,
-            }
+            };
             self.store.lock().remove_baseline(pair_id, &b.key)?;
             // A pair that only downloads just leaves it here. Where its name is taken, the next sync sees
             // two files of one name and keeps both.
@@ -393,13 +415,18 @@ impl Engine {
                 || actions
                     .iter()
                     .any(|a| matches!(a, Action::MkdirRemote { key, .. } if key == folder));
-            let sends = pair.method.uploads() || pair.method == wasl_core::SyncMode::DownloadMirror;
-            if let Some(l) = p
+            let sends = pair.method.uploads() || mirrors;
+            let upload = p
                 .input
                 .local
                 .get(&b.key)
-                .filter(|_| free && folder_there && sends)
-            {
+                .filter(|_| free && folder_there && sends);
+            match (upload, may_be_in_bin) {
+                (None, _) if mirrors => goes.push(b.local_rel.clone()),
+                (_, true) => in_bin.push(b.local_rel.clone()),
+                (_, false) => ordinary.push(b.local_rel.clone()),
+            }
+            if let Some(l) = upload {
                 actions.push(Action::Upload {
                     parent_key: folder.to_owned(),
                     name: name_of(&key).to_owned(),
@@ -428,6 +455,14 @@ impl Engine {
                 names(&in_bin)
             );
             notes.push(Note::about("note.google_copy_own_file_bin", &in_bin, text).naming_all(&in_bin));
+        }
+        if !goes.is_empty() {
+            let text = format!(
+                "{} Google file(s) couldn't be put back in their place on Drive. This pair mirrors Drive, so the next sync moves their copies here to the recycle bin: {}",
+                goes.len(),
+                names(&goes)
+            );
+            notes.push(Note::about("note.google_copy_goes_mirror", &goes, text).naming_all(&goes));
         }
         let back: Vec<String> = actions
             .iter()
