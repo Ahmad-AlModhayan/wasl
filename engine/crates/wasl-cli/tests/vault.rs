@@ -22,7 +22,10 @@ fn run_cli(args: &[&str], stdin: &str, wasld_bin: Option<&Path>) -> Output {
         }
     }
     let mut child = cmd.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    // A run that ends without reading it breaks the pipe: its exit code says how it went.
+    if let Err(e) = child.stdin.take().unwrap().write_all(stdin.as_bytes()) {
+        assert_eq!(std::io::ErrorKind::BrokenPipe, e.kind(), "{e}");
+    }
     child.wait_with_output().unwrap()
 }
 

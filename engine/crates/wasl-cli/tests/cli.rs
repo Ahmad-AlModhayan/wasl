@@ -978,7 +978,11 @@ async fn wasl_with_input(home: &Path, lang: &str, args: &[&str], input: Option<&
             .unwrap();
         if let Some(text) = input {
             use std::io::Write as _;
-            child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+            // A command that ends without reading it breaks the pipe: its exit code says how it
+            // went.
+            if let Err(e) = child.stdin.take().unwrap().write_all(text.as_bytes()) {
+                assert_eq!(std::io::ErrorKind::BrokenPipe, e.kind(), "{e}");
+            }
         }
         let out = child.wait_with_output().unwrap();
         Run {
