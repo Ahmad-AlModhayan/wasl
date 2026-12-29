@@ -143,6 +143,10 @@ pub struct PullReport {
     /// The peer had more changes than one pull collects ([`MAX_PULL_ENTRIES`]); the next pull
     /// continues from where this one stopped.
     pub truncated: bool,
+    /// The device gives nothing of the folder for now: it waits for its preview there, or for its conditions
+    /// ([`IndexPage::waits_for_preview`], [`IndexPage::waits_for_conditions`]). Nothing here changed, and what
+    /// was read, asked and answered before stands.
+    pub waits_there: bool,
     /// The run was stopped, and this pull ended between two of its steps. What was left is `deferred`.
     pub stopped: bool,
     /// Entries a peer sent that this device will not act on (ignored or internal paths,
@@ -387,26 +391,29 @@ impl DeviceSync {
     /// How far `link`'s device has been read: 0 when that was another index of it, or this one
     /// before its database was restored. A device on an earlier release counts from 0 again when it
     /// accepts the same share again. The index a mark was read from always has an entry at the mark
-    /// or after it, unless that was a deletion old enough to be dropped, a rule there leaves it out
-    /// now, or the pair waits for its preview there; reading from the start once more does no harm
-    /// then.
-    async fn read_so_far(&self, link: &dyn PeerLink) -> Result<u64> {
+    /// or after it, unless that was a deletion old enough to be dropped, or a rule there leaves it out
+    /// now; reading from the start once more does no harm then. None, and the mark stays, when the
+    /// device gives nothing for now: that says nothing about its index.
+    async fn read_so_far(&self, link: &dyn PeerLink) -> Result<Option<u64>> {
         let peer = link.peer().to_string();
         let since = self.store.lock().peer_since(&self.pair.id, &peer)?;
         if since == 0 {
-            return Ok(0);
+            return Ok(Some(0));
         }
         let last = link
             .changes_since(self.share, since - 1, 1)
             .await
             .map_err(peer_error)?;
+        if waits_there(&last) {
+            return Ok(None);
+        }
         if !last.entries.is_empty() {
-            return Ok(since);
+            return Ok(Some(since));
         }
         // Saved now, not when the pull ends: one that leaves something for later keeps the mark it
         // began with, and the new index may have grown past the old mark by the next.
         self.store.lock().set_peer_since(&self.pair.id, &peer, 0)?;
-        Ok(0)
+        Ok(Some(0))
     }
 
     /// `peer` answers that it doesn't share this folder now. On an earlier release it may be about
@@ -984,6 +991,11 @@ impl DeviceSync {
                 .await
                 .map_err(peer_error)?;
             let asked = asked_on(&page);
+            // How many go isn't known then.
+            if waits_there(&page) {
+                judged.waits = true;
+                return Ok(judged);
+            }
             for (k, v) in &page.entries {
                 note(&mut sorted, k, v, asked.contains(k));
             }
@@ -1175,7 +1187,8 @@ impl DeviceSync {
     }
 
     /// What `link` reports past `since`: the entries, the sequence they reach, and whether it has
-    /// more than one pull collects.
+    /// more than one pull collects. Last, whether it stopped giving any for now: what was read is not all
+    /// there is then.
     async fn collect(
         &self,
         link: &dyn PeerLink,
@@ -1191,6 +1204,7 @@ impl DeviceSync {
                 .changes_since(self.share, since, PAGE)
                 .await
                 .map_err(peer_error)?;
+            waits |= waits_there(&page);
             let said = asked_on(&page);
             for (k, v) in page.entries {
                 // A key that could leave the folder (absolute, `..`, backslash, NUL) is the peer's
@@ -1211,7 +1225,6 @@ impl DeviceSync {
                 return Err(EngineError::Integrity("peer's index pages do not advance".into()));
             }
             since = page.next_since;
-            waits |= page.waits_for_preview;
             if !page.more {
                 break;
             }
@@ -1262,13 +1275,14 @@ impl DeviceSync {
             .collect()
     }
 
-    /// What `link` reports up to `start` of the items with one of `names`, and of everything in them.
+    /// What `link` reports up to `start` of the items with one of `names`, and of everything in them. None
+    /// when it gives nothing for now.
     async fn read_before(
         &self,
         link: &dyn PeerLink,
         start: u64,
         names: &HashSet<String>,
-    ) -> Result<BTreeMap<String, Version>> {
+    ) -> Result<Option<BTreeMap<String, Version>>> {
         let mut found = BTreeMap::new();
         let mut at = 0;
         while at < start {
@@ -1276,6 +1290,9 @@ impl DeviceSync {
                 .changes_since(self.share, at, PAGE)
                 .await
                 .map_err(peer_error)?;
+            if waits_there(&page) {
+                return Ok(None);
+            }
             for (k, v) in page.entries {
                 let name = self.name(&k);
                 if may_be_sent(&k) && above(&name).chain([name.as_str()]).any(|n| names.contains(n)) {
@@ -1287,7 +1304,7 @@ impl DeviceSync {
             }
             at = page.next_since;
         }
-        Ok(found)
+        Ok(Some(found))
     }
 
     /// Of what a peer sent, the entries this device acts on; the rest are counted in `report`.
@@ -1433,7 +1450,12 @@ impl DeviceSync {
                 next,
                 truncated,
             };
-            stop = stop.or(self.judge(*link, &index, &read).await?.stop);
+            let judged = self.judge(*link, &index, &read).await?;
+            if judged.waits {
+                waiting.push(link.peer());
+                continue;
+            }
+            stop = stop.or(judged.stop);
             // Reading from the start looks like beginning again there: how far this one is goes last.
             let mark = self
                 .store
@@ -1756,7 +1778,16 @@ impl DeviceSync {
             let before = s.device_holds(&self.pair.id)?.from.remove(&peer);
             (before, s.came(&self.pair.id, &peer)?)
         };
-        let mut start = self.read_so_far(link).await?;
+        // Until something here changes: what was read is dropped, and read again when the device gives it.
+        let waits = || {
+            Ok(PullReport {
+                waits_there: true,
+                ..PullReport::default()
+            })
+        };
+        let Some(mut start) = self.read_so_far(link).await? else {
+            return waits();
+        };
         // The guard was turned off: what it held is read again.
         if let Some(r) = before
             .as_ref()
@@ -1767,11 +1798,17 @@ impl DeviceSync {
         let mut asked = HashSet::new();
         // Nothing here has changed yet, so a stop is free to drop what is being read.
         let read = self.unless_stopped(self.collect(link, start, &mut asked)).await;
-        let (mut remote, mut since, mut truncated, _) = read.ok_or(EngineError::Cancelled)??;
+        let (mut remote, mut since, mut truncated, held) = read.ok_or(EngineError::Cancelled)??;
+        if held {
+            return waits();
+        }
         let mut index = self.load_index()?;
         let both = self.both_renamed(&index, &remote);
         if start > 0 && !both.is_empty() {
-            for (k, v) in self.read_before(link, start, &both).await? {
+            let Some(earlier) = self.read_before(link, start, &both).await? else {
+                return waits();
+            };
+            for (k, v) in earlier {
                 remote.entry(k).or_insert(v);
             }
         }
@@ -1782,8 +1819,11 @@ impl DeviceSync {
                 break;
             }
             in_parts = true;
-            let more;
-            (more, since, truncated, _) = self.collect(link, since, &mut asked).await?;
+            let (more, held);
+            (more, since, truncated, held) = self.collect(link, since, &mut asked).await?;
+            if held {
+                return waits();
+            }
             remote.extend(more);
         }
         let was = |key: &str| index.get(key).filter(|v| v.deleted).map(|v| v.vv.clone());
@@ -1823,6 +1863,14 @@ impl DeviceSync {
                 },
             )
             .await?;
+        if judged.waits {
+            return waits();
+        }
+        // Files of a yes that are there again: that yes says nothing about a later deletion of theirs.
+        let back: Vec<String> = (remote.iter())
+            .filter(|(k, v)| !v.deleted && said.contains(k))
+            .map(|(k, _)| k.clone())
+            .collect();
         if !judged.came.is_empty() {
             self.store.lock().note_came(&self.pair.id, &peer, &judged.came)?;
         }
@@ -1844,7 +1892,7 @@ impl DeviceSync {
                         let mut vv = e.version.vv.clone();
                         vv.merge(&v.vv);
                         let mine = Version {
-                            vv: vv.ticked(index.me),
+                            vv: index.ticked(&vv),
                             author: index.me,
                             ..e.version.clone()
                         };
@@ -2180,6 +2228,13 @@ impl DeviceSync {
         let yes = yes.and_then(|r| r.answered.clone().or(r.stop.clone()));
         // Beside a new question they are asked about once more, with the others.
         let goes_on = !yes_to.is_empty() && (report.stop.is_none() || asked_later);
+        if report.stop.is_some() && stopped.is_none() && !goes_on && !yes_to.is_empty() {
+            // The question counts them too.
+            let (here, asked) = (live_files(&index), count(judged.ask.len() + yes_to.len()));
+            let cfg = guards::GuardConfig::default().still_asking();
+            let all = guards::arriving(&cfg, here, here.saturating_sub(asked), asked);
+            report.stop = all.or(report.stop);
+        }
         let ask = match &report.stop {
             Some(_) if stopped.is_some() => None,
             Some(_) => Some(
@@ -2221,6 +2276,7 @@ impl DeviceSync {
             reading,
             ask,
             used: used.map(|(_, to)| to).collect(),
+            back,
             went_by: answer,
             unfinished: report.deferred > 0,
         };
@@ -2764,7 +2820,7 @@ impl DeviceSync {
                     ..e.version.clone()
                 },
                 _ => Version {
-                    vv: base.ticked(index.me),
+                    vv: index.ticked(&base),
                     author: index.me,
                     ..e.version.clone()
                 },
@@ -3153,7 +3209,7 @@ impl DeviceSync {
         }
         report.adopted += 1;
         let ours = index.get(key).map(|l| l.vv.clone()).unwrap_or_default();
-        let folder = live_folder(index.me, &ours.merged(&v.vv), v.mtime);
+        let folder = live_folder(index, &ours.merged(&v.vv), v.mtime);
         record(index, key, folder, 0, 0);
         Ok(())
     }
@@ -3186,7 +3242,7 @@ impl DeviceSync {
                 remember_chunks(&self.store, &self.pair.id, &copy, list).map_err(later)?;
                 let before = index.get(&copy).map(|old| old.vv.clone()).unwrap_or_default();
                 let version = Version {
-                    vv: before.ticked(index.me),
+                    vv: index.ticked(&before),
                     author: index.me,
                     ..v.clone()
                 };
@@ -3423,11 +3479,8 @@ impl DeviceSync {
                 // whatever the index held at that name (an earlier copy's tombstone), so no old
                 // deletion of that name can bin it (#141).
                 let mut v = local.version.clone();
-                v.vv = index
-                    .get(copy)
-                    .map(|old| old.vv.clone())
-                    .unwrap_or_default()
-                    .ticked(index.me);
+                let before = index.get(copy).map(|old| old.vv.clone()).unwrap_or_default();
+                v.vv = index.ticked(&before);
                 v.author = index.me;
                 record_as(index, copy, v, &local);
                 self.copy_chunks(key, copy);
@@ -3807,16 +3860,16 @@ fn record_as(index: &mut Index, key: &str, v: Version, was: &IndexEntry) {
     }
 }
 
-/// A folder that is there, as `me` records it after everything in `seen`.
-fn live_folder(me: ShortId, seen: &VersionVector, mtime: i64) -> Version {
+/// A folder that is there, as this device records it in `index` after everything in `seen`.
+fn live_folder(index: &Index, seen: &VersionVector, mtime: i64) -> Version {
     Version {
         is_dir: true,
         deleted: false,
         hash: None,
         size: 0,
         mtime,
-        vv: seen.ticked(me),
-        author: me,
+        vv: index.ticked(seen),
+        author: index.me,
     }
 }
 
@@ -3826,7 +3879,7 @@ fn live_folder(me: ShortId, seen: &VersionVector, mtime: i64) -> Version {
 fn bring_back_folders(index: &mut Index, key: &str) {
     for (i, _) in key.match_indices('/') {
         if let Some(v) = index.get(&key[..i]).filter(|v| v.deleted) {
-            let folder = live_folder(index.me, &v.vv, v.mtime);
+            let folder = live_folder(index, &v.vv, v.mtime);
             record(index, &key[..i], folder, 0, 0);
         }
     }
@@ -4184,12 +4237,7 @@ pub(crate) fn local_path(fs: &dyn LocalFs, key: &str) -> String {
         .join("/")
 }
 
-/// Reads one chunk from a local file.
-fn read_at(fs: &dyn LocalFs, at: &ChunkLocation) -> io::Result<Vec<u8>> {
-    read_chunk(&fs.readable_path(&local_path(fs, &at.file))?, at)
-}
-
-/// [`read_at`] for the many chunks of one file put together: a file that can only be read through a
+/// Reads the many chunks of one file put together: a file that can only be read through a
 /// copy is copied once, not once for each chunk. Whoever puts the file together checks each chunk's
 /// hash, so a file that changes meanwhile is noticed as before.
 fn chunks_of(fs: &dyn LocalFs) -> impl FnMut(&ChunkLocation) -> io::Result<Vec<u8>> + '_ {
@@ -4210,11 +4258,192 @@ fn chunks_of(fs: &dyn LocalFs) -> impl FnMut(&ChunkLocation) -> io::Result<Vec<u
 }
 
 fn read_chunk(readable: &ReadablePath, at: &ChunkLocation) -> io::Result<Vec<u8>> {
-    let mut f = File::open(&readable.path)?;
+    read_part(File::open(&readable.path)?, at)
+}
+
+fn read_part(mut f: File, at: &ChunkLocation) -> io::Result<Vec<u8>> {
     f.seek(SeekFrom::Start(at.offset))?;
     let mut buf = vec![0u8; at.len as usize];
     f.read_exact(&mut buf)?;
     Ok(buf)
+}
+
+/// How long a copy of a file that can only be read through one stays after the last part another device asked
+/// for: each part is a request of its own.
+const COPY_STAYS: std::time::Duration = std::time::Duration::from_secs(30);
+/// How much room the copies that aren't read just now may take together. The one in use may be larger.
+const COPIES_ROOM: u64 = 512 << 20;
+
+/// The copies parts of files are sent from ([`ReadablePath::copied`]), each kept for a short time. What an app
+/// that was closed leaves is deleted as any other copy is, when the folder is opened again.
+struct KeptCopies {
+    files: Mutex<CopiedFiles>,
+    stays: std::time::Duration,
+    /// How many were made.
+    made: std::sync::atomic::AtomicU64,
+    /// A task looks after them until none is left.
+    watched: std::sync::atomic::AtomicBool,
+}
+
+/// The files read now or lately, by pair and path, each with its copy if it needs one.
+type CopiedFiles = HashMap<(String, String), Arc<Mutex<Option<KeptCopy>>>>;
+
+struct KeptCopy {
+    /// The file it was made of, as its folder listed it.
+    size: u64,
+    mtime: i64,
+    readable: ReadablePath,
+    /// Which one it is, of all that were made.
+    made: u64,
+    used: std::time::Instant,
+}
+
+impl KeptCopies {
+    fn new(stays: std::time::Duration) -> Arc<Self> {
+        Arc::new(Self {
+            files: Mutex::default(),
+            stays,
+            made: std::sync::atomic::AtomicU64::new(0),
+            watched: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn files(&self) -> std::sync::MutexGuard<'_, CopiedFiles> {
+        self.files.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The part `at` of a file, if it has `hash`. Requests for one file wait for each other while it is copied,
+    /// and not while they read.
+    fn read(
+        self: &Arc<Self>,
+        fs: &dyn LocalFs,
+        pair_id: &str,
+        at: &ChunkLocation,
+        hash: &Hash,
+    ) -> Option<Vec<u8>> {
+        let rel = local_path(fs, &at.file);
+        let id = (pair_id.to_owned(), rel.clone());
+        let file = self.files().entry(id).or_default().clone();
+        let is = |bytes: &Vec<u8>| blake3::hash(bytes).as_bytes() == hash;
+        let now = || fs.stat(&rel).ok().flatten();
+        // The copy that was tried, and has something else there.
+        let mut other = None;
+        loop {
+            let mut kept = file.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(copy) = kept.as_mut().filter(|c| other != Some(c.made))
+                && let Some(now) = now()
+                && (copy.size, copy.mtime) == (now.size, now.mtime_ms)
+            {
+                copy.used = std::time::Instant::now();
+                other = Some(copy.made);
+                // Once it is open it can be read to the end, also when the copy is deleted meanwhile.
+                let open = File::open(&copy.readable.path);
+                drop(kept);
+                let bytes = open.and_then(|f| read_part(f, at)).ok().filter(is);
+                if bytes.is_some() {
+                    return bytes;
+                }
+                continue;
+            }
+            // Deleted before another is made: a phone may not have room for both.
+            *kept = None;
+            let readable = fs.readable_path(&rel).or_else(|e| match e.kind() {
+                io::ErrorKind::StorageFull => {
+                    self.drop_unused(|_| true);
+                    fs.readable_path(&rel)
+                }
+                _ => Err(e),
+            });
+            let part = |r: &ReadablePath| read_chunk(r, at).ok().filter(is);
+            let bytes = match &readable {
+                Ok(readable) if readable.copied => part(readable),
+                // It needs no copy: nobody has to wait for this.
+                plain => {
+                    drop(kept);
+                    let bytes = plain.as_ref().ok().and_then(part);
+                    self.drop_unused(|copy| copy.is_none());
+                    return bytes;
+                }
+            };
+            // Looked at after the copy was made: should it have been saved in between, a part of it has another
+            // hash than is asked for, and it is copied again.
+            match readable
+                .ok()
+                .filter(|_| bytes.is_some())
+                .and_then(|c| Some((c, now()?)))
+            {
+                Some((readable, now)) => {
+                    *kept = Some(KeptCopy {
+                        size: now.size,
+                        mtime: now.mtime_ms,
+                        readable,
+                        made: self.made.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                        used: std::time::Instant::now(),
+                    });
+                    self.make_room(now.size);
+                    drop(kept);
+                    self.watch();
+                }
+                None => {
+                    drop(kept);
+                    self.drop_unused(|copy| copy.is_none());
+                }
+            }
+            return bytes;
+        }
+    }
+
+    /// Forgets the files nobody reads now that `goes` says so of.
+    fn drop_unused(&self, goes: impl Fn(Option<&KeptCopy>) -> bool) {
+        self.files().retain(|_, file| match file.try_lock() {
+            Ok(copy) => !goes(copy.as_ref()),
+            Err(_) => true,
+        });
+    }
+
+    /// The copies used longest ago go, until the others fit beside one of `size`.
+    fn make_room(&self, size: u64) {
+        let mut others: Vec<(std::time::Instant, u64)> = Vec::new();
+        for file in self.files().values() {
+            others.extend(
+                file.try_lock()
+                    .ok()
+                    .and_then(|c| c.as_ref().map(|c| (c.used, c.size))),
+            );
+        }
+        others.sort_by_key(|(used, _)| std::cmp::Reverse(*used));
+        let mut room = COPIES_ROOM.saturating_sub(size);
+        for (used, size) in others {
+            match room.checked_sub(size) {
+                Some(rest) => room = rest,
+                None => return self.drop_unused(|copy| copy.is_some_and(|c| c.used <= used)),
+            }
+        }
+    }
+
+    /// Deletes each copy once no part was asked for in a while.
+    fn watch(self: &Arc<Self>) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return self.drop_unused(|_| true);
+        };
+        if self.watched.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let (me, stays) = (Arc::downgrade(self), self.stays);
+        rt.spawn(async move {
+            loop {
+                tokio::time::sleep(stays / 2).await;
+                let Some(me) = me.upgrade() else { return };
+                me.drop_unused(|copy| copy.is_none_or(|c| c.used.elapsed() >= stays));
+                // Under the lock a new one is put in with: it is either seen here or starts another task.
+                let files = me.files();
+                if files.is_empty() {
+                    me.watched.store(false, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+            }
+        });
+    }
 }
 
 /// Chunks of the pair's local files, as the store's chunk table places them.
@@ -4248,6 +4477,33 @@ impl ChunkSource for StoreChunks {
     }
 }
 
+/// Whether a folder's own conditions (only on Wi-Fi, while charging) keep it from the other devices now.
+pub trait Holding: Send + Sync {
+    /// Asked before each answer that has something of `pair` in it.
+    fn holds(&self, pair: &Pair, peer: DeviceId) -> bool;
+    /// A part of one of its files was sent.
+    fn sent(&self, _pair_id: &str) {}
+}
+
+/// What this device answers a request for a folder's files with.
+enum Gives {
+    Files(Box<Pair>),
+    /// Nothing: the folder waits here for its first preview.
+    WaitsForPreview,
+    /// Nothing for now: its conditions don't hold.
+    WaitsForConditions(Box<Pair>),
+}
+
+impl Gives {
+    /// The pair, for a request that only makes sense after the index was given.
+    fn files(self) -> PeerResult<Pair> {
+        match self {
+            Gives::Files(pair) => Ok(*pair),
+            Gives::WaitsForPreview | Gives::WaitsForConditions(_) => Err(PeerError::Gone),
+        }
+    }
+}
+
 /// Opens a pair's local folder.
 type OpenFolder = dyn Fn(&Pair) -> Result<Arc<dyn LocalFs>> + Send + Sync;
 
@@ -4267,6 +4523,9 @@ pub struct DeviceService {
     refusals_changed: Arc<std::sync::atomic::AtomicBool>,
     /// What the other devices fetch and have.
     runs: DeviceRuns,
+    copies: Arc<KeptCopies>,
+    /// Without it nothing holds a folder.
+    holding: Option<Arc<dyn Holding>>,
 }
 
 /// What is in the folders offered before their first sync, when there is no index to ask, by pair
@@ -4342,6 +4601,8 @@ impl DeviceService {
             refused: Arc::default(),
             refusals_changed: Arc::default(),
             runs: DeviceRuns::default(),
+            copies: KeptCopies::new(COPY_STAYS),
+            holding: None,
         }
     }
 
@@ -4355,6 +4616,18 @@ impl DeviceService {
     /// again whether it still goes a way its folder takes.
     pub fn with_saves(mut self, saved: Arc<tokio::sync::watch::Sender<()>>) -> Self {
         self.saved = saved;
+        self
+    }
+
+    /// Keeps a file's copy for `stays` after the last part sent of it (tests; [`COPY_STAYS`] otherwise).
+    pub fn with_copies_for(mut self, stays: std::time::Duration) -> Self {
+        self.copies = KeptCopies::new(stays);
+        self
+    }
+
+    /// Asks `holding` before anything of a folder is given to another device.
+    pub fn with_holding(mut self, holding: Arc<dyn Holding>) -> Self {
+        self.holding = Some(holding);
         self
     }
 
@@ -4399,6 +4672,8 @@ impl DeviceService {
             refused: self.refused.clone(),
             refusals_changed: self.refusals_changed.clone(),
             runs: self.runs.clone(),
+            copies: self.copies.clone(),
+            holding: self.holding.clone(),
         }
     }
 
@@ -4500,17 +4775,27 @@ impl DeviceService {
         Ok(pair)
     }
 
-    /// [`DeviceService::pair`] for a request for the files themselves: `None` while the pair waits
+    /// [`DeviceService::pair`] for a request for the files themselves: nothing while the pair waits
     /// for its preview. It is still listed and offered then, but nothing of it leaves this device,
     /// also when it has an index from an earlier share. Once the person starts it the hold can stay
     /// a while longer, until a Drive run gets past its plan; this device takes files then, so it
-    /// gives them too. A pair whose Drive side alone waits goes on giving them.
-    fn started(&self, share: ShareId, peer: DeviceId) -> PeerResult<Option<Pair>> {
+    /// gives them too. A pair whose Drive side alone waits goes on giving them. Nothing leaves it either
+    /// while its own conditions hold its runs: another device's fetching uses the same network and battery.
+    fn started(&self, share: ShareId, peer: DeviceId) -> PeerResult<Gives> {
         let pair = self.pair(share, peer)?;
         if self.refused().remove(&(pair.id.clone(), peer)).is_some() {
             self.note_refusals_changed();
         }
-        Ok((!pair.status.waits_for_preview()).then_some(pair))
+        if pair.status.waits_for_preview() {
+            return Ok(Gives::WaitsForPreview);
+        }
+        let pair = Box::new(pair);
+        Ok(
+            match self.holding.as_ref().is_some_and(|h| h.holds(&pair, peer)) {
+                true => Gives::WaitsForConditions(pair),
+                false => Gives::Files(pair),
+            },
+        )
     }
 }
 
@@ -4568,14 +4853,31 @@ impl PeerService for DeviceService {
         since: u64,
         limit: usize,
     ) -> PeerResult<IndexPage> {
-        let Some(pair) = self.started(pair, peer)? else {
-            return Ok(IndexPage {
-                entries: Vec::new(),
-                next_since: since,
-                more: false,
-                waits_for_preview: true,
-                asked: Vec::new(),
-            });
+        let nothing = IndexPage {
+            entries: Vec::new(),
+            next_since: since,
+            more: false,
+            waits_for_preview: false,
+            waits_for_conditions: false,
+            asked: Vec::new(),
+        };
+        let pair = match self.started(pair, peer)? {
+            Gives::Files(pair) => pair,
+            // A list it is in the middle of ends as it began: half of one can have a file that moved as
+            // deleted, and not where it went.
+            Gives::WaitsForConditions(pair) if self.runs.reads_on(&pair.id, peer, since) => pair,
+            Gives::WaitsForPreview => {
+                return Ok(IndexPage {
+                    waits_for_preview: true,
+                    ..nothing
+                });
+            }
+            Gives::WaitsForConditions(_) => {
+                return Ok(IndexPage {
+                    waits_for_conditions: true,
+                    ..nothing
+                });
+            }
         };
         let failed = |e: wasl_store::StoreError| PeerError::Remote(e.to_string());
         let (rows, more, next_since, asked) = {
@@ -4594,6 +4896,7 @@ impl PeerService for DeviceService {
             next_since,
             more,
             waits_for_preview: false,
+            waits_for_conditions: false,
             asked,
         })
     }
@@ -4605,7 +4908,7 @@ impl PeerService for DeviceService {
         key: &str,
         blake3: Hash,
     ) -> PeerResult<ChunkList> {
-        let pair = self.started(pair, peer)?.ok_or(PeerError::Gone)?;
+        let pair = self.started(pair, peer)?.files()?;
         let bytes = self
             .store
             .lock()
@@ -4616,7 +4919,7 @@ impl PeerService for DeviceService {
     }
 
     async fn chunk(&self, peer: DeviceId, pair: ShareId, hash: Hash) -> PeerResult<Vec<u8>> {
-        let pair = self.started(pair, peer)?.ok_or(PeerError::Gone)?;
+        let pair = self.started(pair, peer)?.files()?;
         let _sending = self.runs.sends(&pair.id, peer);
         let fs = (self.local_fs)(&pair).map_err(|e| PeerError::Remote(e.to_string()))?;
         let rows = self
@@ -4624,6 +4927,7 @@ impl PeerService for DeviceService {
             .lock()
             .locate_chunks(&pair.id, &hash)
             .map_err(|e| PeerError::Remote(e.to_string()))?;
+        let (copies, pair_id) = (self.copies.clone(), pair.id.clone());
         let found = tokio::task::spawn_blocking(move || {
             for r in rows {
                 let at = ChunkLocation {
@@ -4632,9 +4936,7 @@ impl PeerService for DeviceService {
                     len: u32::try_from(r.len).unwrap_or(u32::MAX),
                 };
                 // The file may have changed since it was chunked: send only what still matches.
-                if let Ok(bytes) = read_at(fs.as_ref(), &at)
-                    && *blake3::hash(&bytes).as_bytes() == hash
-                {
+                if let Some(bytes) = copies.read(fs.as_ref(), &pair_id, &at, &hash) {
                     return Ok(bytes);
                 }
             }
@@ -4644,6 +4946,9 @@ impl PeerService for DeviceService {
         .map_err(|e| PeerError::Remote(e.to_string()))??;
         let limit = self.store.lock().upload_limiter();
         limit.acquire(found.len()).await;
+        if let Some(h) = &self.holding {
+            h.sent(&pair.id);
+        }
         Ok(found)
     }
 
@@ -4747,6 +5052,14 @@ struct Judged {
     said: Vec<String>,
     /// Files of this part whose content is here under another name.
     came: Vec<String>,
+    /// The device stopped giving its list before all of it was counted: the rest here says nothing.
+    waits: bool,
+}
+
+/// Whether the device gives nothing of the folder for now. Such a page has no entries, which doesn't mean
+/// that there are none.
+fn waits_there(page: &IndexPage) -> bool {
+    page.waits_for_preview || page.waits_for_conditions
 }
 
 /// The deletions on `page` that a person agreed to.

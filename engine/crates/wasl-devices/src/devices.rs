@@ -37,7 +37,7 @@ use futures_util::StreamExt;
 use futures_util::stream::{self, FuturesUnordered};
 use tokio::sync::mpsc;
 use wasl_chunk::{ChunkList, Hash};
-use wasl_core::conditions::{DeviceState, blocker};
+use wasl_core::conditions::{Blocker, DeviceState, blocker};
 use wasl_core::{ErrorKind, FindBy, PlanSummary, RunStatus};
 use wasl_engine::{
     CONDITIONS_MESSAGE, Clock, DeletionReview, DeviceService, DeviceSync, Discovery, EngineError, Phase,
@@ -291,6 +291,119 @@ const PREVIEW_CUTS: u32 = 3;
 /// moment later, a connection breaks, there was more than one run reads): the folder's conditions
 /// don't hold those either. Counted from the press, and again from each such run that got further.
 const ASKED_FOR: Duration = Duration::from_secs(300);
+
+/// How long what the platform said about this device stands for the requests of other devices: they ask
+/// for each part of a file.
+const STATE_STANDS: Duration = Duration::from_secs(1);
+
+/// Whether a folder's conditions hold it now: for this device's own runs, and for what the other devices
+/// fetch from it.
+struct Conditions {
+    store: SharedStore,
+    /// What the platform knows about this device now ([`Devices::set_device_state`]).
+    state: Mutex<Option<StateNow>>,
+    last: Mutex<Option<(tokio::time::Instant, DeviceState)>>,
+    /// Folders whose person pressed "Sync now", and when that last got further: the other devices fetch
+    /// what it brought, for [`ASKED_FOR`] after that.
+    by_hand: Mutex<HashMap<String, tokio::time::Instant>>,
+    /// Who was refused a folder, and hasn't been told yet that it can have it.
+    refused: Mutex<HashSet<(String, DeviceId)>>,
+}
+
+impl Conditions {
+    fn new(store: SharedStore) -> Self {
+        Self {
+            store,
+            state: Mutex::default(),
+            last: Mutex::default(),
+            by_hand: Mutex::default(),
+            refused: Mutex::default(),
+        }
+    }
+
+    /// Where this device stands; None when nothing says so, as on a desktop.
+    fn now(&self) -> Option<DeviceState> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
+        let now = state();
+        let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        *last = Some((tokio::time::Instant::now(), now.clone()));
+        Some(now)
+    }
+
+    /// [`Conditions::now`], or what it was a moment ago.
+    fn lately(&self) -> Option<DeviceState> {
+        let last = self.last.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        match last.filter(|(at, _)| at.elapsed() < STATE_STANDS) {
+            Some((_, state)) => Some(state),
+            None => self.now(),
+        }
+    }
+
+    fn note_by_hand(&self, pair_id: &str, on: bool) {
+        let mut by_hand = self.by_hand.lock().unwrap_or_else(|p| p.into_inner());
+        match on {
+            true => by_hand.insert(pair_id.to_owned(), tokio::time::Instant::now()),
+            false => by_hand.remove(pair_id),
+        };
+    }
+
+    /// `peer` heard that it can have the folder: refused again, it is told again.
+    fn told(&self, pair_id: &str, peer: DeviceId) {
+        let mut refused = self.refused.lock().unwrap_or_else(|p| p.into_inner());
+        refused.remove(&(pair_id.to_owned(), peer));
+    }
+
+    /// Whether the other devices get nothing of `pair` now.
+    fn keeps(&self, pair: &Pair) -> bool {
+        let by_hand = {
+            let by_hand = self.by_hand.lock().unwrap_or_else(|p| p.into_inner());
+            by_hand.get(&pair.id).is_some_and(|at| at.elapsed() < ASKED_FOR)
+        };
+        !by_hand
+            && self.lately().is_some_and(|now| {
+                let why = held_by(pair, &now);
+                // Android doesn't always tell an app in the background which Wi-Fi it is on. The folder's
+                // own runs wait then; the others would be kept out for as long as nobody opens the app.
+                let unknown = now.ssid.as_deref().is_none_or(|s| s.trim().is_empty());
+                why.is_some_and(|w| !(unknown && w == Blocker::WifiNotAllowed))
+            })
+    }
+}
+
+/// The condition of `pair` that isn't met. Only having no internet connection holds nothing here: the
+/// devices may be on this network, and one that can't be reached is waited for anyway.
+fn held_by(pair: &Pair, now: &DeviceState) -> Option<Blocker> {
+    let state = DeviceState {
+        online: true,
+        ..now.clone()
+    };
+    blocker(&pair.conditions, &state, false)
+}
+
+impl wasl_engine::Holding for Conditions {
+    /// One that is refused is told once it can have the folder, also after a restart
+    /// ([`Devices::tell_news`]).
+    fn holds(&self, pair: &Pair, peer: DeviceId) -> bool {
+        let refused = || self.refused.lock().unwrap_or_else(|p| p.into_inner());
+        let who = (pair.id.clone(), peer);
+        if !self.keeps(pair) {
+            refused().remove(&who);
+            return false;
+        }
+        if refused().insert(who) {
+            let _ = self.store.lock().note_news_for(&pair.id, &peer.to_string());
+        }
+        true
+    }
+
+    /// What was begun by hand goes on for as long as it takes.
+    fn sent(&self, pair_id: &str) {
+        let mut by_hand = self.by_hand.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(at) = by_hand.get_mut(pair_id).filter(|at| at.elapsed() < ASKED_FOR) {
+            *at = tokio::time::Instant::now();
+        }
+    }
+}
 
 /// A pair's place in `Devices::running`, freed when dropped.
 struct RunningPlace<'a> {
@@ -556,8 +669,8 @@ pub struct Devices {
     /// Shared with the engine ([`Devices::set_pair_locks`]), so a device run and a Drive run of
     /// one pair never overlap (wasl#20).
     pair_locks: Mutex<wasl_engine::PairLocks>,
-    /// What the platform knows about this device now ([`Devices::set_device_state`]).
-    device_state: Mutex<Option<StateNow>>,
+    /// Whether a folder's conditions hold it now, for its runs and for what the other devices fetch.
+    conditions: Arc<Conditions>,
     running: Mutex<HashSet<String>>,
     /// Folders asked for during their run: each runs once more after it.
     again: Mutex<HashSet<String>>,
@@ -588,6 +701,8 @@ pub struct Devices {
     without: Noted,
     /// Members that have a folder and give nothing of it: it waits there for its first preview.
     unstarted: Noted,
+    /// Members that give nothing of a folder for now: its conditions there don't hold.
+    held_there: Noted,
     /// Members that said they removed this device ([`Devices::heard_removed`]).
     removed_by: Mutex<HashSet<DeviceId>>,
     /// This device is on a metered network (mobile data): ask peers to compress harder.
@@ -718,6 +833,7 @@ impl Devices {
         let (looks, looked) = mpsc::unbounded_channel();
         let (came, arrivals) = mpsc::unbounded_channel();
         let look = looks.clone();
+        let conditions = Arc::new(Conditions::new(store.clone()));
         let service = DeviceService::new(
             store.clone(),
             move |p| folders(p),
@@ -735,7 +851,8 @@ impl Devices {
             },
         )
         .with_nets(cfg.nets.clone())
-        .with_saves(saved.clone());
+        .with_saves(saved.clone())
+        .with_holding(conditions.clone());
         let service = Arc::new(service);
         let told = on_change.clone();
         service.runs().on_change(Arc::new(move || {
@@ -768,6 +885,7 @@ impl Devices {
             refused_by: Mutex::default(),
             without: without.clone(),
             unstarted: Noted::default(),
+            held_there: Noted::default(),
             key,
             default_name: default_name.to_owned(),
             rt,
@@ -786,7 +904,7 @@ impl Devices {
             store,
             open_folder,
             pair_locks: Mutex::new(wasl_engine::PairLocks::default()),
-            device_state: Mutex::new(None),
+            conditions,
             running: Mutex::new(HashSet::new()),
             again: Mutex::new(HashSet::new()),
             asked: Mutex::new(HashMap::new()),
@@ -857,32 +975,25 @@ impl Devices {
     }
 
     /// Takes what says where this device stands now (its network, charger and battery): an automatic
-    /// run waits for the folder's conditions by it, as one with Drive does. Without it nothing holds a
-    /// run, as on a desktop. Call before the first run.
+    /// run waits for the folder's conditions by it, as one with Drive does, and nothing of the folder is
+    /// given to another device meanwhile. Without it nothing holds a folder, as on a desktop. Call before
+    /// the first run.
     pub fn set_device_state(&self, now: impl Fn() -> DeviceState + Send + Sync + 'static) {
-        *self.device_state.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(now));
+        let c = &self.conditions;
+        *c.state.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(now));
+        *c.last.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// The outcome of a run that `pair`'s conditions hold now (SRS FR-P4), by the rule Drive runs
-    /// follow: the person's own start goes on. Only having no internet connection holds nothing here:
-    /// the devices may be on this network, and one that can't be reached is waited for anyway.
+    /// follow: the person's own start goes on.
     fn held_by_conditions(&self, pair: &Pair, trigger: Trigger) -> Option<RunOutcome> {
         if trigger.manual() || self.asked_lately(&pair.id) {
             return None;
         }
-        let now = self
-            .device_state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()?;
-        let now = now();
-        let state = DeviceState {
-            online: true,
-            ..now.clone()
-        };
+        let now = self.conditions.now()?;
         // As saved: the person may have changed them since the caller loaded the pair.
         let pair = self.as_saved(pair);
-        blocker(&pair.conditions, &state, false)?;
+        held_by(&pair, &now)?;
         // Named as the folder's status names it: no connection at all comes first there.
         let why = blocker(&pair.conditions, &now, false);
         let mut held = outcome(RunStatus::Skipped, Some(CONDITIONS_MESSAGE.into()));
@@ -900,6 +1011,7 @@ impl Devices {
     }
 
     fn note_asked(&self, pair_id: &str) {
+        self.conditions.note_by_hand(pair_id, true);
         let now = tokio::time::Instant::now();
         self.asked
             .lock()
@@ -1365,8 +1477,29 @@ impl Devices {
                         })
                 });
                 let other_way = pair.as_ref().and_then(|p| self.other_way(p, &peers));
-                let status = wasl_proto::with_peers(status, peers, only_devices, lang);
+                // Waited for only if it is known to have the folder, or nothing is known of it: one that said it
+                // doesn't sync it won't when it is back (#198).
+                let (having, without): (Vec<_>, Vec<_>) =
+                    (peers.iter().cloned()).partition(|p| !self.is_without(&status.pair_id, p));
+                let waits_for = if having.is_empty() { without } else { having };
+                let mut status = wasl_proto::with_peers(status, waits_for, only_devices, lang);
+                status.peers.clone_from(&peers);
                 let status = match pair {
+                    // Kept to the home network with its devices found in any way: nothing of it goes over the
+                    // internet, however well they are connected there.
+                    Some(p) if p.find_by.is_automatic() && p.reach == wasl_core::Reach::Lan => {
+                        let near = |d: &FolderPeer| {
+                            DeviceId::parse(&d.device_id).is_ok_and(|id| self.link_for(id, &p).is_some())
+                        };
+                        let far = peers
+                            .iter()
+                            .any(|d| there.iter().any(|id| id.to_string() == d.device_id));
+                        let reached = !far || peers.iter().any(near);
+                        let home = wasl_core::FindBy::HomeNetwork;
+                        let mut status = wasl_proto::with_route(status, home, reached, only_devices, lang);
+                        status.find_by = p.find_by;
+                        status
+                    }
                     Some(p) => wasl_proto::with_route(status, p.find_by, reached, only_devices, lang),
                     None => status,
                 };
@@ -1385,9 +1518,21 @@ impl Devices {
                 let status = wasl_proto::with_not_there(status, without.as_deref(), only_devices, lang);
                 let status =
                     wasl_proto::with_not_started_there(status, unstarted.as_deref(), only_devices, lang);
+                let held = self.held_at(&status, &there);
+                let status = wasl_proto::with_held_there(status, held.as_deref(), only_devices, lang);
                 self.with_what_they_have(status, &there, only_devices, lang)
             })
             .collect()
+    }
+
+    /// Whether `peer` said that it doesn't sync the folder with this device.
+    fn is_without(&self, pair_id: &str, peer: &FolderPeer) -> bool {
+        let share = self.store.lock().share_id(pair_id).ok().flatten();
+        let share = share.and_then(|s| ShareId::from_hex(&s));
+        let id = DeviceId::parse(&peer.device_id).ok();
+        share
+            .zip(id)
+            .is_some_and(|(share, id)| self.without.contains(share, id))
     }
 
     /// When none of the folder's devices gives anything of it, one of them: by name the first, when every one said
@@ -1407,6 +1552,17 @@ impl Devices {
         }
         let first = having.peek().map(|p| p.name.clone());
         (None, first.filter(|_| having.all(|p| is(&self.unstarted, p))))
+    }
+
+    /// The first of the folder's devices that are `there` and give nothing of it for now, by name.
+    fn held_at(&self, status: &FolderStatus, there: &[DeviceId]) -> Option<String> {
+        let share = self.store.lock().share_id(&status.pair_id).ok().flatten();
+        let share = ShareId::from_hex(&share?)?;
+        let held = status.peers.iter().find(|p| {
+            DeviceId::parse(&p.device_id)
+                .is_ok_and(|id| there.contains(&id) && self.held_there.contains(share, id))
+        });
+        held.map(|p| p.name.clone())
     }
 
     /// Adds which of the devices that are `there` are fetching from this one, and which don't have
@@ -2221,7 +2377,15 @@ impl Devices {
     /// folder's files goes over the usual one, and the device reads as offline without it. With the
     /// group locked, so that a removal finds the connection in one place or the other.
     fn promote(&self) {
+        if self.promote_quietly() {
+            self.changed();
+        }
+    }
+
+    /// [`Devices::promote`]. True if a device is connected again by it.
+    fn promote_quietly(&self) -> bool {
         let _g = self.group();
+        let mut any = false;
         let mut routed = self.routed();
         routed.retain(|(l, _)| l.is_open());
         let mut links = self.links();
@@ -2233,8 +2397,10 @@ impl Devices {
             }
             links.insert(id, link.clone());
             paths.insert(id, *path);
+            any = true;
             false
         });
+        any
     }
 
     /// Closes further connections whose way no folder asks for any more.
@@ -2557,7 +2723,19 @@ impl Devices {
     /// on it, which pairs kept to the home network need. `None`, with `link` closed, if the device
     /// is not a member. Checked and kept with the group locked, so a removal taking effect
     /// meanwhile cannot leave the link open.
+    ///
+    /// Tells the app when this is what makes the device connected (#218): not for a further connection, nor
+    /// for one that takes another's place. With no lock held, as the app reads the devices then.
     async fn keep_link(&self, link: &QuicLink, path: LinkPath) -> Option<QuicLink> {
+        let (kept, first) = self.keep_link_quietly(link, path).await?;
+        if first {
+            self.changed();
+        }
+        Some(kept)
+    }
+
+    /// [`Devices::keep_link`], and whether the device had no connection before.
+    async fn keep_link_quietly(&self, link: &QuicLink, path: LinkPath) -> Option<(QuicLink, bool)> {
         let id = link.peer();
         let current = || self.links().get(&id).filter(|l| l.is_open()).cloned();
         loop {
@@ -2585,10 +2763,11 @@ impl Devices {
             }
             self.addresses.linked(id);
             self.addresses.found(id);
+            let first = old.is_none();
             if let Some(old) = old.filter(|_| stays) {
                 self.keep_for_folders(link, path);
                 self.note_seen(&g, id);
-                return Some(old);
+                return Some((old, false));
             }
             self.set_path(id, path);
             self.tune(link, path);
@@ -2600,7 +2779,7 @@ impl Devices {
                 self.addresses.note_worked(id, link.remote_addr());
             }
             self.watch_link(link);
-            return Some(link.clone());
+            return Some((link.clone(), first));
         }
     }
 
@@ -2934,6 +3113,7 @@ impl Devices {
     /// A stopped run's outcome. An answer it didn't come to ends with it: the question is there again, and
     /// no later run deletes anything for a yes the person took back.
     fn stopped(&self, pair: &Pair) -> RunOutcome {
+        self.conditions.note_by_hand(&pair.id, false);
         let s = self.store.lock();
         if s.take_answers_back(&pair.id).unwrap_or(false) {
             let _ = wasl_engine::settle_stop(&s, pair, &PlanSummary::default(), SystemClock.now_ms());
@@ -3437,7 +3617,16 @@ impl Devices {
         let held_here = status.is_some_and(|s| s.hold_for_preview && !s.approve_once);
         if files > 0 || !waiting.is_empty() {
             for m in self.members().iter() {
-                let note = if waiting.contains(&m.id) && files == 0 {
+                let note = if waiting.contains(&m.id) && self.held_there.contains(share, m.id) {
+                    Note::new(
+                        "wait.conditions_there",
+                        Values::default().device(&m.name),
+                        format!(
+                            "{} waits until this folder's conditions there are met, such as Wi-Fi or charging, so its files aren't listed here yet.",
+                            m.name
+                        ),
+                    )
+                } else if waiting.contains(&m.id) && files == 0 {
                     Note::new(
                         "wait.not_started_there",
                         Values::default().device(&m.name),
@@ -3705,15 +3894,16 @@ impl Devices {
                 };
                 break;
             }
+            let gave = !matches!(&pulled, Ok(r) if r.waits_there);
             // Names that clash wait for a person, and don't run the folder at every connection.
-            let clean = matches!(&pulled, Ok(r) if !r.truncated && r.deferred == r.held);
+            let clean = gave && matches!(&pulled, Ok(r) if !r.truncated && r.deferred == r.held);
             if clean {
                 read();
             }
             // Broken off: read again as soon as there is a connection to it, not a while later. So is one that
-            // waits for its preview there, or a restart here would forget that nothing of it was read.
+            // waits there, for its preview or its conditions, or a restart here would forget that nothing of it was read.
             let cut_short = !clean && (pulled.is_err() || !link.link.is_open());
-            if cut_short || self.unstarted.contains(share, peer) {
+            if cut_short || !gave {
                 keep_about(&self.group(), &self.store, peer, |s| {
                     let _ = s.note_news_from(&pair.id, &from);
                 });
@@ -4059,13 +4249,12 @@ impl PeerLink for RunLink<'_> {
             .unless_left(self.link.changes_since(pair, since, limit))
             .await;
         self.failed.fetch_or(page.is_err(), Ordering::Relaxed);
-        if let Ok(page) = &page
-            && self
-                .devices
-                .unstarted
-                .note(pair, self.link.peer(), page.waits_for_preview)
-        {
-            self.devices.changed();
+        if let Ok(page) = &page {
+            let (d, peer) = (self.devices, self.link.peer());
+            let unstarted = d.unstarted.note(pair, peer, page.waits_for_preview);
+            if d.held_there.note(pair, peer, page.waits_for_conditions) || unstarted {
+                d.changed();
+            }
         }
         page
     }

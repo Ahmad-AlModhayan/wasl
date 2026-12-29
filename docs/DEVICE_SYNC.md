@@ -180,6 +180,12 @@ file version carries a **version vector** (FR-C4): a map from an index's short I
 - **The version that wins is announced again.** A device whose version wins changes nothing, but
   gives its entry a new `seq`, so the device whose version lost reads it once more. It may have read
   past it while its own version still won, and then replaced or deleted that version.
+- **A deletion that loses to an edit is forgotten**, not merged, when the edit came from what was deleted:
+  the device takes the edit's version as it is. Merged, the file could not be deleted where it was edited
+  before that device had read of the merge: the deletion seemed not to know the file, and it came back
+  (#126). To keep two versions one device makes of a file apart, its counter then goes by the index's `seq`;
+  a deletion has just one more than what it deleted, which is how the others tell what that was. An earlier
+  release still merges, and the devices end the same with one in the group.
 - **Folders.** An edit wins over a deletion, so an edited file brings the folders it is in back on
   every device; the rest of the folder stays deleted. A deleted folder that still holds
   something on one device stays, as a version made after the deletion, and is judged only when
@@ -281,7 +287,8 @@ would empty a folder that was synced before, asks once before it does. The limit
   shown after the first has its answer. An answer ends with the run it was given for: a stop or
   a pause before that run carried it out puts the question back, about what is left of it. A run that is cut
   short otherwise (the folder's drive is unplugged, the connection breaks, a program has a file open) keeps
-  the yes for those files, and the next run goes on with it.
+  the yes for those files, and the next run goes on with it. A file that is put back on the other device
+  meanwhile leaves the yes, and one that waits for Drive ends when the way the folder syncs is changed.
 - **Which stop the person saw.** Each stop has an id made from its files (`stop_id`, on the review and on the
   stored stop), and an app sends it back with the answer. If the stop is another one by now, nothing is
   approved or restored, and the answer is `refused.stop_changed`. An app that sends none (0.5.0) answers the
@@ -639,6 +646,18 @@ files are then not counted as to be sent: the preview says how many here aren't 
 (`not_compared`, `wait.not_compared_yet`), and the folder can be started on either device first. Once
 it is started here, only the other one is left to start (`wait.start_on_that_device`).
 Names that differ only in case or accents are one name (ADR-0004): they are listed and held.
+
+A folder's conditions (only on Wi-Fi, while charging) hold what other devices fetch from it as well as this
+device's own runs (FR-P4). While they aren't met the index page is empty and says so (`waits_for_conditions`,
+left out otherwise), and a part of a file reads as gone, so the rest of a file on its way waits. A list that
+was begun is given to its end. The other device's status is `folder.held_there` and its preview says
+`wait.conditions_there`; one from before the field reads an empty page as no news. With either field on a page,
+whichever of the list it is, nothing of that reading counts: how far the device was read, a question about its
+deletions and the answer to it stay as they are, and the list is read again from there. Whoever was refused is
+written down as still to be told, and hears so as soon as the conditions are met. **Sync now** on the device
+with the conditions opens the folder to the others for five minutes, and for as long as they go on fetching.
+A Wi-Fi whose name the system doesn't tell (Android, in the background) holds this device's own runs of a folder
+for some networks only, and not what the others fetch: only a network known to be another one does that.
 A folder that will stay, because something in it is edited or left out, isn't listed as deleted.
 
 Its notes and reasons are catalogue entries, in English and Arabic. A `wait.*` key is something to

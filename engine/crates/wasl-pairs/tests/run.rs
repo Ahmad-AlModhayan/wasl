@@ -267,6 +267,10 @@ async fn news_during_an_automatic_run_waits_when_the_phone_left_its_wifi() {
 fn leaves_wifi(a: &Node) {
     let mut s = a.env.state.lock().unwrap();
     (s.wifi, s.metered) = (false, true);
+    drop(s);
+    // What the platform said a moment ago doesn't stand.
+    let env = a.env.clone();
+    a.devices.set_device_state(move || env.device_state());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -287,6 +291,94 @@ async fn an_automatic_run_waits_for_the_folders_conditions_with_devices_too() {
         let r = a.run(Trigger::Manual).await;
         assert!(a.has("theirs.txt"), "{route:?}: Sync now goes on: {r:?}");
     }
+}
+
+/// Waits for `f`: what the platform says of a device stands for a second there.
+async fn soon(what: &str, f: impl AsyncFn() -> bool) {
+    for _ in 0..100 {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("never: {what}");
+}
+
+/// What the other device's person reads of the folder there.
+fn told(n: &Node) -> wasl_proto::FolderStatus {
+    let statuses = n
+        .engine
+        .folder_statuses(Lang::En, &|_| None, &mut |_| ())
+        .unwrap();
+    n.devices.with_peers(statuses, Lang::En).remove(0)
+}
+
+/// wasl#216: the conditions hold what another device fetches too, not only this device's own runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_folder_gives_nothing_to_another_device_and_goes_on_by_itself() {
+    let a = node("Phone", Route::Devices);
+    let peer = with_a_peer(&a).await;
+    std::fs::write(a.root.join("first.txt"), b"on wifi").unwrap();
+    a.run(Trigger::Instant).await;
+    peer.run(Trigger::Instant).await;
+    assert!(peer.has("first.txt") && a.has("theirs.txt"));
+    assert_eq!(FolderState::Synced, told(&peer).state, "{:?}", told(&peer));
+
+    // Known to the phone, and not fetched yet when it leaves its Wi-Fi.
+    std::fs::write(a.root.join("mine.txt"), b"mine").unwrap();
+    std::fs::remove_file(a.root.join("first.txt")).unwrap();
+    a.run(Trigger::Instant).await;
+    leaves_wifi(&a);
+    let r = peer.run(Trigger::Manual).await;
+    assert_eq!(RunStatus::Success, r.outcome.status, "no failure: {r:?}");
+    assert!(!peer.has("mine.txt"), "nothing comes over mobile data");
+    assert!(
+        peer.has("first.txt") && peer.has("theirs.txt"),
+        "nothing is deleted"
+    );
+    let status = told(&peer);
+    assert_eq!(FolderState::Waiting, status.state, "{status:?}");
+    assert_eq!("folder.held_there", status.words.key, "{status:?}");
+    assert_eq!(Some("Phone"), status.words.values.device.as_deref());
+
+    // Back on Wi-Fi: the phone's next automatic run tells the laptop, which goes on.
+    let news = || peer.store.lock().news_from(&a.devices.id().to_string()).unwrap();
+    let before = news();
+    a.env.state.lock().unwrap().wifi = true;
+    soon("the laptop is told", async || {
+        a.run(Trigger::Instant).await;
+        news() != before
+    })
+    .await;
+    peer.run(Trigger::Instant).await;
+    assert!(peer.has("mine.txt") && !peer.has("first.txt"));
+    assert_eq!(FolderState::Synced, told(&peer).state, "{:?}", told(&peer));
+}
+
+/// "Sync now" on the device with the conditions: the others fetch what it brought.
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_now_gives_a_held_folder_to_the_other_devices() {
+    let a = node("Phone", Route::Devices);
+    let peer = with_a_peer(&a).await;
+    leaves_wifi(&a);
+    std::fs::write(a.root.join("mine.txt"), b"mine").unwrap();
+    a.run(Trigger::Instant).await;
+    peer.run(Trigger::Instant).await;
+    assert!(!peer.has("mine.txt"));
+    a.run(Trigger::Manual).await;
+    peer.run(Trigger::Instant).await;
+    assert!(peer.has("mine.txt"), "{:?}", told(&peer));
+}
+
+/// A preview says why the other device's files aren't in it, and never that it has none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_says_that_the_other_device_waits_for_its_conditions() {
+    let a = node("Phone", Route::Devices);
+    let peer = with_a_peer(&a).await;
+    leaves_wifi(&a);
+    let preview = peer.devices.preview(&peer.saved()).await.unwrap();
+    let keys: Vec<&str> = preview.note_words.iter().map(|w| w.key.as_str()).collect();
+    assert_eq!(vec!["wait.conditions_there"], keys, "{:?}", preview.notes);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -651,13 +743,18 @@ async fn a_start_that_was_stopped_agrees_to_no_later_deletions() {
 
 /// Two devices with the same 100 files, `f0.txt` to `f99.txt`; both have run.
 async fn a_hundred(route: Route) -> (Arc<Node>, Node) {
+    a_hundred_by(route, Trigger::Manual).await
+}
+
+/// [`a_hundred`], with what started the first one's runs.
+async fn a_hundred_by(route: Route, trigger: Trigger) -> (Arc<Node>, Node) {
     let a = Arc::new(node("Phone", route));
     for i in 0..100 {
         std::fs::write(a.root.join(format!("f{i}.txt")), format!("file {i}")).unwrap();
     }
-    a.run(Trigger::Manual).await;
+    a.run(trigger).await;
     let peer = with_a_peer(&a).await;
-    a.run(Trigger::Manual).await;
+    a.run(trigger).await;
     peer.run(Trigger::Manual).await;
     assert_eq!((101, 101), (count(&a), count(&peer)));
     (a, peer)
@@ -967,4 +1064,158 @@ async fn a_removed_device_leaves_no_question_that_does_something() {
     assert_eq!(vec!["folder.device_removed"], a.asks());
     peer.run(Trigger::Manual).await;
     assert_eq!(101, count(&peer));
+}
+
+/// The phone gives nothing of its folder for now: it left its Wi-Fi, or waits for its preview.
+fn gives(phone: &Node, by_preview: bool, on: bool) {
+    if by_preview {
+        phone.change(|p| p.status.hold_for_preview = !on);
+        return;
+    }
+    let mut s = phone.env.state.lock().unwrap();
+    (s.wifi, s.metered) = (on, !on);
+    drop(s);
+    let env = phone.env.clone();
+    phone.devices.set_device_state(move || env.device_state());
+}
+
+/// 60 files deleted on the phone, which the laptop asks about; the phone then gives nothing for a while.
+async fn asked_and_then_held(by_preview: bool) -> (Arc<Node>, Node) {
+    // What is synced by hand is given in spite of the conditions, for a while.
+    let (phone, laptop) = a_hundred_by(Route::Devices, Trigger::Instant).await;
+    phone.change(|p| p.mass_delete_guard = false);
+    phone.remove(0..60);
+    phone.run(Trigger::Instant).await;
+    let r = laptop.run(Trigger::Instant).await;
+    assert_eq!(RunStatus::Blocked, r.outcome.status, "{r:?}");
+    gives(&phone, by_preview, false);
+    (phone, laptop)
+}
+
+/// wasl#216: a device that gives nothing for a while has not taken its deletions back. What it deleted is
+/// still asked about here, run after run, and when it gives its files again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_about_a_device_stays_while_that_device_gives_nothing() {
+    for by_preview in [false, true] {
+        let (phone, laptop) = asked_and_then_held(by_preview).await;
+        let id = laptop.stop_id().expect("a question");
+        for trigger in [Trigger::Instant, Trigger::Schedule, Trigger::Manual] {
+            let r = laptop.run(trigger).await;
+            assert_eq!(RunStatus::Blocked, r.outcome.status, "{by_preview}: {r:?}");
+            assert!(laptop.saved().status.pending_approval, "{by_preview}: {r:?}");
+            assert_eq!(Some(&id), laptop.stop_id().as_ref(), "{by_preview}");
+            assert_eq!(
+                (FolderState::NeedsYou, vec![ASKS.to_owned()]),
+                (status(&laptop).state, laptop.asks()),
+                "{by_preview}"
+            );
+            assert_eq!(101, count(&laptop), "{by_preview}");
+        }
+        gives(&phone, by_preview, true);
+        let r = laptop.run(Trigger::Instant).await;
+        assert_eq!(RunStatus::Blocked, r.outcome.status, "{by_preview}: {r:?}");
+        assert_eq!(
+            (101, Some(id)),
+            (count(&laptop), laptop.stop_id()),
+            "{by_preview}"
+        );
+        // Still one question, with one answer.
+        assert_eq!(60, laptop.restore().await, "{by_preview}");
+        phone.run(Trigger::Instant).await;
+        assert_eq!((101, 101), (count(&laptop), count(&phone)), "{by_preview}");
+    }
+}
+
+/// The answer given while the other device gives nothing is carried out once it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_about_a_device_that_gives_nothing_is_kept_for_when_it_does() {
+    for (by_preview, delete) in [(false, true), (false, false), (true, true), (true, false)] {
+        let what = format!("preview: {by_preview}, delete: {delete}");
+        let (phone, laptop) = asked_and_then_held(by_preview).await;
+        if delete {
+            laptop.engine.approve_once("p").unwrap();
+        } else {
+            laptop.restore().await;
+        }
+        for trigger in [Trigger::Manual, Trigger::Instant, Trigger::Schedule] {
+            let r = laptop.run(trigger).await;
+            assert_eq!(RunStatus::Success, r.outcome.status, "{what}: {r:?}");
+            assert_eq!(101, count(&laptop), "{what}");
+            let there = status(&laptop);
+            let key = if by_preview {
+                "folder.start_there"
+            } else {
+                "folder.held_there"
+            };
+            assert_eq!(
+                (FolderState::Waiting, key),
+                (there.state, there.words.key.as_str()),
+                "{what}"
+            );
+        }
+        gives(&phone, by_preview, true);
+        let r = laptop.run(Trigger::Instant).await;
+        assert_eq!(
+            RunStatus::Success,
+            r.outcome.status,
+            "{what}: not asked again: {r:?}"
+        );
+        phone.run(Trigger::Instant).await;
+        let left = if delete { 41 } else { 101 };
+        assert_eq!((left, left), (count(&laptop), count(&phone)), "{what}");
+        assert!(laptop.asks().is_empty(), "{what}");
+    }
+}
+
+/// Android doesn't always tell the app the name of the Wi-Fi it is on, least of all in the background. A folder
+/// for some networks only then goes on being given: only a network known to be another one keeps it here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wifi_whose_name_cannot_be_read_does_not_keep_a_folder_from_the_others() {
+    let phone = node("Phone", Route::Devices);
+    phone.change(|p| p.conditions.ssid_allow = vec!["Home".into()]);
+    let on = |ssid: Option<&str>, charging: bool| {
+        let mut s = phone.env.state.lock().unwrap();
+        (s.wifi, s.ssid, s.charging) = (true, ssid.map(String::from), charging);
+        drop(s);
+        let env = phone.env.clone();
+        phone.devices.set_device_state(move || env.device_state());
+    };
+    on(Some("home"), true);
+    let laptop = with_a_peer(&phone).await;
+    let mut expected = Vec::new();
+    for (n, (ssid, charging, given)) in [
+        (Some("Home"), true, true),
+        (None, true, true),
+        (Some(""), true, true),
+        (Some("Cafe"), true, false),
+        // Everything else the folder waits for still counts.
+        (None, false, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let what = format!("{ssid:?}, charging: {charging}");
+        phone.change(|p| p.conditions.require_charging = !charging);
+        let file = format!("{n}.txt");
+        on(Some("Home"), true);
+        std::fs::write(phone.root.join(&file), what.as_bytes()).unwrap();
+        phone.run(Trigger::Instant).await;
+        on(ssid, charging);
+        laptop.run(Trigger::Instant).await;
+        assert_eq!(given, laptop.has(&file), "{what}");
+        let held = told(&laptop).words.key == "folder.held_there";
+        assert_eq!(given, !held, "{what}: {:?}", told(&laptop));
+        expected.push(file);
+        // The phone's own runs wait as before.
+        let r = phone.run(Trigger::Instant).await;
+        let why = match (ssid, charging) {
+            (Some("Home"), _) => None,
+            (_, false) => Some(Blocker::WaitingForCharger),
+            _ => Some(Blocker::WifiNotAllowed),
+        };
+        assert_eq!(why, r.outcome.blocker, "{what}: {r:?}");
+    }
+    on(Some("Home"), true);
+    laptop.run(Trigger::Instant).await;
+    assert!(expected.iter().all(|f| laptop.has(f)));
 }

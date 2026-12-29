@@ -616,6 +616,14 @@ falling back to English.
 - English: {device} hasn't started syncing {folder} yet. Open Wasl there and start it.
 - Arabic: لم يبدأ {device} مزامنة {folder} بعد. افتح وصل هناك وابدأها.
 
+## `folder.held_there`
+
+- Note: A folder that syncs only between devices, when a connected device sends nothing of it because the conditions set there (Wi-Fi, charging, battery, VPN) don't hold now. {device} is that device's name.
+- Values: folder, device
+- Fix: none
+- English: {folder} will sync when its conditions on {device} are met, such as Wi-Fi or charging.
+- Arabic: ستتم مزامنة {folder} عندما تتحقق شروطه على {device}، مثل Wi-Fi أو الشحن.
+
 ## `folder.device_retry`
 
 - Note: A sync between devices was broken off by the connection or by the other device, and Wasl tries again by itself. Details names the device.
@@ -2255,6 +2263,14 @@ falling back to English.
 - Fix: `retry`
 - English: {device} hasn't started this folder yet, so its files aren't listed here. Start the folder on {device} too.
 - Arabic: لم يبدأ {device} هذا المجلد بعد، لذلك لا تظهر ملفاته هنا. ابدأ المجلد على {device} أيضًا.
+
+## `wait.conditions_there`
+
+- Note: A line under a preview between devices: the other device sends nothing of the folder while the conditions set there (Wi-Fi, charging, battery, VPN) don't hold, so what it has isn't known here. {device} is its name.
+- Values: device
+- Fix: `retry`
+- English: {device} waits until this folder's conditions there are met, such as Wi-Fi or charging, so its files aren't listed here yet.
+- Arabic: ينتظر {device} أن تتحقق شروط هذا المجلد لديه، مثل Wi-Fi أو الشحن، لذلك لا تظهر ملفاته هنا بعد.
 
 ## `wait.not_compared_yet`
 

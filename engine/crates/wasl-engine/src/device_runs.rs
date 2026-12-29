@@ -17,6 +17,8 @@ const NEXT_PART: Duration = Duration::from_secs(5);
 /// A device that asked for nothing in this time isn't being sent to: it was paused, say, and doesn't
 /// tell.
 const QUIET: Duration = Duration::from_secs(10);
+/// How soon after a page of the index the next one is asked for by a device that is reading it.
+const READS_ON: Duration = Duration::from_secs(30);
 
 /// What another device is known to have of a folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +109,8 @@ struct Peer {
     from: Option<u64>,
     /// Where the page after the last one it was given begins.
     next_page: Option<u64>,
+    /// When it was given that one.
+    paged: Option<Instant>,
     /// While it fetches: how many of its requests are open, and when the last one began or ended.
     fetching: Option<(usize, Instant)>,
 }
@@ -262,6 +266,7 @@ impl DeviceRuns {
         self.learn(store, pair_id, peer, |p, has| {
             let next_page = p.next_page == Some(since);
             p.next_page = answer.1.then_some(answer.0);
+            p.paged = answer.1.then(Instant::now);
             if next_page {
                 return has;
             }
@@ -278,6 +283,14 @@ impl DeviceRuns {
                 _ => Some(has.map_or(since, |h| h.max(since))),
             }
         });
+    }
+
+    /// Whether the device is in the middle of reading the index, and asks for the page after the one it
+    /// was given a moment ago.
+    pub(crate) fn reads_on(&self, pair_id: &str, peer: DeviceId, since: u64) -> bool {
+        let peers = lock(&self.0.peers);
+        let next = peers.get(&(pair_id.to_owned(), peer));
+        next.is_some_and(|p| p.next_page == Some(since) && p.paged.is_some_and(|at| at.elapsed() < READS_ON))
     }
 
     /// The device has the entries here with these sequence numbers: its own index says the same of them.

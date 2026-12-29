@@ -248,13 +248,19 @@ impl Store {
             )
             .optional()?;
         let moved = before.as_ref().is_some_and(|b| repointed(b, p));
-        if moved || before.as_ref().is_some_and(|b| b.method != p.method) {
-            // A yes a dropped run left was to deletions on the other side, or in another folder.
+        let another_way = |b: &Pair| b.method != p.method || b.route != p.route;
+        if moved || before.as_ref().is_some_and(another_way) {
+            // A yes a dropped run left was to deletions on the other side, or in another folder. With the
+            // devices alone nothing would come of it, and the files it is about would go on being held
+            // without a word (#213).
             let kept = "id = ?1 AND EXISTS (SELECT 1 FROM settings WHERE key = 'kept_yes:' || pairs.id)";
             tx.execute(
                 &format!("UPDATE pairs SET approve_once = 0 WHERE {kept}"),
                 [&p.id],
             )?;
+            if !moved && p.route == Route::Devices {
+                crate::device_holds::ask_here_instead_of_drive(&tx, &p.id)?;
+            }
             crate::device_holds::forget_kept_yes(&tx, &p.id)?;
         }
         if !moved {

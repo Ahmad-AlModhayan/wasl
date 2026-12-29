@@ -2243,6 +2243,27 @@ async fn the_devices_use_no_yes_that_still_waits_for_drive() {
     }
 }
 
+/// wasl#213: a yes waits for Drive, and the folder then syncs with devices only. Nothing would come of that
+/// yes any more, so the first run asks about the files.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_that_waits_for_drive_ends_when_the_folder_leaves_drive() {
+    let (a, b, drive) = a_yes_cut_off(true).await;
+    let left = on_drive(&drive).len();
+    let mut pair = a.pair();
+    pair.route = Route::Devices;
+    a.pairs.update(&a.engine, pair).await.unwrap();
+    let r = a.run(Trigger::Schedule).await;
+    assert_eq!(RunStatus::Blocked, r.status, "{r:?}");
+    assert_eq!(left - 40, r.summary.unwrap().blocked_count as usize);
+    assert!(a.pair().status.pending_approval);
+    b.run(Trigger::Schedule).await;
+    assert!(b.files().len() >= left, "nothing goes there unasked");
+    a.approve();
+    a.ok(Trigger::Manual).await;
+    b.run(Trigger::Schedule).await;
+    assert_eq!(40, b.files().len());
+}
+
 /// The sign-in ends in the middle of Drive's deletions. That run keeps no yes, and its devices part makes
 /// none of the rest: with or without a stop, Drive asks about them.
 #[tokio::test(flavor = "multi_thread")]

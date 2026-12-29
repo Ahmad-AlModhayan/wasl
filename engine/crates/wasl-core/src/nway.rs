@@ -18,6 +18,13 @@
 //!   (If the winning side merged too, its merged vector would dominate the loser's version on a
 //!   third participant, which would then overwrite the losing content without saving it. The
 //!   property tests found exactly that.)
+//! - A **deletion that loses to a file** is forgotten when the file came from what it deleted: its holder
+//!   takes the file as it is, without the merged vector. With that, someone who deletes the file before
+//!   reading of the merge would seem not to know it, and the file came back (#126). Nothing older than
+//!   the file can come back for it: the file has seen all that the deletion had. A file that hasn't is
+//!   recorded with both, as above. One count of a participant is then gone from the vector, so a new version
+//!   it makes goes by its sequence number and never has the same count again ([`Index::ticked`]); a
+//!   deletion has just one more than what it deleted.
 //! - Merging the same content keeps the later of the two authored times and its author on both
 //!   sides, so equivalent copies of a version look alike to everyone who compares with them.
 //! - Equal vectors with different content can still arise when resolutions race on different
@@ -162,6 +169,11 @@ impl Index {
             .then_some(&e.version)
     }
 
+    /// The vector of a new version made here of a file or folder that is there, from one with `base`.
+    pub fn ticked(&self, base: &VersionVector) -> VersionVector {
+        base.counted(self.me, self.seq + 1)
+    }
+
     fn put(&mut self, key: &str, version: Version) {
         self.seq += 1;
         let (local_size, local_mtime) = (version.size, version.mtime);
@@ -201,7 +213,7 @@ impl Index {
     pub fn count_on(&mut self, key: &str) {
         let (me, seq) = (self.me, self.seq + 1);
         if let Some(e) = self.entries.get_mut(key) {
-            e.version.vv = e.version.vv.ticked(me);
+            e.version.vv = e.version.vv.counted(me, seq);
             e.version.author = me;
             e.seq = seq;
             self.seq = seq;
@@ -334,7 +346,7 @@ impl Index {
                 hash: if s.is_dir { None } else { s.hash.clone() },
                 size: if s.is_dir { 0 } else { s.size },
                 mtime: s.mtime,
-                vv: base.ticked(me),
+                vv: self.ticked(&base),
                 author: me,
             };
             if !s.is_dir
@@ -447,6 +459,12 @@ fn wins(a: &Version, b: &Version) -> bool {
         > (b.mtime, b.author, b.hash.as_deref().unwrap_or(""), !b.is_dir)
 }
 
+/// Whether `gone`, a deletion that loses to `file`, says nothing the file doesn't know: the file has seen
+/// everything it deleted. One that was joined with another deletion isn't taken apart.
+fn forgettable(gone: &Version, file: &Version) -> bool {
+    gone.deleted && !gone.is_dir && !file.is_dir && file.vv.descends_from(&gone.vv.before_last(gone.author))
+}
+
 /// The equal-vector repair: content only, identical on every participant.
 fn wins_by_content(a: &Version, b: &Version) -> bool {
     match (a.deleted, b.deleted) {
@@ -555,15 +573,16 @@ pub fn plan_with(local: &Index, remote: &[(String, Version)], mode: ConflictMode
                     steps.push(say_again(key, l));
                     continue;
                 }
+                let vv = match forgettable(l, r) {
+                    true => r.vv.clone(),
+                    false => merged,
+                };
                 // Content worth keeping is a file that loses; a lost delete or folder needs no copy.
                 let copy_key =
                     (!l.deleted && !l.is_dir && mode == ConflictMode::KeepBoth).then(|| conflict_key(key, l));
                 steps.push(Step::Conflict {
                     key: key.clone(),
-                    winner: Version {
-                        vv: merged,
-                        ..r.clone()
-                    },
+                    winner: Version { vv, ..r.clone() },
                     copy_key,
                 });
             }

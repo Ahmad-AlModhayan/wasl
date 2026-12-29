@@ -3,8 +3,9 @@
 //! devices, synced in any order, end in one state on all of them.
 
 use proptest::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use wasl_core::nway::{ConflictMode, Index, Scanned, Step, Version, plan_with};
+use wasl_core::vv::Causality;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Node {
@@ -21,6 +22,16 @@ struct Device {
     /// Versions the person here replaced on purpose (edited or deleted the file while the index
     /// held that version): (key, vector they built on).
     replaced: Vec<(String, wasl_core::vv::VersionVector)>,
+    /// What the person here deleted: (key, content).
+    deleted: Vec<(String, String)>,
+    /// The keys where a text lost to one that didn't come from it, or a deletion to one that hadn't seen
+    /// what was deleted, or where two deletions were joined: that one isn't taken apart again.
+    apart: Vec<String>,
+    /// Where the text of each file comes from: who made it, and their count then. A version that was joined
+    /// with another can have a higher count of its author than that.
+    made: BTreeMap<String, (u64, u64)>,
+    /// On a release from before a deletion that loses was forgotten: it joins the two histories.
+    old: bool,
 }
 
 impl Device {
@@ -30,6 +41,10 @@ impl Device {
             fs: BTreeMap::new(),
             clock: 1_000 * id as i64,
             replaced: Vec::new(),
+            deleted: Vec::new(),
+            apart: Vec::new(),
+            made: BTreeMap::new(),
+            old: false,
         }
     }
 
@@ -79,6 +94,9 @@ impl Device {
             if !same {
                 self.replaced.push((k.clone(), e.version.vv.clone()));
             }
+            if !self.fs.contains_key(k) {
+                self.deleted.push((k.clone(), e.version.hash.clone().unwrap()));
+            }
         }
         let scan: Vec<Scanned> = self
             .fs
@@ -102,7 +120,10 @@ impl Device {
                 },
             })
             .collect();
-        self.idx.apply_scan(&scan, self.clock);
+        for k in self.idx.apply_scan(&scan, self.clock).changed {
+            let n = self.idx.get(&k).unwrap().vv.get(self.idx.me);
+            self.made.insert(k, (self.idx.me, n));
+        }
     }
 
     fn materialise(&mut self, key: &str, v: &Version) {
@@ -163,6 +184,7 @@ impl Device {
                     }
                     self.materialise(&key, &version);
                     self.idx.record(&key, version);
+                    self.made.insert(key.clone(), other.made[&key]);
                 }
                 Step::Adopt {
                     key,
@@ -171,6 +193,12 @@ impl Device {
                     author,
                 } => {
                     let mut v = self.idx.get(&key).unwrap().clone();
+                    if (mtime, author) != (v.mtime, v.author) {
+                        self.made.insert(key.clone(), other.made[&key]);
+                    }
+                    if v.deleted && v.vv != vv {
+                        self.apart.push(key.clone());
+                    }
                     v.vv = vv;
                     v.mtime = mtime;
                     v.author = author;
@@ -178,11 +206,20 @@ impl Device {
                 }
                 Step::Conflict {
                     key,
-                    winner,
+                    mut winner,
                     copy_key,
                 } => {
+                    if self.old {
+                        winner.vv.merge(&self.idx.get(&key).unwrap().vv);
+                    }
                     if self.dirty(&key) {
                         continue;
+                    }
+                    let theirs = &other.idx.get(&key).unwrap().vv;
+                    let had = self.replaced.iter().rev().find(|(k, _)| *k == key);
+                    let knew = had.is_some_and(|(_, had)| theirs.descends_from(had));
+                    if !(knew && self.idx.get(&key).unwrap().deleted) {
+                        self.apart.push(key.clone());
                     }
                     if let (Some(copy), Some(Node::File(c, t))) = (copy_key, self.fs.get(&key).cloned()) {
                         let copy = self.unique(&copy);
@@ -193,6 +230,7 @@ impl Device {
                     }
                     self.materialise(&key, &winner);
                     self.idx.record(&key, winner);
+                    self.made.insert(key.clone(), other.made[&key]);
                 }
             }
         }
@@ -413,14 +451,108 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(400))]
+/// `WASL_NWAY_CASES` runs more of them, after a change to the rules.
+fn cases() -> u32 {
+    let more = std::env::var("WASL_NWAY_CASES").ok();
+    more.and_then(|n| n.parse().ok()).unwrap_or(400)
+}
 
-    /// Any history on 3 devices, synced in any order, converges once everyone has met everyone.
+/// #126: B's deletion loses to A's edit, and A deletes the file before it has read of that.
+#[test]
+fn a_file_that_won_against_a_deletion_can_be_deleted_at_once() {
+    let mode = ConflictMode::KeepBoth;
+    let mut d = vec![Device::new(1), Device::new(2), Device::new(3)];
+    d[0].write("x.txt", "text");
+    d[0].scan();
+    settle(&mut d, mode);
+    d[0].write("x.txt", "edited");
+    d[0].scan();
+    d[1].delete("x.txt");
+    d[1].scan();
+    // The third one only ever heard of the deletion.
+    let two = d[1].clone();
+    d[2].pull(&two, mode);
+    let one = d[0].clone();
+    d[1].pull(&one, mode);
+    assert!(d[1].fs.contains_key("x.txt"), "the edit wins");
+    d[0].delete("x.txt");
+    d[0].scan();
+    settle(&mut d, mode);
+    assert_converged(&d);
+    assert!(d[0].fs.is_empty(), "it came back: {:?}", d[0].fs);
+}
+
+/// What B writes after its deletion lost is newer than that deletion, for one that only knows this, and
+/// never looks like it: a count used twice would give two versions one vector.
+#[test]
+fn what_follows_a_forgotten_deletion_is_a_version_of_its_own() {
+    let mode = ConflictMode::KeepBoth;
+    let mut d = vec![Device::new(1), Device::new(2), Device::new(3)];
+    d[0].write("x.txt", "text");
+    d[0].scan();
+    settle(&mut d, mode);
+    d[0].write("x.txt", "edited");
+    d[0].scan();
+    d[1].delete("x.txt");
+    d[1].scan();
+    let lost = d[1].idx.get("x.txt").unwrap().clone();
+    let one = d[0].clone();
+    d[1].pull(&one, mode);
+    d[1].write("x.txt", "more");
+    d[1].scan();
+    let made = d[1].idx.get("x.txt").unwrap().clone();
+    assert!(made.vv.get(2) > lost.vv.get(2), "{made:?} after {lost:?}");
+    // A release from before this joined the two instead. Its version is older than what came after.
+    let joined = lost.vv.merged(&one.idx.get("x.txt").unwrap().vv);
+    assert_eq!(Causality::Dominates, made.vv.compare(&joined));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases()))]
+
+    /// What one of two devices deleted while it had it is gone for good, whatever the other did meanwhile
+    /// (#126). Left out: a file both wrote, or both deleted, apart: there the two histories are joined.
     #[test]
-    fn three_devices_converge(ops in proptest::collection::vec(op(), 1..60), newest in any::<bool>()) {
+    fn a_version_that_was_deleted_stays_deleted(ops in proptest::collection::vec(op(), 1..60)) {
+        let mode = ConflictMode::KeepBoth;
+        let mut d = vec![Device::new(0x11), Device::new(0x22)];
+        for (n, o) in ops.into_iter().enumerate() {
+            match o {
+                // No two alike, so a text says which version it is.
+                Op::Write(i, k, _) => d[i % 2].write(KEYS[k], &format!("text {n}")),
+                Op::Delete(i, k) => d[i % 2].delete(KEYS[k]),
+                Op::Scan(i) => d[i % 2].scan(),
+                Op::Pull(a, b) if a % 2 != b % 2 => {
+                    let (a, b) = (a % 2, b % 2);
+                    d[a].scan();
+                    let other = d[b].clone();
+                    d[a].pull(&other, mode);
+                }
+                Op::Pull(..) => {}
+            }
+        }
+        for x in d.iter_mut() {
+            x.scan();
+        }
+        settle(&mut d, mode);
+        assert_converged(&d);
+        let apart: HashSet<&String> = d.iter().flat_map(|x| x.apart.iter()).collect();
+        for (key, node) in d[0].fs.iter().filter(|(k, _)| !apart.contains(k)) {
+            let Node::File(text, _) = node else { continue };
+            let gone = d.iter().any(|x| x.deleted.contains(&(key.clone(), text.clone())));
+            prop_assert!(!gone, "{text:?} at {key} came back");
+        }
+    }
+
+    /// Any history on 3 devices, synced in any order, converges once everyone has met everyone, whichever
+    /// of them are on an earlier release.
+    #[test]
+    fn three_devices_converge(ops in proptest::collection::vec(op(), 1..60), newest in any::<bool>(), old in any::<[bool; 3]>()) {
         let mode = if newest { ConflictMode::NewestWins } else { ConflictMode::KeepBoth };
         let mut d = vec![Device::new(0x11), Device::new(0x22), Device::new(0x33)];
+        for (x, old) in d.iter_mut().zip(old) {
+            x.old = old;
+        }
         for o in ops {
             match o {
                 Op::Write(i, k, c) => d[i].write(KEYS[k], CONTENTS[c]),
@@ -443,8 +575,11 @@ proptest! {
 
     /// Content written last on some device before everyone met survives somewhere (KeepBoth).
     #[test]
-    fn keep_both_loses_no_final_content(ops in proptest::collection::vec(op(), 1..40)) {
+    fn keep_both_loses_no_final_content(ops in proptest::collection::vec(op(), 1..40), old in any::<[bool; 3]>()) {
         let mut d = vec![Device::new(0x11), Device::new(0x22), Device::new(0x33)];
+        for (x, old) in d.iter_mut().zip(old) {
+            x.old = old;
+        }
         for o in ops {
             match o {
                 Op::Write(i, k, c) => d[i].write(KEYS[k], CONTENTS[c]),
@@ -470,8 +605,7 @@ proptest! {
                 x.fs.iter()
                     .filter_map(|(k, n)| match n {
                         Node::File(c, _) => {
-                            let v = x.idx.get(k).unwrap();
-                            Some((k.clone(), c.clone(), (v.author, v.vv.get(v.author))))
+                            Some((k.clone(), c.clone(), x.made[k]))
                         }
                         Node::Dir => None,
                     })

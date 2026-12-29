@@ -1076,6 +1076,22 @@ pub fn with_not_started_there(
     status
 }
 
+/// Adds, after [`with_not_started_there`], that `device`, which is connected, gives nothing of the folder until
+/// its own conditions for it hold. What it has that is newer isn't known here, so the folder isn't up to date.
+pub fn with_held_there(
+    mut status: FolderStatus,
+    device: Option<&str>,
+    only_devices: bool,
+    lang: Lang,
+) -> FolderStatus {
+    if let Some(device) = device {
+        let values = Values::default().folder(status.name.clone()).device(device);
+        let note = words::render("folder.held_there", &values, lang, None, &[], &mut |_| {});
+        waits_with(&mut status, &note, only_devices, lang);
+    }
+    status
+}
+
 /// Adds how the folder's devices find each other, after [`with_peers`]. With a chosen way that
 /// leads to none of them now (`reached` is false) the status says so in one sentence, and a folder
 /// that syncs only between devices and would read synced waits with that sentence instead.
