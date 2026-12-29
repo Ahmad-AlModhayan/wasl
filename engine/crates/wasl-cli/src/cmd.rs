@@ -1799,7 +1799,12 @@ async fn device_accept(reference: &str, folder: &str, from: Option<&str>, name: 
     let pair = c
         .accept_offer(&o.share, &o.from_device, &root.to_string_lossy(), name)
         .await?;
-    let syncthing = syncthing.filter(|_| !had.contains(&pair.id));
+    let joined = had.contains(&pair.id);
+    let kept_own = joined
+        && syncthing
+            .as_ref()
+            .is_some_and(|f| !f.rules.is_empty() && pair.ordered_rules.as_ref() != Some(&f.rules));
+    let syncthing = syncthing.filter(|_| !joined);
     if let Some(found) = &syncthing {
         // The new pair waits for its preview, so nothing moves before its rules are in.
         let mut changes = serde_json::json!({ "sync_hidden": true });
@@ -1807,7 +1812,12 @@ async fn device_accept(reference: &str, folder: &str, from: Option<&str>, name: 
             changes["ordered_rules"] = serde_json::json!(found.rules);
         }
         if let Err(e) = c.patch_pair_in(&pair.id, changes, words::lang()).await {
-            eprintln!("{}", t!(SyncthingNotSaved, i18n::clean(&pair.name)));
+            // Taken back, so that accepting again starts over, with the rules.
+            let name = i18n::clean(&pair.name);
+            match c.delete_pair(&pair.id).await {
+                Ok(()) => eprintln!("{}", t!(SyncthingTakenBack, name)),
+                Err(_) => eprintln!("{}", t!(SyncthingNotSaved, name)),
+            }
             return Err(e.into());
         }
     }
@@ -1822,6 +1832,9 @@ async fn device_accept(reference: &str, folder: &str, from: Option<&str>, name: 
     );
     if let Some(found) = &syncthing {
         say_syncthing(found);
+    }
+    if kept_own {
+        println!("{}", t!(SyncthingKeptOwn, i18n::clean(&pair.name)));
     }
     if o.with_drive && pair.route == wasl_proto::Route::Devices {
         let from = Values::default().device(i18n::clean(&o.from_name));

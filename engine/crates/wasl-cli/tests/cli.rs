@@ -83,6 +83,8 @@ struct Fake {
     run_history: Mutex<Vec<wasl_proto::RunRecord>>,
     /// When set, creating a pair is refused by this pair rule, as the daemon words it.
     pair_refusal: Mutex<Option<wasl_proto::Rendered>>,
+    /// The pair made by accepting an offer, until it is deleted.
+    accepted: Mutex<Option<Pair>>,
     /// A note the preview carries besides its own.
     preview_note: Mutex<Option<wasl_proto::plan_words::Note>>,
     /// Every change asked of a pair, as (id, the changed fields).
@@ -427,6 +429,7 @@ impl Handler for Fake {
                 // A pair made here for the devices alone is listed with the others.
                 let made = self.created.lock().unwrap().clone();
                 all.extend(made.filter(|p| p.route == wasl_proto::Route::Devices));
+                all.extend(self.accepted.lock().unwrap().clone());
                 ok(all)
             }
             Request::DeletePair { .. } if self.delete_refused.load(std::sync::atomic::Ordering::SeqCst) => {
@@ -446,6 +449,7 @@ impl Handler for Fake {
             }
             Request::DeletePair { id, .. } => {
                 self.introductions.lock().unwrap().push(format!("delete {id}"));
+                self.accepted.lock().unwrap().take_if(|p| p.id == id);
                 ok(())
             }
             Request::BinEntries { pair_id } => {
@@ -602,9 +606,15 @@ impl Handler for Fake {
                     .lock()
                     .unwrap()
                     .push(format!("accept {share} {from} {name:?}"));
+                // As the daemon does: a folder that has a pair joins the offer with that pair.
+                let mut accepted = self.accepted.lock().unwrap();
+                if let Some(p) = accepted.as_ref().filter(|p| p.local_root == local_root) {
+                    return ok(p.clone());
+                }
                 let mut p = pair("new-pair", "Projects");
                 p.local_root = local_root;
                 p.route = wasl_proto::Route::Devices;
+                *accepted = Some(p.clone());
                 ok(p)
             }
             Request::SharePair { id, .. } => {
@@ -738,6 +748,9 @@ impl Handler for Fake {
                 Err(RemoteError::new(ErrorKind::Other, "disk is full"))
             }
             Request::PatchPair { id, changes, .. } => {
+                if let Some(p) = self.accepted.lock().unwrap().as_mut().filter(|p| p.id == id) {
+                    p.ordered_rules = serde_json::from_value(changes["ordered_rules"].clone()).ok();
+                }
                 self.patched.lock().unwrap().push((id, changes));
                 ok(())
             }
@@ -2482,14 +2495,62 @@ async fn a_folder_syncthing_kept_brings_its_skip_rules() {
         *d.fake.patched.lock().unwrap()
     );
     assert!(r.stdout.contains(".stignore line 2"), "{}", r.stdout);
+}
 
-    // Rules that could not be saved are said, and the command doesn't claim success.
-    d.fake
-        .patch_refused
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+/// Rules that can't be saved leave no pair behind, so that the command can simply be run again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accept_whose_skip_rules_are_not_saved_is_taken_back() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let d = start();
+    let folder = d.dir.path().join("Music");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join(".stignore"), "(?d)/Podcasts\n").unwrap();
+    let accept = ["device", "accept", "0011", folder.to_str().unwrap()];
+    d.fake.patch_refused.store(true, SeqCst);
     let r = wasl(d.dir.path(), "en", &accept).await;
     assert_ne!(0, r.code);
-    assert!(r.stderr.contains("skip rules were not saved"), "{}", r.stderr);
+    assert!(r.stderr.contains("was not added"), "{}", r.stderr);
+    assert!(!r.stderr.contains("pair remove"), "{}", r.stderr);
+    assert!(d.fake.accepted.lock().unwrap().is_none(), "the pair is gone");
+
+    // Run again, once saving works.
+    d.fake.patch_refused.store(false, SeqCst);
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert_eq!(1, d.fake.patched.lock().unwrap().len());
+
+    // A pair that can't be deleted either is named, with how to remove it.
+    d.fake.accepted.lock().unwrap().take();
+    d.fake.patch_refused.store(true, SeqCst);
+    d.fake.delete_refused.store(true, SeqCst);
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert_ne!(0, r.code);
+    assert!(r.stderr.contains("wasl pair remove \"Projects\""), "{}", r.stderr);
+}
+
+/// A folder that has a pair already keeps that pair's rules, and says so when its `.stignore` has
+/// others.
+#[tokio::test(flavor = "multi_thread")]
+async fn accepting_onto_a_pair_without_the_rules_says_so() {
+    let d = start();
+    let folder = d.dir.path().join("Music");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join(".stignore"), "(?d)/Podcasts\n").unwrap();
+    let mut here = pair("here", "Music");
+    here.local_root = folder.display().to_string();
+    *d.fake.accepted.lock().unwrap() = Some(here.clone());
+    let accept = ["device", "accept", "0011", folder.to_str().unwrap()];
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    let lines = r.stdout.lines().filter(|l| l.contains(".stignore")).count();
+    assert_eq!(1, lines, "{}", r.stdout);
+    assert!(d.fake.patched.lock().unwrap().is_empty());
+
+    // With those rules already, there is nothing to say.
+    here.ordered_rules = Some(vec!["!/Podcasts/keep.mp3".into(), "/Podcasts".into()]);
+    *d.fake.accepted.lock().unwrap() = Some(here);
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert!(!r.stdout.contains(".stignore"), "{}", r.stdout);
 }
 
 /// A folder that also syncs with Drive on the other device says so once it is taken here, where it
