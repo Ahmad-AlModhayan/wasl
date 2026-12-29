@@ -1027,6 +1027,8 @@ async fn pair_add(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| folder.display().to_string())
     });
+    // Asked before a Drive folder is made: a failure here leaves nothing behind.
+    let syncthing = syncthing_rules(&c, &folder).await?;
     let root = folder.display().to_string();
     let mut pair = Pair::new(&new_id()?, &name, &root);
     if let Some(drive_path) = &to.drive_path {
@@ -1045,7 +1047,6 @@ async fn pair_add(
     pair.honor_gitignore = rules.gitignore;
     pair.presets = rules.presets;
     pair.sync_hidden = rules.hidden;
-    let syncthing = syncthing_rules(&c, &folder).await?;
     if let Some(found) = &syncthing {
         pair.ordered_rules = Some(found.rules.clone()).filter(|r| !r.is_empty());
         // Syncthing syncs hidden files, and they stay in step.
