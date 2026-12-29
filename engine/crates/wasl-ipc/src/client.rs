@@ -108,19 +108,20 @@ impl Client {
         loop {
             let token = Token::read(&paths.token()).map_err(|_| ClientError::NotRunning)?;
             tries += 1;
-            let done = tokio::time::timeout(HANDSHAKE_WAIT, async {
-                let stream = transport::connect(paths)
-                    .await
-                    .map_err(|_| ClientError::NotRunning)?;
-                Client::handshake(stream, &token, range).await
+            let answer = tokio::time::timeout(HANDSHAKE_WAIT, async {
+                let stream = transport::connect(paths).await.ok()?;
+                Some(Client::handshake(stream, &token, range).await)
             })
-            .await
-            .unwrap_or_else(|_| {
-                Err(ClientError::Io(io::Error::new(
+            .await;
+            let done = match answer {
+                Ok(Some(done)) => done,
+                // No pipe at all: nobody is there, and asking again would only take time.
+                Ok(None) => return Err(ClientError::NotRunning),
+                Err(_) => Err(ClientError::Io(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "wasld did not answer",
-                )))
-            });
+                ))),
+            };
             let again = match done {
                 Err(ClientError::NotRunning) => true,
                 // A starting service holds the pipe before it writes its token: with another one

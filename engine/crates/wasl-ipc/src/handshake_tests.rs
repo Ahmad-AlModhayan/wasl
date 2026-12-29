@@ -391,3 +391,16 @@ async fn a_holder_that_stays_silent_is_given_up_on() {
     );
     silent.abort();
 }
+
+/// The token file outlives its service. A command run after a stop says so without a wait.
+#[tokio::test]
+async fn a_service_that_is_gone_is_said_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::at(dir.path());
+    Token::create(&paths.token()).unwrap();
+    let began = std::time::Instant::now();
+    let refused = Client::connect(&paths).await.err().unwrap();
+    assert!(matches!(refused, ClientError::NotRunning), "{refused:?}");
+    let took = began.elapsed();
+    assert!(took < std::time::Duration::from_secs(1), "it took {took:?}");
+}

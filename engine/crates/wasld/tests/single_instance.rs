@@ -52,6 +52,21 @@ fn a_second_wasld_on_the_same_home_exits_and_the_first_keeps_running() {
     assert_eq!(22, first.store.lock().schema_version().unwrap());
 }
 
+/// A service that was asked to stop holds the folder a moment longer than its pipe: the next one
+/// waits for that instead of ending (#225).
+#[test]
+fn a_start_right_after_a_stop_waits_for_the_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let going = Daemon::open(config(dir.path().to_path_buf())).unwrap();
+    let goodbye = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(600));
+        drop(going);
+    });
+    let next = Daemon::open(config(dir.path().to_path_buf()));
+    goodbye.join().unwrap();
+    assert!(next.is_ok(), "{:?}", next.err());
+}
+
 #[test]
 fn two_daemons_in_one_process_on_one_folder_the_second_fails_and_on_two_folders_both_open() {
     let a = tempfile::tempdir().unwrap();
