@@ -1470,8 +1470,29 @@ impl Devices {
                         })
                 });
                 let other_way = pair.as_ref().and_then(|p| self.other_way(p, &peers));
-                let status = wasl_proto::with_peers(status, peers, only_devices, lang);
+                // Waited for only if it is known to have the folder, or nothing is known of it: one that said it
+                // doesn't sync it won't when it is back (#198).
+                let (having, without): (Vec<_>, Vec<_>) =
+                    (peers.iter().cloned()).partition(|p| !self.is_without(&status.pair_id, p));
+                let waits_for = if having.is_empty() { without } else { having };
+                let mut status = wasl_proto::with_peers(status, waits_for, only_devices, lang);
+                status.peers.clone_from(&peers);
                 let status = match pair {
+                    // Kept to the home network with its devices found in any way: nothing of it goes over the
+                    // internet, however well they are connected there.
+                    Some(p) if p.find_by.is_automatic() && p.reach == wasl_core::Reach::Lan => {
+                        let near = |d: &FolderPeer| {
+                            DeviceId::parse(&d.device_id).is_ok_and(|id| self.link_for(id, &p).is_some())
+                        };
+                        let far = peers
+                            .iter()
+                            .any(|d| there.iter().any(|id| id.to_string() == d.device_id));
+                        let reached = !far || peers.iter().any(near);
+                        let home = wasl_core::FindBy::HomeNetwork;
+                        let mut status = wasl_proto::with_route(status, home, reached, only_devices, lang);
+                        status.find_by = p.find_by;
+                        status
+                    }
                     Some(p) => wasl_proto::with_route(status, p.find_by, reached, only_devices, lang),
                     None => status,
                 };
@@ -1495,6 +1516,16 @@ impl Devices {
                 self.with_what_they_have(status, &there, only_devices, lang)
             })
             .collect()
+    }
+
+    /// Whether `peer` said that it doesn't sync the folder with this device.
+    fn is_without(&self, pair_id: &str, peer: &FolderPeer) -> bool {
+        let share = self.store.lock().share_id(pair_id).ok().flatten();
+        let share = share.and_then(|s| ShareId::from_hex(&s));
+        let id = DeviceId::parse(&peer.device_id).ok();
+        share
+            .zip(id)
+            .is_some_and(|(share, id)| self.without.contains(share, id))
     }
 
     /// When none of the folder's devices gives anything of it, one of them: by name the first, when every one said
