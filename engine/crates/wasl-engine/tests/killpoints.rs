@@ -575,7 +575,12 @@ async fn a_change_here_after_a_stop_is_not_replaced_by_what_drive_restored() {
         assert_eq!(all, seen.drive, "{at}");
     };
     for older in [false, true] {
-        for_each_kill_point_in(move || make(older), edited, |seen| check(seen, "a.txt", "edited here")).await;
+        for_each_kill_point_in(
+            move || make(older),
+            edited,
+            |seen| check(seen, "a.txt", "edited here"),
+        )
+        .await;
         for_each_kill_point_in(move || make(older), renamed, |seen| check(seen, "b.txt", "mine")).await;
     }
     assert_eq!(4, before, "one stop of each before the file went");

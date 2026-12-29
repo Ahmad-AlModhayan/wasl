@@ -48,7 +48,7 @@ On Android, each pair can have rules for when it runs (Wi-Fi, metered network, r
 which files it takes (patterns, subfolders, size), and what to do in a conflict. On a computer, you can set the method
 and which files to skip.
 
-Google Docs, Sheets and Slides are saved as Office files or PDF. These copies are never uploaded back.
+Google Docs, Sheets and Slides are saved as Office files or PDF. These copies are never uploaded back. When a file on Drive takes the name of an old copy, the old copy goes to the recycle bin and the run says so.
 
 ## Keeping your files safe
 

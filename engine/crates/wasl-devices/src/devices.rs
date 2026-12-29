@@ -591,10 +591,10 @@ struct Rest {
     moved_there: usize,
     /// The devices it synced with, and those it couldn't, with why: until a later round can.
     synced_with: HashSet<DeviceId>,
-    /// One of them gave what it has of the folder, in any round. The others wait there, for their conditions
-    /// or their preview, and nothing they have is known here: a run with those alone is no sync.
-    given: bool,
     failed: BTreeMap<DeviceId, (ErrorKind, String)>,
+    /// A device gave what it has of the folder, in any round. One that waits there, for its conditions
+    /// or its preview, gives nothing: a run with those alone is no sync.
+    given: bool,
     /// The files a program here has open that each device has another version of.
     open_here: BTreeMap<DeviceId, Vec<String>>,
     /// What the last round left for a later run ([`RunStats::waiting`]): the keys, and the devices that

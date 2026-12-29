@@ -288,7 +288,9 @@ would empty a folder that was synced before, asks once before it does. The limit
   a pause before that run carried it out puts the question back, about what is left of it. A run that is cut
   short otherwise (the folder's drive is unplugged, the connection breaks, a program has a file open) keeps
   the yes for those files, and the next run goes on with it. A file that is put back on the other device
-  meanwhile leaves the yes, and one that waits for Drive ends when the way the folder syncs is changed.
+  meanwhile leaves the yes, and a yes to Drive's question that isn't carried out yet, begun or not, ends
+  when the way the folder syncs is changed. A folder that leaves Drive asks about those files for the
+  devices instead.
 - **Which stop the person saw.** Each stop has an id made from its files (`stop_id`, on the review and on the
   stored stop), and an app sends it back with the answer. If the stop is another one by now, nothing is
   approved or restored, and the answer is `refused.stop_changed`. An app that sends none (0.5.0) answers the
@@ -622,8 +624,10 @@ Syncthing's mark (`.stfolder`) or rules (`.stignore`), and what the rules become
 - The rules belong to the folder they were read in. A pair moved to another folder on this device
   loses them, unless the save brings others or the new folder's `.stignore` says the same; it waits
   for its preview, as any moved pair. A patch sets or clears them (`ordered_rules`).
-- Syncthing syncs hidden files; a pair that takes its folder over sets `sync_hidden`. That is an
-  option like any other and stays when the pair moves.
+- Syncthing syncs hidden files; a pair that takes its folder over sets `sync_hidden`. When the pair
+  loses the rules in a move, that goes off with them, unless the same save turns it on: files like
+  `.env` in the new folder stay out. No hidden file is deleted anywhere by that. A pair taken over from
+  a folder without rules has nothing that tells it from another, and keeps the option.
 - `.stfolder`, `.stversions` and `.stignore` in the folder's root, and unfinished downloads
   (`.syncthing.*`, `~syncthing~*`) anywhere, never sync, in any pair. Below the root the first three
   sync like any other file, as in Syncthing.
@@ -664,7 +668,8 @@ left out otherwise), and a part of a file reads as gone, so the rest of a file o
 was begun is given to its end. The other device's status is `folder.held_there` and its preview says
 `wait.conditions_there`; one from before the field reads an empty page as no news. With either field on a page,
 whichever of the list it is, nothing of that reading counts: how far the device was read, a question about its
-deletions and the answer to it stay as they are, and the list is read again from there. Whoever was refused is
+deletions and the answer to it stay as they are, and the list is read again from there. A run in which no device
+gave anything is no failure, and no sync either: the time of the last sync stays. Whoever was refused is
 written down as still to be told, and hears so as soon as the conditions are met. **Sync now** on the device
 with the conditions opens the folder to the others for five minutes, and for as long as they go on fetching.
 A Wi-Fi whose name the system doesn't tell (Android, in the background) holds this device's own runs of a folder

@@ -2356,6 +2356,48 @@ async fn a_yes_stays_when_only_the_name_or_the_schedule_changes() {
     }
 }
 
+/// A folder taken over from Syncthing moves to an ordinary one, whose hidden files stay out. The hidden files
+/// of the old folder are on Drive and the other device, and nothing of that reads as a deletion, also not in a
+/// mirror.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_taken_over_folder_that_moves_leaves_hidden_files_out_and_deletes_none() {
+    for method in [SyncMode::TwoWay, SyncMode::UploadMirror, SyncMode::DownloadMirror] {
+        let (a, b, drive) = two().await;
+        for n in [&a, &b] {
+            n.change(|p| {
+                p.sync_hidden = true;
+                p.ordered_rules = Some(vec!["*.tmp".into()]);
+            });
+        }
+        a.write(".env", "old secret");
+        a.write("a.txt", "a");
+        settle(&a, &b).await;
+        a.add_drive(&drive).await.unwrap();
+        a.ok(Trigger::Preview).await;
+        assert!(on_drive(&drive).contains_key(".env") && b.read(".env").is_some());
+
+        let to = a.dir.path().join("Ordinary");
+        std::fs::create_dir(&to).unwrap();
+        std::fs::write(to.join(".env"), "new secret").unwrap();
+        std::fs::write(to.join("a.txt"), "a").unwrap();
+        let mut pair = a.pair();
+        pair.local_root = to.to_string_lossy().into_owned();
+        pair.method = method;
+        assert!(a.pairs.update(&a.engine, pair).await.unwrap(), "it moved");
+        a.engine.preview("p").await.unwrap();
+        for trigger in [Trigger::Preview, Trigger::Schedule] {
+            a.ok(trigger).await;
+            b.run(Trigger::Schedule).await;
+            let secret = on_drive(&drive).get(".env").cloned();
+            assert_eq!(Some("old secret"), secret.as_deref(), "{method:?}");
+            assert_eq!(Some("old secret"), b.read(".env").as_deref(), "{method:?}");
+            let here = std::fs::read_to_string(to.join(".env")).unwrap();
+            assert_eq!("new secret", here, "{method:?}");
+            assert_eq!(Some("old secret"), a.read(".env").as_deref(), "{method:?}");
+        }
+    }
+}
+
 /// The sign-in ends in the middle of Drive's deletions. That run keeps no yes, and its devices part makes
 /// none of the rest: with or without a stop, Drive asks about them.
 #[tokio::test(flavor = "multi_thread")]

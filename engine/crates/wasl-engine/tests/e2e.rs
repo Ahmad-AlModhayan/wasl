@@ -5340,7 +5340,11 @@ async fn exports_that_real_files_replace_are_named_and_not_asked_about() {
         assert_eq!(20, bin.len(), "{ext}");
         assert_eq!(21, w.local_files().len(), "{ext}");
         for i in 0..20 {
-            assert_eq!(Some(format!("real {i}")), w.read(&format!("g{i:02}.{ext}")), "{ext}");
+            assert_eq!(
+                Some(format!("real {i}")),
+                w.read(&format!("g{i:02}.{ext}")),
+                "{ext}"
+            );
         }
         let r = w.sync().await;
         assert_eq!(RunStatus::Success, r.status, "{ext}: {:?}", r.message);
