@@ -83,6 +83,8 @@ struct Fake {
     run_history: Mutex<Vec<wasl_proto::RunRecord>>,
     /// When set, creating a pair is refused by this pair rule, as the daemon words it.
     pair_refusal: Mutex<Option<wasl_proto::Rendered>>,
+    /// A note the preview carries besides its own.
+    preview_note: Mutex<Option<wasl_proto::plan_words::Note>>,
     /// Every change asked of a pair, as (id, the changed fields).
     patched: Mutex<Vec<(String, serde_json::Value)>>,
     /// When set, a change to a pair is refused.
@@ -486,7 +488,14 @@ impl Handler for Fake {
                     &["acc1"],
                 ))
             }
-            Request::Preview { .. } => ok(device_preview()),
+            Request::Preview { .. } => {
+                let mut preview = device_preview();
+                if let Some(note) = self.preview_note.lock().unwrap().clone() {
+                    preview.notes.push(note.text);
+                    preview.note_words.push(note.words);
+                }
+                ok(preview)
+            }
             Request::Devices if self.request_error.lock().unwrap().is_some() => Err(RemoteError {
                 kind: self.request_error.lock().unwrap().unwrap(),
                 message: self
@@ -3877,4 +3886,24 @@ async fn an_older_service_is_asked_before_the_drive_folder_is_made() {
         "no Drive folder was made"
     );
     assert!(fake.created.lock().unwrap().is_none());
+}
+
+/// The names behind a note about two Drive items with one name, as the apps show them in its details
+/// (#171).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_previews_note_names_every_item_behind_details() {
+    let d = start();
+    let names: Vec<String> = (1..=7).map(|n| format!("Trip/photo {n}.jpg")).collect();
+    let note = wasl_proto::plan_words::Note::about("note.same_name_on_drive", &names, "twins");
+    *d.fake.preview_note.lock().unwrap() = Some(note.naming_all(&names));
+    let args = ["pair", "preview", "Photos"];
+    let r = wasl(d.dir.path(), "en", &args).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert!(!r.stdout.contains("photo 7.jpg"), "{}", r.stdout);
+    let r = wasl(d.dir.path(), "en", &[&["--details"], &args[..]].concat()).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    for name in &names {
+        let listed = r.stdout.lines().any(|l| l.trim() == name);
+        assert!(listed, "{name}: {}", r.stdout);
+    }
 }

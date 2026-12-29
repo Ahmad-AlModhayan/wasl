@@ -1321,6 +1321,18 @@ async fn pair_preview(reference: &str, limit: usize, start: bool) -> R<u8> {
     for n in notes.iter().filter(|n| !warnings.contains(n)).chain(&pv.infos) {
         println!("{}", t!(Note, n));
     }
+    // Every item a note is about, which the apps list in its details.
+    if words::details_wanted() {
+        for details in pv
+            .note_words
+            .iter()
+            .filter_map(|w| w.in_lang(words::lang()).details)
+        {
+            for name in details.lines() {
+                println!("  {}", i18n::clean(name));
+            }
+        }
+    }
     let lines: Vec<(String, String, String)> = pv
         .plan
         .actions
