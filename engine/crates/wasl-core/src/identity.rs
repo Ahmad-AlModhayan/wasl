@@ -254,11 +254,19 @@ fn find_mapped_clashes(input: &PlanInput, clash: &mut BTreeSet<String>) {
     }
 }
 
-/// Holds back each device file whose key is a Google file's: one titled exactly like it. The two are
-/// different items, and the key goes to the Google file and its export, so the file stays as it is
-/// here under its name. Returns their keys, for the run to name. Once the Google file and its export
-/// are both gone, the export's row goes instead: it would hold the device file back for good.
-pub fn hold_same_titles(input: &mut PlanInput) -> Vec<String> {
+/// What [`hold_same_titles`] holds back, by key.
+#[derive(Debug, Default)]
+pub struct SameTitles {
+    pub files: Vec<String>,
+    pub folders: Vec<String>,
+}
+
+/// Holds back each device file or folder whose key is a Google file's: one titled exactly like it. The
+/// two are different items, and the key goes to the Google file and its export, so what is on the device
+/// stays as it is under its name, a folder with all that is in it. Returns their keys, for the run to
+/// name. Once the Google file and its export are both gone, the export's row goes instead: it would hold
+/// the device's item back for good.
+pub fn hold_same_titles(input: &mut PlanInput) -> SameTitles {
     let google: BTreeSet<&String> = input
         .remote
         .iter()
@@ -266,32 +274,50 @@ pub fn hold_same_titles(input: &mut PlanInput) -> Vec<String> {
         .map(|(k, _)| k)
         .collect();
     let local = &input.local;
-    // The entry under the export's key is another file, so the scan did not find the export.
+    // The entry under the export's key is another item, so the scan did not find the export.
     input.baseline.retain(|k, b| {
         b.export_mime.is_none()
             || google.contains(k)
             || local
                 .get(k)
-                .is_none_or(|l| l.is_dir || same_name(&b.local_rel, &l.rel))
+                .is_none_or(|l| !l.is_dir && same_name(&b.local_rel, &l.rel))
     });
     let (baseline, remote) = (&input.baseline, &input.remote);
-    let held: Vec<String> = input
+    let held: Vec<(String, bool)> = input
         .local
         .iter()
         .filter(|(k, l)| {
             let export = baseline.get(*k).filter(|b| b.export_mime.is_some());
             let google = remote.get(*k).is_some_and(|r| r.google_mime.is_some());
-            !l.is_dir
-                && (google || export.is_some())
-                && !export.is_some_and(|b| same_name(&b.local_rel, &l.rel))
+            (google || export.is_some())
+                && (l.is_dir || !export.is_some_and(|b| same_name(&b.local_rel, &l.rel)))
         })
-        .map(|(k, _)| k.clone())
+        .map(|(k, l)| (k.clone(), l.is_dir))
         .collect();
-    for k in &held {
-        input.taken.extend(input.local.remove(k).map(|l| l.rel));
-        input.local_rel_by_key.remove(k);
+    let mut out = SameTitles::default();
+    for (k, is_dir) in held {
+        input.taken.extend(input.local.remove(&k).map(|l| l.rel));
+        input.local_rel_by_key.remove(&k);
+        if is_dir {
+            hold_inside(input, &k);
+            // The row of the folder, should it have synced: the key is the Google file's now.
+            if input.baseline.get(&k).is_some_and(|b| b.is_dir) {
+                input.baseline.remove(&k);
+            }
+            out.folders.push(k);
+        } else {
+            out.files.push(k);
+        }
     }
-    held
+    out
+}
+
+/// Takes all that is in the folder `dir` out of the plan.
+pub fn hold_inside(input: &mut PlanInput, dir: &str) {
+    let inside = |k: &str| k.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'));
+    input.local.retain(|k, _| !inside(k));
+    input.baseline.retain(|k, _| !inside(k));
+    input.remote.retain(|k, _| !inside(k));
 }
 
 /// Synced files gone from their place on this device, with a new file like them (the size, and the

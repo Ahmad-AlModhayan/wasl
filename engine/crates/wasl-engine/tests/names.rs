@@ -818,3 +818,115 @@ async fn files_that_wait_and_files_named_like_a_google_file_are_all_named() {
     assert_eq!("a.txt\nZ.txt\n.app/m.txt", details("note.moved_into_waiting"));
     assert_eq!("b.docx\nY.docx\n.app/P.docx", details("note.same_as_google_file"));
 }
+
+/// Another device puts the file at `from` here on Drive as `to`, with the size and the time it has here.
+async fn sent_by_another_device(w: &World, from: &str, to: &str) {
+    use wasl_engine::Remote as _;
+    let (src, m) = (w.path(from), std::fs::metadata(w.path(from)).unwrap());
+    let time = filetime::FileTime::from_last_modification_time(&m);
+    let (dir, name) = to.rsplit_once('/').unwrap_or(("", to));
+    let parent = w.drive.mkdirs(format!("Sync/{dir}").trim_end_matches('/'));
+    let spec = wasl_engine::UploadSpec {
+        src: &src,
+        name,
+        parent_id: &parent,
+        existing_id: None,
+        mtime_ms: time.unix_seconds() * 1000 + i64::from(time.nanoseconds() / 1_000_000),
+        size: Some(m.len()),
+        session_key: None,
+    };
+    w.drive.upload(spec, &|_| ()).await.unwrap();
+}
+
+/// Drive drops one file and gets another whose name lands on the same local name. The new one comes
+/// down over the old one, and the end of the old one never takes it along, here or on Drive.
+#[tokio::test]
+async fn a_file_that_lands_on_a_dropped_ones_local_name_is_never_deleted_with_it() {
+    let rules = wasl_core::names::NameRules::drive(true);
+    let here = wasl_core::names::to_local_name_with("aux.txt", rules);
+    assert_ne!("aux.txt", here);
+    for (old, new) in [("aux.txt", here.as_str()), (here.as_str(), "aux.txt")] {
+        for dir in ["", "Dir/"] {
+            for same in [true, false] {
+                for edited in [true, false] {
+                    let at = format!("{dir}{old} to {dir}{new}, same: {same}, edited: {edited}");
+                    let w = windows_world();
+                    w.put_drive("keep.txt", "k");
+                    w.put_drive(&format!("{dir}{old}"), "content");
+                    assert_eq!(RunStatus::Success, w.sync().await.status, "{at}");
+                    let local = format!("{dir}{here}");
+                    if same {
+                        sent_by_another_device(&w, &local, &format!("{dir}{new}")).await;
+                    } else {
+                        w.put_drive(&format!("{dir}{new}"), "another");
+                    }
+                    if edited {
+                        w.clock.advance(10_000);
+                        w.write(&local, "edited here");
+                    }
+                    assert!(w.drive.trash_path(&format!("Sync/{dir}{old}")));
+                    let text = if same { "content" } else { "another" };
+                    for run in 0..3 {
+                        let r = w.sync().await;
+                        assert_eq!(RunStatus::Success, r.status, "{at}, {run}: {:?}", r.message);
+                        let drive = w.drive_files();
+                        assert_eq!(
+                            Some(text),
+                            drive.get(&format!("{dir}{new}")).map(String::as_str),
+                            "{at}"
+                        );
+                        let now = w.read(&local);
+                        if edited {
+                            assert_eq!(Some("edited here"), now.as_deref(), "{at}, {run}");
+                            assert!(
+                                drive.values().any(|c| c == "edited here"),
+                                "{at}, {run}: {drive:?}"
+                            );
+                        } else {
+                            assert_eq!(Some(text), now.as_deref(), "{at}, {run}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Two devices on disks that fold names: a file restored on one under a Google Doc's export name, in
+/// another case or Unicode form than the other device's export has, stays on both.
+#[tokio::test]
+async fn an_export_never_takes_a_file_along_that_only_spells_its_name_another_way() {
+    for (doc, real) in [
+        ("Meeting", "meeting.docx"),
+        ("meeting", "Meeting.docx"),
+        ("caf\u{00E9}", "cafe\u{0301}.docx"),
+        ("cafe\u{0301}", "caf\u{00E9}.docx"),
+    ] {
+        for folding in [None, PHONE] {
+            let w = World::new();
+            *w.env.folding.lock().unwrap() = folding;
+            w.put_drive("keep.txt", "k");
+            let id = w
+                .drive
+                .put_google_doc(&format!("Sync/{doc}"), wasl_core::docs::GOOGLE_DOC);
+            assert_eq!(RunStatus::Success, w.sync().await.status);
+            wasl_engine::Remote::delete_permanently(&*w.drive, &id)
+                .await
+                .unwrap();
+            let export = w.read(&format!("{doc}.docx")).unwrap();
+            sent_by_another_device(&w, &format!("{doc}.docx"), real).await;
+            for run in 0..3 {
+                let r = w.sync().await;
+                assert_eq!(RunStatus::Success, r.status, "{doc:?}, {run}: {:?}", r.message);
+                assert_eq!(
+                    map(&[("keep.txt", "k"), (real, &export)]),
+                    w.drive_files(),
+                    "{doc:?}, {run}"
+                );
+                let here: Vec<String> = w.local_files().into_values().collect();
+                assert!(here.contains(&export), "{doc:?}, {run}: {here:?}");
+                assert_eq!(2, here.len(), "{doc:?}, {run}: {:?}", w.local_files());
+            }
+        }
+    }
+}

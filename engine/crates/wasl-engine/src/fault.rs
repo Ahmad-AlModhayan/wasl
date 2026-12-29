@@ -13,6 +13,8 @@ pub enum Point {
     AfterStage,
     /// The staged content is flushed to disk.
     AfterFlush,
+    /// The record says Drive no longer has the item, which is still here and about to go.
+    AfterMarked,
     /// The old copy is in the bin and still at its path (the swap has not happened).
     AfterBin,
     /// The item is about to be renamed (it still has its old name).

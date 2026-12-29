@@ -567,6 +567,10 @@ pub struct SlowOpens {
     pub after_swap: Mutex<Option<Save>>,
     /// Files listed as empty though they aren't, as Android may go on listing one it has just written (#214).
     pub listed_empty: Mutex<Vec<String>>,
+    /// Files another program holds open: they can't be moved to the bin.
+    pub stuck: Mutex<Vec<String>>,
+    /// Places nothing can be put back to from the bin.
+    pub no_way_back: Mutex<Vec<String>>,
     /// Set to have who reads a file by its path wait for another reader before it is done with it.
     pub together: Mutex<Option<Arc<Together>>>,
 }
@@ -588,6 +592,13 @@ impl Drop for Reader {
         if late.timed_out() {
             self.0.alone.store(true, Ordering::SeqCst);
         }
+    }
+}
+
+fn busy(files: &Mutex<Vec<String>>, rel: &str) -> std::io::Result<()> {
+    match files.lock().unwrap().iter().any(|f| f == rel) {
+        true => Err(std::io::Error::other(format!("{rel} is used by another process"))),
+        false => Ok(()),
     }
 }
 
@@ -782,9 +793,11 @@ impl LocalFs for SlowOpenFs {
         self.inner.rename(from, to)
     }
     fn move_to_bin(&self, rel: &str) -> std::io::Result<String> {
+        busy(&self.slow.stuck, rel)?;
         self.inner.move_to_bin(rel)
     }
     fn restore_from_bin(&self, location: &str, rel: &str) -> std::io::Result<()> {
+        busy(&self.slow.no_way_back, rel)?;
         self.inner.restore_from_bin(location, rel)
     }
     fn purge_from_bin(&self, location: &str) -> std::io::Result<()> {

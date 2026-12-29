@@ -1037,8 +1037,10 @@ impl WaslEngine {
         Ok(review.await?)
     }
 
-    /// Copies everything a stopped plan would delete back to the side that lost it. `stop_id` as for
-    /// [`WaslEngine::approve_once`].
+    /// Brings everything a stopped plan would delete back to the side that lost it: files are copied, and
+    /// Google files come out of Drive's bin. The copy of a Google file that can't come back is an ordinary
+    /// file from then on and syncs like one; the restore's run names it. Returns how many files are back.
+    /// `stop_id` as for [`WaslEngine::approve_once`].
     #[uniffi::method(default(stop_id = None))]
     pub async fn restore_deletions(
         &self,

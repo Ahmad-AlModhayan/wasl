@@ -2317,3 +2317,59 @@ async fn a_stop_takes_back_what_drive_has_not_done_of_a_yes_for_the_devices() {
         assert_eq!(40, on_drive(&drive).len());
     }
 }
+
+/// A Google document both devices exported is gone for good, and the person restores its copy on one of
+/// them. The other one's old export has the same name, size and time; it must not go with the document,
+/// or both devices and Drive lose the restored file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_copy_of_a_google_document_stays_on_both_devices_and_drive() {
+    for devices_first in [true, false] {
+        for edited in [true, false] {
+            let at = format!("devices first: {devices_first}, edited: {edited}");
+            let (a, b, drive) = two().await;
+            for i in 0..30 {
+                a.write(&format!("f{i}.txt"), &format!("file {i}"));
+            }
+            a.write("keep.txt", "k");
+            settle(&a, &b).await;
+            drive.put_google_doc("Photos/Budget", DOCUMENT);
+            for n in [&a, &b] {
+                n.add_drive(&drive).await.unwrap();
+                n.ok(Trigger::Preview).await;
+            }
+            settle(&a, &b).await;
+            let id = drive.id_of("Photos/Budget").unwrap();
+            drive.delete_permanently(&id).await.unwrap();
+            for i in 0..30 {
+                assert!(drive.trash_path(&format!("Photos/f{i}.txt")), "{at}");
+            }
+            let r = a.engine.sync("p", Trigger::Manual).await;
+            assert_eq!(RunStatus::Blocked, r.status, "{at}: {:?}", r.message);
+            if edited {
+                a.write("Budget.docx", "an edit");
+            }
+            let restored = a.read("Budget.docx").unwrap();
+            a.engine.restore_deletions("p").await.unwrap();
+            if edited {
+                // Its edit makes it a file of the person's own, which goes up with the next sync.
+                let r = a.engine.sync("p", Trigger::Manual).await;
+                assert_eq!(RunStatus::Success, r.status, "{at}: {:?}", r.message);
+            }
+            assert_eq!(Some(&restored), on_drive(&drive).get("Budget.docx"), "{at}");
+            if devices_first {
+                a.devices.sync_pair(&a.pair(), Trigger::Manual).await;
+                b.devices.sync_pair(&b.pair(), Trigger::Manual).await;
+            } else {
+                b.engine.sync("p", Trigger::Manual).await;
+            }
+            for _ in 0..3 {
+                settle(&a, &b).await;
+                for n in [&a, &b] {
+                    assert_eq!(Some(&restored), n.read("Budget.docx").as_ref(), "{at}");
+                    assert_eq!(32, n.files().len(), "{at}: {:?}", n.files().keys());
+                }
+                assert_eq!(Some(&restored), on_drive(&drive).get("Budget.docx"), "{at}");
+            }
+        }
+    }
+}

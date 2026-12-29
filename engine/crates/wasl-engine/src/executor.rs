@@ -5,6 +5,7 @@
 use crate::apply::{Apply, BIN_RETENTION_MS, CHANGED_SINCE_PLANNED, CHANGED_SINCE_PLANNED_MESSAGE};
 use crate::error::{EngineError, FILE_GONE, NAME_REFUSED, Result};
 use crate::missing::{Answer, Missing};
+use crate::own_exports::NOT_IN_PLACE_YET;
 use crate::remote::{Named, Remote, RemoteInfo, UploadSpec};
 use crate::support::{CancelToken, Clock, Copies, HashCache, Phase, Tracker, new_id};
 use std::collections::HashMap;
@@ -101,6 +102,9 @@ pub(crate) struct Executor {
     /// Local names this plan's downloads write, by their `name_key`. An export moving off one of them
     /// leaves the old file to that download, which bins it as it installs (#139).
     pub incoming: Mutex<HashMap<String, String>>,
+    /// The local names that more than one record holds as the deletions begin, by their `name_key`: the
+    /// key and the local name of each.
+    pub shared_names: Mutex<HashMap<String, Vec<(String, String)>>>,
     /// What to ask Drive about before it is deleted here.
     pub missing: Missing,
     /// Held while an item that is in several places of the pair is uploaded: an edit made in another
@@ -179,6 +183,11 @@ impl Executor {
         }
         // 4. deletions, deepest first, in order
         self.tracker.update(|p| p.phase = Phase::Deleting);
+        if let Err(e) = self.find_shared_names(plan) {
+            // Without them nothing tells whether a deletion would take another item along.
+            *self.lock(&self.fatal) = Some(e);
+            return self.flush();
+        }
         let mut answers = self.ask_about_missing().await;
         for a in plan.actions.iter().filter(|a| a.is_delete()) {
             if self.stopped() {
@@ -1118,7 +1127,7 @@ impl Executor {
         // file, maybe the same file in another case, or one downloaded a moment ago. Where case makes
         // two files, an edited export under the old spelling of the same name goes there too.
         let prev = self.store.lock().baseline_entry(&self.pair.id, key)?;
-        if let Some(p) = prev
+        if let Some(p) = &prev
             && p.export_mime.is_some()
             && p.local_rel != local_rel
         {
@@ -1166,20 +1175,12 @@ impl Executor {
         }
         let binned_as = self.replaced_as(key, local_rel).await?;
         let mtime = self.pair.preserve_mtime.then_some(remote.mtime);
-        let Some(installed) = self
-            .apply
-            .install(staging, key, local_rel, mtime, binned_as)
-            .await?
-        else {
-            return self.changed_since_planned(key);
-        };
-        self.apply.before_record()?;
-        self.put_baseline(&BaselineEntry {
+        let mut row = BaselineEntry {
             key: key.to_owned(),
             local_rel: local_rel.to_owned(),
             is_dir: false,
-            local_size: installed.size,
-            local_mtime: installed.mtime_ms,
+            local_size: hash.size,
+            local_mtime: NOT_IN_PLACE_YET,
             local_hash: Some(hash.md5),
             remote_id: Some(remote.id.clone()),
             remote_md5: None,
@@ -1187,7 +1188,32 @@ impl Executor {
             remote_mtime: Some(remote.mtime),
             remote_version: remote.version,
             export_mime: Some(mime.to_owned()),
-        })?;
+        };
+        // The name and the content are recorded before the file takes a free name: a run stopped before
+        // the end would leave an export nothing tells from a file of the person's own (#101). Over an
+        // earlier export, that one's record does.
+        let rel = local_rel.to_owned();
+        let free = self.fs(move |fs| fs.stat(&rel)).await?.is_none();
+        if free {
+            self.put_baseline(&row)?;
+        }
+        let installed = self
+            .apply
+            .install(staging, key, local_rel, mtime, binned_as)
+            .await;
+        if free && !matches!(installed, Ok(Some(_))) && !self.apply.killed() {
+            match &prev {
+                Some(p) => self.put_baseline(p)?,
+                None => self.store.lock().remove_baseline(&self.pair.id, key)?,
+            }
+        }
+        let Some(installed) = installed? else {
+            return self.changed_since_planned(key);
+        };
+        self.apply.before_record()?;
+        row.local_size = installed.size;
+        row.local_mtime = installed.mtime_ms;
+        self.put_baseline(&row)?;
         {
             let mut s = self.lock(&self.stats);
             s.exported += 1;
@@ -1205,11 +1231,76 @@ impl Executor {
         Ok(())
     }
 
+    /// Fills [`Executor::shared_names`] when `plan` deletes something here.
+    fn find_shared_names(&self, plan: &SyncPlan) -> Result<()> {
+        if !plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::DeleteLocal { .. }))
+        {
+            return Ok(());
+        }
+        let mut names: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for (key, b) in self.store.lock().load_baseline(&self.pair.id)? {
+            names
+                .entry(name_key(&b.local_rel))
+                .or_default()
+                .push((key, b.local_rel));
+        }
+        names.retain(|_, items| items.len() > 1);
+        *self.lock(&self.shared_names) = names;
+        Ok(())
+    }
+
+    /// Whether what is at `local_rel` is another item's than `key`'s, by the records as they are now: this
+    /// run may have put it there. Two spellings are one item where the disk folds names.
+    async fn is_anothers(&self, key: &str, local_rel: &str) -> Result<bool> {
+        let shared = self
+            .lock(&self.shared_names)
+            .get(&name_key(local_rel))
+            .cloned()
+            .unwrap_or_default();
+        for (other, at) in shared.into_iter().filter(|(k, _)| k != key) {
+            if self.store.lock().baseline_entry(&self.pair.id, &other)?.is_none() {
+                continue;
+            }
+            let rel = local_rel.to_owned();
+            if !self.fs(move |fs| Ok(two_files(fs, &rel, &at))).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The record says first that Drive no longer has the item: a run stopped before the record goes
+    /// must not leave one that reads as deleted by a person here, or the item goes to Drive's bin
+    /// should somebody have restored it there meanwhile (#99).
     async fn delete_local(&self, key: &str, local_rel: &str, is_dir: bool, reason: &str) -> Result<()> {
+        if self.is_anothers(key, local_rel).await? {
+            // The plan keeps such items apart; this is the last look, whatever it missed.
+            return Ok(self.store.lock().remove_baseline(&self.pair.id, key)?);
+        }
+        let was = self.store.lock().baseline_entry(&self.pair.id, key)?;
+        self.store.lock().mark_gone_on_drive(&self.pair.id, key)?;
+        let deleted = self.delete_marked(key, local_rel, is_dir, reason).await;
+        let rel = local_rel.to_owned();
+        if let Some(was) = was
+            && !matches!(deleted, Ok(true))
+            && !self.apply.killed()
+            && self.fs(move |fs| fs.stat(&rel)).await?.is_some()
+        {
+            self.store.lock().unmark_gone_on_drive(&self.pair.id, &was)?;
+        }
+        deleted.map(|_| ())
+    }
+
+    /// `false`: it was left where it is.
+    async fn delete_marked(&self, key: &str, local_rel: &str, is_dir: bool, reason: &str) -> Result<bool> {
+        self.apply.after_marked()?;
         let mut size = 0;
         if is_dir {
             if !self.apply.as_planned(local_rel).await? {
-                return self.changed_since_planned(key);
+                return self.changed_since_planned(key).map(|()| false);
             }
             let removed = self.apply.remove_empty_dir(local_rel).await?;
             let rel = local_rel.to_owned();
@@ -1222,14 +1313,14 @@ impl Executor {
                     None,
                     0,
                 );
-                return Ok(());
+                return Ok(false);
             }
             self.store.lock().remove_baseline_subtree(&self.pair.id, key)?;
         } else {
             let rel = local_rel.to_owned();
             size = self.fs(move |fs| fs.stat(&rel)).await?.map_or(0, |s| s.size);
             if !self.apply.delete(key, local_rel, "DELETED").await? {
-                return self.changed_since_planned(key);
+                return self.changed_since_planned(key).map(|()| false);
             }
             self.apply.before_record()?;
             self.store.lock().remove_baseline(&self.pair.id, key)?;
@@ -1241,7 +1332,7 @@ impl Executor {
             format!("Moved to the recycle bin ({reason})")
         };
         self.event(EventLevel::Info, "DELETE_LOCAL", Some(key), &msg, None, size);
-        Ok(())
+        Ok(true)
     }
 
     async fn delete_remote(&self, key: &str, remote_id: &str, is_dir: bool, reason: &str) -> Result<()> {

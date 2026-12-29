@@ -324,3 +324,323 @@ async fn delete_forever_and_empty_the_bin_on_both_sides() {
         "local bin files deleted"
     );
 }
+
+/// `Sync/Report`, a Google Doc, and 30 files are synced and then gone from Drive, enough to ask first.
+/// Returns the Doc's id.
+async fn a_doc_and_thirty_files_gone(w: &World, doc: &str) -> String {
+    w.write("keep.txt", "k");
+    for i in 0..30 {
+        w.write(&format!("f{i}.txt"), &format!("file {i}"));
+    }
+    let id = w.drive.put_google_doc(doc, wasl_core::docs::GOOGLE_DOC);
+    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+    for i in 0..30 {
+        assert!(w.drive.trash_path(&format!("Sync/f{i}.txt")));
+    }
+    id
+}
+
+/// Restore brings the files back, and the Doc out of Drive's bin; its export is never uploaded beside
+/// it. Where the Doc can't come back, the export is an ordinary file from then on, and the restore says
+/// so. Either way the folder goes on syncing (#84).
+#[tokio::test]
+async fn restoring_after_a_stop_never_leaves_the_folder_blocked_over_an_export() {
+    for case in [
+        "in the bin",
+        "gone for good",
+        "moved away",
+        "renamed",
+        "folder in the bin",
+        "a plain file in its place",
+        "offline",
+    ] {
+        let w = World::new();
+        let doc = if case == "folder in the bin" {
+            "Sync/D/Report"
+        } else {
+            "Sync/Report"
+        };
+        let id = a_doc_and_thirty_files_gone(&w, doc).await;
+        let export = format!("{}.docx", doc.trim_start_matches("Sync/"));
+        match case {
+            "moved away" => assert!(w.drive.move_path(doc, "Elsewhere/Report")),
+            "renamed" => assert!(w.drive.move_path(doc, "Sync/Minutes")),
+            "folder in the bin" => assert!(w.drive.trash_path("Sync/D")),
+            _ => assert!(w.drive.trash_path(doc)),
+        }
+        if case == "gone for good" {
+            use wasl_engine::Remote as _;
+            w.drive.delete_permanently(&id).await.unwrap();
+        }
+        if case == "a plain file in its place" {
+            w.put_drive("Report", "plain");
+        }
+        assert_eq!(RunStatus::Blocked, w.sync().await.status, "{case}");
+        let back = ["in the bin", "offline"].contains(&case);
+        if case == "offline" {
+            let e = wasl_drive::DriveError::Network("no connection".into());
+            w.drive.fail_next(wasl_engine::Op::Whereabouts, e);
+            assert_eq!(30, w.engine.restore_deletions(&w.pair_id).await.unwrap());
+        } else {
+            // One that is in the folder under another name was never asked about.
+            let files = if case == "renamed" { 30 } else { 31 };
+            assert_eq!(
+                files,
+                w.engine.restore_deletions(&w.pair_id).await.unwrap(),
+                "{case}"
+            );
+        }
+        let run = w.engine.store().lock().runs(Some(&w.pair_id), 1).unwrap()[0]
+            .id
+            .clone();
+        let events = w.engine.store().lock().run_events(&run).unwrap();
+        let note = events
+            .iter()
+            .find(|e| e.message.contains("ordinary files from now on"));
+        assert_eq!(!back && case != "renamed", note.is_some(), "{case}: {events:?}");
+        if let Some(note) = note {
+            assert!(note.message.contains(&export), "{case}: {note:?}");
+            let in_bin = note.message.contains("may still be in Drive's bin");
+            assert_eq!(case == "folder in the bin", in_bin, "{case}: {note:?}");
+        }
+        for run in 0..3 {
+            w.write("new.txt", &format!("new {run}"));
+            if !back {
+                w.write(&export, &format!("edit {run}"));
+            }
+            let r = w.sync().await;
+            assert_eq!(RunStatus::Success, r.status, "{case}, {run}: {:?}", r.message);
+            if case == "renamed" && run == 0 {
+                // The Doc's new export came first; the edited old one is a file of its own since.
+                assert_eq!(RunStatus::Success, w.sync().await.status);
+            }
+            let drive = w.drive_files();
+            assert_eq!(
+                Some(&format!("new {run}")),
+                drive.get("new.txt"),
+                "{case}: a new file reaches Drive"
+            );
+            assert_eq!(back, w.drive.id_of(doc).is_some_and(|i| i == id), "{case}");
+            assert!(w.read(&export).is_some(), "{case}: the export stays");
+            let there = drive.get(&export);
+            assert_eq!((!back).then(|| format!("edit {run}")), there.cloned(), "{case}");
+        }
+    }
+}
+
+/// The export of a Google Doc that could not come back was edited here. Whatever Drive gets at its name
+/// or the Doc's later, the edit stays a file here and on Drive.
+#[tokio::test]
+async fn an_edit_in_what_was_an_export_outlives_whatever_drive_gets_in_its_place() {
+    for (case, name, folder_here) in [
+        ("a real file", "Report.docx", false),
+        ("a plain file with the title", "Report", false),
+        ("a folder with the title", "Report/in.txt", false),
+        ("a folder on both sides", "Report/in.txt", true),
+        ("a new Google file", "", false),
+    ] {
+        for edited_first in [true, false] {
+            let at = format!("{case}, edited before a sync: {edited_first}");
+            let w = World::new();
+            let id = a_doc_and_thirty_files_gone(&w, "Sync/Report").await;
+            assert!(w.drive.trash_path("Sync/Report"));
+            assert_eq!(RunStatus::Blocked, w.sync().await.status, "{at}");
+            {
+                use wasl_engine::Remote as _;
+                w.drive.delete_permanently(&id).await.unwrap();
+            }
+            w.engine.restore_deletions(&w.pair_id).await.unwrap();
+            if !edited_first {
+                assert_eq!(RunStatus::Success, w.sync().await.status, "{at}");
+            }
+            w.write("Report.docx", "edited here");
+            if folder_here {
+                w.write("Report/mine.txt", "mine");
+            }
+            match name {
+                "" => drop(w.drive.put_google_doc("Sync/Report", wasl_core::docs::GOOGLE_DOC)),
+                name => drop(w.put_drive(name, "from Drive")),
+            }
+            for _ in 0..3 {
+                let r = w.sync().await;
+                assert_eq!(RunStatus::Success, r.status, "{at}: {:?}", r.message);
+                for files in [w.local_files(), w.drive_files()] {
+                    assert!(files.values().any(|c| c == "edited here"), "{at}: {files:?}");
+                }
+            }
+            let here = w.local_files();
+            match name {
+                "" => assert!(here.contains_key("Report (Google Doc).docx"), "{at}: {here:?}"),
+                name => assert_eq!(Some("from Drive"), here.get(name).map(String::as_str), "{at}"),
+            }
+        }
+    }
+}
+
+/// Two devices export one Google Doc, and it is gone for good. A file the person restores on one of them
+/// stays on both and on Drive, whatever the other device was asked or answered before it came: the other
+/// one's old export has the very name, size and time of the file it gets.
+#[tokio::test]
+async fn a_file_restored_on_one_device_is_never_deleted_by_another() {
+    for case in [
+        "not asked",
+        "asked, then nothing is missing",
+        "asked, then answers delete",
+        "asked, then restores too",
+        "answered delete before",
+    ] {
+        for edited in ["", "where it was restored", "on the other device"] {
+            let at = format!("{case}, edited: {edited:?}");
+            let a = World::new();
+            let id = a_doc_and_thirty_files_gone(&a, "Sync/Report").await;
+            let b = a.another_device(None);
+            for i in 0..30 {
+                a.put_drive(&format!("g{i}.txt"), &format!("more {i}"));
+            }
+            assert_eq!(RunStatus::Success, b.sync_from_preview().await.status, "{at}");
+            assert_eq!(a.read("Report.docx"), b.read("Report.docx"), "{at}");
+            assert!(a.drive.trash_path("Sync/Report"));
+            {
+                use wasl_engine::Remote as _;
+                a.drive.delete_permanently(&id).await.unwrap();
+            }
+            assert_eq!(RunStatus::Blocked, a.sync().await.status, "{at}");
+            if case != "not asked" {
+                for i in 0..30 {
+                    assert!(a.drive.trash_path(&format!("Sync/g{i}.txt")));
+                }
+                assert_eq!(RunStatus::Blocked, b.sync().await.status, "{at}");
+            }
+            if case == "answered delete before" {
+                b.sync_from_preview().await;
+                assert_eq!(None, b.read("Report.docx"), "{at}");
+            }
+            match edited {
+                "" => {}
+                "on the other device" => b.write("Report.docx", "an edit"),
+                _ => a.write("Report.docx", "an edit"),
+            }
+            a.engine.restore_deletions(&a.pair_id).await.unwrap();
+            if edited == "where it was restored" {
+                // Its edit makes it a file of the person's own, which goes up with the next sync.
+                assert_eq!(RunStatus::Success, a.sync().await.status, "{at}");
+            }
+            let restored = a.read("Report.docx").unwrap();
+            assert_eq!(Some(&restored), a.drive_files().get("Report.docx"), "{at}");
+
+            if case == "asked, then nothing is missing" {
+                for i in 0..30 {
+                    a.put_drive(&format!("g{i}.txt"), &format!("more {i}"));
+                }
+            }
+            if case == "asked, then answers delete" {
+                b.sync_from_preview().await;
+            }
+            if case == "asked, then restores too" {
+                b.engine.restore_deletions(&b.pair_id).await.unwrap();
+            }
+            for run in 0..3 {
+                for w in [&b, &a] {
+                    let r = w.sync().await;
+                    assert_eq!(RunStatus::Success, r.status, "{at}, {run}: {:?}", r.message);
+                    for files in [a.local_files(), a.drive_files()] {
+                        assert!(files.values().any(|c| *c == restored), "{at}, {run}: {files:?}");
+                        assert!(files.contains_key("Report.docx"), "{at}, {run}: {files:?}");
+                    }
+                }
+            }
+            assert_eq!(a.drive_files(), b.local_files(), "{at}");
+            assert_eq!(a.drive_files(), a.local_files(), "{at}");
+            let edits = b.local_files().values().filter(|c| *c == "an edit").count();
+            assert_eq!(
+                usize::from(!edited.is_empty()),
+                edits,
+                "{at}: {:?}",
+                b.local_files()
+            );
+        }
+    }
+}
+
+/// A folder of Google files renamed on Drive is no question: each still has its place in the pair, and
+/// its export goes there. An edited one stays a file of the person's own (#84).
+#[tokio::test]
+async fn renaming_a_folder_of_google_files_on_drive_asks_nothing() {
+    let w = World::new();
+    w.write("keep.txt", "k");
+    for i in 0..40 {
+        w.drive
+            .put_google_doc(&format!("Sync/Old/Doc {i}"), wasl_core::docs::GOOGLE_DOC);
+    }
+    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+    w.write("Old/Doc 7.docx", "edited here");
+    assert!(w.drive.move_path("Sync/Old", "Sync/New"));
+    for _ in 0..3 {
+        let r = w.sync().await;
+        assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    }
+    let here = w.local_files();
+    for i in 0..40 {
+        assert!(here.contains_key(&format!("New/Doc {i}.docx")), "{i}: {here:?}");
+    }
+    assert_eq!(42, here.len(), "{here:?}");
+    assert_eq!(
+        Some("edited here"),
+        here.get("Old/Doc 7.docx").map(String::as_str)
+    );
+    let drive = w.drive_files();
+    assert_eq!(
+        Some("edited here"),
+        drive.get("Old/Doc 7.docx").map(String::as_str)
+    );
+    assert!(!drive.contains_key("New/Doc 1.docx") && !drive.contains_key("Old/Doc 1.docx"));
+}
+
+/// In a folder that mirrors Drive, a copy that Drive can't take is gone with the next sync, and the restore
+/// says that. One that Drive takes stays, with the person's edit.
+#[tokio::test]
+async fn a_restore_in_a_mirror_says_when_a_copy_goes_with_the_next_sync() {
+    for (taken, edited) in [(true, false), (true, true), (false, false), (false, true)] {
+        let at = format!("name taken on Drive: {taken}, edited: {edited}");
+        let w = World::with(|p| p.method = wasl_core::SyncMode::DownloadMirror, None);
+        w.put_drive("keep.txt", "k");
+        for i in 0..30 {
+            w.put_drive(&format!("f{i}.txt"), "file");
+        }
+        w.drive.put_google_doc("Sync/Report", wasl_core::docs::GOOGLE_DOC);
+        assert_eq!(RunStatus::Success, w.sync_from_preview().await.status, "{at}");
+        for i in 0..30 {
+            assert!(w.drive.trash_path(&format!("Sync/f{i}.txt")));
+        }
+        assert!(w.drive.move_path("Sync/Report", "Elsewhere/Report"));
+        assert_eq!(RunStatus::Blocked, w.sync().await.status, "{at}");
+        if taken {
+            w.put_drive("Report.docx", "another file");
+        }
+        if edited {
+            w.write("Report.docx", "edited here");
+        }
+        let mine = w.read("Report.docx").unwrap();
+        w.engine.restore_deletions(&w.pair_id).await.unwrap();
+        let events = {
+            let s = w.engine.store().lock();
+            let run = s.runs(Some(&w.pair_id), 1).unwrap()[0].id.clone();
+            s.run_events(&run).unwrap()
+        };
+        let says = |t: &str| events.iter().any(|e| e.message.contains(t));
+        let goes = "the next sync moves their copies here to the recycle bin: Report.docx";
+        assert_eq!(taken, says(goes), "{at}: {events:?}");
+        // An edited one is an ordinary file before the restore already.
+        assert_eq!(!taken && !edited, says("ordinary files from now on"), "{at}");
+        for _ in 0..2 {
+            assert_eq!(RunStatus::Success, w.sync().await.status, "{at}");
+            let want = if taken { "another file" } else { &mine };
+            assert_eq!(Some(want), w.read("Report.docx").as_deref(), "{at}");
+            assert_eq!(
+                Some(want),
+                w.drive_files().get("Report.docx").map(String::as_str),
+                "{at}"
+            );
+        }
+    }
+}

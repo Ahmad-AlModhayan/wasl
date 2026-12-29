@@ -521,6 +521,12 @@ impl Apply {
         Ok(true)
     }
 
+    /// The point between marking an item as gone on Drive and removing it here.
+    pub(crate) fn after_marked(&self) -> Result<()> {
+        kill_point!(self, AfterMarked);
+        Ok(())
+    }
+
     /// The last point before a result goes into the baseline.
     pub(crate) fn before_record(&self) -> Result<()> {
         kill_point!(self, BeforeRecord);

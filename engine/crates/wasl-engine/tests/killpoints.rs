@@ -334,3 +334,354 @@ async fn two_exports_in_one_run_never_touch_the_real_file() {
     })
     .await;
 }
+
+/// `a.txt` and the empty folder `D` go to Drive's bin and are back out of it after a run was stopped
+/// anywhere in deleting them here: nobody deleted them on this device, so they stay on Drive (#99).
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_restored_on_drive_after_a_stop_never_goes_to_drives_bin() {
+    static OLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn make() -> World {
+        let w = World::new();
+        w.write("a.txt", "mine");
+        w.write("o.txt", "other");
+        std::fs::create_dir(w.path("D")).unwrap();
+        futures_block(w.sync());
+        *OLD.lock().unwrap() = ["Sync/a.txt", "Sync/D"].map(|p| w.drive.id_of(p).unwrap()).into();
+        assert!(w.drive.trash_path("Sync/a.txt") && w.drive.trash_path("Sync/D"));
+        w
+    }
+    fn stopped_then_restored(w: &World, _plan: Arc<FaultPlan>) -> Step<'_> {
+        Box::pin(async move {
+            w.sync().await;
+            for id in OLD.lock().unwrap().iter() {
+                assert!(w.drive.restore(id, false));
+            }
+        })
+    }
+    for_each_kill_point_in(make, stopped_then_restored, |seen| {
+        let at = format!("{} {:?}", seen.index, seen.point);
+        assert_eq!(RunStatus::Success, seen.status, "{at}");
+        assert_eq!(map(&[("a.txt", "mine"), ("o.txt", "other")]), seen.drive, "{at}");
+        assert_eq!(seen.drive, seen.local, "{at}");
+        assert!(
+            seen.world.drive.id_of("Sync/D").is_some(),
+            "{at}: D is gone from Drive"
+        );
+        assert!(seen.world.path("D").is_dir(), "{at}: D is gone here");
+
+        // Deleted here by a person after all, they go on Drive too.
+        seen.world.remove("a.txt");
+        std::fs::remove_dir(seen.world.path("D")).unwrap();
+        assert_eq!(
+            RunStatus::Success,
+            futures_block(seen.world.sync()).status,
+            "{at}"
+        );
+        assert_eq!(map(&[("o.txt", "other")]), seen.world.drive_files(), "{at}");
+        assert_eq!(None, seen.world.drive.id_of("Sync/D"), "{at}: D stays deleted");
+        assert!(!seen.world.path("D").exists(), "{at}: D came back");
+    })
+    .await;
+}
+
+/// A run stopped anywhere while it exports a Google file never makes the export a file of its own:
+/// it is not uploaded, there is one of it, and a real file with its name is as it was (#101).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_a_stop_left_behind_is_never_uploaded() {
+    fn make(real: bool) -> World {
+        let w = World::new();
+        w.write("other.txt", "o");
+        if real {
+            w.write("Report.docx", "real");
+        }
+        futures_block(w.sync());
+        w.drive.put_google_doc("Sync/Report", wasl_core::docs::GOOGLE_DOC);
+        w
+    }
+    for real in [false, true] {
+        let mut on_drive = map(&[("other.txt", "o")]);
+        if real {
+            on_drive.insert("Report.docx".into(), "real".into());
+        }
+        for_each_kill_point(
+            move || make(real),
+            |seen| {
+                let at = format!("real: {real}, {} {:?}", seen.index, seen.point);
+                for _ in 0..2 {
+                    assert_eq!(
+                        RunStatus::Success,
+                        futures_block(seen.world.sync()).status,
+                        "{at}"
+                    );
+                }
+                let mut drive = seen.world.drive_files();
+                drive.remove("Report");
+                assert_eq!(on_drive, drive, "{at}");
+                let mut here = seen.world.local_files();
+                here.retain(|_, c| !c.starts_with("export of"));
+                assert_eq!(on_drive, here, "{at}");
+                assert_eq!(
+                    on_drive.len() + 1,
+                    seen.world.local_files().len(),
+                    "{at}: {:?}",
+                    seen.world.local_files()
+                );
+                assert_eq!(0, seen.binned, "{at}");
+            },
+        )
+        .await;
+    }
+}
+
+/// The same stop, and the person saves a file of their own where the export was or was about to be:
+/// it is a real file, and syncs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_saved_where_a_stopped_export_was_going_is_synced() {
+    fn make() -> World {
+        let w = World::new();
+        w.write("other.txt", "o");
+        futures_block(w.sync());
+        w.drive.put_google_doc("Sync/Report", wasl_core::docs::GOOGLE_DOC);
+        w
+    }
+    fn stopped_then_saved(w: &World, plan: Arc<FaultPlan>) -> Step<'_> {
+        Box::pin(async move {
+            w.sync().await;
+            // Not in the run that only counts: its export is finished.
+            if plan.is_dead() {
+                w.write("Report.docx", "my own words");
+            }
+        })
+    }
+    for_each_kill_point_in(make, stopped_then_saved, |seen| {
+        let at = format!("{} {:?}", seen.index, seen.point);
+        for files in [&seen.local, &seen.drive] {
+            assert_eq!(
+                Some("my own words"),
+                files.get("Report.docx").map(String::as_str),
+                "{at}: {files:?}"
+            );
+        }
+        let beside = seen.local.get("Report (Google Doc).docx");
+        assert!(beside.is_some_and(|c| c.starts_with("export of")), "{at}");
+    })
+    .await;
+}
+
+/// The same with a disk that goes on listing the export as empty, though all of it is there (#214).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_a_stop_left_behind_and_listed_as_empty_is_never_uploaded() {
+    fn make() -> World {
+        let w = World::new();
+        let lists = Arc::new(common::SlowOpens::default());
+        *lists.listed_empty.lock().unwrap() = vec!["Report.docx".into()];
+        *w.env.slow_opens.lock().unwrap() = Some(lists);
+        w.write("other.txt", "o");
+        futures_block(w.sync());
+        w.drive.put_google_doc("Sync/Report", wasl_core::docs::GOOGLE_DOC);
+        w
+    }
+    let mut points = Vec::new();
+    for_each_kill_point(make, |seen| {
+        points.push(seen.point);
+        let at = format!("{} {:?}", seen.index, seen.point);
+        let lists = seen.world.env.slow_opens.lock().unwrap().clone().unwrap();
+        for listed_right in [false, true] {
+            if listed_right {
+                lists.listed_empty.lock().unwrap().clear();
+            }
+            let r = futures_block(seen.world.sync());
+            assert_eq!(RunStatus::Success, r.status, "{at}: {:?}", r.message);
+            assert_eq!(0, r.summary.unwrap().exports, "{at}: right: {listed_right}");
+            let mut drive = seen.world.drive_files();
+            drive.remove("Report");
+            assert_eq!(map(&[("other.txt", "o")]), drive, "{at}");
+            assert_eq!(
+                2,
+                seen.world.local_files().len(),
+                "{at}: {:?}",
+                seen.world.local_files()
+            );
+        }
+        assert_eq!(0, seen.binned, "{at}");
+    })
+    .await;
+    assert!(points.contains(&Point::AfterRename) && points.contains(&Point::BeforeRecord));
+}
+
+/// A run stopped before it removed a file here that was gone on Drive. The file is restored on Drive,
+/// and the person edited or renamed the one here meanwhile: that change counts, also where Drive wins a
+/// conflict, as Drive has only what was synced.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_here_after_a_stop_is_not_replaced_by_what_drive_restored() {
+    static OLD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    fn make() -> World {
+        let w = World::with(
+            |p| p.conflict_policy = wasl_core::ConflictPolicy::RemoteWins,
+            None,
+        );
+        w.write("a.txt", "mine");
+        w.write("o.txt", "other");
+        futures_block(w.sync());
+        *OLD.lock().unwrap() = w.drive.id_of("Sync/a.txt").unwrap();
+        assert!(w.drive.trash_path("Sync/a.txt"));
+        w
+    }
+    fn edited(w: &World, _: Arc<FaultPlan>) -> Step<'_> {
+        Box::pin(async move {
+            w.sync().await;
+            if w.read("a.txt").is_some() {
+                w.write("a.txt", "edited here");
+            }
+            assert!(w.drive.restore(&OLD.lock().unwrap(), false));
+        })
+    }
+    fn renamed(w: &World, _: Arc<FaultPlan>) -> Step<'_> {
+        Box::pin(async move {
+            w.sync().await;
+            if w.read("a.txt").is_some() {
+                std::fs::rename(w.path("a.txt"), w.path("b.txt")).unwrap();
+            }
+            assert!(w.drive.restore(&OLD.lock().unwrap(), false));
+        })
+    }
+    let mut before = 0;
+    let mut check = |seen: &common::kill::Seen, name: &str, content: &str| {
+        let at = format!("{} {:?}", seen.index, seen.point);
+        assert_eq!(RunStatus::Success, seen.status, "{at}");
+        let still_here = seen.local_at_stop.contains_key(name);
+        before += usize::from(still_here);
+        let all = match still_here {
+            true => map(&[(name, content), ("o.txt", "other")]),
+            false => map(&[("a.txt", "mine"), ("o.txt", "other")]),
+        };
+        assert_eq!(all, seen.local, "{at}");
+        assert_eq!(all, seen.drive, "{at}");
+    };
+    for_each_kill_point_in(make, edited, |seen| check(seen, "a.txt", "edited here")).await;
+    for_each_kill_point_in(make, renamed, |seen| check(seen, "b.txt", "mine")).await;
+    assert_eq!(2, before, "one stop of each before the file went");
+}
+
+/// A run is stopped once the file here is in the bin. The file is restored on Drive, and a copy of it
+/// with the same time is here under another name: nobody renamed the first, so it stays on Drive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_here_is_not_taken_for_a_rename_of_what_a_stopped_run_removed() {
+    static OLD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    fn make() -> World {
+        let w = World::new();
+        w.write("a.txt", "mine");
+        w.write("o.txt", "other");
+        futures_block(w.sync());
+        *OLD.lock().unwrap() = w.drive.id_of("Sync/a.txt").unwrap();
+        assert!(w.drive.trash_path("Sync/a.txt"));
+        w
+    }
+    fn stopped(w: &World, _: Arc<FaultPlan>) -> Step<'_> {
+        Box::pin(async move {
+            let time = std::fs::metadata(w.path("a.txt")).unwrap().modified().unwrap();
+            w.sync().await;
+            // Brought back from somewhere else after the stop.
+            w.write("copy.txt", "mine");
+            let copy = std::fs::File::options()
+                .write(true)
+                .open(w.path("copy.txt"))
+                .unwrap();
+            copy.set_modified(time).unwrap();
+            assert!(w.drive.restore(&OLD.lock().unwrap(), false));
+        })
+    }
+    for_each_kill_point_in(make, stopped, |seen| {
+        let at = format!("{} {:?}", seen.index, seen.point);
+        assert_eq!(RunStatus::Success, seen.status, "{at}");
+        for files in [&seen.local, &seen.drive] {
+            assert_eq!(
+                Some("mine"),
+                files.get("a.txt").map(String::as_str),
+                "{at}: {files:?}"
+            );
+            assert_eq!(Some("mine"), files.get("copy.txt").map(String::as_str), "{at}");
+        }
+        assert!(seen.trashed.is_empty(), "{at}: {:?}", seen.trashed);
+    })
+    .await;
+}
+
+/// A file restored on another device takes the name of this device's old export. A run stopped anywhere
+/// here, and the runs after it, leave the file on both sides.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_never_costs_a_file_that_took_an_old_exports_name() {
+    fn make(edited_there: bool) -> World {
+        let a = World::new();
+        a.write("other.txt", "o");
+        a.drive.put_google_doc("Sync/Report", wasl_core::docs::GOOGLE_DOC);
+        let b = a.another_device(None);
+        futures_block(a.sync_from_preview());
+        futures_block(b.sync_from_preview());
+        let id = a.drive.id_of("Sync/Report").unwrap();
+        futures_block(wasl_engine::Remote::delete_permanently(&*a.drive, &id)).unwrap();
+        // The other device's copy becomes a file of the person's own.
+        a.engine
+            .store()
+            .lock()
+            .remove_baseline(&a.pair_id, "Report")
+            .unwrap();
+        if edited_there {
+            a.write("Report.docx", "an edit");
+        }
+        futures_block(a.sync());
+        assert!(b.drive_files().contains_key("Report.docx"));
+        b
+    }
+    for edited_there in [false, true] {
+        for_each_kill_point(
+            move || make(edited_there),
+            |seen| {
+                let at = format!("edited: {edited_there}, {} {:?}", seen.index, seen.point);
+                for _ in 0..2 {
+                    let r = futures_block(seen.world.sync());
+                    assert_eq!(RunStatus::Success, r.status, "{at}");
+                }
+                let restored = &seen.drive_before["Report.docx"];
+                for files in [seen.world.local_files(), seen.world.drive_files()] {
+                    assert_eq!(Some(restored), files.get("Report.docx"), "{at}: {files:?}");
+                }
+            },
+        )
+        .await;
+    }
+}
+
+/// A Google file's folder gets another name on Drive. A run stopped anywhere while the export follows
+/// leaves one export, and none on Drive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_while_an_export_follows_its_google_file_leaves_one() {
+    fn make() -> World {
+        let w = World::new();
+        w.write("other.txt", "o");
+        w.drive
+            .put_google_doc("Sync/Old/One", wasl_core::docs::GOOGLE_DOC);
+        futures_block(w.sync_from_preview());
+        assert!(w.drive.move_path("Sync/Old", "Sync/New"));
+        w
+    }
+    for_each_kill_point(make, |seen| {
+        let at = format!("{} {:?}", seen.index, seen.point);
+        for _ in 0..2 {
+            let r = futures_block(seen.world.sync());
+            assert_eq!(RunStatus::Success, r.status, "{at}");
+        }
+        let names = |files: std::collections::BTreeMap<String, String>| files.into_keys().collect::<Vec<_>>();
+        assert_eq!(
+            vec!["New/One.docx", "other.txt"],
+            names(seen.world.local_files()),
+            "{at}"
+        );
+        assert_eq!(
+            vec!["New/One", "other.txt"],
+            names(seen.world.drive_files()),
+            "{at}"
+        );
+    })
+    .await;
+}

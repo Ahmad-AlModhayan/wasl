@@ -7,15 +7,17 @@ use crate::engine::Engine;
 use crate::error::{EngineError, Result};
 use crate::executor::Executor;
 use crate::missing::Missing;
+use crate::remote::Whereabouts;
 use crate::support::{CancelToken, Tracker, new_id};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use wasl_core::identity::same_name;
 use wasl_core::names::{added_name, conflict_name};
 use wasl_core::paths::{name_of, parent_of};
 use wasl_core::planner::mapped_local_rel_with;
-use wasl_core::{Action, PlanInput, PlanSummary, RunStatus, SyncPlan};
+use wasl_core::{Action, BaselineEntry, PlanInput, PlanSummary, RunStatus, SyncPlan};
 use wasl_fs::LocalFs;
-use wasl_proto::{PlanReason, Values};
+use wasl_proto::{Note, PlanReason, Values};
 use wasl_store::{BinEntry, BinSide, NewBinEntry, OVERWRITTEN, Pair, RunStats};
 
 pub use wasl_proto::engine::{
@@ -74,6 +76,61 @@ impl Engine {
         })
     }
 
+    /// Where a file from this device's bin goes back to: the place of its key. A Google file and a real
+    /// file can have one key, and the real one was not at the export's path: it goes back to the place
+    /// its own name gives it.
+    fn local_rel_of_binned(&self, pair: &Pair, binned: &NewBinEntry) -> Result<String> {
+        let rel = self.local_rel_of(pair, &binned.key)?;
+        let baseline = self.store.lock().load_baseline(&pair.id)?;
+        let is_export = baseline.get(&binned.key).is_some_and(|b| b.export_mime.is_some());
+        let Some(name) = binned
+            .display_name
+            .as_deref()
+            .filter(|n| is_export && *n != name_of(&rel))
+        else {
+            return Ok(rel);
+        };
+        let input = PlanInput {
+            baseline,
+            ..PlanInput::default()
+        };
+        let own = mapped_local_rel_with(&binned.key, &input, self.env.local_fs(pair)?.name_rules());
+        Ok(if name == name_of(&own) { own } else { rel })
+    }
+
+    /// The place of the file `version` is one of.
+    fn local_rel_of_version(&self, pair: &Pair, key: &str, version: &VersionRef) -> Result<String> {
+        let binned = match version {
+            VersionRef::Local { bin_entry_id } => self.store.lock().bin_entry(bin_entry_id)?,
+            VersionRef::Drive { .. } => None,
+        };
+        match binned {
+            Some(b) => self.local_rel_of_binned(pair, &b.entry),
+            None => self.local_rel_of(pair, key),
+        }
+    }
+
+    /// Clears `rel` for a file of `key` to go back to: what is there goes to the bin, as it may hold an edit
+    /// that was never synced. Should that be the export of a Google file, its record goes after it: the
+    /// file is the person's own from then on, and the export gets a name beside it. In this order an export
+    /// that can't be moved, or a stop on the way, leaves nothing that reads as a person's own file.
+    async fn make_way(&self, pair: &Pair, fs: &Arc<dyn LocalFs>, key: &str, rel: &str) -> Result<()> {
+        let rows = self.store.lock().load_baseline(&pair.id)?.into_values();
+        let mut exports = Vec::new();
+        for b in rows.filter(|b| b.export_mime.is_some() && b.key != key && same_name(&b.local_rel, rel)) {
+            let (at, to) = (b.local_rel.clone(), rel.to_owned());
+            if at == to || blocking(fs, move |fs| fs.is_same_file(&at, &to)).await? {
+                exports.push(b.key);
+            }
+        }
+        self.bin_local_file(pair, fs, key, rel, "RESTORED_VERSION")
+            .await?;
+        for export in exports {
+            self.store.lock().remove_baseline(&pair.id, &export)?;
+        }
+        Ok(())
+    }
+
     /// Moves a local file to the bin and indexes it (reason as in 1.1.4).
     async fn bin_local_file(
         &self,
@@ -116,11 +173,15 @@ impl Engine {
         prepared: crate::engine::Prepared,
         plan: SyncPlan,
         trigger: &str,
+        notes: &[Note],
     ) -> Result<RunStats> {
         let run_id = new_id(self.clock.as_ref());
         self.store
             .lock()
             .start_run(&run_id, &pair.id, trigger, self.clock.now_ms())?;
+        for note in notes {
+            self.log_note(&run_id, note);
+        }
         let apply = Apply::new(
             self.store.clone(),
             prepared.local.clone(),
@@ -159,6 +220,7 @@ impl Engine {
             fatal: Mutex::new(None),
             first_error: Mutex::new(None),
             incoming: Mutex::new(Default::default()),
+            shared_names: Mutex::new(Default::default()),
             missing,
         });
         exec.execute(&plan).await;
@@ -216,8 +278,11 @@ impl Engine {
         Ok(review)
     }
 
-    /// "Restore": copies every file the stopped plan would delete back to the side that lost it,
-    /// then clears the stop. Returns how many files came back.
+    /// "Restore": brings every file the stopped plan would delete back to the side that lost it, then
+    /// clears the stop. A Google file comes out of Drive's bin. The export of one that can't come back is an
+    /// ordinary file from then on, and goes to Drive under its own name: it is all that is left of it here,
+    /// and as an export it would be asked about again or replaced, with the person's edits. Returns how
+    /// many files came back.
     pub async fn restore_deletions(&self, pair_id: &str) -> Result<u32> {
         let pair = self.pair(pair_id)?;
         {
@@ -243,11 +308,33 @@ impl Engine {
             .prepare(&pair, None, &tracker, &Arc::new(CancelToken::default()), false)
             .await?;
         let mut actions = Vec::new();
+        let mut google_files = Vec::new();
         // The files the person was asked about; what went missing since is a question of its own.
         let asked = self.store.lock().drive_stop(pair_id)?;
-        let wanted = p.plan.actions.iter();
-        for a in wanted.filter(|a| asked.is_empty() || asked.contains(a.key())) {
+        // An export that was edited since is asked about by its Google file's key still.
+        let exports: std::collections::HashMap<String, String> = {
+            let rows = self.store.lock().load_baseline(pair_id)?;
+            let exports = rows.into_values().filter(|b| b.export_mime.is_some());
+            exports.map(|b| (b.local_rel, b.key)).collect()
+        };
+        let of_an_export = |rel: &String| exports.get(rel).is_some_and(|k| asked.contains(k));
+        let mirrors = pair.method == wasl_core::SyncMode::DownloadMirror;
+        // Copies the next sync of a folder that mirrors Drive takes away all the same.
+        let mut goes = Vec::new();
+        let wanted = p.plan.actions.iter().filter(|a| {
+            asked.is_empty()
+                || asked.contains(a.key())
+                || match a {
+                    Action::DeleteLocal { local_rel, .. } => of_an_export(local_rel),
+                    Action::Download { local_rel, .. } => mirrors && of_an_export(local_rel),
+                    _ => false,
+                }
+        });
+        for a in wanted {
             match a {
+                Action::Download { local_rel, .. } if mirrors && of_an_export(local_rel) => {
+                    goes.push(local_rel.clone());
+                }
                 // Gone from the device, still on Drive: bring it back down.
                 Action::DeleteRemote {
                     key, is_dir: true, ..
@@ -285,8 +372,11 @@ impl Engine {
                     parent_key: parent_of(key).to_owned(),
                     name: name_of(key).to_owned(),
                 }),
+                // The Google file of an export comes back instead of it.
                 Action::DeleteLocal { key, .. } => {
-                    if let Some(l) = p.input.local.get(key) {
+                    if let Some(b) = p.input.baseline.get(key).filter(|b| b.export_mime.is_some()) {
+                        google_files.push(b.clone());
+                    } else if let Some(l) = p.input.local.get(key) {
                         actions.push(Action::Upload {
                             key: key.clone(),
                             local: l.clone(),
@@ -300,6 +390,79 @@ impl Engine {
                 }
                 _ => {}
             }
+        }
+        let mut google_back = 0;
+        let (mut ordinary, mut in_bin) = (Vec::new(), Vec::new());
+        for b in &google_files {
+            let may_be_in_bin = match google_file_back(&p, b).await {
+                Ok(GoogleFile::Back) => {
+                    google_back += 1;
+                    continue;
+                }
+                Ok(GoogleFile::MayBeInBin) => true,
+                Ok(GoogleFile::Elsewhere) => false,
+                // Drive can't be reached now: the next sync asks about it again.
+                Err(_) => continue,
+            };
+            self.store.lock().remove_baseline(pair_id, &b.key)?;
+            // A pair that only downloads just leaves it here. Where its name is taken, the next sync sees
+            // two files of one name and keeps both.
+            let key = join(parent_of(&b.key), name_of(&b.local_rel));
+            let trees = p.input.remote.keys().chain(p.input.baseline.keys());
+            let free = !trees.filter(|k| **k != b.key).any(|k| same_name(k, &key));
+            let folder = parent_of(&key);
+            let folder_there = p.remote_ids.contains_key(folder)
+                || actions
+                    .iter()
+                    .any(|a| matches!(a, Action::MkdirRemote { key, .. } if key == folder));
+            let sends = pair.method.uploads() || mirrors;
+            let upload = p
+                .input
+                .local
+                .get(&b.key)
+                .filter(|_| free && folder_there && sends);
+            match (upload, may_be_in_bin) {
+                (None, _) if mirrors => goes.push(b.local_rel.clone()),
+                (_, true) => in_bin.push(b.local_rel.clone()),
+                (_, false) => ordinary.push(b.local_rel.clone()),
+            }
+            if let Some(l) = upload {
+                actions.push(Action::Upload {
+                    parent_key: folder.to_owned(),
+                    name: name_of(&key).to_owned(),
+                    key,
+                    local: l.clone(),
+                    existing_remote_id: None,
+                    reason: PlanReason::RestoredAfterStop.text().into(),
+                    why: Some(PlanReason::RestoredAfterStop),
+                });
+            }
+        }
+        let mut notes = Vec::new();
+        let names = |files: &[String]| files.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        if !ordinary.is_empty() {
+            let text = format!(
+                "{} Google file(s) couldn't be put back in their place on Drive. Their copies on this device are ordinary files from now on, and sync like any other: {}",
+                ordinary.len(),
+                names(&ordinary)
+            );
+            notes.push(Note::about("note.google_copy_own_file", &ordinary, text).naming_all(&ordinary));
+        }
+        if !in_bin.is_empty() {
+            let text = format!(
+                "{} Google file(s) couldn't be put back in their place on Drive, and may still be in Drive's bin. Their copies on this device are ordinary files from now on, and sync like any other. A Google file you restore on Drive yourself is saved beside its old copy: {}",
+                in_bin.len(),
+                names(&in_bin)
+            );
+            notes.push(Note::about("note.google_copy_own_file_bin", &in_bin, text).naming_all(&in_bin));
+        }
+        if !goes.is_empty() {
+            let text = format!(
+                "{} Google file(s) couldn't be put back in their place on Drive. This pair mirrors Drive, so the next sync moves their copies here to the recycle bin: {}",
+                goes.len(),
+                names(&goes)
+            );
+            notes.push(Note::about("note.google_copy_goes_mirror", &goes, text).naming_all(&goes));
         }
         let back: Vec<String> = actions
             .iter()
@@ -320,7 +483,7 @@ impl Engine {
         }
         // The files stay the ones the person was asked about until they are back: one that doesn't come now
         // is not deleted by the next run.
-        let stats = self.run_internal_plan(&pair, p, plan, "restore").await?;
+        let stats = self.run_internal_plan(&pair, p, plan, "restore", &notes).await?;
         {
             let s = self.store.lock();
             if let Some(mut st) = s.get_pair(pair_id)?.map(|p| p.status) {
@@ -332,7 +495,7 @@ impl Engine {
             // A device's own question comes after Drive's.
             crate::devices::settle_stop(&s, &pair, &PlanSummary::default(), self.clock.now_ms())?;
         }
-        Ok(stats.uploaded + stats.downloaded)
+        Ok(stats.uploaded + stats.downloaded + google_back)
     }
 
     // ------------------------------------------------------------------ conflicts (FR-F4)
@@ -589,7 +752,7 @@ impl Engine {
     pub async fn restore_version(&self, pair_id: &str, key: &str, version: &VersionRef) -> Result<()> {
         let pair = self.pair(pair_id)?;
         let fs = self.env.local_fs(&pair)?;
-        let rel = self.local_rel_of(&pair, key)?;
+        let rel = self.local_rel_of_version(&pair, key, version)?;
         match version {
             VersionRef::Drive { revision_id } => {
                 let id = self
@@ -615,8 +778,7 @@ impl Engine {
                 let b = self.store.lock().bin_entry(bin_entry_id)?.ok_or_else(|| {
                     EngineError::NotFound("That version is no longer in the recycle bin.".into())
                 })?;
-                self.bin_local_file(&pair, &fs, key, &rel, "RESTORED_VERSION")
-                    .await?;
+                self.make_way(&pair, &fs, key, &rel).await?;
                 let (loc, r) = (b.entry.location.clone(), rel.clone());
                 blocking(&fs, move |fs| fs.restore_from_bin(&loc, &r)).await?;
                 self.store.lock().remove_from_bin(bin_entry_id)?;
@@ -636,7 +798,7 @@ impl Engine {
     ) -> Result<String> {
         let pair = self.pair(pair_id)?;
         let fs = self.env.local_fs(&pair)?;
-        let rel = self.local_rel_of(&pair, key)?;
+        let rel = self.local_rel_of_version(&pair, key, version)?;
         let name = name_of(&rel);
         let (base, ext) = match name.rfind('.') {
             Some(dot) if dot > 0 => name.split_at(dot),
@@ -715,14 +877,12 @@ impl Engine {
         match b.entry.side {
             BinSide::Local => {
                 let fs = self.env.local_fs(&pair)?;
-                let rel = self.local_rel_of(&pair, &b.entry.key)?;
+                let rel = self.local_rel_of_binned(&pair, &b.entry)?;
                 if pair.storage_mode == wasl_store::StorageMode::Files && self.pair(&b.entry.pair_id).is_err()
                 {
                     self.place_of_removed(&pair, &rel)?;
                 }
-                // It may hold an edit that was never synced.
-                self.bin_local_file(&pair, &fs, &b.entry.key, &rel, "RESTORED_VERSION")
-                    .await?;
+                self.make_way(&pair, &fs, &b.entry.key, &rel).await?;
                 let (loc, r) = (b.entry.location.clone(), rel);
                 blocking(&fs, move |fs| fs.restore_from_bin(&loc, &r)).await?;
             }
@@ -836,7 +996,7 @@ impl Engine {
             match b.entry.side {
                 BinSide::Local => {
                     let fs = self.env.local_fs(&pair)?;
-                    let rel = self.local_rel_of(&pair, &b.entry.key)?;
+                    let rel = self.local_rel_of_binned(&pair, &b.entry)?;
                     // The restored file may have been edited since.
                     let reason = match b.entry.reason.as_str() {
                         OVERWRITTEN => "RESTORED_VERSION",
@@ -958,6 +1118,47 @@ impl Engine {
     /// The device copy's conflict name for a file, as the executor would make it now.
     pub fn conflict_copy_name(&self, name: &str) -> String {
         conflict_name(name, &self.config.device_name, &self.clock.stamp())
+    }
+}
+
+/// What became of a Google file that was to come back.
+enum GoogleFile {
+    /// In its place again.
+    Back,
+    /// Gone for good, in another place, or another item has its place.
+    Elsewhere,
+    /// Drive didn't put it back: its folder is in the bin itself, or it isn't this account's to restore.
+    MayBeInBin,
+}
+
+/// Takes the Google file of the export `b` out of Drive's bin. An error is one that may pass.
+async fn google_file_back(p: &crate::engine::Prepared, b: &BaselineEntry) -> Result<GoogleFile> {
+    let Some(id) = &b.remote_id else {
+        return Ok(GoogleFile::Elsewhere);
+    };
+    if p.listed.contains_key(id) || p.input.remote.contains_key(&b.key) {
+        return Ok(GoogleFile::Elsewhere);
+    }
+    let Some(folder) = p.remote_ids.get(parent_of(&b.key)) else {
+        // Its folder is gone from Drive: out of the bin alone, it would be in no place of this pair.
+        return Ok(match p.remote.whereabouts(id).await? {
+            Whereabouts::In(_) => GoogleFile::Elsewhere,
+            _ => GoogleFile::MayBeInBin,
+        });
+    };
+    let back = async {
+        p.remote.untrash(id).await?;
+        let folder = p.remote.real_id(folder).await?;
+        Ok::<_, wasl_drive::DriveError>(match p.remote.whereabouts(id).await? {
+            Whereabouts::In(folders) if folders.contains(&folder) => GoogleFile::Back,
+            Whereabouts::In(_) => GoogleFile::Elsewhere,
+            _ => GoogleFile::MayBeInBin,
+        })
+    };
+    match back.await.map_err(EngineError::from) {
+        Err(e) if e.kind() == wasl_core::ErrorKind::NotFound => Ok(GoogleFile::Elsewhere),
+        Err(e) if !e.is_fatal() && !e.kind().transient() => Ok(GoogleFile::MayBeInBin),
+        other => other,
     }
 }
 

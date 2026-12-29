@@ -636,7 +636,8 @@ impl<'a> Ctx<'a> {
         let base_dir = base.is_some_and(|b| b.is_dir);
         match (l, r) {
             (Some(l), Some(r)) if l.is_dir && r.is_dir => {
-                if !base_dir {
+                // Also one marked as gone on Drive by a run that was stopped: it is on both sides.
+                if !base_dir || base.is_some_and(|b| b.remote_id.is_none()) {
                     self.refresh(key, Some(l), Some(r), local_rel);
                 }
             }
@@ -670,6 +671,15 @@ impl<'a> Ctx<'a> {
                         self.mkdir_remote(key);
                     }
                 }
+            }
+            // Wasl was stopped as it removed the folder here because Drive no longer had it
+            // (`Store::mark_gone_on_drive`), and it is back there: nobody deleted it here.
+            (None, Some(r))
+                if r.is_dir
+                    && mode == SyncMode::TwoWay
+                    && base.is_some_and(|b| b.is_dir && b.remote_id.is_none()) =>
+            {
+                self.mkdir_local(key, local_rel);
             }
             (None, Some(r)) if r.is_dir => {
                 if base_dir && mode == SyncMode::TwoWay && propagate && self.drive_changed_under(key) {
@@ -755,7 +765,9 @@ impl<'a> Ctx<'a> {
         // A Google file never takes another item's local name: the export would overwrite that
         // file here and then read as its edit and be uploaded over it on Drive (#139).
         self.note_export_under_a_real_row(key, base);
-        let export_rel = self.pick_export_rel(key, base, parent_of(local_rel), google_mime, target);
+        // Where its folder is here now: the export it had may still be where the Google file was before.
+        let folder = mapped_local_rel_with(key, self.input, self.cfg.name_rules);
+        let export_rel = self.pick_export_rel(key, base, parent_of(&folder), google_mime, target);
         // Two exports of one run never share a name either.
         self.claim(key, &export_rel);
         let drifted = match (l, base) {
@@ -1086,7 +1098,73 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
-    fn finish(self, keys: &[&str]) -> SyncPlan {
+    /// One local path, two items: one of them is gone from Drive and another lands where it was (a file
+    /// restored under the name of a Google file's old export, two Drive names this disk gives one name).
+    /// Deletions run last and would take the new item along, and the next run would read that as a
+    /// person's deletion on every device. So the old item only loses its record. And where the old one
+    /// was changed here and goes back to Drive, nothing is written over it.
+    fn one_item_per_place(&mut self) {
+        let sent: HashSet<String> = self
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Upload { local, .. } => Some(local.rel.clone()),
+                _ => None,
+            })
+            .collect();
+        let why = PlanReason::ChangedOnBothSides;
+        for a in &mut self.actions {
+            if let Action::Download {
+                key,
+                remote,
+                local_rel,
+                ..
+            } = a
+                && sent.contains(local_rel.as_str())
+            {
+                self.n.downloads -= 1;
+                self.n.download_bytes -= remote.size.unwrap_or(0);
+                self.n.skips += 1;
+                *a = Action::Skip {
+                    key: std::mem::take(key),
+                    reason: why.text().to_owned(),
+                    why: Some(why),
+                    warn: true,
+                };
+            }
+        }
+        let written: HashSet<(bool, String)> = self
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Download { local_rel, .. }
+                | Action::Export { local_rel, .. }
+                | Action::Conflict { local_rel, .. } => Some((false, local_rel.clone())),
+                Action::MkdirLocal { local_rel, .. } => Some((true, local_rel.clone())),
+                _ => None,
+            })
+            .collect();
+        for a in &mut self.actions {
+            if let Action::DeleteLocal {
+                key,
+                local_rel,
+                is_dir,
+                ..
+            } = a
+                && written.contains(&(*is_dir, local_rel.clone()))
+            {
+                self.n.delete_local -= 1;
+                let sample = format!("device: {local_rel}");
+                self.delete_samples.retain(|s| *s != sample);
+                *a = Action::Forget {
+                    key: std::mem::take(key),
+                };
+            }
+        }
+    }
+
+    fn finish(mut self, keys: &[&str]) -> SyncPlan {
+        self.one_item_per_place();
         let Ctx {
             input,
             cfg,

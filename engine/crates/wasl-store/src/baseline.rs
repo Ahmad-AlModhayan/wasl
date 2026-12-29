@@ -115,6 +115,36 @@ impl Store {
         Ok(())
     }
 
+    /// Notes that Drive no longer has `key`, before it is deleted here: should the row outlive the
+    /// deletion, whatever Drive has there later is new, and what is missing here was not deleted by a
+    /// person. A file keeps its Drive id, so that Drive can still be asked about it.
+    pub fn mark_gone_on_drive(&self, pair_id: &str, key: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE file_state SET md5 = NULL, drive_version = NULL,
+                 drive_id = CASE WHEN is_dir THEN NULL ELSE drive_id END
+             WHERE pair_id = ?1 AND key = ?2 AND side = ?3",
+            params![pair_id, key, SIDE_DRIVE],
+        )?;
+        Ok(())
+    }
+
+    /// Takes [`Store::mark_gone_on_drive`] back: `was` is the row from before it.
+    pub fn unmark_gone_on_drive(&self, pair_id: &str, was: &BaselineEntry) -> Result<()> {
+        self.conn.execute(
+            "UPDATE file_state SET md5 = ?4, drive_version = ?5, drive_id = ?6
+             WHERE pair_id = ?1 AND key = ?2 AND side = ?3",
+            params![
+                pair_id,
+                was.key,
+                SIDE_DRIVE,
+                was.remote_md5,
+                was.remote_version,
+                was.remote_id,
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Forgets a key on every side.
     pub fn remove_baseline(&self, pair_id: &str, key: &str) -> Result<()> {
         self.conn.execute(

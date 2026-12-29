@@ -2087,42 +2087,70 @@ falling back to English.
 - Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.
 - Values: count, file
 - Fix: none
-- English (one): {count} file on this device wasn't synced, because a Google file on Drive has exactly the same name. Rename one of them, on Drive or here, and the next sync picks it up: {file}
-- English (other): {count} files on this device weren't synced, because a Google file on Drive has exactly the same name. Rename one of each, on Drive or here, and the next sync picks them up: {file}
-- Arabic (zero): لم يبقَ أي ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}
-- Arabic (one): بقي ملف واحد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}
-- Arabic (two): بقي ملفان على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}
-- Arabic (few): بقيت {count} ملفات على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}
-- Arabic (many): بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}
-- Arabic (other): بقي {count} ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}
+- English (one): {count} file on this device wasn't synced, because a Google file on Drive has the same name. Rename one of them, on Drive or here, and the next sync picks it up: {file}
+- English (other): {count} files on this device weren't synced, because a Google file on Drive has the same name. Rename one of each, on Drive or here, and the next sync picks them up: {file}
+- Arabic (zero): لم يبقَ أي ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}
+- Arabic (one): بقي ملف واحد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}
+- Arabic (two): بقي ملفان على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}
+- Arabic (few): بقيت {count} ملفات على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}
+- Arabic (many): بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}
+- Arabic (other): بقي {count} ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}
 
 ## `note.same_as_google_file_mirror`
 
 - Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are. The folder mirrors Drive.
 - Values: count, file
 - Fix: none
-- English (one): {count} file on this device wasn't synced, because a Google file on Drive has exactly the same name. This device follows Drive, so if the Google file goes or gets another name, the next sync moves the file here to the recycle bin: {file}
-- English (other): {count} files on this device weren't synced, because a Google file on Drive has exactly the same name. This device follows Drive, so if the Google file goes or gets another name, the next sync moves the file here to the recycle bin: {file}
-- Arabic (zero): لم يبقَ أي ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}
-- Arabic (one): بقي ملف واحد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}
-- Arabic (two): بقي ملفان على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}
-- Arabic (few): بقيت {count} ملفات على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}
-- Arabic (many): بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}
-- Arabic (other): بقي {count} ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}
+- English (one): {count} file on this device wasn't synced, because a Google file on Drive has the same name. This device follows Drive, so if the Google file goes or gets another name, the next sync moves the file here to the recycle bin: {file}
+- English (other): {count} files on this device weren't synced, because a Google file on Drive has the same name. This device follows Drive, so if the Google file goes or gets another name, the next sync moves the file here to the recycle bin: {file}
+- Arabic (zero): لم يبقَ أي ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}
+- Arabic (one): بقي ملف واحد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}
+- Arabic (two): بقي ملفان على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}
+- Arabic (few): بقيت {count} ملفات على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}
+- Arabic (many): بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}
+- Arabic (other): بقي {count} ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}
 
 ## `note.same_as_google_file_download`
 
 - Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are. The folder only downloads.
 - Values: count, file
 - Fix: none
-- English (one): {count} file on this device wasn't synced, because a Google file on Drive has exactly the same name. This folder only downloads, so nothing here is uploaded: {file}
-- English (other): {count} files on this device weren't synced, because a Google file on Drive has exactly the same name. This folder only downloads, so nothing here is uploaded: {file}
-- Arabic (zero): لم يبقَ أي ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
-- Arabic (one): بقي ملف واحد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
-- Arabic (two): بقي ملفان على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
-- Arabic (few): بقيت {count} ملفات على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
-- Arabic (many): بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
-- Arabic (other): بقي {count} ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
+- English (one): {count} file on this device wasn't synced, because a Google file on Drive has the same name. This folder only downloads, so nothing here is uploaded: {file}
+- English (other): {count} files on this device weren't synced, because a Google file on Drive has the same name. This folder only downloads, so nothing here is uploaded: {file}
+- Arabic (zero): لم يبقَ أي ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
+- Arabic (one): بقي ملف واحد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
+- Arabic (two): بقي ملفان على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
+- Arabic (few): بقيت {count} ملفات على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
+- Arabic (many): بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
+- Arabic (other): بقي {count} ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
+
+## `note.folder_same_as_google_file`
+
+- Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): {count} folder on this device wasn't synced, because a Google file on Drive has the same name. It stays here as it is until the folder or the Google file has another name: {file}
+- English (other): {count} folders on this device weren't synced, because a Google file on Drive has the same name. They stay here as they are until the folder or the Google file has another name: {file}
+- Arabic (zero): لم يبقَ أي مجلد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. يبقى هنا كما هو إلى أن يتغيّر اسم المجلد أو اسم ملف Google: {file}
+- Arabic (one): بقي مجلد واحد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. يبقى هنا كما هو إلى أن يتغيّر اسم المجلد أو اسم ملف Google: {file}
+- Arabic (two): بقي مجلدان على هذا الجهاز دون مزامنة، لأن على Drive ملفَي Google بالاسمين نفسيهما. يبقيان هنا كما هما إلى أن يتغيّر اسم المجلد أو اسم ملف Google: {file}
+- Arabic (few): بقيت {count} مجلدات على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها. تبقى هنا كما هي إلى أن يتغيّر اسم المجلد أو اسم ملف Google: {file}
+- Arabic (many): بقي {count} مجلدًا على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها. تبقى هنا كما هي إلى أن يتغيّر اسم المجلد أو اسم ملف Google: {file}
+- Arabic (other): بقي {count} مجلد على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها. تبقى هنا كما هي إلى أن يتغيّر اسم المجلد أو اسم ملف Google: {file}
+
+## `note.folder_same_as_google_file_mirror`
+
+- Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are. The folder mirrors Drive.
+- Values: count, file
+- Fix: none
+- English (one): {count} folder on this device wasn't synced, because a Google file on Drive has the same name. This device follows Drive, so if the Google file goes or gets another name, the next sync moves what is in the folder here to the recycle bin: {file}
+- English (other): {count} folders on this device weren't synced, because a Google file on Drive has the same name. This device follows Drive, so if the Google file goes or gets another name, the next sync moves what is in the folder here to the recycle bin: {file}
+- Arabic (zero): لم يبقَ أي مجلد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية ما في المجلد هنا إلى سلة المحذوفات: {file}
+- Arabic (one): بقي مجلد واحد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية ما في المجلد هنا إلى سلة المحذوفات: {file}
+- Arabic (two): بقي مجلدان على هذا الجهاز دون مزامنة، لأن على Drive ملفَي Google بالاسمين نفسيهما. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية ما في المجلد هنا إلى سلة المحذوفات: {file}
+- Arabic (few): بقيت {count} مجلدات على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية ما في المجلد هنا إلى سلة المحذوفات: {file}
+- Arabic (many): بقي {count} مجلدًا على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية ما في المجلد هنا إلى سلة المحذوفات: {file}
+- Arabic (other): بقي {count} مجلد على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية ما في المجلد هنا إلى سلة المحذوفات: {file}
 
 ## `note.waits_for_google_file`
 
@@ -2173,6 +2201,62 @@ falling back to English.
 - Fix: none
 - English: {file} may hold a copy of the Google file {other} that an earlier version of Wasl saved over it. If it isn't the real file, restore it from Drive's version history, which goes back 30 days.
 - Arabic: قد يحتوي {file} على نسخة من ملف Google {other} حفظها إصدار سابق من وصل فوقه. إذا لم يكن الملف الأصلي، فاستعده من سجل الإصدارات في Drive الذي يحتفظ بآخر 30 يومًا.
+
+## `note.google_copy_changed_here`
+
+- Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are. The folder doesn't save copies of Google files any more, but the old ones are still here.
+- Values: count, file
+- Fix: none
+- English (one): {count} file on this device wasn't synced, because it is where Wasl saved a copy of a Google file, and its content is different now. It stays here as it is. If it is a file of your own, give it another name and the next sync picks it up: {file}
+- English (other): {count} files on this device weren't synced, because they are where Wasl saved copies of Google files, and their content is different now. They stay here as they are. If one is a file of your own, give it another name and the next sync picks it up: {file}
+- Arabic (zero): لم يبقَ أي ملف على هذا الجهاز دون مزامنة، لأن مكانه لنسخة حفظها وصل من ملف Google، ومحتواه الآن مختلف. يبقى هنا كما هو. إن كان ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}
+- Arabic (one): بقي ملف واحد على هذا الجهاز دون مزامنة، لأن مكانه لنسخة حفظها وصل من ملف Google، ومحتواه الآن مختلف. يبقى هنا كما هو. إن كان ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}
+- Arabic (two): بقي ملفان على هذا الجهاز دون مزامنة، لأن مكانهما لنسختين حفظهما وصل من ملفات Google، ومحتواهما الآن مختلف. يبقيان هنا كما هما. إن كان أحدهما ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}
+- Arabic (few): بقيت {count} ملفات على هذا الجهاز دون مزامنة، لأن مكانها لنسخ حفظها وصل من ملفات Google، ومحتواها الآن مختلف. تبقى هنا كما هي. إن كان أحدها ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}
+- Arabic (many): بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن مكانها لنسخ حفظها وصل من ملفات Google، ومحتواها الآن مختلف. تبقى هنا كما هي. إن كان أحدها ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}
+- Arabic (other): بقي {count} ملف على هذا الجهاز دون مزامنة، لأن مكانها لنسخ حفظها وصل من ملفات Google، ومحتواها الآن مختلف. تبقى هنا كما هي. إن كان أحدها ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}
+
+## `note.google_copy_own_file`
+
+- Note: A line in the report of a restore. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): {count} Google file couldn't be put back in its place on Drive. Its copy on this device is an ordinary file of yours from now on, and syncs like one: {file}
+- English (other): {count} Google files couldn't be put back in their place on Drive. Their copies on this device are ordinary files of yours from now on, and sync like them: {file}
+- Arabic (zero): لم تتعذّر إعادة أي ملف Google إلى مكانه على Drive. نسخته على هذا الجهاز صارت ملفًا عاديًا من ملفاتك، وتُزامَن مثلها: {file}
+- Arabic (one): تعذّرت إعادة ملف Google واحد إلى مكانه على Drive. نسخته على هذا الجهاز صارت ملفًا عاديًا من ملفاتك، وتُزامَن مثلها: {file}
+- Arabic (two): تعذّرت إعادة ملفَي Google إلى مكانهما على Drive. نسختاهما على هذا الجهاز صارتا ملفين عاديين من ملفاتك، وتُزامَنان مثلها: {file}
+- Arabic (few): تعذّرت إعادة {count} ملفات Google إلى أماكنها على Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها: {file}
+- Arabic (many): تعذّرت إعادة {count} ملفًا من ملفات Google إلى أماكنها على Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها: {file}
+- Arabic (other): تعذّرت إعادة {count} ملف من ملفات Google إلى أماكنها على Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها: {file}
+
+## `note.google_copy_goes_mirror`
+
+- Note: A line in the report of a restore. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): {count} Google file couldn't be put back in its place on Drive. This folder mirrors Drive, so the next sync moves its copy on this device to the recycle bin. To keep it, copy it out of the folder first: {file}
+- English (other): {count} Google files couldn't be put back in their place on Drive. This folder mirrors Drive, so the next sync moves their copies on this device to the recycle bin. To keep them, copy them out of the folder first: {file}
+- Arabic (zero): لم تتعذّر إعادة أي ملف Google إلى مكانه على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخته على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}
+- Arabic (one): تعذّرت إعادة ملف Google واحد إلى مكانه على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخته على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}
+- Arabic (two): تعذّرت إعادة ملفَي Google إلى مكانهما على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسختيهما على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بهما، انسخهما خارج المجلد أولًا: {file}
+- Arabic (few): تعذّرت إعادة {count} ملفات Google إلى أماكنها على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخها على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}
+- Arabic (many): تعذّرت إعادة {count} ملفًا من ملفات Google إلى أماكنها على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخها على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}
+- Arabic (other): تعذّرت إعادة {count} ملف من ملفات Google إلى أماكنها على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخها على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}
+
+## `note.google_copy_own_file_bin`
+
+- Note: A line in the report of a restore. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): {count} Google file couldn't be put back in its place on Drive, and may still be in Drive's bin. Its copy on this device is an ordinary file of yours from now on, and syncs like one. If you restore the Google file on Drive yourself, Wasl saves a new copy beside the old one: {file}
+- English (other): {count} Google files couldn't be put back in their place on Drive, and may still be in Drive's bin. Their copies on this device are ordinary files of yours from now on, and sync like them. If you restore a Google file on Drive yourself, Wasl saves a new copy beside the old one: {file}
+- Arabic (zero): لم تتعذّر إعادة أي ملف Google إلى مكانه على Drive، وقد يكون ما زال في سلة محذوفات Drive. نسخته على هذا الجهاز صارت ملفًا عاديًا من ملفاتك، وتُزامَن مثلها. إذا استعدت ملف Google بنفسك على Drive، يحفظ وصل نسخة جديدة منه بجانب القديمة: {file}
+- Arabic (one): تعذّرت إعادة ملف Google واحد إلى مكانه على Drive، وقد يكون ما زال في سلة محذوفات Drive. نسخته على هذا الجهاز صارت ملفًا عاديًا من ملفاتك، وتُزامَن مثلها. إذا استعدت ملف Google بنفسك على Drive، يحفظ وصل نسخة جديدة منه بجانب القديمة: {file}
+- Arabic (two): تعذّرت إعادة ملفَي Google إلى مكانهما على Drive، وقد يكونان ما زالا في سلة محذوفات Drive. نسختاهما على هذا الجهاز صارتا ملفين عاديين من ملفاتك، وتُزامَنان مثلها. إذا استعدت ملف Google بنفسك على Drive، يحفظ وصل نسخة جديدة منه بجانب القديمة: {file}
+- Arabic (few): تعذّرت إعادة {count} ملفات Google إلى أماكنها على Drive، وقد تكون ما زالت في سلة محذوفات Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها. إذا استعدت ملف Google بنفسك على Drive، يحفظ وصل نسخة جديدة منه بجانب القديمة: {file}
+- Arabic (many): تعذّرت إعادة {count} ملفًا من ملفات Google إلى أماكنها على Drive، وقد تكون ما زالت في سلة محذوفات Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها. إذا استعدت ملف Google بنفسك على Drive، يحفظ وصل نسخة جديدة منه بجانب القديمة: {file}
+- Arabic (other): تعذّرت إعادة {count} ملف من ملفات Google إلى أماكنها على Drive، وقد تكون ما زالت في سلة محذوفات Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها. إذا استعدت ملف Google بنفسك على Drive، يحفظ وصل نسخة جديدة منه بجانب القديمة: {file}
 
 ## `note.google_copy_edited_binned`
 
