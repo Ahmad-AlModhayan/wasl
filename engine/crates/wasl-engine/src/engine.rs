@@ -9,6 +9,7 @@ use crate::executor::Executor;
 use crate::missing::Missing;
 use crate::own_exports;
 use crate::remote::Remote;
+use crate::same_name_folders::LeftOut;
 use crate::support::{
     CancelToken, Clock, Copies, HashCache, Phase, Progress, ProgressListener, Tracker, new_id,
 };
@@ -1810,6 +1811,21 @@ impl Engine {
         // The ignore rules are known after the scan; until then every synced file counts.
         let mut waiting = drive_clashes.clone();
         waiting.extend(split_unsure(&exact_dups, &synced, &listing.entries, |_, _| true).folders);
+        let mut left_out = LeftOut::for_missing(
+            remote.as_ref(),
+            &root_id,
+            pair.drive_id.as_deref(),
+            &listing,
+            &exact_dups,
+            &synced,
+        )
+        .await?;
+        waiting.extend(
+            left_out
+                .moved_into(&synced, |_, _| true)
+                .into_iter()
+                .map(|(place, _)| place),
+        );
         if !listing.shortcuts.is_empty() {
             infos.push(format!(
                 "Drive shortcuts aren't synced ({}). To sync what one points to, pair that folder itself: {}",
@@ -2093,16 +2109,50 @@ impl Engine {
         let rules = scan.rules;
         let unreadable = scan.unreadable;
         // A file the pair no longer syncs keeps its row and is never deleted, so it holds nothing up.
+        let syncs = |k: &str, b: &wasl_core::BaselineEntry| {
+            !rules.is_ignored(k, false) && (pair.docs_export || b.export_mime.is_none())
+        };
+        let mut split = split_unsure(&exact_dups, &synced, &listing.entries, syncs);
+        for (place, here) in left_out.moved_into(&synced, syncs) {
+            split.wait_for(place);
+            split.moved_from.push(here);
+        }
+        if pair.method == wasl_core::SyncMode::DownloadMirror && !split.rest.is_empty() {
+            // The mirror removes what Drive doesn't have, also with no record of it.
+            let unknown: Vec<(&String, &LocalEntry)> = input
+                .local
+                .iter()
+                .filter(|(k, l)| {
+                    !l.is_dir
+                        && !input.remote.contains_key(*k)
+                        && !input.baseline.contains_key(*k)
+                        && !rules.is_ignored(k, false)
+                })
+                .collect();
+            let places = left_out
+                .with_unknown_files(
+                    remote.as_ref(),
+                    &root_id,
+                    pair.drive_id.as_deref(),
+                    &listing,
+                    &split.rest,
+                    &unknown,
+                )
+                .await?;
+            for place in places {
+                split.wait_for(place);
+            }
+        }
+        split.moved_from.sort();
+        split.moved_from.dedup();
         let Unsure {
             folders: unsure,
             moved_from,
             rest: mut exact_dups,
-        } = split_unsure(&exact_dups, &synced, &listing.entries, |k, b| {
-            !rules.is_ignored(k, false) && (pair.docs_export || b.export_mime.is_none())
-        });
+        } = split;
         if !unsure.is_empty() {
             let text = format!(
-                "{} folder(s) weren't synced: Drive has another item with the same name in the same place, and files this device synced aren't in the one Drive lists (one may be back from Drive's bin). Nothing in them changed on either side. {}, and the next sync picks them up: {}",
+                "{} folder(s) weren't synced: Drive has another item with the same name in the same place, and files on this device aren't in the one Drive lists (one may be back from Drive's bin). Nothing in them changed on either side. {}, and the next sync picks them up: {}",
                 unsure.len(),
                 // An encrypted file can only be read in the folder it was written to.
                 if pair.vault_id.is_some() {
@@ -2796,6 +2846,16 @@ struct Unsure {
     moved_from: Vec<String>,
     /// The other names.
     rest: Vec<String>,
+}
+
+impl Unsure {
+    /// `place` waits too.
+    fn wait_for(&mut self, place: String) {
+        self.rest.retain(|k| *k != place);
+        if !self.folders.contains(&place) {
+            self.folders.push(place);
+        }
+    }
 }
 
 /// The local paths `plan` exports to that hold something on the disk other than that Google file's own

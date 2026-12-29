@@ -4891,3 +4891,93 @@ async fn a_device_folder_with_a_google_files_title_keeps_its_name() {
         }
     }
 }
+
+/// On Drive a synced folder, or one a synced file was moved into, gets the name of another synced
+/// folder, which stays the listed one. The files in it are still on Drive, so they stay here, and
+/// every run says what waits (#82).
+#[tokio::test]
+async fn files_in_a_drive_folder_renamed_to_a_taken_name_stay_here() {
+    for mode in [SyncMode::TwoWay, SyncMode::DownloadMirror] {
+        for moved_file in [false, true] {
+            let at = format!("{mode:?}, a file moved: {moved_file}");
+            let w = World::with(|p| p.method = mode, None);
+            w.put_drive("E/e.txt", "e");
+            w.put_drive("E/sub/deep.txt", "deep");
+            w.put_drive("loose.txt", "loose");
+            w.drive.mkdirs("Sync/X");
+            // The newest, so the listed one.
+            w.put_drive("D/d.txt", "d");
+            assert_eq!(RunStatus::Success, w.sync_from_preview().await.status, "{at}");
+            let before = w.local_files();
+            assert_eq!(4, before.len(), "{at}");
+            if moved_file {
+                assert!(w.drive.move_path("Sync/loose.txt", "Sync/X/loose.txt"));
+                assert!(w.drive.move_path("Sync/X", "Sync/D"));
+            } else {
+                assert!(w.drive.move_path("Sync/E", "Sync/D"));
+            }
+            for _ in 0..3 {
+                let r = w.sync_from_preview().await;
+                assert_eq!(RunStatus::Success, r.status, "{at}: {:?}", r.message);
+                assert_eq!(before, w.local_files(), "{at}");
+                assert!(w.drive.trashed_files().is_empty(), "{at}");
+                let said = said(&w, &r);
+                assert!(
+                    said.contains("folder(s) weren't synced: Drive has another"),
+                    "{at}: {said}"
+                );
+            }
+            // The listed one makes way: the folders sync as they are on Drive.
+            assert!(w.drive.trash_path("Sync/D"), "{at}");
+            for _ in 0..3 {
+                let r = w.sync_from_preview().await;
+                assert_eq!(RunStatus::Success, r.status, "{at}: {:?}", r.message);
+            }
+            assert_eq!(w.drive_files(), w.local_files(), "{at}");
+        }
+    }
+}
+
+/// A pair that mirrors Drive has no record of a file here that is in the folder Drive doesn't list for
+/// its name: the file stays. Once no folder of that name has it, it goes like any other (#82).
+#[tokio::test]
+async fn a_mirror_keeps_a_file_that_may_be_in_the_folder_not_listed() {
+    for file in ["D/new.txt", "D/sub/new.txt"] {
+        let w = World::with(|p| p.method = SyncMode::DownloadMirror, None);
+        w.put_drive(&file.replace("D/", "X/"), "new");
+        w.put_drive("D/d.txt", "d");
+        w.put_drive("other.txt", "o");
+        assert!(w.drive.move_path("Sync/X", "Sync/D"));
+        w.write(file, "new");
+        w.write("D/d.txt", "d");
+        for _ in 0..2 {
+            let r = w.sync_from_preview().await;
+            assert_eq!(RunStatus::Success, r.status, "{file}: {:?}", r.message);
+            assert_eq!(Some("new".to_owned()), w.read(file), "{file}");
+            assert_eq!(Some("o".to_owned()), w.read("other.txt"), "the rest syncs");
+            let said = said(&w, &r);
+            assert!(
+                said.contains("1 folder(s) weren't synced: Drive has another"),
+                "{said}"
+            );
+        }
+    }
+    let w = World::with(|p| p.method = SyncMode::DownloadMirror, None);
+    w.put_drive("X/else.txt", "else");
+    w.put_drive("D/d.txt", "d");
+    assert!(w.drive.move_path("Sync/X", "Sync/D"));
+    w.write("D/only-here.txt", "x");
+    assert_eq!(
+        RunStatus::Blocked,
+        w.sync_from_preview().await.status,
+        "asks first"
+    );
+    w.engine.approve_once(&w.pair_id).unwrap();
+    let r = w.sync().await;
+    assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    assert_eq!(
+        map(&[("D/d.txt", "d")]),
+        w.local_files(),
+        "a mirror still mirrors"
+    );
+}
