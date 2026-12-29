@@ -325,38 +325,84 @@ async fn delete_forever_and_empty_the_bin_on_both_sides() {
     );
 }
 
-/// Google Docs removed on Drive, enough to ask first: choosing to restore never uploads their exports,
-/// which stay on the device. Back on Drive, they sync as before (#84).
+/// 30 files and a Google Doc are gone from Drive, enough to ask first. Restore brings the files back, and
+/// the Doc out of Drive's bin; its export is never uploaded. Where the Doc can't come back, the export
+/// stays here and is named. Either way the folder goes on syncing (#84).
 #[tokio::test]
-async fn restoring_after_a_stop_never_uploads_exports() {
-    let w = World::new();
-    w.write("keep.txt", "k");
-    w.write("mine.txt", "m");
-    let docs: Vec<String> = (0..24)
-        .map(|i| {
-            w.drive
-                .put_google_doc(&format!("Sync/Doc {i}"), wasl_core::docs::GOOGLE_DOC)
-        })
-        .collect();
-    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
-    let here = w.local_files();
-    assert_eq!(26, here.len());
-    for i in 0..24 {
-        assert!(w.drive.trash_path(&format!("Sync/Doc {i}")));
+async fn restoring_after_a_stop_never_leaves_the_folder_blocked_over_an_export() {
+    for case in [
+        "in the bin",
+        "gone for good",
+        "moved away",
+        "renamed",
+        "folder in the bin",
+        "offline",
+    ] {
+        let w = World::new();
+        w.write("keep.txt", "k");
+        for i in 0..30 {
+            w.write(&format!("f{i}.txt"), &format!("file {i}"));
+        }
+        let doc = if case == "folder in the bin" {
+            "Sync/D/Report"
+        } else {
+            "Sync/Report"
+        };
+        let id = w.drive.put_google_doc(doc, wasl_core::docs::GOOGLE_DOC);
+        let export = format!("{}.docx", doc.trim_start_matches("Sync/"));
+        assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+        let here = w.local_files();
+        assert_eq!(32, here.len());
+        for i in 0..30 {
+            assert!(w.drive.trash_path(&format!("Sync/f{i}.txt")));
+        }
+        match case {
+            "moved away" => assert!(w.drive.move_path(doc, "Elsewhere/Report")),
+            "renamed" => assert!(w.drive.move_path(doc, "Sync/Minutes")),
+            "folder in the bin" => assert!(w.drive.trash_path("Sync/D")),
+            _ => assert!(w.drive.trash_path(doc)),
+        }
+        if case == "gone for good" {
+            use wasl_engine::Remote as _;
+            w.drive.delete_permanently(&id).await.unwrap();
+        }
+        assert_eq!(RunStatus::Blocked, w.sync().await.status, "{case}");
+        let back = ["in the bin", "offline"].contains(&case);
+        if case == "offline" {
+            let e = wasl_drive::DriveError::Network("no connection".into());
+            w.drive.fail_next(wasl_engine::Op::Whereabouts, e);
+            assert_eq!(30, w.engine.restore_deletions(&w.pair_id).await.unwrap());
+            // Nothing was decided about the Doc: it is asked about again, or is back by now.
+            w.sync().await;
+            assert!(w.read(&export).is_some(), "{case}");
+        } else {
+            let n = w.engine.restore_deletions(&w.pair_id).await.unwrap();
+            assert_eq!(30 + u32::from(back), n, "{case}");
+        }
+        for run in 0..3 {
+            w.write("new.txt", &format!("new {run}"));
+            let r = w.sync().await;
+            assert_eq!(RunStatus::Success, r.status, "{case}, {run}: {:?}", r.message);
+            let drive = w.drive_files();
+            assert_eq!(
+                Some(&format!("new {run}")),
+                drive.get("new.txt"),
+                "{case}: a new file reaches Drive"
+            );
+            assert!(!drive.keys().any(|k| k.ends_with(".docx")), "{case}: {drive:?}");
+            assert_eq!(back, w.drive.id_of(doc).is_some(), "{case}");
+            assert!(w.read(&export).is_some(), "{case}: the export stays");
+            let events = w.engine.store().lock().run_events(&r.run_id).unwrap();
+            let named = events
+                .iter()
+                .any(|e| e.message.contains("only on this device") && e.message.contains(&export));
+            assert_eq!(!back, named, "{case}: {events:?}");
+        }
+        if !back {
+            // Under another name it is a file of the person's own.
+            std::fs::rename(w.path(&export), w.path("Mine.docx")).unwrap();
+            assert_eq!(RunStatus::Success, w.sync().await.status, "{case}");
+            assert!(w.drive_files().contains_key("Mine.docx"), "{case}");
+        }
     }
-    assert!(w.drive.trash_path("Sync/mine.txt"));
-    assert_eq!(RunStatus::Blocked, w.sync().await.status);
-    assert_eq!(1, w.engine.restore_deletions(&w.pair_id).await.unwrap());
-    let real: Vec<String> = w.drive_files().into_keys().collect();
-    assert_eq!(vec!["keep.txt".to_owned(), "mine.txt".to_owned()], real);
-    assert_eq!(here, w.local_files());
-
-    // Nothing is deleted without a new answer.
-    assert_eq!(RunStatus::Blocked, w.sync().await.status);
-    assert_eq!(here, w.local_files());
-    for id in &docs {
-        assert!(w.drive.restore(id, false));
-    }
-    assert_eq!(RunStatus::Success, w.sync().await.status);
-    assert_eq!(here.len(), w.local_files().len());
 }

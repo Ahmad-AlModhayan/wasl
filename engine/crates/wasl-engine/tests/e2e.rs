@@ -4093,7 +4093,7 @@ async fn a_google_doc_titled_exactly_like_a_device_file_never_replaces_it() {
                 "{at}"
             );
             let said = said(&w, &r);
-            assert!(said.contains("exactly the same name"), "{at}: {said}");
+            assert!(said.contains("the same name"), "{at}: {said}");
             assert!(
                 w.engine.store().lock().bin_entries(None).unwrap().is_empty(),
                 "{at}"
@@ -4150,7 +4150,7 @@ async fn a_device_file_with_a_google_docs_title_and_its_export_both_stay() {
                 w.read("README.docx").is_some_and(|c| c.starts_with("export of")),
                 "{mode:?}"
             );
-            assert!(said(&w, &r).contains("exactly the same name"), "{mode:?}");
+            assert!(said(&w, &r).contains("the same name"), "{mode:?}");
             assert!(
                 w.engine.store().lock().bin_entries(None).unwrap().is_empty(),
                 "{mode:?}"
@@ -4241,7 +4241,7 @@ async fn an_old_export_does_not_hold_back_a_device_file_once_its_google_doc_is_r
         });
         let r = w.sync_from_preview().await;
         assert_eq!(RunStatus::Success, r.status, "{mode:?}: {:?}", r.message);
-        assert!(said(&w, &r).contains("exactly the same name"), "{mode:?}");
+        assert!(said(&w, &r).contains("the same name"), "{mode:?}");
 
         assert!(w.drive.move_path("Sync/README", "Sync/README 2"));
         for _ in 0..2 {
@@ -4834,7 +4834,14 @@ async fn a_real_file_restored_from_the_bin_never_lands_on_an_export() {
 /// is named; the Google file is exported. Once one of them has another name, the folder syncs (#84).
 #[tokio::test]
 async fn a_device_folder_with_a_google_files_title_keeps_its_name() {
-    for mode in [SyncMode::TwoWay, SyncMode::UploadOnly, SyncMode::DownloadMirror] {
+    for (mode, then) in [
+        (SyncMode::TwoWay, "They stay here as they are"),
+        (SyncMode::UploadOnly, "They stay here as they are"),
+        (
+            SyncMode::DownloadMirror,
+            "moves what is in the folder here to the recycle bin",
+        ),
+    ] {
         for synced in [false, true] {
             let at = format!("{mode:?}, synced: {synced}");
             let w = World::new();
@@ -4870,7 +4877,9 @@ async fn a_device_folder_with_a_google_files_title_keeps_its_name() {
                 assert!(!w.drive_files().keys().any(|k| k.contains("plan")), "{at}");
                 let said = said(&w, &r);
                 assert!(
-                    said.contains("1 folder(s) on this device weren't synced") && said.contains(": Project"),
+                    said.contains("1 folder(s) on this device weren't synced")
+                        && said.contains(then)
+                        && said.contains(": Project"),
                     "{at}: {said}"
                 );
             }
@@ -4979,5 +4988,110 @@ async fn a_mirror_keeps_a_file_that_may_be_in_the_folder_not_listed() {
         map(&[("D/d.txt", "d")]),
         w.local_files(),
         "a mirror still mirrors"
+    );
+}
+
+/// An export nobody edited, listed with another time, is still that export, also when a synced copy of
+/// it was deleted here (#100).
+#[tokio::test]
+async fn an_untouched_export_with_a_new_time_is_never_uploaded() {
+    let w = World::new();
+    w.write("other.txt", "o");
+    w.drive.put_google_doc("Sync/Report", GOOGLE_DOC);
+    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+    let export = w.read("Report.docx").unwrap();
+    w.write("sub/copy.docx", &export);
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    w.remove("sub/copy.docx");
+    std::fs::remove_file(w.path("Report.docx")).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    w.write("Report.docx", &export);
+    for _ in 0..2 {
+        let r = w.sync().await;
+        assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+        assert!(
+            !said(&w, &r).contains("modified on the device"),
+            "{}",
+            said(&w, &r)
+        );
+        let mut drive = w.drive_files();
+        assert!(drive.remove("Report").is_some());
+        assert_eq!(map(&[("other.txt", "o")]), drive);
+        assert_eq!(
+            map(&[("other.txt", "o"), ("Report.docx", &export)]),
+            w.local_files()
+        );
+    }
+}
+
+/// A real `Notes.docx` goes back to its place from the bin while the export of a Google Doc `Notes` is
+/// there: it is the person's own file again, and the export goes beside it (#84).
+#[tokio::test]
+async fn a_real_file_restored_onto_an_exports_place_stays_and_syncs() {
+    for way in ["bin", "version"] {
+        let w = World::new();
+        w.write("other.txt", "o");
+        w.write("Notes.docx", "mine");
+        assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+        assert!(w.drive.trash_path("Sync/Notes.docx"));
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+        w.drive.put_google_doc("Sync/Notes", GOOGLE_DOC);
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+        assert!(w.read("Notes.docx").is_some_and(|c| c.starts_with("export of")));
+        let id = w
+            .engine
+            .store()
+            .lock()
+            .bin_versions(&w.pair_id, "Notes.docx")
+            .unwrap()[0]
+            .entry
+            .id
+            .clone();
+        if way == "bin" {
+            let r = w.engine.restore_bin_entries(&[id]).await.unwrap();
+            assert!(r.failed.is_empty(), "{r:?}");
+        } else {
+            let version = VersionRef::Local { bin_entry_id: id };
+            w.engine
+                .restore_version(&w.pair_id, "Notes.docx", &version)
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let r = w.sync().await;
+            assert_eq!(RunStatus::Success, r.status, "{way}: {:?}", r.message);
+            assert_eq!(Some("mine".to_owned()), w.read("Notes.docx"), "{way}");
+            let drive = w.drive_files();
+            assert_eq!(Some("mine"), drive.get("Notes.docx").map(String::as_str), "{way}");
+            assert_eq!(3, drive.len(), "{way}: {drive:?}");
+            assert!(w.read("Notes (Google Doc).docx").is_some(), "{way}");
+        }
+    }
+}
+
+/// More places with two folders of one name than one run looks into: nothing goes from any of them (#82).
+#[tokio::test]
+async fn a_mirror_with_many_folders_of_one_name_removes_nothing_it_did_not_look_for() {
+    let w = World::with(|p| p.method = SyncMode::DownloadMirror, None);
+    for i in 0..23 {
+        w.put_drive(&format!("X{i}/new.txt"), "new");
+        w.put_drive(&format!("D{i}/d.txt"), "d");
+        assert!(w.drive.move_path(&format!("Sync/X{i}"), &format!("Sync/D{i}")));
+        // In the last ones nothing on Drive has the file here: they wait all the same.
+        w.write(&format!("D{i}/new.txt"), "new");
+    }
+    let calls = w.drive.calls("List");
+    let r = w.sync_from_preview().await;
+    assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    assert_eq!(23, w.local_files().len());
+    assert!(
+        said(&w, &r).contains("23 folder(s) weren't synced"),
+        "{}",
+        said(&w, &r)
+    );
+    assert!(
+        w.drive.calls("List") - calls <= 21,
+        "{}",
+        w.drive.calls("List") - calls
     );
 }

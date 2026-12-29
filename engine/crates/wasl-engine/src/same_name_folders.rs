@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use wasl_core::identity::name_key;
 use wasl_core::{BaselineEntry, LocalEntry};
 
-/// In how many places the folders left out are looked into, for files that left their own place on
-/// Drive. Past it such a file still stays here: Drive is asked about each before it goes.
+/// In how many places the folders left out are looked into in one run. Past it nothing goes that may be
+/// in one: Drive is asked about a synced file before it is removed, and a place with a file here that has
+/// no record waits.
 const LOOKED_INTO: usize = 20;
 
 /// What is in the folders of one name that a listing left out.
@@ -139,6 +140,10 @@ impl LeftOut {
                 .filter_map(|(k, _)| inside(k, place).map(name_key))
                 .collect();
             if here.is_empty() {
+                continue;
+            }
+            if self.0.len() >= LOOKED_INTO && !self.0.contains_key(place) {
+                out.push(place.clone());
                 continue;
             }
             self.look_into(remote, root_id, drive_id, listing, place).await?;

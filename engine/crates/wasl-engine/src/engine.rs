@@ -20,7 +20,7 @@ use std::time::Duration;
 use wasl_core::conditions::{Blocker, DeviceState, blocker};
 use wasl_core::guards::{GuardConfig, GuardInput};
 use wasl_core::identity::{adopt_drive_identity, name_key, same_name, same_name_or_under};
-use wasl_core::planner::{SIZE_LIMIT_SKIP, mapped_local_rel_with, over_size_limit};
+use wasl_core::planner::{SIZE_LIMIT_SKIP, is_kept_export, mapped_local_rel_with, over_size_limit};
 use wasl_core::{
     ErrorKind, LocalEntry, PlanInput, PlanSummary, Planner, PlannerConfig, RemoteEntry, RunStatus, SyncPlan,
 };
@@ -1932,20 +1932,27 @@ impl Engine {
 
         let mut baseline = baseline;
         let hashes = self.hash_memo(&pair.id);
-        let exports = if baseline.values().any(|b| b.export_mime.is_some()) {
-            let (fs, hashes, rows, seen) = (
+        let to_look_at = |b: &wasl_core::BaselineEntry| b.export_mime.is_some() || own_exports::is_marked(b);
+        let (exports, still_here) = if baseline.values().any(to_look_at) {
+            let (fs, hashes, rows, seen, there) = (
                 local.clone(),
                 hashes.clone(),
                 baseline.clone(),
                 scan.entries.clone(),
+                remote_by_key.clone(),
             );
-            tokio::task::spawn_blocking(move || own_exports::look(&fs, &hashes, &rows, &seen))
-                .await
-                .map_err(|e| EngineError::Other(e.to_string()))?
+            tokio::task::spawn_blocking(move || {
+                (
+                    own_exports::look(&fs, &hashes, &rows, &seen),
+                    own_exports::still_here(&fs, &hashes, &rows, &seen, &there),
+                )
+            })
+            .await
+            .map_err(|e| EngineError::Other(e.to_string()))?
         } else {
-            own_exports::Looked::default()
+            Default::default()
         };
-        for row in exports.finished {
+        for row in exports.finished.into_iter().chain(still_here) {
             if follow_renames {
                 self.store.lock().put_baseline(&pair.id, &row)?;
             }
@@ -1977,6 +1984,21 @@ impl Engine {
             );
             let note = Note::about("note.google_copy_changed_here", &exports.edited, text);
             notes.push(note.naming_all(&exports.edited));
+        }
+        let mut kept: Vec<String> = baseline
+            .values()
+            .filter(|b| is_kept_export(b) && !remote_by_key.contains_key(&b.key))
+            .filter(|b| scan.entries.iter().any(|e| e.rel == b.local_rel))
+            .map(|b| b.local_rel.clone())
+            .collect();
+        if !kept.is_empty() {
+            own_files_first(&mut kept, |_| false);
+            let text = format!(
+                "{} copy(ies) of Google files are only on this device: the Google file is no longer in this folder on Drive. They stay as they are and aren't uploaded. To sync one as a file of your own, give it another name: {}",
+                kept.len(),
+                kept.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            );
+            notes.push(Note::about("note.google_copy_kept", &kept, text).naming_all(&kept));
         }
         // Exports another device brought: their key by their name here.
         let mut brought: HashMap<String, String> = HashMap::new();
@@ -2028,11 +2050,13 @@ impl Engine {
             (!own && e.rel != b.local_rel).then(|| b.clone())
         };
         let mut set_aside: Vec<(String, wasl_core::BaselineEntry)> = Vec::new();
-        if !(pair.docs_export && pair.method.downloads()) {
-            // No run removes an old export here once its Google file is gone. Its row then moves to the
+        {
+            // No run removes an old export of a pair that no longer exports once its Google file is gone,
+            // nor one the person kept. Its row then moves to the
             // export's own name: the device file gets its key, and the export is still never uploaded.
             for e in &scan.entries {
                 if let Some(b) = named_like(e, &exports_here)
+                    && (!(pair.docs_export && pair.method.downloads()) || is_kept_export(&b))
                     && !remote_by_key.contains_key(&b.key)
                     && !baseline.contains_key(&b.local_rel)
                 {
@@ -2222,8 +2246,20 @@ impl Engine {
         same_folders.extend(same.folders);
         if !same_folders.is_empty() {
             own_files_first(&mut same_folders, |_| true);
+            let mirrors = pair.method == wasl_core::SyncMode::DownloadMirror;
+            let (words, then) = if mirrors {
+                (
+                    "note.folder_same_as_google_file_mirror",
+                    "This pair mirrors Drive, so if the Google file goes or gets another name, the next sync moves what is in the folder here to the recycle bin",
+                )
+            } else {
+                (
+                    "note.folder_same_as_google_file",
+                    "They stay here as they are until the folder or the Google file has another name",
+                )
+            };
             let text = format!(
-                "{} folder(s) on this device weren't synced: a Google file on Drive has exactly the same name. They stay here as they are until one of the two has another name: {}",
+                "{} folder(s) on this device weren't synced: a Google file on Drive has the same name. {then}: {}",
                 same_folders.len(),
                 same_folders
                     .iter()
@@ -2232,13 +2268,13 @@ impl Engine {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            let note = Note::about("note.folder_same_as_google_file", &same_folders, text);
+            let note = Note::about(words, &same_folders, text);
             notes.push(note.naming_all(&same_folders));
         }
         if !same_titles.is_empty() {
             own_files_first(&mut same_titles, |_| false);
             let text = format!(
-                "{} file(s) on this device weren't synced: a Google file on Drive has exactly the same name. They stay here as they are. {}: {}",
+                "{} file(s) on this device weren't synced: a Google file on Drive has the same name. They stay here as they are. {}: {}",
                 same_titles.len(),
                 after_rename(pair.method),
                 same_titles.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
@@ -2249,7 +2285,7 @@ impl Engine {
         if !behind_exports.is_empty() {
             behind_exports.sort();
             let text = format!(
-                "{} file(s) on this device wait for a later sync: the Google file with exactly the same name is gone from its place on Drive, but its export is still on this device: {}",
+                "{} file(s) on this device wait for a later sync: the Google file with the same name is gone from its place on Drive, but its export is still on this device: {}",
                 behind_exports.len(),
                 behind_exports
                     .iter()

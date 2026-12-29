@@ -1243,6 +1243,7 @@ impl Executor {
 
     /// `false`: it was left where it is.
     async fn delete_marked(&self, key: &str, local_rel: &str, is_dir: bool, reason: &str) -> Result<bool> {
+        self.apply.after_marked()?;
         let mut size = 0;
         if is_dir {
             if !self.apply.as_planned(local_rel).await? {

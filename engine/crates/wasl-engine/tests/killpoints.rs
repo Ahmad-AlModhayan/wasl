@@ -368,6 +368,18 @@ async fn what_is_restored_on_drive_after_a_stop_never_goes_to_drives_bin() {
             "{at}: D is gone from Drive"
         );
         assert!(seen.world.path("D").is_dir(), "{at}: D is gone here");
+
+        // Deleted here by a person after all, they go on Drive too.
+        seen.world.remove("a.txt");
+        std::fs::remove_dir(seen.world.path("D")).unwrap();
+        assert_eq!(
+            RunStatus::Success,
+            futures_block(seen.world.sync()).status,
+            "{at}"
+        );
+        assert_eq!(map(&[("o.txt", "other")]), seen.world.drive_files(), "{at}");
+        assert_eq!(None, seen.world.drive.id_of("Sync/D"), "{at}: D stays deleted");
+        assert!(!seen.world.path("D").exists(), "{at}: D came back");
     })
     .await;
 }
@@ -454,4 +466,99 @@ async fn a_file_saved_where_a_stopped_export_was_going_is_synced() {
         assert!(beside.is_some_and(|c| c.starts_with("export of")), "{at}");
     })
     .await;
+}
+
+/// The same with a disk that goes on listing the export as empty, though all of it is there (#214).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_a_stop_left_behind_and_listed_as_empty_is_never_uploaded() {
+    fn make() -> World {
+        let w = World::new();
+        let lists = Arc::new(common::SlowOpens::default());
+        *lists.listed_empty.lock().unwrap() = vec!["Report.docx".into()];
+        *w.env.slow_opens.lock().unwrap() = Some(lists);
+        w.write("other.txt", "o");
+        futures_block(w.sync());
+        w.drive.put_google_doc("Sync/Report", wasl_core::docs::GOOGLE_DOC);
+        w
+    }
+    let mut points = Vec::new();
+    for_each_kill_point(make, |seen| {
+        points.push(seen.point);
+        let at = format!("{} {:?}", seen.index, seen.point);
+        let lists = seen.world.env.slow_opens.lock().unwrap().clone().unwrap();
+        for listed_right in [false, true] {
+            if listed_right {
+                lists.listed_empty.lock().unwrap().clear();
+            }
+            let r = futures_block(seen.world.sync());
+            assert_eq!(RunStatus::Success, r.status, "{at}: {:?}", r.message);
+            assert_eq!(0, r.summary.unwrap().exports, "{at}: right: {listed_right}");
+            let mut drive = seen.world.drive_files();
+            drive.remove("Report");
+            assert_eq!(map(&[("other.txt", "o")]), drive, "{at}");
+            assert_eq!(
+                2,
+                seen.world.local_files().len(),
+                "{at}: {:?}",
+                seen.world.local_files()
+            );
+        }
+        assert_eq!(0, seen.binned, "{at}");
+    })
+    .await;
+    assert!(points.contains(&Point::AfterRename) && points.contains(&Point::BeforeRecord));
+}
+
+/// A run stopped before it removed a file here that was gone on Drive. The file is restored on Drive,
+/// and the person edited or renamed the one here meanwhile: that change counts, also where Drive wins a
+/// conflict, as Drive has only what was synced.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_here_after_a_stop_is_not_replaced_by_what_drive_restored() {
+    static OLD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    fn make() -> World {
+        let w = World::with(
+            |p| p.conflict_policy = wasl_core::ConflictPolicy::RemoteWins,
+            None,
+        );
+        w.write("a.txt", "mine");
+        w.write("o.txt", "other");
+        futures_block(w.sync());
+        *OLD.lock().unwrap() = w.drive.id_of("Sync/a.txt").unwrap();
+        assert!(w.drive.trash_path("Sync/a.txt"));
+        w
+    }
+    fn edited(w: &World, _: Arc<FaultPlan>) -> Step<'_> {
+        Box::pin(async move {
+            w.sync().await;
+            if w.read("a.txt").is_some() {
+                w.write("a.txt", "edited here");
+            }
+            assert!(w.drive.restore(&OLD.lock().unwrap(), false));
+        })
+    }
+    fn renamed(w: &World, _: Arc<FaultPlan>) -> Step<'_> {
+        Box::pin(async move {
+            w.sync().await;
+            if w.read("a.txt").is_some() {
+                std::fs::rename(w.path("a.txt"), w.path("b.txt")).unwrap();
+            }
+            assert!(w.drive.restore(&OLD.lock().unwrap(), false));
+        })
+    }
+    let mut before = 0;
+    let mut check = |seen: &common::kill::Seen, name: &str, content: &str| {
+        let at = format!("{} {:?}", seen.index, seen.point);
+        assert_eq!(RunStatus::Success, seen.status, "{at}");
+        let still_here = seen.local_at_stop.contains_key(name);
+        before += usize::from(still_here);
+        let all = match still_here {
+            true => map(&[(name, content), ("o.txt", "other")]),
+            false => map(&[("a.txt", "mine"), ("o.txt", "other")]),
+        };
+        assert_eq!(all, seen.local, "{at}");
+        assert_eq!(all, seen.drive, "{at}");
+    };
+    for_each_kill_point_in(make, edited, |seen| check(seen, "a.txt", "edited here")).await;
+    for_each_kill_point_in(make, renamed, |seen| check(seen, "b.txt", "mine")).await;
+    assert_eq!(2, before, "one stop of each before the file went");
 }

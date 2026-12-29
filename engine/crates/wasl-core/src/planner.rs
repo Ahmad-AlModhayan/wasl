@@ -122,6 +122,12 @@ impl Planner {
     }
 }
 
+/// Whether `b` is the record of an export the person kept when its Google file could not come back: it
+/// knows no Google file. The export stays on the device, is never uploaded, and nothing is asked about it.
+pub fn is_kept_export(b: &BaselineEntry) -> bool {
+    b.export_mime.is_some() && b.remote_id.is_none() && b.remote_mtime.is_none() && b.remote_version.is_none()
+}
+
 /// Maps every path segment of `key` to a local name, reusing already-mapped parents when known.
 pub fn mapped_local_rel(key: &str, input: &PlanInput) -> String {
     mapped_local_rel_with(key, input, NameRules::PORTABLE)
@@ -636,7 +642,8 @@ impl<'a> Ctx<'a> {
         let base_dir = base.is_some_and(|b| b.is_dir);
         match (l, r) {
             (Some(l), Some(r)) if l.is_dir && r.is_dir => {
-                if !base_dir {
+                // Also one marked as gone on Drive by a run that was stopped: it is on both sides.
+                if !base_dir || base.is_some_and(|b| b.remote_id.is_none()) {
                     self.refresh(key, Some(l), Some(r), local_rel);
                 }
             }
@@ -734,6 +741,9 @@ impl<'a> Ctx<'a> {
             } else {
                 self.forget(key);
             }
+            return;
+        }
+        if r.is_none() && l.is_some() && base.is_some_and(is_kept_export) {
             return;
         }
         if !self.cfg.mode.downloads() || !self.cfg.docs_export {
