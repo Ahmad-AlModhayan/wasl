@@ -176,6 +176,79 @@ async fn a_device_that_was_killed_and_started_again_is_connected_both_ways_withi
     assert_eq!(vec![t.id_a()], again.devices.connected());
 }
 
+/// What an app shows of the other device: read when it is told of a change, and never otherwise.
+struct Shown {
+    connected: Arc<AtomicBool>,
+    told: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn shown_of(devices: &Arc<Devices>) -> Shown {
+    let shown = Shown {
+        connected: Arc::default(),
+        told: Arc::default(),
+    };
+    let (me, connected, told) = (
+        Arc::downgrade(devices),
+        shown.connected.clone(),
+        shown.told.clone(),
+    );
+    devices.on_change(Arc::new(move || {
+        let Some(d) = me.upgrade() else { return };
+        // Reads all an app does, so it hangs if a lock is held here.
+        let other = d.device_infos().into_iter().find(|i| i.id != d.id().to_string());
+        let _ = d.device_statuses(wasl_proto::Lang::En);
+        connected.store(other.is_some_and(|i| i.connected), Ordering::SeqCst);
+        told.fetch_add(1, Ordering::SeqCst);
+    }));
+    shown
+}
+
+/// wasl#218: two devices that know each other connect, and have nothing else to tell. The app on each side is
+/// told all the same, and not of every further connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_is_told_when_a_device_connects_and_not_of_each_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = open(&dir.path().join("a"), &MemoryKeyStore::default(), "Desktop");
+    let b = open(&dir.path().join("b"), &MemoryKeyStore::default(), "Phone");
+    let (da, db) = (&a.devices, &b.devices);
+    da.add_member(db.public_key(), "Phone", 1).unwrap();
+    db.join(&da.group_ops(), &da.public_key()).unwrap();
+    let (at_a, at_b) = (shown_of(da), shown_of(db));
+    let told = || (at_a.told.load(Ordering::SeqCst), at_b.told.load(Ordering::SeqCst));
+    let both =
+        |on: bool| at_a.connected.load(Ordering::SeqCst) == on && at_b.connected.load(Ordering::SeqCst) == on;
+    let quiet = async || {
+        let mut before = told();
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if told() == before {
+                return before;
+            }
+            before = told();
+        }
+    };
+    // Names and kinds are exchanged the first time, and an app hears of those anyway.
+    da.connect(db.local_addr().unwrap()).await.unwrap();
+    db.connect(da.local_addr().unwrap()).await.unwrap();
+    quiet().await;
+
+    // As after a start: nothing is connected, and the app has read the list.
+    da.end_usual_connection(&db.id());
+    db.end_usual_connection(&da.id());
+    at_a.connected.store(false, Ordering::SeqCst);
+    at_b.connected.store(false, Ordering::SeqCst);
+    da.connect(db.local_addr().unwrap()).await.unwrap();
+    db.connect(da.local_addr().unwrap()).await.unwrap();
+    soon("both apps show it", SECONDS, || both(true)).await;
+
+    let before = quiet().await;
+    for _ in 0..5 {
+        da.connect(db.local_addr().unwrap()).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(before, told(), "told of each connection");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_that_works_stays_when_the_same_device_connects_once_more() {
     let t = two().await;

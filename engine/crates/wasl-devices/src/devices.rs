@@ -2339,7 +2339,15 @@ impl Devices {
     /// folder's files goes over the usual one, and the device reads as offline without it. With the
     /// group locked, so that a removal finds the connection in one place or the other.
     fn promote(&self) {
+        if self.promote_quietly() {
+            self.changed();
+        }
+    }
+
+    /// [`Devices::promote`]. True if a device is connected again by it.
+    fn promote_quietly(&self) -> bool {
         let _g = self.group();
+        let mut any = false;
         let mut routed = self.routed();
         routed.retain(|(l, _)| l.is_open());
         let mut links = self.links();
@@ -2351,8 +2359,10 @@ impl Devices {
             }
             links.insert(id, link.clone());
             paths.insert(id, *path);
+            any = true;
             false
         });
+        any
     }
 
     /// Closes further connections whose way no folder asks for any more.
@@ -2675,7 +2685,19 @@ impl Devices {
     /// on it, which pairs kept to the home network need. `None`, with `link` closed, if the device
     /// is not a member. Checked and kept with the group locked, so a removal taking effect
     /// meanwhile cannot leave the link open.
+    ///
+    /// Tells the app when this is what makes the device connected (#218): not for a further connection, nor
+    /// for one that takes another's place. With no lock held, as the app reads the devices then.
     async fn keep_link(&self, link: &QuicLink, path: LinkPath) -> Option<QuicLink> {
+        let (kept, first) = self.keep_link_quietly(link, path).await?;
+        if first {
+            self.changed();
+        }
+        Some(kept)
+    }
+
+    /// [`Devices::keep_link`], and whether the device had no connection before.
+    async fn keep_link_quietly(&self, link: &QuicLink, path: LinkPath) -> Option<(QuicLink, bool)> {
         let id = link.peer();
         let current = || self.links().get(&id).filter(|l| l.is_open()).cloned();
         loop {
@@ -2703,10 +2725,11 @@ impl Devices {
             }
             self.addresses.linked(id);
             self.addresses.found(id);
+            let first = old.is_none();
             if let Some(old) = old.filter(|_| stays) {
                 self.keep_for_folders(link, path);
                 self.note_seen(&g, id);
-                return Some(old);
+                return Some((old, false));
             }
             self.set_path(id, path);
             self.tune(link, path);
@@ -2718,7 +2741,7 @@ impl Devices {
                 self.addresses.note_worked(id, link.remote_addr());
             }
             self.watch_link(link);
-            return Some(link.clone());
+            return Some((link.clone(), first));
         }
     }
 
