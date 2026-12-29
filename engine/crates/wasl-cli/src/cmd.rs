@@ -1001,6 +1001,21 @@ async fn pair_add(
     }
     // Before anything is made, so that a wrong name leaves nothing behind.
     let shared = to.all_devices || !to.with.is_empty();
+    // As for a service that can't share a folder with devices: asked only after the Drive folder
+    // was made, it would leave that folder behind.
+    let share_since = wasl_ipc::Request::SharePairWith {
+        id: String::new(),
+        share: None,
+        all: false,
+        devices: Vec::new(),
+    }
+    .since();
+    if shared && c.protocol < share_since {
+        return Err(ClientError::NeedsUpdate {
+            behind: wasl_ipc::Behind::Peer,
+        }
+        .into());
+    }
     let (devices, waiting) = if to.all_devices {
         other_devices(&c).await?
     } else {

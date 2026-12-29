@@ -3847,3 +3847,34 @@ async fn history_says_why_a_run_did_not_start() {
     let says = "None of the devices Work syncs with is connected now.";
     assert!(r.stdout.contains(says), "{}", r.stdout);
 }
+
+/// A service too old to share a folder with devices is found out before anything is made: no empty
+/// Drive folder stays behind (#171).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_service_is_asked_before_the_drive_folder_is_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let server = Server::bind(&Paths::at(dir.path()), fake.clone(), "test")
+        .unwrap()
+        .with_protocol_range(wasl_ipc::VersionRange { min: 1, max: 1 });
+    tokio::spawn(server.serve());
+    let folder = dir.path().join("Camera");
+    std::fs::create_dir(&folder).unwrap();
+    let args = [
+        "pair",
+        "add",
+        folder.to_str().unwrap(),
+        "Backups/Camera",
+        "--with",
+        "هاتفي",
+    ];
+    let args = [&args[..], &["--create-drive-folder"]].concat();
+    let r = wasl(dir.path(), "en", &args).await;
+    assert_ne!(0, r.code, "{}", r.stdout);
+    assert!(r.stderr.contains("Update Wasl"), "{}", r.stderr);
+    assert!(
+        fake.resolved.lock().unwrap().is_empty(),
+        "no Drive folder was made"
+    );
+    assert!(fake.created.lock().unwrap().is_none());
+}
