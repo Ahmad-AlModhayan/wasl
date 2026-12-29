@@ -24,8 +24,9 @@ struct Device {
     replaced: Vec<(String, wasl_core::vv::VersionVector)>,
     /// What the person here deleted: (key, content).
     deleted: Vec<(String, String)>,
-    /// The keys where two histories were joined because neither came from the other.
-    joined: Vec<String>,
+    /// The keys where a text lost to one that didn't come from it, or a deletion to one that hadn't seen
+    /// what was deleted, or where two deletions were joined: that one isn't taken apart again.
+    apart: Vec<String>,
     /// Where the text of each file comes from: who made it, and their count then. A version that was joined
     /// with another can have a higher count of its author than that.
     made: BTreeMap<String, (u64, u64)>,
@@ -41,7 +42,7 @@ impl Device {
             clock: 1_000 * id as i64,
             replaced: Vec::new(),
             deleted: Vec::new(),
-            joined: Vec::new(),
+            apart: Vec::new(),
             made: BTreeMap::new(),
             old: false,
         }
@@ -195,6 +196,9 @@ impl Device {
                     if (mtime, author) != (v.mtime, v.author) {
                         self.made.insert(key.clone(), other.made[&key]);
                     }
+                    if v.deleted && v.vv != vv {
+                        self.apart.push(key.clone());
+                    }
                     v.vv = vv;
                     v.mtime = mtime;
                     v.author = author;
@@ -211,8 +215,11 @@ impl Device {
                     if self.dirty(&key) {
                         continue;
                     }
-                    if other.idx.get(&key).unwrap().vv != winner.vv {
-                        self.joined.push(key.clone());
+                    let theirs = &other.idx.get(&key).unwrap().vv;
+                    let had = self.replaced.iter().rev().find(|(k, _)| *k == key);
+                    let knew = had.is_some_and(|(_, had)| theirs.descends_from(had));
+                    if !(knew && self.idx.get(&key).unwrap().deleted) {
+                        self.apart.push(key.clone());
                     }
                     if let (Some(copy), Some(Node::File(c, t))) = (copy_key, self.fs.get(&key).cloned()) {
                         let copy = self.unique(&copy);
@@ -504,7 +511,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(cases()))]
 
     /// What one of two devices deleted while it had it is gone for good, whatever the other did meanwhile
-    /// (#126). Left out: a file both wrote apart, where the two histories are joined.
+    /// (#126). Left out: a file both wrote, or both deleted, apart: there the two histories are joined.
     #[test]
     fn a_version_that_was_deleted_stays_deleted(ops in proptest::collection::vec(op(), 1..60)) {
         let mode = ConflictMode::KeepBoth;
@@ -529,7 +536,7 @@ proptest! {
         }
         settle(&mut d, mode);
         assert_converged(&d);
-        let apart: HashSet<&String> = d.iter().flat_map(|x| x.joined.iter()).collect();
+        let apart: HashSet<&String> = d.iter().flat_map(|x| x.apart.iter()).collect();
         for (key, node) in d[0].fs.iter().filter(|(k, _)| !apart.contains(k)) {
             let Node::File(text, _) = node else { continue };
             let gone = d.iter().any(|x| x.deleted.contains(&(key.clone(), text.clone())));
