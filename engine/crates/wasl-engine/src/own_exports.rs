@@ -174,15 +174,18 @@ pub(crate) fn moved(
 /// Records of files a stopped run was about to remove here, because Drive no longer had them, that are
 /// back on Drive as they were synced while the person changed or renamed the file here: with what Drive
 /// has now, so that the change here counts, not Drive's. A file gone from here without a trace, or one
-/// that is in the bin (`binned`, by key), was removed by that run and stays marked: a file like it under
-/// another name is a copy.
+/// that run moved to the bin, stays marked: a file like it under another name is a copy.
+///
+/// `binned` has the time of the newest deletion of each key in the bin. One from before the mark is an
+/// earlier deletion of the file, which came back since (#228). Without the time of the mark, any is taken
+/// for that run's: one more copy of a file is better than a copy taken for the file itself.
 pub(crate) fn still_here(
     fs: &Arc<dyn LocalFs>,
     hashes: &HashCache,
     baseline: &BTreeMap<String, BaselineEntry>,
     scanned: &[LocalEntry],
     remote: &BTreeMap<String, RemoteEntry>,
-    binned: &HashSet<String>,
+    binned: &HashMap<String, i64>,
 ) -> Vec<BaselineEntry> {
     let same = |a: &Option<String>, b: &Option<String>| matches!((a, b), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b));
     let copies = Copies::default();
@@ -200,11 +203,16 @@ pub(crate) fn still_here(
                         .hash_blocking(fs, e, &copies)
                         .is_ok_and(|h| same(&Some(h.md5), &b.local_hash))
             };
-            let is_renamed = || !binned.contains(&b.key) && files().any(renamed);
+            let went = || {
+                let at = binned.get(&b.key);
+                at.is_some_and(|at| wasl_store::marked_at(b).is_none_or(|marked| *at >= marked))
+            };
+            let is_renamed = || !went() && files().any(renamed);
             (files().any(|e| e.rel == b.local_rel) || is_renamed()).then(|| BaselineEntry {
                 remote_id: Some(r.id.clone()),
                 remote_md5: r.md5.clone(),
                 remote_version: r.version,
+                remote_mtime: Some(r.mtime),
                 ..b.clone()
             })
         })

@@ -221,6 +221,8 @@ impl Engine {
             first_error: Mutex::new(None),
             incoming: Mutex::new(Default::default()),
             shared_names: Mutex::new(Default::default()),
+            old_exports: Mutex::new(Default::default()),
+            replaced: Mutex::new(Default::default()),
             missing,
         });
         exec.execute(&plan).await;

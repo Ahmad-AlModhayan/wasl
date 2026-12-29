@@ -96,7 +96,8 @@ impl Engine {
                     Some(&e.message),
                     &roots,
                     &secrets,
-                ),
+                )
+                .or_else(|| wasl_proto::logged_note(e, lang)),
             };
         }
         Ok(events)

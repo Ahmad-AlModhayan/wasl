@@ -185,6 +185,31 @@ impl Note {
     }
 }
 
+const EXPORTS_REPLACED: &str = "note.google_copies_replaced";
+
+/// What a run says about the copies of Google files, `names`, that files from Drive replaced.
+pub fn exports_replaced_note(names: &[String]) -> Note {
+    let note = Note::about(EXPORTS_REPLACED, names, "").naming_all(names);
+    Note {
+        text: note.words.text.clone(),
+        ..note
+    }
+}
+
+/// The words of a line [`exports_replaced_note`] left in a run's log, which keeps only the English.
+pub fn logged_note(e: &crate::RunEvent, lang: Lang) -> Option<Rendered> {
+    let names = e.detail.as_deref().filter(|_| e.key.is_none())?;
+    let count = e.message.split(' ').next()?.parse().ok()?;
+    let first: Vec<&str> = names.lines().take(NOTE_NAMES).collect();
+    let values = Values::default().count(count).file(first.join(", "));
+    let mut words = say(EXPORTS_REPLACED, &values, Lang::En);
+    if words.text != e.message {
+        return None;
+    }
+    words.details = Some(names.to_owned());
+    Some(words.in_lang(lang))
+}
+
 fn and_more(count: u64, lang: Lang) -> String {
     say("note.and_more", &Values::default().count(count), lang).text
 }

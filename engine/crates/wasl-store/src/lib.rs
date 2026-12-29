@@ -44,7 +44,7 @@ pub use agent::{
 pub use agent_undo::{
     DEFAULT_WATCH_IGNORES, JournalEntry, NextMeta, SnapshotOrigin, SnapshotRow, StatKey, Watch, WatchGap,
 };
-pub use baseline::RACY_MS;
+pub use baseline::{RACY_MS, marked_at};
 pub use bin::{BinEntry, BinSide, NewBinEntry, OVERWRITTEN};
 pub use device_holds::{Answer, DeviceHolds, Reading, ReadingNote, Shown, StopAt};
 pub use devices::{ChunkRow, IndexRow, OLD_INDEX_LIMIT, ScanNotes};

@@ -8,7 +8,7 @@ use crate::missing::{Answer, Missing};
 use crate::own_exports::NOT_IN_PLACE_YET;
 use crate::remote::{Named, Remote, RemoteInfo, UploadSpec};
 use crate::support::{CancelToken, Clock, Copies, HashCache, Phase, Tracker, new_id};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use wasl_core::identity::name_key;
@@ -105,6 +105,11 @@ pub(crate) struct Executor {
     /// The local names that more than one record holds as the deletions begin, by their `name_key`: the
     /// key and the local name of each.
     pub shared_names: Mutex<HashMap<String, Vec<(String, String)>>>,
+    /// The old exports whose place a download takes, by the `name_key` of its local name: the key and the
+    /// local name of each. Their records go with the download, so one that fails leaves them exports.
+    pub old_exports: Mutex<HashMap<String, Vec<(String, String)>>>,
+    /// Local names of the old exports that downloads replaced, now in the recycle bin.
+    pub replaced: Mutex<Vec<String>>,
     /// What to ask Drive about before it is deleted here.
     pub missing: Missing,
     /// Held while an item that is in several places of the pair is uploaded: an edit made in another
@@ -140,6 +145,13 @@ impl Executor {
             self.run_all(level, &sem).await;
         }
         // 2. bookkeeping
+        let with_downloads = match self.find_old_exports(plan) {
+            Ok(keys) => keys,
+            Err(e) => {
+                *self.lock(&self.fatal) = Some(e);
+                return self.flush();
+            }
+        };
         for a in plan.actions.iter().filter(|a| {
             matches!(
                 a,
@@ -151,6 +163,10 @@ impl Executor {
         }) {
             if self.stopped() {
                 return self.flush();
+            }
+            if with_downloads.contains(a.key()) {
+                self.done(a, Ok(()));
+                continue;
             }
             self.clone().run(a.clone()).await;
         }
@@ -979,6 +995,13 @@ impl Executor {
         } else {
             self.replaced_as(key, local_rel).await?
         };
+        let old = self.lock(&self.old_exports).get(&name_key(local_rel)).cloned();
+        let old = old.unwrap_or_default();
+        let mut there = false;
+        if !old.is_empty() {
+            let rel = local_rel.to_owned();
+            there = self.fs(move |fs| fs.stat(&rel)).await?.is_some();
+        }
         let Some(installed) = self
             .apply
             .install(staging, key, local_rel, mtime, binned_as)
@@ -987,7 +1010,7 @@ impl Executor {
             return self.changed_since_planned(key);
         };
         self.apply.before_record()?;
-        self.put_baseline(&BaselineEntry {
+        let row = BaselineEntry {
             key: key.to_owned(),
             local_rel: local_rel.to_owned(),
             is_dir: false,
@@ -1000,7 +1023,13 @@ impl Executor {
             remote_mtime: Some(remote.mtime),
             remote_version: remote.version,
             export_mime: None,
-        })?;
+        };
+        let (keys, names): (Vec<String>, Vec<String>) = old.into_iter().unzip();
+        self.store.lock().put_baseline_over(&self.pair.id, &row, &keys)?;
+        if there {
+            // Several exports can share one file.
+            self.lock(&self.replaced).extend(names.into_iter().take(1));
+        }
         {
             let mut s = self.lock(&self.stats);
             s.downloaded += 1;
@@ -1231,6 +1260,33 @@ impl Executor {
         Ok(())
     }
 
+    /// Fills [`Executor::old_exports`]: the exports `plan` forgets because a download takes their place.
+    /// Returns their keys.
+    fn find_old_exports(&self, plan: &SyncPlan) -> Result<HashSet<String>> {
+        let downloads: HashSet<String> = plan
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Download { local_rel, .. } => Some(name_key(local_rel)),
+                _ => None,
+            })
+            .collect();
+        let mut old: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for a in plan.actions.iter().filter(|_| !downloads.is_empty()) {
+            let Action::Forget { key } = a else { continue };
+            let row = self.store.lock().baseline_entry(&self.pair.id, key)?;
+            if let Some(b) = row.filter(|b| b.export_mime.is_some())
+                && let name = name_key(&b.local_rel)
+                && downloads.contains(&name)
+            {
+                old.entry(name).or_default().push((key.clone(), b.local_rel));
+            }
+        }
+        let keys = old.values().flatten().map(|(key, _)| key.clone()).collect();
+        *self.lock(&self.old_exports) = old;
+        Ok(keys)
+    }
+
     /// Fills [`Executor::shared_names`] when `plan` deletes something here.
     fn find_shared_names(&self, plan: &SyncPlan) -> Result<()> {
         if !plan
@@ -1281,7 +1337,8 @@ impl Executor {
             return Ok(self.store.lock().remove_baseline(&self.pair.id, key)?);
         }
         let was = self.store.lock().baseline_entry(&self.pair.id, key)?;
-        self.store.lock().mark_gone_on_drive(&self.pair.id, key)?;
+        let now = self.clock.now_ms();
+        self.store.lock().mark_gone_on_drive(&self.pair.id, key, now)?;
         let deleted = self.delete_marked(key, local_rel, is_dir, reason).await;
         let rel = local_rel.to_owned();
         if let Some(was) = was
