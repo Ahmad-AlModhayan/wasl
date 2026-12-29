@@ -14,7 +14,8 @@ use wasl_ipc::{
 };
 use wasl_proto::syncthing::SyncthingFolder;
 use wasl_proto::{
-    Action, BinSide, Pair, Phase, PlanSummary, Progress, Route, RunOutcome, RunStatus, SyncMode, Trigger,
+    Action, BinEntry, BinSide, Pair, Phase, PlanSummary, Progress, Route, RunOutcome, RunStatus, SyncMode,
+    Trigger,
 };
 use wasl_proto::{Rendered, Values};
 
@@ -329,6 +330,42 @@ pub fn find_pair<'a>(pairs: &'a [Pair], reference: &str) -> R<&'a Pair> {
             let list: Vec<String> = candidates
                 .iter()
                 .map(|p| format!("  {}  {}", p.id, p.name))
+                .collect();
+            Err(Fail::new(USAGE, t!(AmbiguousPair, reference, list.join("\n"))))
+        }
+    }
+}
+
+/// The id of the removed folder `reference` names among the bin's `entries`, matched as
+/// [`find_pair`] matches a folder.
+fn removed_in_bin(entries: &[BinEntry], reference: &str) -> R<Option<String>> {
+    let lower = reference.to_lowercase();
+    let mut all: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|b| {
+            let name = b.entry.pair_name.as_deref().unwrap_or_default();
+            (b.entry.pair_id.as_str(), name)
+        })
+        .collect();
+    all.sort_unstable();
+    all.dedup_by_key(|(id, _)| *id);
+    if let Some((id, _)) = all.iter().find(|(id, _)| *id == reference) {
+        return Ok(Some((*id).to_owned()));
+    }
+    let mut found: Vec<_> = all
+        .iter()
+        .filter(|(_, name)| name.to_lowercase() == lower)
+        .collect();
+    if found.is_empty() && reference.chars().count() >= 4 {
+        found = all.iter().filter(|(id, _)| id.starts_with(reference)).collect();
+    }
+    match found.as_slice() {
+        [] => Ok(None),
+        [(id, _)] => Ok(Some((*id).to_owned())),
+        many => {
+            let list: Vec<String> = many
+                .iter()
+                .map(|(id, name)| format!("  {id}  {}", i18n::clean(name)))
                 .collect();
             Err(Fail::new(USAGE, t!(AmbiguousPair, reference, list.join("\n"))))
         }
@@ -2910,7 +2947,12 @@ async fn bin_list(pair: Option<String>, limit: Option<u32>, json: bool) -> R<u8>
     let c = connect().await?;
     let pairs = c.pairs().await?;
     let only = match &pair {
-        Some(r) => Some(find_pair(&pairs, r)?.id.clone()),
+        Some(r) => Some(match find_pair(&pairs, r) {
+            Ok(p) => p.id.clone(),
+            // A removed folder is known only by what its files in the bin say of it.
+            Err(e) if e.code == NOT_FOUND => removed_in_bin(&c.bin_entries(None).await?, r)?.ok_or(e)?,
+            Err(e) => return Err(e),
+        }),
         None => None,
     };
     let mut entries = c.bin_entries(only.as_deref()).await?;

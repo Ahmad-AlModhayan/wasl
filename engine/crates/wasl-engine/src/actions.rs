@@ -822,9 +822,16 @@ impl Engine {
 
     /// Undo for the restore snackbar: puts the restored files back into the bin.
     pub async fn undo_bin_restore(&self, restored: &[BinEntry]) -> Result<()> {
+        // Of a folder forgotten since (removed, and then cleaned up): its files stay where they
+        // were put, and that is said after the others went back.
+        let mut forgotten = None;
         for b in restored {
-            let Ok(pair) = self.bin_pair(&b.entry.pair_id) else {
-                continue;
+            let pair = match self.bin_pair(&b.entry.pair_id) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    forgotten.get_or_insert(e);
+                    continue;
+                }
             };
             match b.entry.side {
                 BinSide::Local => {
@@ -853,7 +860,7 @@ impl Engine {
                 }
             }
         }
-        Ok(())
+        forgotten.map_or(Ok(()), Err)
     }
 
     /// Irreversible: removes the files for good (Drive files leave Drive's bin too). One that can't

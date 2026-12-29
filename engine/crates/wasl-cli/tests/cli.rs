@@ -446,7 +446,11 @@ impl Handler for Fake {
                 self.introductions.lock().unwrap().push(format!("delete {id}"));
                 ok(())
             }
-            Request::BinEntries { .. } => ok(self.bin.lock().unwrap().clone()),
+            Request::BinEntries { pair_id } => {
+                let mut bin = self.bin.lock().unwrap().clone();
+                bin.retain(|b| pair_id.as_ref().is_none_or(|id| *id == b.entry.pair_id));
+                ok(bin)
+            }
             Request::Accounts => {
                 if self.accounts_empty.load(std::sync::atomic::Ordering::SeqCst) {
                     ok(Vec::<Account>::new())
@@ -3788,4 +3792,35 @@ async fn history_counts_renames_new_folders_and_changes_made_here() {
         r.stdout.contains("\"waiting\":4") || r.stdout.contains("\"waiting\": 4"),
         "{v}"
     );
+}
+
+/// A folder removed from Wasl still has its files in the bin, and the list is narrowed to it by the
+/// name or the id it had (#207).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bin_is_filtered_by_a_removed_folder() {
+    let d = start();
+    let gone = |id: &str, pair: &str, name: &str| {
+        let mut b = bin_entry(id, &format!("{id}.txt"));
+        b.entry.pair_id = pair.into();
+        b.entry.pair_name = Some(name.into());
+        b
+    };
+    *d.fake.bin.lock().unwrap() = vec![
+        gone("one", "eeee9999-old-papers", "Old papers"),
+        gone("two", "ffff8888-old-music", "Scans"),
+        gone("three", "abab7777-old-scans", "Scans"),
+    ];
+    for reference in ["old PAPERS", "eeee9999-old-papers", "eeee"] {
+        let r = wasl(d.dir.path(), "en", &["bin", "list", reference, "--json"]).await;
+        assert_eq!(0, r.code, "{reference}: {}", r.stderr);
+        let listed: Vec<wasl_proto::BinEntry> = serde_json::from_str(&r.stdout).unwrap();
+        let ids: Vec<&str> = listed.iter().map(|b| b.entry.id.as_str()).collect();
+        assert_eq!(vec!["one"], ids, "{reference}");
+    }
+    // Two removed folders had this name: their ids tell them apart.
+    let r = wasl(d.dir.path(), "en", &["bin", "list", "Scans"]).await;
+    assert_eq!(2, r.code, "{}", r.stderr);
+    assert!(r.stderr.contains("abab7777-old-scans"), "{}", r.stderr);
+    let r = wasl(d.dir.path(), "en", &["bin", "list", "nothing"]).await;
+    assert_eq!(4, r.code, "{}", r.stderr);
 }

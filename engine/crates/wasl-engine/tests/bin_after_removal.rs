@@ -336,3 +336,19 @@ async fn files_an_earlier_version_left_behind_go_when_their_time_is_over() {
         "the bin of a folder that is synced is its list's to clear"
     );
 }
+
+/// An undo that can't put anything back says so (#207): the clean-up forgets a removed folder once
+/// nothing of it is in the bin.
+#[tokio::test]
+async fn an_undo_after_the_clean_up_says_it_could_not() {
+    let w = removed().await;
+    std::fs::remove_file(w.env.root.join("docs/a.txt")).unwrap();
+    let r = w.engine.restore_bin_entries(&in_bin(&w)).await.unwrap();
+    w.engine.purge_expired_bin().await.unwrap();
+    assert!(w.engine.undo_bin_restore(&r.restored).await.is_err());
+    assert_eq!(
+        Some("v0".to_owned()),
+        w.read("docs/a.txt"),
+        "it stays where it is"
+    );
+}
