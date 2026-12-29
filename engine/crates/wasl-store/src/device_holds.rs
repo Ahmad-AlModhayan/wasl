@@ -172,6 +172,9 @@ impl Store {
         }
         forget(&tx, pair_id, shown.at.peer(), ANSWERED)?;
         turn(&tx, pair_id, shown.at.peer(), ASKED, ANSWERED)?;
+        if answer == Answer::Restore {
+            keep_from_the_others(&tx, pair_id, shown.at.peer(), &mut holds)?;
+        }
         save(&tx, pair_id, &holds)?;
         tx.commit()?;
         Ok(true)
@@ -364,15 +367,16 @@ impl Store {
             any = true;
             begin_again(&tx, pair_id, peer, reading.begun)?;
             if let Some(stop) = reading.answered.take() {
-                // Some of it was carried out: the question is about the rest, however few that are.
+                // Some of it was carried out: the question is about the rest, however few that are, and
+                // about what a newer answer took out of it.
                 forget_done(&tx, pair_id, peer)?;
                 let files =
                     "SELECT COUNT(*) FROM device_index WHERE pair_id = ?1 AND deleted = 0 AND is_dir = 0";
                 let left: u32 = tx.query_row(
                     &format!(
-                        "{files} AND key IN (SELECT key FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?3)"
+                        "{files} AND key IN (SELECT key FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what IN (?3, ?4))"
                     ),
-                    params![pair_id, peer, ANSWERED],
+                    params![pair_id, peer, ANSWERED, ASKED],
                     |r| r.get(0),
                 )?;
                 let here: u32 = tx.query_row(&format!("{files} AND seq > 0"), [pair_id], |r| r.get(0))?;
@@ -424,6 +428,20 @@ impl Store {
     /// The ones the person's answer is about.
     pub fn answered_about(&self, pair_id: &str, at: &StopAt) -> Result<HashSet<String>> {
         held(&self.conn, pair_id, at.peer(), ANSWERED)
+    }
+
+    /// Whether the person's yes to `peer`'s deletion of `key` stands now: a run that goes by it may take a
+    /// while, and they can say otherwise meanwhile.
+    pub fn still_agreed(&self, pair_id: &str, peer: &str, key: &str) -> Result<bool> {
+        let answered = self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?3 AND key = ?4",
+            )?
+            .exists(params![pair_id, peer, ANSWERED, key])?;
+        let holds = self.device_holds(pair_id)?;
+        let answer = holds.from.get(peer).and_then(|r| r.answer);
+        Ok(answered && answer == Some(Answer::Approve))
     }
 
     /// Drive's part of a run stopped to ask about the deletion of `keys`; `kind` tells stops apart that
@@ -735,6 +753,43 @@ fn forget_done(conn: &Connection, pair_id: &str, peer: &str) -> Result<()> {
     Ok(())
 }
 
+/// The person wants the files of the stop at `at` kept. An older yes to another device's deletions that
+/// wasn't carried out yet is for none of them any more (#224). One that was for nothing else becomes the same
+/// answer; else the yes goes on for its other files, and these are a question of that device's again, if they
+/// still are to go when it is read: also when the device they are kept from now has left the folder by then.
+fn keep_from_the_others(conn: &Connection, pair_id: &str, at: &str, holds: &mut DeviceHolds) -> Result<()> {
+    let older = |(peer, r): &(&String, &mut Reading)| *peer != at && r.answer == Some(Answer::Approve);
+    for (peer, reading) in holds.from.iter_mut().filter(older) {
+        let (theirs, wanted) = (
+            "SELECT key FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?4",
+            "SELECT key FROM device_held WHERE pair_id = ?1 AND peer = ?3 AND what = ?4",
+        );
+        let any = |sql: &str| -> rusqlite::Result<bool> {
+            conn.query_row(sql, params![pair_id, peer, at, ANSWERED], |r| r.get(0))
+        };
+        if !any(&format!("SELECT EXISTS ({theirs} AND key IN ({wanted}))"))? {
+            continue;
+        }
+        let others = any(&format!(
+            "SELECT EXISTS (SELECT 1 FROM device_index WHERE pair_id = ?1 AND deleted = 0 AND is_dir = 0
+             AND key IN ({theirs}) AND key NOT IN ({wanted}))"
+        ))?;
+        if others {
+            conn.execute(
+                &format!(
+                    "UPDATE OR REPLACE device_held SET what = ?5
+                     WHERE pair_id = ?1 AND peer = ?2 AND what = ?4 AND key IN ({wanted})"
+                ),
+                params![pair_id, peer, at, ANSWERED, ASKED],
+            )?;
+        } else {
+            reading.answer = Some(Answer::Restore);
+        }
+        begin_again(conn, pair_id, peer, reading.begun)?;
+    }
+    Ok(())
+}
+
 /// What was one thing about these files is another now.
 fn turn(conn: &Connection, pair_id: &str, peer: &str, from: i64, to: i64) -> Result<()> {
     conn.execute(
@@ -782,9 +837,10 @@ pub(crate) fn put_reading(conn: &Connection, pair_id: &str, peer: &str, note: Re
         .get(peer)
         .filter(|r| r.answer.is_some() && note.went_by.is_none());
     if let Some(stored) = answered
-        && note.reading.as_ref().is_some_and(|r| r.stop.is_some())
+        && note.reading.is_some()
     {
-        // The answer came while this was read, to the same question: the next pull goes by it.
+        // The answer came while this was read, to the same question: the next pull goes by it. Also when
+        // the part that was read had none of its files.
         return begin_again(conn, pair_id, peer, stored.begun);
     }
     for k in &note.used {
@@ -801,6 +857,13 @@ pub(crate) fn put_reading(conn: &Connection, pair_id: &str, peer: &str, note: Re
     }
     if let Some(ask) = &note.ask {
         put_asked_about(conn, pair_id, peer, ask)?;
+    }
+    let stored = holds.from.get(peer);
+    if let Some(stored) = stored.filter(|r| r.answer == Some(Answer::Restore))
+        && note.went_by == Some(Answer::Approve)
+    {
+        // The yes this went by was taken back meanwhile: the next pull goes by the newer answer.
+        return begin_again(conn, pair_id, peer, stored.begun);
     }
     if note.reading.as_ref().is_some_and(|r| r.answer.is_none()) {
         // The answer is carried out: it says nothing about the next question.

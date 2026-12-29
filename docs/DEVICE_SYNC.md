@@ -293,6 +293,12 @@ would empty a folder that was synced before, asks once before it does. The limit
   stored stop), and an app sends it back with the answer. If the stop is another one by now, nothing is
   approved or restored, and the answer is `refused.stop_changed`. An app that sends none (0.5.0) answers the
   stop there is.
+- **The newest "keep" wins.** Restore for one device's deletions takes back a yes for another device's, for
+  the files both were about and that are still here. A pull that is carrying the yes out looks again before
+  each deletion, and leaves those files for the next run. If the yes was for no other files, it becomes
+  a restore too. Otherwise it goes on for the others, and the files taken out of it are a question of that
+  device's again, however few they are, unless the restore is done before that device is read. That holds
+  too when the device of the restore leaves the folder first. A newer yes doesn't take back a restore.
 - **A held file stays held** until the person answers or it is back. That most of the files are back, or that
   the folder grew, answers for nobody, here or in Drive's part: the rest is still a question, however few it
   is about. A restore that ends early leaves what is still missing held too.
@@ -345,8 +351,13 @@ events, one for each file, with level `INFO`:
 - A file that changed in two rounds of one run is one event with what is true at the end. One that came
   and went within the run is none.
 - Folders are only counted, in `folders` and `changed_here`.
-- A file moved on another device to a really different name arrives as a new file and a deletion, so it is
-  an `ADDED` and a `REMOVED`, as in the counts. Only a change of case or accents is a `MOVED` there.
+- A file moved on another device arrives as a new file and a deletion. When both come in one pull and have
+  the same content, they are one `MOVED`, and count once in `renamed` instead of in `downloaded` and
+  `deleted_local`. One that went and one that came make one move: first the ones that kept their file name,
+  then in the order of their names. What is left over stays `ADDED` or `REMOVED`. So do empty files, a file
+  that was edited as well, and a move whose two halves came in two pulls. Only the history says so: the old
+  name's copy is in the bin as before, and what a run answers right away still counts one received and one
+  deleted.
 - A file kept twice has its `KEPT_BOTH` event and no other.
 - `message` is the action in English and names no file: `key` and `moved_from` do.
 - The first look at a folder lists nothing. Files the first sync brings are `ADDED`.

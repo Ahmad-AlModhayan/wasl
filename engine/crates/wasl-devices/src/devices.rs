@@ -586,6 +586,9 @@ struct Rest {
     changed_here: usize,
     /// The files behind those counts.
     files: FileList,
+    /// Files another device only moved. `summary` has each as one received and one deleted, which is what
+    /// happened in the folder; the history has it as one file that moved.
+    moved_there: usize,
     /// The devices it synced with, and those it couldn't, with why: until a later round can.
     synced_with: HashSet<DeviceId>,
     failed: BTreeMap<DeviceId, (ErrorKind, String)>,
@@ -623,6 +626,7 @@ impl Rest {
         self.summary.delete_local += r.deleted as u32;
         self.summary.conflicts += r.conflicts as u32;
         self.renamed += r.renamed;
+        self.moved_there += r.moved;
         self.folders += r.folders;
         self.changed_here += r.restored;
         self.kept_both.extend(r.kept_both.iter().cloned());
@@ -3289,7 +3293,9 @@ impl Devices {
             });
         stats.ignored = ignored;
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-        stats.renamed = count(rest.renamed);
+        stats.renamed = count(rest.renamed + rest.moved_there);
+        stats.downloaded = stats.downloaded.saturating_sub(count(rest.moved_there));
+        stats.deleted_local = stats.deleted_local.saturating_sub(count(rest.moved_there));
         stats.folders = count(rest.folders);
         stats.changed_here = count(rest.changed_here);
         stats.waiting = count(rest.waiting());
