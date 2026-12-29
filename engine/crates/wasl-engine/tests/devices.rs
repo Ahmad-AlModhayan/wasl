@@ -388,6 +388,28 @@ async fn a_file_read_through_a_copy_is_copied_once_to_send_its_parts() {
     panic!("the copy stays");
 }
 
+/// Parts of one file that needs no copy are read side by side.
+#[tokio::test(flavor = "multi_thread")]
+async fn parts_of_a_plain_file_do_not_wait_for_each_other() {
+    let opens = Arc::new(common::SlowOpens::default());
+    let (a, b) = (Device::build(1, None, Disk::Saved(opens.clone())), Device::new(2));
+    a.write("video.mov", &noise(24 * MB, 5));
+    a.sync.scan().await.unwrap();
+    let link = b.link_to(&a);
+    let page = link.changes_since(SHARE, 0, 10).await.unwrap();
+    let hash = page.entries[0].1.hash.clone().unwrap();
+    let hash: wasl_chunk::Hash = *blake3::Hash::from_hex(hash).unwrap().as_bytes();
+    let list = link.chunk_list(SHARE, "video.mov", hash).await.unwrap();
+    let together = Arc::new(common::Together::default());
+    *opens.together.lock().unwrap() = Some(together.clone());
+    let (one, two) = tokio::join!(
+        link.chunk(SHARE, list.chunks[0].hash),
+        link.chunk(SHARE, list.chunks[1].hash)
+    );
+    assert!(one.is_ok() && two.is_ok());
+    assert!(!together.alone.load(Ordering::SeqCst), "one read after the other");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_moved_file_costs_no_transfer_and_a_deletion_goes_to_the_bin() {
     let (a, b) = (Device::new(1), Device::new(2));

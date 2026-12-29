@@ -4258,7 +4258,10 @@ fn chunks_of(fs: &dyn LocalFs) -> impl FnMut(&ChunkLocation) -> io::Result<Vec<u
 }
 
 fn read_chunk(readable: &ReadablePath, at: &ChunkLocation) -> io::Result<Vec<u8>> {
-    let mut f = File::open(&readable.path)?;
+    read_part(File::open(&readable.path)?, at)
+}
+
+fn read_part(mut f: File, at: &ChunkLocation) -> io::Result<Vec<u8>> {
     f.seek(SeekFrom::Start(at.offset))?;
     let mut buf = vec![0u8; at.len as usize];
     f.read_exact(&mut buf)?;
@@ -4276,6 +4279,8 @@ const COPIES_ROOM: u64 = 512 << 20;
 struct KeptCopies {
     files: Mutex<CopiedFiles>,
     stays: std::time::Duration,
+    /// How many were made.
+    made: std::sync::atomic::AtomicU64,
     /// A task looks after them until none is left.
     watched: std::sync::atomic::AtomicBool,
 }
@@ -4288,6 +4293,8 @@ struct KeptCopy {
     size: u64,
     mtime: i64,
     readable: ReadablePath,
+    /// Which one it is, of all that were made.
+    made: u64,
     used: std::time::Instant,
 }
 
@@ -4296,6 +4303,7 @@ impl KeptCopies {
         Arc::new(Self {
             files: Mutex::default(),
             stays,
+            made: std::sync::atomic::AtomicU64::new(0),
             watched: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -4304,8 +4312,8 @@ impl KeptCopies {
         self.files.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The part `at` of a file, if it has `hash`. Requests for one file wait for each other while it is copied;
-    /// those for others don't.
+    /// The part `at` of a file, if it has `hash`. Requests for one file wait for each other while it is copied,
+    /// and not while they read.
     fn read(
         self: &Arc<Self>,
         fs: &dyn LocalFs,
@@ -4315,53 +4323,74 @@ impl KeptCopies {
     ) -> Option<Vec<u8>> {
         let rel = local_path(fs, &at.file);
         let id = (pair_id.to_owned(), rel.clone());
-        let file = self.files().entry(id.clone()).or_default().clone();
-        let mut kept = file.lock().unwrap_or_else(|p| p.into_inner());
+        let file = self.files().entry(id).or_default().clone();
         let is = |bytes: &Vec<u8>| blake3::hash(bytes).as_bytes() == hash;
         let now = || fs.stat(&rel).ok().flatten();
-        if let Some(copy) = kept.as_mut()
-            && let Some(now) = now()
-            && (copy.size, copy.mtime) == (now.size, now.mtime_ms)
-            && let Some(bytes) = read_chunk(&copy.readable, at).ok().filter(is)
-        {
-            copy.used = std::time::Instant::now();
-            return Some(bytes);
-        }
-        // Deleted before another is made: a phone may not have room for both.
-        *kept = None;
-        let readable = fs.readable_path(&rel).or_else(|e| match e.kind() {
-            io::ErrorKind::StorageFull => {
-                self.drop_unused(|_| true);
-                fs.readable_path(&rel)
-            }
-            _ => Err(e),
-        });
-        let bytes = readable
-            .as_ref()
-            .ok()
-            .and_then(|r| read_chunk(r, at).ok())
-            .filter(is);
-        let copy = readable.ok().filter(|r| r.copied && bytes.is_some());
-        // Looked at after the copy was made: should it have been saved in between, a part of it has another
-        // hash than is asked for, and it is copied again.
-        match copy.and_then(|c| Some((c, now()?))) {
-            Some((readable, now)) => {
-                *kept = Some(KeptCopy {
-                    size: now.size,
-                    mtime: now.mtime_ms,
-                    readable,
-                    used: std::time::Instant::now(),
-                });
-                self.make_room(now.size);
+        // The copy that was tried, and has something else there.
+        let mut other = None;
+        loop {
+            let mut kept = file.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(copy) = kept.as_mut().filter(|c| other != Some(c.made))
+                && let Some(now) = now()
+                && (copy.size, copy.mtime) == (now.size, now.mtime_ms)
+            {
+                copy.used = std::time::Instant::now();
+                other = Some(copy.made);
+                // Once it is open it can be read to the end, also when the copy is deleted meanwhile.
+                let open = File::open(&copy.readable.path);
                 drop(kept);
-                self.watch();
+                let bytes = open.and_then(|f| read_part(f, at)).ok().filter(is);
+                if bytes.is_some() {
+                    return bytes;
+                }
+                continue;
             }
-            None => {
-                drop(kept);
-                self.drop_unused(|copy| copy.is_none());
+            // Deleted before another is made: a phone may not have room for both.
+            *kept = None;
+            let readable = fs.readable_path(&rel).or_else(|e| match e.kind() {
+                io::ErrorKind::StorageFull => {
+                    self.drop_unused(|_| true);
+                    fs.readable_path(&rel)
+                }
+                _ => Err(e),
+            });
+            let part = |r: &ReadablePath| read_chunk(r, at).ok().filter(is);
+            let bytes = match &readable {
+                Ok(readable) if readable.copied => part(readable),
+                // It needs no copy: nobody has to wait for this.
+                plain => {
+                    drop(kept);
+                    let bytes = plain.as_ref().ok().and_then(part);
+                    self.drop_unused(|copy| copy.is_none());
+                    return bytes;
+                }
+            };
+            // Looked at after the copy was made: should it have been saved in between, a part of it has another
+            // hash than is asked for, and it is copied again.
+            match readable
+                .ok()
+                .filter(|_| bytes.is_some())
+                .and_then(|c| Some((c, now()?)))
+            {
+                Some((readable, now)) => {
+                    *kept = Some(KeptCopy {
+                        size: now.size,
+                        mtime: now.mtime_ms,
+                        readable,
+                        made: self.made.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                        used: std::time::Instant::now(),
+                    });
+                    self.make_room(now.size);
+                    drop(kept);
+                    self.watch();
+                }
+                None => {
+                    drop(kept);
+                    self.drop_unused(|copy| copy.is_none());
+                }
             }
+            return bytes;
         }
-        bytes
     }
 
     /// Forgets the files nobody reads now that `goes` says so of.
