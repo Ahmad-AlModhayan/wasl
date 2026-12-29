@@ -3695,6 +3695,10 @@ fn files_changed_here(index: &Index, changes: &ScanChanges, aside: &HashSet<Stri
     for (from, to) in &changes.moves {
         moved.extend([from.as_str(), to.as_str()]);
         if !aside.contains(from) && !aside.contains(to) {
+            // It took the place of another file.
+            if changes.were_files.contains(to) {
+                files.removed(to);
+            }
             files.moved(from, to, size(to).unwrap_or(0));
         }
     }

@@ -3691,7 +3691,8 @@ impl Devices {
                 }
             }
             // As it is called now: it may be removed while its files come.
-            let name = self.names_of(&[peer]).device.unwrap_or_else(|| peer.to_string());
+            let name = self.names_of(&[peer]).device.filter(|n| !n.is_empty());
+            let name = name.unwrap_or_else(|| peer.to_string());
             let pulled = sync.pull(link).await;
             if run.is_stopped() {
                 rest.lacks |= match pulled {

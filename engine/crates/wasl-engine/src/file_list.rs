@@ -323,6 +323,10 @@ mod tests {
         let none: [&str; 0] = [];
         assert_eq!(none, *list(&[&mv("a", "b"), &|l| l.added("a", 7), &mv("b", "a")]));
         assert_eq!(
+            ["REMOVED a 0", "REMOVED x 0"],
+            *list(&[&|l| l.removed("a"), &mv("x", "a"), &|l| l.removed("a")])
+        );
+        assert_eq!(
             ["MOVED a from b 1", "MOVED b from a 1"],
             *list(&[&mv("a", "t"), &mv("b", "a"), &mv("t", "b")])
         );

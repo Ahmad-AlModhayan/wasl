@@ -343,8 +343,8 @@ events, one for each file, with level `INFO`:
 - A file kept twice has its `KEPT_BOTH` event and no other.
 - `message` is the action in English and names no file: `key` and `moved_from` do.
 - The first look at a folder lists nothing. Files the first sync brings are `ADDED`.
-- At most 2,000 files are listed for a run; `RunStats.files_unlisted` says how many more there were. A
-  file that changes in two rounds past that limit can count twice. The
+- About 2,000 files are listed for a run at most; `RunStats.files_unlisted` says about how many more there
+  were: past that limit a file that changes in two rounds can count twice. The
   events go with their run when the history is cleaned up, and their names are never in the log file or
   the diagnostics report.
 
