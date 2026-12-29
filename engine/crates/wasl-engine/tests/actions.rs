@@ -324,3 +324,39 @@ async fn delete_forever_and_empty_the_bin_on_both_sides() {
         "local bin files deleted"
     );
 }
+
+/// Google Docs removed on Drive, enough to ask first: choosing to restore never uploads their exports,
+/// which stay on the device. Back on Drive, they sync as before (#84).
+#[tokio::test]
+async fn restoring_after_a_stop_never_uploads_exports() {
+    let w = World::new();
+    w.write("keep.txt", "k");
+    w.write("mine.txt", "m");
+    let docs: Vec<String> = (0..24)
+        .map(|i| {
+            w.drive
+                .put_google_doc(&format!("Sync/Doc {i}"), wasl_core::docs::GOOGLE_DOC)
+        })
+        .collect();
+    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+    let here = w.local_files();
+    assert_eq!(26, here.len());
+    for i in 0..24 {
+        assert!(w.drive.trash_path(&format!("Sync/Doc {i}")));
+    }
+    assert!(w.drive.trash_path("Sync/mine.txt"));
+    assert_eq!(RunStatus::Blocked, w.sync().await.status);
+    assert_eq!(1, w.engine.restore_deletions(&w.pair_id).await.unwrap());
+    let real: Vec<String> = w.drive_files().into_keys().collect();
+    assert_eq!(vec!["keep.txt".to_owned(), "mine.txt".to_owned()], real);
+    assert_eq!(here, w.local_files());
+
+    // Nothing is deleted without a new answer.
+    assert_eq!(RunStatus::Blocked, w.sync().await.status);
+    assert_eq!(here, w.local_files());
+    for id in &docs {
+        assert!(w.drive.restore(id, false));
+    }
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert_eq!(here.len(), w.local_files().len());
+}

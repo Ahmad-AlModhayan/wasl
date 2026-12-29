@@ -2116,6 +2116,20 @@ falling back to English.
 - Arabic (many): بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
 - Arabic (other): بقي {count} ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}
 
+## `note.folder_same_as_google_file`
+
+- Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): {count} folder on this device wasn't synced, because a Google file on Drive has exactly the same name. It stays here as it is until one of them has another name: {file}
+- English (other): {count} folders on this device weren't synced, because a Google file on Drive has exactly the same name. They stay here as they are until one of each has another name: {file}
+- Arabic (zero): لم يبقَ أي مجلد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. يبقى هنا كما هو إلى أن يتغيّر اسم أحدهما: {file}
+- Arabic (one): بقي مجلد واحد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. يبقى هنا كما هو إلى أن يتغيّر اسم أحدهما: {file}
+- Arabic (two): بقي مجلدان على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها تمامًا. تبقى هنا كما هي إلى أن يتغيّر اسم أحد كل اثنين: {file}
+- Arabic (few): بقيت {count} مجلدات على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها تمامًا. تبقى هنا كما هي إلى أن يتغيّر اسم أحد كل اثنين: {file}
+- Arabic (many): بقي {count} مجلدًا على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها تمامًا. تبقى هنا كما هي إلى أن يتغيّر اسم أحد كل اثنين: {file}
+- Arabic (other): بقي {count} مجلد على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها تمامًا. تبقى هنا كما هي إلى أن يتغيّر اسم أحد كل اثنين: {file}
+
 ## `note.waits_for_google_file`
 
 - Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.

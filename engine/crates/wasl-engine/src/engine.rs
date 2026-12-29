@@ -1990,6 +1990,7 @@ impl Engine {
         let mut local_by_key: BTreeMap<String, LocalEntry> = BTreeMap::new();
         let mut taken: std::collections::BTreeSet<String> = Default::default();
         let mut same_titles: Vec<String> = Vec::new();
+        let mut same_folders: Vec<String> = Vec::new();
         let mut behind_exports: Vec<String> = Vec::new();
         // The exports on the device by every name a file titled like their Google file can have here.
         let mut exports_here: HashMap<String, wasl_core::BaselineEntry> = {
@@ -2004,10 +2005,10 @@ impl Engine {
             })
             .collect()
         };
-        // A device file that isn't synced itself, named like the Google file of one of those exports.
+        // A device file or folder that isn't synced itself, named like the Google file of one of those.
         let named_like = |e: &LocalEntry, exports: &HashMap<String, wasl_core::BaselineEntry>| {
             let b = exports.get(&name_key(&key_of(&e.rel)))?;
-            let own = e.is_dir || key_by_local_rel.contains_key(&e.rel);
+            let own = key_by_local_rel.contains_key(&e.rel);
             (!own && e.rel != b.local_rel).then(|| b.clone())
         };
         let mut set_aside: Vec<(String, wasl_core::BaselineEntry)> = Vec::new();
@@ -2033,6 +2034,7 @@ impl Engine {
                 }
             }
         }
+        let mut held_folders: Vec<String> = Vec::new();
         for e in scan.entries {
             let aside = set_aside.iter().find(|(_, row)| row.local_rel == e.rel);
             let key = match (aside, brought.get(&e.rel)) {
@@ -2044,11 +2046,16 @@ impl Engine {
             // name. The export keeps the key, or it would be left behind as a file of its own.
             if let Some(b) = named_like(&e, &exports_here) {
                 let on_drive = remote_by_key.get(&b.key).is_some_and(|r| r.google_mime.is_some());
-                let to = if on_drive {
-                    &mut same_titles
-                } else {
-                    &mut behind_exports
+                let to = match (on_drive, e.is_dir) {
+                    (true, false) => &mut same_titles,
+                    (true, true) => &mut same_folders,
+                    (false, _) => &mut behind_exports,
                 };
+                if e.is_dir {
+                    // What is in it waits with it.
+                    held_folders.push(b.key.clone());
+                    held_folders.push(key.clone());
+                }
                 to.push(b.key.clone());
                 taken.insert(e.rel);
                 continue;
@@ -2073,6 +2080,9 @@ impl Engine {
             taken,
             asked,
         };
+        for folder in &held_folders {
+            wasl_core::identity::hold_inside(&mut input, folder);
+        }
         for k in input.remote.keys().cloned().collect::<Vec<_>>() {
             if !input.local_rel_by_key.contains_key(&k) {
                 let rel = mapped_local_rel_with(&k, &input, name_rules);
@@ -2157,7 +2167,24 @@ impl Engine {
             notes.push(note.naming_all(&checked.moved_in));
         }
         let mut input = checked.input;
-        same_titles.extend(wasl_core::identity::hold_same_titles(&mut input));
+        let same = wasl_core::identity::hold_same_titles(&mut input);
+        same_titles.extend(same.files);
+        same_folders.extend(same.folders);
+        if !same_folders.is_empty() {
+            own_files_first(&mut same_folders, |_| true);
+            let text = format!(
+                "{} folder(s) on this device weren't synced: a Google file on Drive has exactly the same name. They stay here as they are until one of the two has another name: {}",
+                same_folders.len(),
+                same_folders
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let note = Note::about("note.folder_same_as_google_file", &same_folders, text);
+            notes.push(note.naming_all(&same_folders));
+        }
         if !same_titles.is_empty() {
             own_files_first(&mut same_titles, |_| false);
             let text = format!(

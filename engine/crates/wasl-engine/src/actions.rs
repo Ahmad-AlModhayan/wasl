@@ -74,6 +74,40 @@ impl Engine {
         })
     }
 
+    /// Where a file from this device's bin goes back to: the place of its key. A Google file and a real
+    /// file can have one key, and the real one was not at the export's path: it goes back to the place
+    /// its own name gives it.
+    fn local_rel_of_binned(&self, pair: &Pair, binned: &NewBinEntry) -> Result<String> {
+        let rel = self.local_rel_of(pair, &binned.key)?;
+        let baseline = self.store.lock().load_baseline(&pair.id)?;
+        let is_export = baseline.get(&binned.key).is_some_and(|b| b.export_mime.is_some());
+        let Some(name) = binned
+            .display_name
+            .as_deref()
+            .filter(|n| is_export && *n != name_of(&rel))
+        else {
+            return Ok(rel);
+        };
+        let input = PlanInput {
+            baseline,
+            ..PlanInput::default()
+        };
+        let own = mapped_local_rel_with(&binned.key, &input, self.env.local_fs(pair)?.name_rules());
+        Ok(if name == name_of(&own) { own } else { rel })
+    }
+
+    /// The place of the file `version` is one of.
+    fn local_rel_of_version(&self, pair: &Pair, key: &str, version: &VersionRef) -> Result<String> {
+        let binned = match version {
+            VersionRef::Local { bin_entry_id } => self.store.lock().bin_entry(bin_entry_id)?,
+            VersionRef::Drive { .. } => None,
+        };
+        match binned {
+            Some(b) => self.local_rel_of_binned(pair, &b.entry),
+            None => self.local_rel_of(pair, key),
+        }
+    }
+
     /// Moves a local file to the bin and indexes it (reason as in 1.1.4).
     async fn bin_local_file(
         &self,
@@ -285,6 +319,10 @@ impl Engine {
                     parent_key: parent_of(key).to_owned(),
                     name: name_of(key).to_owned(),
                 }),
+                // An export is never uploaded. It stays here, and the next sync asks about it again,
+                // unless its Google file is back on Drive by then.
+                Action::DeleteLocal { key, .. }
+                    if p.input.baseline.get(key).is_some_and(|b| b.export_mime.is_some()) => {}
                 Action::DeleteLocal { key, .. } => {
                     if let Some(l) = p.input.local.get(key) {
                         actions.push(Action::Upload {
@@ -589,7 +627,7 @@ impl Engine {
     pub async fn restore_version(&self, pair_id: &str, key: &str, version: &VersionRef) -> Result<()> {
         let pair = self.pair(pair_id)?;
         let fs = self.env.local_fs(&pair)?;
-        let rel = self.local_rel_of(&pair, key)?;
+        let rel = self.local_rel_of_version(&pair, key, version)?;
         match version {
             VersionRef::Drive { revision_id } => {
                 let id = self
@@ -636,7 +674,7 @@ impl Engine {
     ) -> Result<String> {
         let pair = self.pair(pair_id)?;
         let fs = self.env.local_fs(&pair)?;
-        let rel = self.local_rel_of(&pair, key)?;
+        let rel = self.local_rel_of_version(&pair, key, version)?;
         let name = name_of(&rel);
         let (base, ext) = match name.rfind('.') {
             Some(dot) if dot > 0 => name.split_at(dot),
@@ -715,7 +753,7 @@ impl Engine {
         match b.entry.side {
             BinSide::Local => {
                 let fs = self.env.local_fs(&pair)?;
-                let rel = self.local_rel_of(&pair, &b.entry.key)?;
+                let rel = self.local_rel_of_binned(&pair, &b.entry)?;
                 if pair.storage_mode == wasl_store::StorageMode::Files && self.pair(&b.entry.pair_id).is_err()
                 {
                     self.place_of_removed(&pair, &rel)?;
@@ -829,7 +867,7 @@ impl Engine {
             match b.entry.side {
                 BinSide::Local => {
                     let fs = self.env.local_fs(&pair)?;
-                    let rel = self.local_rel_of(&pair, &b.entry.key)?;
+                    let rel = self.local_rel_of_binned(&pair, &b.entry)?;
                     // The restored file may have been edited since.
                     let reason = match b.entry.reason.as_str() {
                         OVERWRITTEN => "RESTORED_VERSION",

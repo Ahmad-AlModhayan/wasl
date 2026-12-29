@@ -2700,6 +2700,24 @@ pub const ENTRIES: &[Entry] = &[
         "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are. The folder only downloads.",
     ),
     e(
+        "note.folder_same_as_google_file",
+        Forms::one_other(
+            "{count} folder on this device wasn't synced, because a Google file on Drive has exactly the same name. It stays here as it is until one of them has another name: {file}",
+            "{count} folders on this device weren't synced, because a Google file on Drive has exactly the same name. They stay here as they are until one of each has another name: {file}",
+        ),
+        Forms::six(
+            "لم يبقَ أي مجلد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. يبقى هنا كما هو إلى أن يتغيّر اسم أحدهما: {file}",
+            "بقي مجلد واحد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه تمامًا. يبقى هنا كما هو إلى أن يتغيّر اسم أحدهما: {file}",
+            "بقي مجلدان على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها تمامًا. تبقى هنا كما هي إلى أن يتغيّر اسم أحد كل اثنين: {file}",
+            "بقيت {count} مجلدات على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها تمامًا. تبقى هنا كما هي إلى أن يتغيّر اسم أحد كل اثنين: {file}",
+            "بقي {count} مجلدًا على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها تمامًا. تبقى هنا كما هي إلى أن يتغيّر اسم أحد كل اثنين: {file}",
+            "بقي {count} مجلد على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها تمامًا. تبقى هنا كما هي إلى أن يتغيّر اسم أحد كل اثنين: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
         "note.waits_for_google_file",
         Forms::one_other(
             "{count} file on this device waits for a later sync, because the Google file with the same name is no longer in its place on Drive but its copy is still here: {file}",
