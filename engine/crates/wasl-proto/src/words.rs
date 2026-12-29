@@ -1942,10 +1942,10 @@ pub const ENTRIES: &[Entry] = &[
     e(
         "vault.keys_unreadable",
         Forms::single(
-            "The system's keychain couldn't be read just now, so this vault's keys can't be used. Wasl tries again later.",
+            "The system's keychain couldn't be read just now, so this vault's keys can't be used. Try again in a moment.",
         ),
         Forms::single(
-            "تعذّرت قراءة سلسلة مفاتيح النظام الآن، فلا يمكن استخدام مفاتيح هذه الخزنة. سيعيد وصل المحاولة لاحقًا.",
+            "تعذّرت قراءة سلسلة مفاتيح النظام الآن، فلا يمكن استخدام مفاتيح هذه الخزنة. أعد المحاولة بعد قليل.",
         ),
         Some(Retry),
         &[],
@@ -3631,7 +3631,9 @@ pub fn classify_for(platform: Platform, kind: crate::run::ErrorKind, raw: &str) 
         }
     }
     // The engine's own whole sentence, so no file's name can be taken for it.
-    if kind == K::Network && raw == english("vault.keys_unreadable", &Values::default()) {
+    if kind == K::Network
+        && (raw == english("vault.keys_unreadable", &Values::default()) || raw == KEYS_UNREADABLE_BEFORE)
+    {
         return "vault.keys_unreadable";
     }
     if kind == K::Integrity
@@ -3674,6 +3676,9 @@ pub fn names_clash_message(names: &[String]) -> String {
 
 /// Between two of those names: a comma can be part of one.
 const BETWEEN_NAMES: &str = " | ";
+
+/// What `vault.keys_unreadable` said up to 0.5, as runs stored then still say it.
+const KEYS_UNREADABLE_BEFORE: &str = "The system's keychain couldn't be read just now, so this vault's keys can't be used. Wasl tries again later.";
 
 const NAMES_CLASH: &str = "These names are the same name, so they don't sync until one is renamed: ";
 /// What such a sync says last: the devices it couldn't finish with.

@@ -4031,6 +4031,7 @@ dependencies = [
  "tokio",
  "wasl-ipc",
  "wasl-proto",
+ "windows",
  "zeroize",
 ]
 

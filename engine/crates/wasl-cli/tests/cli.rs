@@ -83,6 +83,14 @@ struct Fake {
     run_history: Mutex<Vec<wasl_proto::RunRecord>>,
     /// When set, creating a pair is refused by this pair rule, as the daemon words it.
     pair_refusal: Mutex<Option<wasl_proto::Rendered>>,
+    /// The pair made by accepting an offer, until it is deleted.
+    accepted: Mutex<Option<Pair>>,
+    /// A note the preview carries besides its own.
+    preview_note: Mutex<Option<wasl_proto::plan_words::Note>>,
+    /// Every change asked of a pair, as (id, the changed fields).
+    patched: Mutex<Vec<(String, serde_json::Value)>>,
+    /// When set, a change to a pair is refused.
+    patch_refused: std::sync::atomic::AtomicBool,
     /// The events every run in the history has in its log: `Request::RunItems` words them as the
     /// daemon does (the run's folder is Work).
     run_log: Mutex<Vec<wasl_proto::RunEvent>>,
@@ -421,6 +429,7 @@ impl Handler for Fake {
                 // A pair made here for the devices alone is listed with the others.
                 let made = self.created.lock().unwrap().clone();
                 all.extend(made.filter(|p| p.route == wasl_proto::Route::Devices));
+                all.extend(self.accepted.lock().unwrap().clone());
                 ok(all)
             }
             Request::DeletePair { .. } if self.delete_refused.load(std::sync::atomic::Ordering::SeqCst) => {
@@ -440,9 +449,14 @@ impl Handler for Fake {
             }
             Request::DeletePair { id, .. } => {
                 self.introductions.lock().unwrap().push(format!("delete {id}"));
+                self.accepted.lock().unwrap().take_if(|p| p.id == id);
                 ok(())
             }
-            Request::BinEntries { .. } => ok(self.bin.lock().unwrap().clone()),
+            Request::BinEntries { pair_id } => {
+                let mut bin = self.bin.lock().unwrap().clone();
+                bin.retain(|b| pair_id.as_ref().is_none_or(|id| *id == b.entry.pair_id));
+                ok(bin)
+            }
             Request::Accounts => {
                 if self.accounts_empty.load(std::sync::atomic::Ordering::SeqCst) {
                     ok(Vec::<Account>::new())
@@ -478,7 +492,14 @@ impl Handler for Fake {
                     &["acc1"],
                 ))
             }
-            Request::Preview { .. } => ok(device_preview()),
+            Request::Preview { .. } => {
+                let mut preview = device_preview();
+                if let Some(note) = self.preview_note.lock().unwrap().clone() {
+                    preview.notes.push(note.text);
+                    preview.note_words.push(note.words);
+                }
+                ok(preview)
+            }
             Request::Devices if self.request_error.lock().unwrap().is_some() => Err(RemoteError {
                 kind: self.request_error.lock().unwrap().unwrap(),
                 message: self
@@ -585,9 +606,15 @@ impl Handler for Fake {
                     .lock()
                     .unwrap()
                     .push(format!("accept {share} {from} {name:?}"));
+                // As the daemon does: a folder that has a pair joins the offer with that pair.
+                let mut accepted = self.accepted.lock().unwrap();
+                if let Some(p) = accepted.as_ref().filter(|p| p.local_root == local_root) {
+                    return ok(p.clone());
+                }
                 let mut p = pair("new-pair", "Projects");
                 p.local_root = local_root;
                 p.route = wasl_proto::Route::Devices;
+                *accepted = Some(p.clone());
                 ok(p)
             }
             Request::SharePair { id, .. } => {
@@ -689,6 +716,42 @@ impl Handler for Fake {
             }
             Request::CreatePair { pair, .. } => {
                 *self.created.lock().unwrap() = Some(pair);
+                ok(())
+            }
+            Request::SyncthingFolder { folder, .. } => {
+                use wasl_proto::syncthing::{SyncthingFolder, SyncthingRuleProblem, SyncthingRuleReason};
+                assert!(
+                    Path::new(&folder).join(".stignore").is_file(),
+                    "asked of {folder}"
+                );
+                ok(SyncthingFolder {
+                    is_syncthing: true,
+                    rules: vec!["!/Podcasts/keep.mp3".into(), "/Podcasts".into()],
+                    problems: vec![SyncthingRuleProblem {
+                        file: ".stignore".into(),
+                        line: 2,
+                        text: "(?d)/Podcasts".into(),
+                        reason: SyncthingRuleReason::KeepsIgnored,
+                        carried: true,
+                        words: wasl_proto::words::render(
+                            "syncthing.keeps_ignored",
+                            &wasl_proto::words::Values::default(),
+                            wasl_proto::Lang::En,
+                            None,
+                            &[],
+                            &mut |_| {},
+                        ),
+                    }],
+                })
+            }
+            Request::PatchPair { .. } if self.patch_refused.load(std::sync::atomic::Ordering::SeqCst) => {
+                Err(RemoteError::new(ErrorKind::Other, "disk is full"))
+            }
+            Request::PatchPair { id, changes, .. } => {
+                if let Some(p) = self.accepted.lock().unwrap().as_mut().filter(|p| p.id == id) {
+                    p.ordered_rules = serde_json::from_value(changes["ordered_rules"].clone()).ok();
+                }
+                self.patched.lock().unwrap().push((id, changes));
                 ok(())
             }
             Request::SetPaused { id, paused, .. } => {
@@ -928,7 +991,11 @@ async fn wasl_with_input(home: &Path, lang: &str, args: &[&str], input: Option<&
             .unwrap();
         if let Some(text) = input {
             use std::io::Write as _;
-            child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+            // A command that ends without reading it breaks the pipe: its exit code says how it
+            // went.
+            if let Err(e) = child.stdin.take().unwrap().write_all(text.as_bytes()) {
+                assert_eq!(std::io::ErrorKind::BrokenPipe, e.kind(), "{e}");
+            }
         }
         let out = child.wait_with_output().unwrap();
         Run {
@@ -2393,6 +2460,99 @@ async fn offers_are_listed_accepted_and_declined() {
     );
 }
 
+/// A folder Syncthing kept: its skip rules come with it, hidden files sync as they did, and a line
+/// that isn't carried over as written is named (#217).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_syncthing_kept_brings_its_skip_rules() {
+    let d = start();
+    let local = tempfile::tempdir().unwrap();
+    let folder = local.path().join("Music");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join(".stignore"), "!/Podcasts/keep.mp3\n(?d)/Podcasts\n").unwrap();
+    let r = wasl(
+        d.dir.path(),
+        "en",
+        &["pair", "add", folder.to_str().unwrap(), "Music"],
+    )
+    .await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    let p = d.fake.created.lock().unwrap().clone().unwrap();
+    let rules = vec!["!/Podcasts/keep.mp3".to_owned(), "/Podcasts".to_owned()];
+    assert_eq!(Some(rules.clone()), p.ordered_rules);
+    assert!(p.sync_hidden);
+    for said in ["2", "Syncthing", ".stignore line 2: (?d)/Podcasts"] {
+        assert!(r.stdout.contains(said), "{said}: {}", r.stdout);
+    }
+
+    let accept = ["device", "accept", "0011", folder.to_str().unwrap()];
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert_eq!(
+        vec![(
+            "new-pair".to_owned(),
+            serde_json::json!({ "ordered_rules": rules, "sync_hidden": true })
+        )],
+        *d.fake.patched.lock().unwrap()
+    );
+    assert!(r.stdout.contains(".stignore line 2"), "{}", r.stdout);
+}
+
+/// Rules that can't be saved leave no pair behind, so that the command can simply be run again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accept_whose_skip_rules_are_not_saved_is_taken_back() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let d = start();
+    let folder = d.dir.path().join("Music");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join(".stignore"), "(?d)/Podcasts\n").unwrap();
+    let accept = ["device", "accept", "0011", folder.to_str().unwrap()];
+    d.fake.patch_refused.store(true, SeqCst);
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert_ne!(0, r.code);
+    assert!(r.stderr.contains("was not added"), "{}", r.stderr);
+    assert!(!r.stderr.contains("pair remove"), "{}", r.stderr);
+    assert!(d.fake.accepted.lock().unwrap().is_none(), "the pair is gone");
+
+    // Run again, once saving works.
+    d.fake.patch_refused.store(false, SeqCst);
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert_eq!(1, d.fake.patched.lock().unwrap().len());
+
+    // A pair that can't be deleted either is named, with how to remove it.
+    d.fake.accepted.lock().unwrap().take();
+    d.fake.patch_refused.store(true, SeqCst);
+    d.fake.delete_refused.store(true, SeqCst);
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert_ne!(0, r.code);
+    assert!(r.stderr.contains("wasl pair remove \"Projects\""), "{}", r.stderr);
+}
+
+/// A folder that has a pair already keeps that pair's rules, and says so when its `.stignore` has
+/// others.
+#[tokio::test(flavor = "multi_thread")]
+async fn accepting_onto_a_pair_without_the_rules_says_so() {
+    let d = start();
+    let folder = d.dir.path().join("Music");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join(".stignore"), "(?d)/Podcasts\n").unwrap();
+    let mut here = pair("here", "Music");
+    here.local_root = folder.display().to_string();
+    *d.fake.accepted.lock().unwrap() = Some(here.clone());
+    let accept = ["device", "accept", "0011", folder.to_str().unwrap()];
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    let lines = r.stdout.lines().filter(|l| l.contains(".stignore")).count();
+    assert_eq!(1, lines, "{}", r.stdout);
+    assert!(d.fake.patched.lock().unwrap().is_empty());
+
+    // With those rules already, there is nothing to say.
+    here.ordered_rules = Some(vec!["!/Podcasts/keep.mp3".into(), "/Podcasts".into()]);
+    *d.fake.accepted.lock().unwrap() = Some(here);
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert!(!r.stdout.contains(".stignore"), "{}", r.stdout);
+}
+
 /// A folder that also syncs with Drive on the other device says so once it is taken here, where it
 /// syncs with devices only.
 #[tokio::test(flavor = "multi_thread")]
@@ -3706,4 +3866,166 @@ async fn history_counts_renames_new_folders_and_changes_made_here() {
         r.stdout.contains("\"waiting\":4") || r.stdout.contains("\"waiting\": 4"),
         "{v}"
     );
+}
+
+/// A folder removed from Wasl still has its files in the bin, and the list is narrowed to it by the
+/// name or the id it had (#207).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bin_is_filtered_by_a_removed_folder() {
+    let d = start();
+    let gone = |id: &str, pair: &str, name: &str| {
+        let mut b = bin_entry(id, &format!("{id}.txt"));
+        b.entry.pair_id = pair.into();
+        b.entry.pair_name = Some(name.into());
+        b
+    };
+    *d.fake.bin.lock().unwrap() = vec![
+        gone("one", "eeee9999-old-papers", "Old papers"),
+        gone("two", "ffff8888-old-music", "Scans"),
+        gone("three", "abab7777-old-scans", "Scans"),
+    ];
+    for reference in ["old PAPERS", "eeee9999-old-papers", "eeee"] {
+        let r = wasl(d.dir.path(), "en", &["bin", "list", reference, "--json"]).await;
+        assert_eq!(0, r.code, "{reference}: {}", r.stderr);
+        let listed: Vec<wasl_proto::BinEntry> = serde_json::from_str(&r.stdout).unwrap();
+        let ids: Vec<&str> = listed.iter().map(|b| b.entry.id.as_str()).collect();
+        assert_eq!(vec!["one"], ids, "{reference}");
+    }
+    // Two removed folders had this name: their ids tell them apart.
+    let r = wasl(d.dir.path(), "en", &["bin", "list", "Scans"]).await;
+    assert_eq!(2, r.code, "{}", r.stderr);
+    assert!(r.stderr.contains("abab7777-old-scans"), "{}", r.stderr);
+    let r = wasl(d.dir.path(), "en", &["bin", "list", "nothing"]).await;
+    assert_eq!(4, r.code, "{}", r.stderr);
+}
+
+/// A run that was skipped because no device was connected says so in the list, not only in JSON
+/// (#194).
+#[tokio::test(flavor = "multi_thread")]
+async fn history_says_why_a_run_did_not_start() {
+    let d = start();
+    *d.fake.run_history.lock().unwrap() = vec![wasl_proto::RunRecord {
+        id: "s1".into(),
+        pair_id: WORK.into(),
+        trigger: "manual".into(),
+        status: RunStatus::Skipped,
+        stats: Default::default(),
+        message: Some(wasl_proto::NO_PEER.into()),
+        words: None,
+        error_kind: None,
+        started_at: 1_790_000_000_000,
+        ended_at: Some(1_790_000_000_001),
+    }];
+    let r = wasl(d.dir.path(), "en", &["history"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    let says = "None of the devices Work syncs with is connected now.";
+    assert!(r.stdout.contains(says), "{}", r.stdout);
+}
+
+/// A service too old to share a folder with devices is found out before anything is made: no empty
+/// Drive folder stays behind (#171).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_service_is_asked_before_the_drive_folder_is_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let server = Server::bind(&Paths::at(dir.path()), fake.clone(), "test")
+        .unwrap()
+        .with_protocol_range(wasl_ipc::VersionRange { min: 1, max: 1 });
+    tokio::spawn(server.serve());
+    let folder = dir.path().join("Camera");
+    std::fs::create_dir(&folder).unwrap();
+    let args = [
+        "pair",
+        "add",
+        folder.to_str().unwrap(),
+        "Backups/Camera",
+        "--with",
+        "هاتفي",
+    ];
+    let args = [&args[..], &["--create-drive-folder"]].concat();
+    let r = wasl(dir.path(), "en", &args).await;
+    assert_ne!(0, r.code, "{}", r.stdout);
+    assert!(r.stderr.contains("Update Wasl"), "{}", r.stderr);
+    assert!(
+        fake.resolved.lock().unwrap().is_empty(),
+        "no Drive folder was made"
+    );
+    assert!(fake.created.lock().unwrap().is_none());
+}
+
+/// The names behind a note about two Drive items with one name, as the apps show them in its details
+/// (#171).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_previews_note_names_every_item_behind_details() {
+    let d = start();
+    let names: Vec<String> = (1..=7).map(|n| format!("Trip/photo {n}.jpg")).collect();
+    let note = wasl_proto::plan_words::Note::about("note.same_name_on_drive", &names, "twins");
+    *d.fake.preview_note.lock().unwrap() = Some(note.naming_all(&names));
+    let args = ["pair", "preview", "Photos"];
+    let r = wasl(d.dir.path(), "en", &args).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert!(!r.stdout.contains("photo 7.jpg"), "{}", r.stdout);
+    let r = wasl(d.dir.path(), "en", &[&["--details"], &args[..]].concat()).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    for name in &names {
+        let listed = r.stdout.lines().any(|l| l.trim() == name);
+        assert!(listed, "{name}: {}", r.stdout);
+    }
+}
+
+/// A service that stops answering but keeps its pipe: what `daemon` commands see of a hung one.
+struct Hangs;
+
+#[async_trait::async_trait]
+impl Handler for Hangs {
+    async fn handle(&self, request: Request) -> Result<serde_json::Value, RemoteError> {
+        if let Request::Shutdown = request {
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                // The service's one thread: nothing more is answered.
+                std::thread::sleep(Duration::from_secs(60));
+            });
+        }
+        ok(())
+    }
+}
+
+/// [`Hangs`] on a thread of its own, hung from the start when `at_once`.
+fn hung_service(home: &Path, at_once: bool) {
+    let paths = Paths::at(home);
+    let (bound, ready) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = Server::bind(&paths, Arc::new(Hangs), "test").unwrap();
+            bound.send(()).unwrap();
+            if at_once {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            let _ = server.serve().await;
+        });
+    });
+    ready.recv().unwrap();
+}
+
+/// A service that did not stop, and holds its pipe in silence, is not reported as stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_service_is_not_reported_as_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    hung_service(dir.path(), false);
+    let r = wasl(dir.path(), "en", &["daemon", "stop"]).await;
+    assert_ne!(0, r.code, "{}", r.stdout);
+}
+
+/// Nor is a second one started beside it: the connection's failure is said.
+#[tokio::test(flavor = "multi_thread")]
+async fn start_does_not_start_a_second_service_beside_a_hung_one() {
+    let dir = tempfile::tempdir().unwrap();
+    hung_service(dir.path(), true);
+    let r = wasl(dir.path(), "en", &["daemon", "start"]).await;
+    assert_ne!(0, r.code, "{}", r.stdout);
+    assert!(r.stderr.contains("Lost the connection to Wasl"), "{}", r.stderr);
 }

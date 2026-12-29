@@ -103,3 +103,64 @@ fn runs_stored_before_the_migration_read_with_no_kind_and_the_store_opens() {
         s.run("new").unwrap().unwrap().error_kind
     );
 }
+
+/// The list without quiet checks keeps the first good one after a run that did not succeed: it is
+/// what ended the problem (#195).
+#[test]
+fn a_quiet_check_that_ended_a_problem_stays_in_the_history() {
+    let s = store();
+    s.create_pair(&Pair::new("q", "Other", &root("other"))).unwrap();
+    let add = |id: &str, pair: &str, trigger: &str, status: RunStatus, at: i64| {
+        s.start_run(id, pair, trigger, at).unwrap();
+        if status != RunStatus::Running {
+            s.finish_run(id, status, &RunStats::default(), None, at + 1)
+                .unwrap();
+        }
+    };
+    use RunStatus::{Blocked, Cancelled, Failed, Partial, Skipped, Success};
+    add("quiet-first", "p", "schedule", Success, 10);
+    add("failed", "p", "schedule", Failed, 20);
+    add("other-folder", "q", "schedule", Success, 25);
+    add("recovered", "p", "schedule", Success, 30);
+    add("quiet-after", "p", "instant", Success, 40);
+    add("blocked", "p", "schedule", Blocked, 50);
+    // A check that did not start says nothing about the problem, either way.
+    add("skipped", "p", "schedule", Skipped, 60);
+    add("unblocked", "p", "schedule", Success, 70);
+    add("skipped-later", "p", "schedule", Skipped, 80);
+    add("quiet-again", "p", "schedule", Success, 90);
+    add("partial", "p", "schedule", Partial, 100);
+    add("after-partial", "p", "schedule", Success, 100);
+    add("cancelled", "p", "schedule", Cancelled, 110);
+    add("running", "p", "schedule", RunStatus::Running, 115);
+    add("after-cancel", "p", "schedule", Success, 120);
+
+    let ids: Vec<String> = s
+        .notable_runs(Some("p"), 100)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(
+        vec![
+            "after-cancel",
+            "running",
+            "cancelled",
+            "after-partial",
+            "partial",
+            "unblocked",
+            "blocked",
+            "recovered",
+            "failed"
+        ],
+        ids
+    );
+    // All folders at once: one folder's failure doesn't keep another's quiet check.
+    assert!(
+        !s.notable_runs(None, 100)
+            .unwrap()
+            .iter()
+            .any(|r| r.id == "other-folder")
+    );
+    assert_eq!(2, s.notable_runs(Some("p"), 2).unwrap().len());
+}

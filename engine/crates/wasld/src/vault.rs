@@ -96,20 +96,6 @@ fn err_line(lang: Lang, detail: &str) -> String {
     msg(lang, "Error: {0}", "خطأ: {0}", &[&detail])
 }
 
-fn size_text(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut v = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    while v >= 1024.0 && unit + 1 < UNITS.len() {
-        v /= 1024.0;
-        unit += 1;
-    }
-    format!("{v:.1} {}", UNITS[unit])
-}
-
 fn reason(lang: Lang, r: &Reason) -> String {
     match r {
         Reason::NotVaultItem => msg(lang, "not an item of this vault", "ليس من عناصر هذه الخزنة", &[]),
@@ -360,7 +346,7 @@ fn decrypt(
         Event::Folder(_) | Event::Skipped(_, _) => {}
     })
     .map_err(|e| (GENERAL, e.to_string()))?;
-    let bytes = size_text(summary.bytes);
+    let bytes = wasl_proto::size_text(summary.bytes);
     println!(
         "{}",
         msg(

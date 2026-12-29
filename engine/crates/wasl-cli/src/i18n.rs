@@ -276,6 +276,13 @@ messages! {
     YourDevices => "your devices", "أجهزتك";
     PairForAll => "{0} is shared with all your devices and offered to: {1}. They accept it there (wasl device offers).",
         "يُزامَن {0} مع كل أجهزتك ويُعرض على: {1}. يُقبل هناك (wasl device offers).";
+    SyncthingCarried => "Syncthing kept this folder. Skip rules brought over: {0}. Hidden files sync too, as they did.", "كان Syncthing يزامن هذا المجلد. قواعد التجاهل المنقولة: {0}. والملفات المخفية تُزامَن أيضًا كما كانت.";
+    SyncthingNotCarried => "These lines of its rules are not carried over as written:", "هذه الأسطر من قواعده لم تُنقل كما هي:";
+    SyncthingLine => "  {0} line {1}: {2} - {3}", "  {0} السطر {1}: {2} - {3}";
+    SyncthingFile => "  {0}: {1}", "  {0}: {1}";
+    SyncthingTakenBack => "{0} was not added, because its skip rules could not be saved. Try again.", "لم يُضف الربط {0}، لأن قواعد التجاهل لم تُحفظ. حاول مجددًا.";
+    SyncthingKeptOwn => "{0} was on this computer already and keeps its own skip rules: those in its .stignore were not brought over.", "كان الربط {0} موجودًا على هذا الحاسوب ويحتفظ بقواعد التجاهل الخاصة به: قواعد ملف .stignore لم تُنقل.";
+    SyncthingNotSaved => "{0} was added, but the skip rules were not saved. Before its first sync, remove it and try again: wasl pair remove \"{0}\"", "أُضيف الربط {0}، لكن قواعد التجاهل لم تُحفظ. قبل مزامنته الأولى أزِله ثم أعد المحاولة: wasl pair remove \"{0}\"";
     PairStays => "{0} was added, but sharing it did not finish. Remove it with: wasl pair remove \"{0}\"",
         "أُضيف {0} لكن مشاركته لم تكتمل. أزِله بالأمر: wasl pair remove \"{0}\"";
     PickOtherDevice => "A folder is always on this computer: name another device.",

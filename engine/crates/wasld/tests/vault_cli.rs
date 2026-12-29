@@ -17,7 +17,10 @@ fn wasl(args: &[&Path], stdin: &str, lang: &str) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    // A run that ends without reading it breaks the pipe: its exit code says how it went.
+    if let Err(e) = child.stdin.take().unwrap().write_all(stdin.as_bytes()) {
+        assert_eq!(std::io::ErrorKind::BrokenPipe, e.kind(), "{e}");
+    }
     child.wait_with_output().unwrap()
 }
 
@@ -120,7 +123,13 @@ fn decrypts_a_v1_vault() {
 #[test]
 fn missing_folder_or_manifest() {
     let tmp = tempfile::tempdir().unwrap();
-    let o = wasl(&[&tmp.path().join("nope"), &tmp.path().join("out")], "x\n", "en");
+    // More than the pipe holds, so the program is gone before all of it is written (#181).
+    let unread = "x\n".repeat(1 << 19);
+    let o = wasl(
+        &[&tmp.path().join("nope"), &tmp.path().join("out")],
+        &unread,
+        "en",
+    );
     assert_eq!(Some(4), o.status.code(), "{}", text(&o));
     let o = wasl(&[tmp.path(), &tmp.path().join("out")], "x\n", "en");
     assert_eq!(Some(4), o.status.code(), "{}", text(&o));

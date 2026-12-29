@@ -42,8 +42,8 @@ async-trait.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
-# The only crate where `unsafe` is allowed (design decision, docs/ON_DEMAND.md §2.2): the Cloud
-# Filter API is plain Win32. Every unsafe block carries a `// SAFETY:` comment.
+# `unsafe` is allowed here (design decision, docs/ON_DEMAND.md §2.2): the Cloud Filter API is
+# plain Win32. The one other place is `wasl-cli`'s `detached`. Every unsafe block carries a `// SAFETY:` comment.
 [lints.rust]
 unsafe_code = "allow"
 unsafe_op_in_unsafe_fn = "deny"

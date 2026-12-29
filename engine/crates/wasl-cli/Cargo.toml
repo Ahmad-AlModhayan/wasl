@@ -33,10 +33,26 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 dirs = "6"
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "signal"] }
 
+# The service is started without any of this program's handles (`detached`).
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
-[lints]
-workspace = true
+# As the workspace's, but `unsafe` is denied rather than forbidden: `detached` alone allows it, to
+# start a process through Win32.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+
+# Its own harness: the test binary also plays the service `wasl daemon start` starts.
+[[test]]
+name = "daemon_start"
+harness = false

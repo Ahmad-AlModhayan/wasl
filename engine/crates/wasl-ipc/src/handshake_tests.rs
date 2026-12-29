@@ -368,3 +368,26 @@ async fn a_close_before_the_proof_is_an_early_close_however_it_is_said() {
     let e = shaking(Failing(PermissionDenied)).await;
     assert!(matches!(e, ClientError::Io(_)), "{e:?}");
 }
+
+/// A process that holds the pipe and says nothing doesn't keep a client waiting for ever (#194).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holder_that_stays_silent_is_given_up_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::at(dir.path());
+    Token::create(&paths.token()).unwrap();
+    let mut listener = transport::Listener::bind(&paths).unwrap();
+    let silent = tokio::spawn(async move {
+        let held = listener.accept().await.unwrap();
+        std::future::pending::<()>().await;
+        drop(held);
+    });
+    let given_up = tokio::time::timeout(std::time::Duration::from_secs(30), Client::connect(&paths))
+        .await
+        .expect("connect never ended");
+    let refused = given_up.err().unwrap();
+    assert!(
+        matches!(&refused, ClientError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut),
+        "{refused:?}"
+    );
+    silent.abort();
+}
