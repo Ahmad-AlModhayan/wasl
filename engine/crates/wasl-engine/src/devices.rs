@@ -1954,6 +1954,10 @@ impl DeviceSync {
             });
             report.kept += all - remote.len();
         }
+        let yes = Yes {
+            peer: &peer,
+            files: yes_to.iter().cloned().collect(),
+        };
         // Every key not dealt with yet, and in the end the ones left for a later pull: a folder
         // isn't judged while something in it still waits.
         let mut waiting = Waiting::default();
@@ -1973,6 +1977,7 @@ impl DeviceSync {
                         .flat_map(|k| above(k).chain([k.as_str()]))
                         .map(|k| self.name(k))
                         .collect(),
+                    yes: Some(&yes),
                     ..PeerPage::new(&remote, truncated, in_parts)
                 },
                 &mut waiting,
@@ -2097,6 +2102,12 @@ impl DeviceSync {
                     report.adopted += 1;
                     Ok(())
                 }
+                // Asked again right before each: the files that come first can take hours.
+                Step::Take { key, version }
+                    if (version.deleted || version.is_dir) && !self.yes_stands(&yes, &key) =>
+                {
+                    Err(Deferred::Later)
+                }
                 Step::Take { key, version } => {
                     let text = leaving
                         .get(&key)
@@ -2219,20 +2230,29 @@ impl DeviceSync {
                 (mine.seq > 0 && mine.version.vv == v.vv).then_some(mine.seq)
             })
             .collect();
+        let taken_back = self.taken_back(&yes, &index)?;
         // Where something waits for an answer the reading begins again once it is through: each run
         // looks afresh, and the answer reaches all of it.
-        let again = report.stop.is_some() || report.kept > 0 || going_on.is_some_and(|r| r.left_out);
+        let again = report.stop.is_some()
+            || report.kept > 0
+            || going_on.is_some_and(|r| r.left_out)
+            || !taken_back.is_empty();
         // With an answer to some of it, a reading in several parts first carries that out everywhere:
         // what else it holds is asked about when it begins again.
         let asked_later = answer.is_some() && (truncated || going_on.is_some());
         // What the person said yes to and is still here: the run was stopped, the folder went, a program has
         // one open. The yes stays for it, so it is neither lost nor taken for a small deletion later; a stop
         // makes it a question again ([`Store::take_answers_back`]).
-        yes_to.retain(|k| report.deferred > 0 && index.get(k).is_some_and(|l| !l.deleted && !l.is_dir));
+        yes_to.retain(|k| {
+            let here = index.get(k).is_some_and(|l| !l.deleted && !l.is_dir);
+            report.deferred > 0 && here && !taken_back.contains(k)
+        });
+        let left_out = again && !taken_back.is_empty();
         let yes = before.as_ref().filter(|_| answer.is_some());
         let yes = yes.and_then(|r| r.answered.clone().or(r.stop.clone()));
         // Beside a new question they are asked about once more, with the others.
         let goes_on = !yes_to.is_empty() && (report.stop.is_none() || asked_later);
+        yes_to.extend(taken_back.iter().cloned());
         if report.stop.is_some() && stopped.is_none() && !goes_on && !yes_to.is_empty() {
             // The question counts them too.
             let (here, asked) = (live_files(&index), count(judged.ask.len() + yes_to.len()));
@@ -2249,7 +2269,7 @@ impl DeviceSync {
                     .collect(),
             ),
             None if truncated => None,
-            None => Some(Vec::new()),
+            None => Some(taken_back.into_iter().collect()),
         };
         let reading = if truncated {
             Some(Reading {
@@ -2271,6 +2291,7 @@ impl DeviceSync {
             again.then(|| Reading {
                 begun,
                 stop: report.stop.clone().filter(|_| !asked_later),
+                left_out,
                 ..Reading::default()
             })
         };
@@ -2793,6 +2814,9 @@ impl DeviceSync {
                     holds_later.extend(parent_of(k));
                     continue;
                 }
+                if peer.yes.is_some_and(|yes| !self.yes_stands(yes, k)) {
+                    return Follow::Later;
+                }
                 match self.remove_unchanged(index, k, theirs[k], report).await {
                     Ok(true) => {
                         changed.push(k.to_owned());
@@ -2951,6 +2975,30 @@ impl DeviceSync {
             }
         }
         true
+    }
+
+    /// Whether `key` may still go, as far as the yes this pull goes by is what lets it.
+    fn yes_stands(&self, yes: &Yes<'_>, key: &str) -> bool {
+        let stands = || self.store.lock().still_agreed(&self.pair.id, yes.peer, key);
+        !yes.files.contains(key) || stands().unwrap_or(false)
+    }
+
+    /// The files of the yes that are still here and that a newer answer took out of it while this pull went by
+    /// it. None when a stop took the yes back whole: that puts the question back itself.
+    fn taken_back(&self, yes: &Yes<'_>, index: &Index) -> Result<HashSet<String>> {
+        if yes.files.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let s = self.store.lock();
+        let reading = s.device_holds(&self.pair.id)?.from.remove(yes.peer);
+        let left = match reading.and_then(|r| r.answer) {
+            Some(Answer::Approve) => s.answered_about(&self.pair.id, &StopAt::Device(yes.peer.to_owned()))?,
+            Some(Answer::Restore) => HashSet::new(),
+            None => return Ok(HashSet::new()),
+        };
+        let here = |k: &&String| index.get(k).is_some_and(|l| !l.deleted && !l.is_dir);
+        let taken = yes.files.iter().filter(|k| !left.contains(*k)).filter(here);
+        Ok(taken.cloned().collect())
     }
 
     /// Deletes the item at `key`, which the peer deleted (`gone`) and which is unchanged here.
@@ -3556,6 +3604,12 @@ impl DeviceSync {
     }
 }
 
+/// The person's yes to a device's deletions, as a pull began with it.
+struct Yes<'a> {
+    peer: &'a str,
+    files: HashSet<String>,
+}
+
 /// What a pull read from the peer, looked up in each way the name rule needs.
 struct PeerPage<'a> {
     versions: HashMap<&'a str, &'a Version>,
@@ -3570,6 +3624,7 @@ struct PeerPage<'a> {
     in_parts: bool,
     /// The names of files that wait for the person, and of the folders above them.
     held: HashSet<String>,
+    yes: Option<&'a Yes<'a>>,
 }
 
 impl<'a> PeerPage<'a> {
@@ -3582,6 +3637,7 @@ impl<'a> PeerPage<'a> {
             truncated,
             in_parts,
             held: HashSet::new(),
+            yes: None,
         }
     }
 
