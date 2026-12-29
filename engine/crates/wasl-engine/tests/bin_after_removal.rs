@@ -166,6 +166,46 @@ async fn a_refusal_names_the_folder_that_is_missing() {
     assert_eq!(says, r.failed[0].message);
 }
 
+/// A drive that is out leaves its mount point behind as an empty folder: what is put there is hidden once the
+/// drive is back. A synced folder that is missing from the same place says that it is out.
+#[tokio::test]
+async fn it_makes_no_folder_where_a_drive_that_is_out_would_be() {
+    for (synced, other_things, goes_back) in [
+        ("usb/Photos", false, false),
+        ("usb/Photos/2024", false, false),
+        ("usb/Photos", true, true),
+        ("elsewhere/Photos", false, true),
+    ] {
+        let disk = tempfile::tempdir().unwrap();
+        let (usb, music) = (disk.path().join("usb"), disk.path().join("usb/Music"));
+        std::fs::create_dir_all(&usb).unwrap();
+        let w = World::with(|p| p.local_root = music.to_str().unwrap().to_owned(), None);
+        w.write("a.txt", "v0");
+        w.sync().await;
+        w.put_drive("a.txt", "v1");
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+        {
+            let s = w.engine.store().lock();
+            s.delete_pair(&w.pair_id).unwrap();
+            let synced = disk.path().join(synced);
+            s.create_pair(&Pair::new("photos", "Photos", synced.to_str().unwrap()))
+                .unwrap();
+        }
+        if other_things {
+            std::fs::write(usb.join("note.txt"), "x").unwrap();
+        }
+        let r = w.engine.restore_bin_entries(&in_bin(&w)).await.unwrap();
+        assert_eq!(goes_back, r.failed.is_empty(), "{synced}: {:?}", r.failed);
+        assert_eq!(goes_back, music.exists(), "{synced}");
+        if !goes_back {
+            let values = wasl_proto::words::Values::default().folder("Photos");
+            let says = wasl_proto::words::english("error.folder_missing", &values);
+            assert_eq!(says, r.failed[0].message);
+            assert_eq!(1, in_bin(&w).len(), "it waits in the bin");
+        }
+    }
+}
+
 /// A synced folder that is reached through a link is the same folder under another name, also when it is
 /// spelled in other letters.
 #[tokio::test]

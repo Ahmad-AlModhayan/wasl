@@ -742,17 +742,22 @@ impl Engine {
     /// Makes the folder of a removed pair again when it was deleted since, for `rel` to go back to.
     /// Only the folder itself, so nothing is put where a drive that isn't connected would be. And
     /// not while the folder of a synced pair is missing that this is, holds or is in: with one file
-    /// in it again, the pair's next sync would read all the others as deleted. One picked from another
-    /// app has no path to make here, so nothing is asked about it.
+    /// in it again, the pair's next sync would read all the others as deleted. Nor in an empty folder
+    /// that the folder of a synced pair is missing from too: that is how a drive that is out leaves the
+    /// place it is mounted at. One picked from another app has no path to make here, so nothing is asked
+    /// about it.
     fn place_of_removed(&self, pair: &Pair, rel: &str) -> Result<()> {
         let root = std::path::Path::new(&pair.local_root);
         if root.join(rel).parent().is_some_and(std::path::Path::is_dir) {
             return Ok(());
         }
         let place = real_place(root);
+        let empty = there_of(&place).filter(|at| *at != place && is_empty(at));
         let missing = self.store.lock().list_pairs()?.into_iter().find(|p| {
-            wasl_core::paths::comparable(&p.local_root)
-                .is_some_and(|theirs| !theirs.is_dir() && near(&real_place(&theirs), &place))
+            wasl_core::paths::comparable(&p.local_root).is_some_and(|theirs| {
+                let at = real_place(&theirs);
+                !theirs.is_dir() && (near(&at, &place) || (empty.is_some() && there_of(&at) == empty))
+            })
         });
         if let Some(p) = missing {
             let folder = wasl_proto::words::Values::default().folder(&p.name);
@@ -968,6 +973,16 @@ fn real_place(path: &Path) -> PathBuf {
         break;
     }
     path
+}
+
+/// The nearest folder of `place` that is there.
+fn there_of(place: &Path) -> Option<&Path> {
+    place.ancestors().find(|at| at.is_dir())
+}
+
+/// Whether a folder holds nothing at all. One that can't be read isn't known to.
+fn is_empty(folder: &Path) -> bool {
+    std::fs::read_dir(folder).is_ok_and(|mut inside| inside.next().is_none())
 }
 
 /// Whether two places are one, or one is in the other. Names that differ only in capitals or accents

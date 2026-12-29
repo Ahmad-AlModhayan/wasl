@@ -45,6 +45,15 @@ fn first_drive_key(pair_id: &str) -> String {
     format!("drive_first:{pair_id}")
 }
 
+/// The settings row that says the last preview of a pair deletes no file ([`Store::note_preview`]).
+fn preview_key(pair_id: &str) -> String {
+    format!("preview_deletes_nothing:{pair_id}")
+}
+
+/// What that row names: the folders and the way they sync, as they were for the preview. NULL, which
+/// matches nothing, without a Drive folder.
+const PREVIEWED: &str = "(method || '|' || drive_folder_id || '|' || local_root)";
+
 /// Drops what says that Drive was added to a pair beside its devices.
 pub(crate) fn forget_drive_marks(conn: &rusqlite::Connection, pair_id: &str) -> Result<()> {
     for key in [drive_waits_key(pair_id), first_drive_key(pair_id)] {
@@ -230,6 +239,8 @@ impl Store {
     pub fn update_pair(&self, p: &Pair) -> Result<bool> {
         self.ensure_account(p)?;
         let tx = self.conn.unchecked_transaction()?;
+        // With other options the next preview may show something else.
+        tx.execute("DELETE FROM settings WHERE key = ?1", [preview_key(&p.id)])?;
         let before = tx
             .query_row(
                 &format!("SELECT {} FROM pairs WHERE id = ?1", read_columns()),
@@ -353,15 +364,53 @@ impl Store {
             )?;
         }
         if shared && !before.status.waits_for_preview() {
-            tx.execute(
-                &format!(
-                    "INSERT INTO settings (key, value) SELECT ?2, {DRIVE_WAITS_FOR} FROM pairs WHERE id = ?1"
-                ),
-                [&p.id, &key],
-            )?;
+            self.mark_drive_waits(&p.id)?;
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Only the Drive side of the pair waits for its preview, while the pair is held for one: it goes on
+    /// syncing with its devices ([`PairStatus::drive_waits`]). Says nothing of a pair without a share.
+    pub fn mark_drive_waits(&self, pair_id: &str) -> Result<()> {
+        self.conn.execute(
+            &format!(
+                "INSERT OR REPLACE INTO settings (key, value) SELECT ?2, {DRIVE_WAITS_FOR} FROM pairs
+                 WHERE id = ?1 AND {DRIVE_WAITS_FOR} IS NOT NULL"
+            ),
+            [pair_id, &drive_waits_key(pair_id)],
+        )?;
+        Ok(())
+    }
+
+    /// Keeps whether the last preview of a pair showed that nothing is deleted, also over a restart: its
+    /// start is no yes to a deletion then. A row of `settings`, as for a Drive side that waits.
+    pub fn note_preview(&self, pair_id: &str, deletes_nothing: bool) -> Result<()> {
+        let key = preview_key(pair_id);
+        self.remove_setting(&key)?;
+        if deletes_nothing {
+            self.conn.execute(
+                &format!(
+                    "INSERT INTO settings (key, value) SELECT ?2, {PREVIEWED} FROM pairs
+                     WHERE id = ?1 AND {PREVIEWED} IS NOT NULL"
+                ),
+                [pair_id, &key],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether the last preview of the pair, as it is now, showed that nothing is deleted
+    /// ([`Store::note_preview`]). False when that isn't known.
+    pub fn preview_deletes_nothing(&self, pair_id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM pairs JOIN settings ON key = ?2 AND value = {PREVIEWED}
+                 WHERE pairs.id = ?1)"
+            ),
+            [pair_id, &preview_key(pair_id)],
+            |r| r.get(0),
+        )?)
     }
 
     /// Whether Drive was added to a pair that syncs with devices ([`Store::add_drive`]) and no run
@@ -511,6 +560,7 @@ impl Store {
             self.decline_offers_of(&share)?;
         }
         self.remove_setting(&folder_bytes_key(pair_id))?;
+        self.note_preview(pair_id, false)?;
         crate::devices::forget_what_peers_have(&self.conn, pair_id)?;
         forget_drive_marks(&self.conn, pair_id)
     }

@@ -1444,6 +1444,259 @@ async fn a_stop_takes_back_a_start_whose_preview_showed_deletions() {
     }
 }
 
+/// Runs `run` until Drive holds at most `files` files, and gives it back unfinished.
+async fn until_left<F>(w: &World, files: usize, run: &mut F)
+where
+    F: Future<Output = wasl_engine::RunOutcome> + Unpin,
+{
+    let few = async {
+        while w.drive_files().len() > files {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = few => {}
+        r = run => panic!("it ended first: {r:?}"),
+    }
+}
+
+/// Lets `run` begin, and gives it back before it came to the yes it was started with.
+async fn begin<F: Future<Output = wasl_engine::RunOutcome> + Unpin>(w: &World, run: &mut F) {
+    tokio::select! {
+        biased;
+        r = run => panic!("it ended first: {r:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(w.engine.is_running(&w.pair_id) && w.pair().status.approve_once);
+}
+
+/// A phone stops its worker, which drops the run, and presses stop here, in either order. The system may
+/// also end the worker by itself. What is left of an agreed deletion is asked about each time.
+#[tokio::test]
+async fn a_dropped_run_asks_about_the_rest_of_a_mass_deletion() {
+    for (before, all) in [(true, false), (true, true), (false, false), (false, true)] {
+        let w = asks_about_25_of_30().await;
+        w.engine.approve_once(&w.pair_id).unwrap();
+        let stop = || match all {
+            true => w.engine.cancel_all(),
+            false => w.engine.cancel(&w.pair_id),
+        };
+        let mut run = Box::pin(w.sync());
+        until_left(&w, 9, &mut run).await;
+        if before {
+            stop();
+        }
+        drop(run);
+        let left = w.drive_files().len();
+        assert!(left > 5, "dropped before the last one: {left}");
+        assert!(asked_about(&w).is_some(), "stopped before: {before}, all: {all}");
+        if !before {
+            stop();
+        }
+        assert!(asked_about(&w).is_some());
+        assert_eq!(Some(RunStatus::Cancelled), w.pair().status.last_status);
+        let next = w.engine.sync(&w.pair_id, Trigger::Schedule).await;
+        assert_eq!((RunStatus::Blocked, left), (next.status, w.drive_files().len()));
+        assert_eq!(Some(left as u32 - 5), asked_about(&w));
+        w.engine.approve_once(&w.pair_id).unwrap();
+        assert_eq!(RunStatus::Success, w.sync().await.status);
+        assert_eq!((5, None), (w.drive_files().len(), asked_about(&w)));
+    }
+}
+
+/// Without an agreed deletion under way, a dropped run changes no question and no yes.
+#[tokio::test]
+async fn a_dropped_run_with_no_agreed_deletion_asks_nothing() {
+    // The yes that no run came to waits for the next one.
+    let w = asks_about_25_of_30().await;
+    w.engine.approve_once(&w.pair_id).unwrap();
+    let mut run = Box::pin(w.sync());
+    begin(&w, &mut run).await;
+    drop(run);
+    assert!(w.pair().status.approve_once);
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert_eq!(5, w.drive_files().len());
+
+    // A few uploads and one deletion that needs no question.
+    w.remove("f25.txt");
+    for i in 0..10 {
+        w.write(&format!("new{i}.txt"), "new");
+    }
+    let mut run = Box::pin(w.sync());
+    tokio::select! {
+        () = async { while w.drive_files().len() < 7 { tokio::time::sleep(Duration::from_millis(1)).await } } => {}
+        r = &mut run => panic!("it ended first: {r:?}"),
+    }
+    drop(run);
+    assert_eq!((None, false), (asked_about(&w), w.pair().status.hold_for_preview));
+    let next = w.engine.sync(&w.pair_id, Trigger::Schedule).await;
+    assert_eq!((RunStatus::Success, 14), (next.status, w.drive_files().len()));
+}
+
+/// Stop all is a stop of each run that is on, also of one that has not come to its yes yet.
+#[tokio::test]
+async fn stop_all_takes_back_the_yes_of_a_run_that_is_on() {
+    let w = asks_about_25_of_30().await;
+    w.engine.approve_once(&w.pair_id).unwrap();
+    let mut run = Box::pin(w.sync());
+    begin(&w, &mut run).await;
+    w.engine.cancel_all();
+    assert_eq!(RunStatus::Cancelled, run.await.status);
+    assert_eq!(Some(25), asked_about(&w));
+    let next = w.engine.sync(&w.pair_id, Trigger::Schedule).await;
+    assert_eq!((RunStatus::Blocked, 30), (next.status, w.drive_files().len()));
+}
+
+/// The start of a first sync that deletes is a yes to that start alone: stopped halfway, the folder waits
+/// for its preview again, whatever the person set about large deletions.
+#[tokio::test]
+async fn a_first_sync_stopped_halfway_waits_again_also_with_the_guard_off() {
+    for (guard, dropped, devices) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (false, false, true),
+    ] {
+        let what = format!("guard: {guard}, dropped: {dropped}, devices: {devices}");
+        let slow = |inner| {
+            Arc::new(Slow {
+                inner,
+                delay: Duration::from_millis(40),
+                hang_downloads: false,
+                hang_listing: false,
+            }) as Arc<dyn wasl_engine::Remote>
+        };
+        let w = World::with(
+            |p| {
+                p.status.hold_for_preview = true;
+                p.method = SyncMode::UploadMirror;
+                p.mass_delete_guard = guard;
+            },
+            Some(Box::new(slow)),
+        );
+        if devices {
+            // Drive added to a folder that syncs with devices: those don't wait for it.
+            let mut s = w.engine.store().lock();
+            let mut st = w_status(&s, &w.pair_id);
+            st.hold_for_preview = false;
+            s.set_pair_status(&w.pair_id, &st).unwrap();
+            s.share_pair_with(&w.pair_id, "aa", false, &["WASL-A".into()])
+                .unwrap();
+            let pair = s.get_pair(&w.pair_id).unwrap().unwrap();
+            s.add_drive(&pair).unwrap();
+        }
+        assert_eq!(devices, w.pair().status.drive_waits, "{what}");
+        for i in 0..5 {
+            w.write(&format!("mine{i}.txt"), "mine");
+        }
+        for i in 0..30 {
+            w.put_drive(&format!("old{i}.txt"), "old");
+        }
+        w.engine.preview(&w.pair_id).await.unwrap();
+        let mut run = Box::pin(w.sync_from_preview());
+        let gone = async {
+            while w.drive_files().keys().filter(|k| k.starts_with("old")).count() > 24 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            () = gone => {}
+            r = &mut run => panic!("it ended first: {r:?}"),
+        }
+        w.engine.cancel(&w.pair_id);
+        if dropped {
+            drop(run);
+        } else {
+            assert_eq!(RunStatus::Cancelled, run.await.status);
+        }
+        let st = w.pair().status;
+        assert!(st.hold_for_preview && !st.approve_once, "{what}: {st:?}");
+        assert_eq!((devices, guard), (st.drive_waits, st.pending_approval), "{what}");
+        let left = w.drive_files().len();
+        assert!(left > 5, "{what}");
+
+        // Turning the guard off is no answer to it.
+        let mut pair = w.pair();
+        pair.mass_delete_guard = false;
+        w.engine.update_pair(&pair).unwrap();
+        let next = w.engine.sync(&w.pair_id, Trigger::Schedule).await;
+        assert_eq!(
+            (RunStatus::Skipped, left),
+            (next.status, w.drive_files().len()),
+            "{what}"
+        );
+
+        let again = w.engine.preview(&w.pair_id).await.unwrap();
+        assert_eq!(left as u32 - 5, again.plan.summary.delete_remote, "{what}");
+        assert_eq!(RunStatus::Success, w.sync_from_preview().await.status, "{what}");
+        assert_eq!((5, None), (w.drive_files().len(), asked_about(&w)), "{what}");
+        assert!(!w.pair().status.hold_for_preview);
+
+        // From here on the setting is what the person chose.
+        for i in 0..3 {
+            w.remove(&format!("mine{i}.txt"));
+        }
+        let next = w.engine.sync(&w.pair_id, Trigger::Schedule).await;
+        assert_eq!(
+            (RunStatus::Success, 2),
+            (next.status, w.drive_files().len()),
+            "{what}"
+        );
+    }
+}
+
+fn w_status(s: &wasl_store::Store, pair_id: &str) -> wasl_store::PairStatus {
+    s.get_pair(pair_id).unwrap().unwrap().status
+}
+
+/// What the last preview showed is still known after a restart, until the options change.
+#[tokio::test]
+async fn a_start_whose_preview_showed_no_deletion_goes_on_after_a_restart() {
+    for changed in [false, true] {
+        let mut w = World::with(|p| p.status.hold_for_preview = true, None);
+        w.write("mine.txt", "mine");
+        w.put_drive("theirs.txt", "theirs");
+        w.engine.preview(&w.pair_id).await.unwrap();
+        w.engine.approve_once(&w.pair_id).unwrap();
+        w.reopen(None);
+        if changed {
+            let mut pair = w.pair();
+            pair.method = SyncMode::UploadMirror;
+            w.engine.update_pair(&pair).unwrap();
+        }
+        w.engine.cancel(&w.pair_id);
+        assert_eq!(changed, w.pair().status.waits_for_preview());
+        let next = w.engine.sync(&w.pair_id, Trigger::Schedule).await;
+        let (status, files) = if changed {
+            (RunStatus::Skipped, 1)
+        } else {
+            (RunStatus::Success, 2)
+        };
+        assert_eq!((status, files), (next.status, w.drive_files().len()));
+    }
+}
+
+/// A later preview that shows deletions takes the place of the one before.
+#[tokio::test]
+async fn a_start_whose_last_preview_showed_deletions_waits_again_after_a_restart() {
+    let mut w = World::with(
+        |p| {
+            p.status.hold_for_preview = true;
+            p.method = SyncMode::UploadMirror;
+        },
+        None,
+    );
+    w.write("mine.txt", "mine");
+    w.engine.preview(&w.pair_id).await.unwrap();
+    w.put_drive("theirs.txt", "theirs");
+    w.engine.preview(&w.pair_id).await.unwrap();
+    w.engine.approve_once(&w.pair_id).unwrap();
+    w.reopen(None);
+    w.engine.cancel(&w.pair_id);
+    assert!(w.pair().status.waits_for_preview());
+}
+
 #[tokio::test]
 async fn a_mass_deletion_stops_until_approved_once() {
     let w = World::new();
