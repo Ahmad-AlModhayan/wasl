@@ -334,3 +334,40 @@ async fn two_exports_in_one_run_never_touch_the_real_file() {
     })
     .await;
 }
+
+/// `a.txt` and the empty folder `D` go to Drive's bin and are back out of it after a run was stopped
+/// anywhere in deleting them here: nobody deleted them on this device, so they stay on Drive (#99).
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_restored_on_drive_after_a_stop_never_goes_to_drives_bin() {
+    static OLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn make() -> World {
+        let w = World::new();
+        w.write("a.txt", "mine");
+        w.write("o.txt", "other");
+        std::fs::create_dir(w.path("D")).unwrap();
+        futures_block(w.sync());
+        *OLD.lock().unwrap() = ["Sync/a.txt", "Sync/D"].map(|p| w.drive.id_of(p).unwrap()).into();
+        assert!(w.drive.trash_path("Sync/a.txt") && w.drive.trash_path("Sync/D"));
+        w
+    }
+    fn stopped_then_restored(w: &World, _plan: Arc<FaultPlan>) -> Step<'_> {
+        Box::pin(async move {
+            w.sync().await;
+            for id in OLD.lock().unwrap().iter() {
+                assert!(w.drive.restore(id, false));
+            }
+        })
+    }
+    for_each_kill_point_in(make, stopped_then_restored, |seen| {
+        let at = format!("{} {:?}", seen.index, seen.point);
+        assert_eq!(RunStatus::Success, seen.status, "{at}");
+        assert_eq!(map(&[("a.txt", "mine"), ("o.txt", "other")]), seen.drive, "{at}");
+        assert_eq!(seen.drive, seen.local, "{at}");
+        assert!(
+            seen.world.drive.id_of("Sync/D").is_some(),
+            "{at}: D is gone from Drive"
+        );
+        assert!(seen.world.path("D").is_dir(), "{at}: D is gone here");
+    })
+    .await;
+}

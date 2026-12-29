@@ -1205,11 +1205,30 @@ impl Executor {
         Ok(())
     }
 
+    /// The record says first that Drive no longer has the item: a run stopped before the record goes
+    /// must not leave one that reads as deleted by a person here, or the item goes to Drive's bin
+    /// should somebody have restored it there meanwhile (#99).
     async fn delete_local(&self, key: &str, local_rel: &str, is_dir: bool, reason: &str) -> Result<()> {
+        let was = self.store.lock().baseline_entry(&self.pair.id, key)?;
+        self.store.lock().mark_gone_on_drive(&self.pair.id, key)?;
+        let deleted = self.delete_marked(key, local_rel, is_dir, reason).await;
+        let rel = local_rel.to_owned();
+        if let Some(was) = was
+            && !matches!(deleted, Ok(true))
+            && !self.apply.killed()
+            && self.fs(move |fs| fs.stat(&rel)).await?.is_some()
+        {
+            self.store.lock().unmark_gone_on_drive(&self.pair.id, &was)?;
+        }
+        deleted.map(|_| ())
+    }
+
+    /// `false`: it was left where it is.
+    async fn delete_marked(&self, key: &str, local_rel: &str, is_dir: bool, reason: &str) -> Result<bool> {
         let mut size = 0;
         if is_dir {
             if !self.apply.as_planned(local_rel).await? {
-                return self.changed_since_planned(key);
+                return self.changed_since_planned(key).map(|()| false);
             }
             let removed = self.apply.remove_empty_dir(local_rel).await?;
             let rel = local_rel.to_owned();
@@ -1222,14 +1241,14 @@ impl Executor {
                     None,
                     0,
                 );
-                return Ok(());
+                return Ok(false);
             }
             self.store.lock().remove_baseline_subtree(&self.pair.id, key)?;
         } else {
             let rel = local_rel.to_owned();
             size = self.fs(move |fs| fs.stat(&rel)).await?.map_or(0, |s| s.size);
             if !self.apply.delete(key, local_rel, "DELETED").await? {
-                return self.changed_since_planned(key);
+                return self.changed_since_planned(key).map(|()| false);
             }
             self.apply.before_record()?;
             self.store.lock().remove_baseline(&self.pair.id, key)?;
@@ -1241,7 +1260,7 @@ impl Executor {
             format!("Moved to the recycle bin ({reason})")
         };
         self.event(EventLevel::Info, "DELETE_LOCAL", Some(key), &msg, None, size);
-        Ok(())
+        Ok(true)
     }
 
     async fn delete_remote(&self, key: &str, remote_id: &str, is_dir: bool, reason: &str) -> Result<()> {

@@ -671,6 +671,15 @@ impl<'a> Ctx<'a> {
                     }
                 }
             }
+            // Wasl was stopped as it removed the folder here because Drive no longer had it
+            // (`Store::mark_gone_on_drive`), and it is back there: nobody deleted it here.
+            (None, Some(r))
+                if r.is_dir
+                    && mode == SyncMode::TwoWay
+                    && base.is_some_and(|b| b.is_dir && b.remote_id.is_none()) =>
+            {
+                self.mkdir_local(key, local_rel);
+            }
             (None, Some(r)) if r.is_dir => {
                 if base_dir && mode == SyncMode::TwoWay && propagate && self.drive_changed_under(key) {
                     // Trashing the folder would take Drive's new files with it (after downloading them, so
