@@ -345,8 +345,13 @@ events, one for each file, with level `INFO`:
 - A file that changed in two rounds of one run is one event with what is true at the end. One that came
   and went within the run is none.
 - Folders are only counted, in `folders` and `changed_here`.
-- A file moved on another device to a really different name arrives as a new file and a deletion, so it is
-  an `ADDED` and a `REMOVED`, as in the counts. Only a change of case or accents is a `MOVED` there.
+- A file moved on another device arrives as a new file and a deletion. When both come in one pull and have
+  the same content, they are one `MOVED`, and count once in `renamed` instead of in `downloaded` and
+  `deleted_local`. One that went and one that came make one move: first the ones that kept their file name,
+  then in the order of their names. What is left over stays `ADDED` or `REMOVED`. So do empty files, a file
+  that was edited as well, and a move whose two halves came in two pulls. Only the history says so: the old
+  name's copy is in the bin as before, and what a run answers right away still counts one received and one
+  deleted.
 - A file kept twice has its `KEPT_BOTH` event and no other.
 - `message` is the action in English and names no file: `key` and `moved_from` do.
 - The first look at a folder lists nothing. Files the first sync brings are `ADDED`.

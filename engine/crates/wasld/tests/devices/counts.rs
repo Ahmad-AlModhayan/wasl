@@ -147,19 +147,13 @@ async fn a_devices_run_lists_the_files_behind_its_counts() {
         *files(&b)
     );
 
-    // A new name is a new file to the others, and is counted there as one fetched and one deleted.
+    // #219: it was a deletion and a new file on the others.
     rounds(&a, &b).await;
     std::fs::rename(a.root.join("Three.txt"), a.root.join("sub/3.txt")).unwrap();
     a.daemon.run("p", Trigger::Manual).await;
     assert_eq!(["MOVED sub/3.txt (5, was Three.txt)"], *files(&a));
     b.daemon.run("p", Trigger::Manual).await;
-    assert_eq!(
-        [
-            "REMOVED Three.txt (0, from Laptop)",
-            "ADDED sub/3.txt (5, from Laptop)"
-        ],
-        *files(&b)
-    );
+    assert_eq!(["MOVED sub/3.txt (5, was Three.txt, from Laptop)"], *files(&b));
 
     // Every run's list is what its counts say; folders are only counted.
     let mut folders_here = 0;
@@ -187,6 +181,127 @@ async fn a_devices_run_lists_the_files_behind_its_counts() {
         }
     }
     assert_eq!(1, folders_here, "the folder made on the laptop");
+}
+
+/// #219: whoever tidied up on one device read on the others that the files were deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_moved_on_another_device_are_one_row_each() {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    for i in 0..300 {
+        put(&a, &format!("photos/{}/{i}.jpg", i % 7), &format!("photo {i}"));
+    }
+    for name in ["one/cover.jpg", "two/cover.jpg"] {
+        put(&a, &format!("photos/{name}"), "the same cover");
+    }
+    put(&a, "empty.txt", "");
+    put(&a, "draft.txt", "first words");
+    put(&a, "gone.txt", "12345");
+    join(&a, &b).await;
+    rounds(&a, &b).await;
+    let before = sum(&b);
+
+    std::fs::rename(a.root.join("photos"), a.root.join("pictures")).unwrap();
+    std::fs::rename(a.root.join("empty.txt"), a.root.join("nothing.txt")).unwrap();
+    std::fs::remove_file(a.root.join("draft.txt")).unwrap();
+    put(&a, "final.txt", "other words");
+    std::fs::remove_file(a.root.join("gone.txt")).unwrap();
+    put(&a, "came.txt", "54321");
+    a.daemon.run("p", Trigger::Manual).await;
+    b.daemon.run("p", Trigger::Manual).await;
+
+    let (moved, rest): (Vec<String>, Vec<String>) =
+        files(&b).into_iter().partition(|f| f.starts_with("MOVED"));
+    assert_eq!(302, moved.len());
+    for f in ["0/7.jpg (7", "one/cover.jpg (14", "two/cover.jpg (14"] {
+        let (path, _) = f.split_once(" (").unwrap();
+        let row = format!("MOVED pictures/{f}, was photos/{path}, from Laptop)");
+        assert!(moved.contains(&row), "{row}");
+    }
+    assert_eq!(
+        [
+            "ADDED came.txt (5, from Laptop)",
+            "REMOVED draft.txt (0, from Laptop)",
+            "REMOVED empty.txt (0, from Laptop)",
+            "ADDED final.txt (11, from Laptop)",
+            "REMOVED gone.txt (0, from Laptop)",
+            "ADDED nothing.txt (0, from Laptop)",
+        ],
+        *rest
+    );
+    let run = b.daemon.store.lock().runs(Some("p"), 1).unwrap().remove(0);
+    let st = &run.stats;
+    assert_eq!(302, st.renamed);
+    assert_eq!(3, st.downloaded);
+    assert_eq!(16, st.bytes_down, "only what is new was sent");
+    // The folders that went are deletions, as before; they have no line.
+    let folders = 10;
+    assert_eq!(3 + folders, st.deleted_local);
+    assert_eq!(before.renamed + 302, sum(&b).renamed);
+
+    // The old names' copies are in the bin, and one can be put back beside the moved file.
+    let entry = {
+        let s = b.daemon.store.lock();
+        let all = s.bin_entries(Some("p")).unwrap();
+        all.into_iter().find(|e| e.entry.key == "photos/0/7.jpg").unwrap()
+    };
+    let r = b
+        .daemon
+        .engine
+        .restore_bin_entries(&[entry.entry.id])
+        .await
+        .unwrap();
+    assert_eq!((1, 0), (r.restored.len(), r.failed.len()));
+    rounds(&b, &a).await;
+    for n in [&a, &b] {
+        for path in ["photos/0/7.jpg", "pictures/0/7.jpg"] {
+            assert_eq!("photo 7", std::fs::read_to_string(n.root.join(path)).unwrap());
+        }
+        assert!(!n.root.join("photos/1").exists());
+    }
+}
+
+/// Moved over another file: that one's old content is in the bin, and the row is as on the device that
+/// made the move.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_moved_over_another_is_one_row_on_both_devices() {
+    let (a, b) = (node("Laptop"), node("Desktop"));
+    put(&a, "new.txt", "the new text");
+    put(&a, "old.txt", "the old");
+    join(&a, &b).await;
+    rounds(&a, &b).await;
+    std::fs::rename(a.root.join("new.txt"), a.root.join("old.txt")).unwrap();
+    a.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(["MOVED old.txt (12, was new.txt)"], *files(&a));
+    b.daemon.run("p", Trigger::Manual).await;
+    assert_eq!(["MOVED old.txt (12, was new.txt, from Laptop)"], *files(&b));
+    let run = b.daemon.store.lock().runs(Some("p"), 1).unwrap().remove(0);
+    assert_eq!(
+        (1, 0, 0),
+        (run.stats.renamed, run.stats.downloaded, run.stats.deleted_local)
+    );
+    assert_eq!(2, b.daemon.store.lock().bin_entries(Some("p")).unwrap().len());
+
+    // Files that take each other's names: only one name is gone.
+    for i in 1..=3 {
+        put(&a, &format!("{i}.txt"), &format!("number {i}"));
+    }
+    rounds(&a, &b).await;
+    for i in (1..=3).rev() {
+        std::fs::rename(
+            a.root.join(format!("{i}.txt")),
+            a.root.join(format!("{}.txt", i + 1)),
+        )
+        .unwrap();
+    }
+    a.daemon.run("p", Trigger::Manual).await;
+    b.daemon.run("p", Trigger::Manual).await;
+    let there = [
+        "MOVED 2.txt (8, was 1.txt)",
+        "CHANGED 3.txt (8)",
+        "ADDED 4.txt (8)",
+    ];
+    assert_eq!(there, *files(&a));
+    assert_eq!(there.map(|f| f.replace(')', ", from Laptop)")), *files(&b));
 }
 
 /// Both versions are in the folder: that line names the file, and no other one does.

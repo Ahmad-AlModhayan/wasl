@@ -41,7 +41,7 @@ use crate::apply::{Apply, remove_folder};
 use crate::device_runs::{DeviceRun, DeviceRuns};
 use crate::engine::{Preview, PreviewWatch};
 use crate::error::{EngineError, Result};
-use crate::file_list::FileList;
+use crate::file_list::{FileList, Pulled};
 use crate::support::{CancelToken, Clock, Phase, SystemClock, new_id};
 use futures_util::StreamExt;
 
@@ -177,6 +177,10 @@ pub struct PullReport {
     pub restored: usize,
     /// The files that became others here because of the peer.
     pub files: FileList,
+    /// Of `received` and of `deleted`, the files the peer only moved: one of each is one file.
+    pub moved: usize,
+    /// What came and went so far, listed in `files` when the pull ends.
+    pub pulled: Pulled,
     /// The files of `restored`: a version made here, for the others to get back.
     pub sent_back: FileList,
     /// Why its deletions wait for an answer.
@@ -2189,6 +2193,7 @@ impl DeviceSync {
                 todo.extend(waited.drain(..).map(|s| (s, true)));
             }
         }
+        report.moved = std::mem::take(&mut report.pulled).list(&mut report.files, &report.kept_both);
         report.refused.sort();
         report.refused.dedup();
         // Folders brought back and copies made on the way are not the key of any step. What a step
@@ -2965,12 +2970,12 @@ impl DeviceSync {
         };
         if removed {
             apply.before_record()?;
+            if let Some(was) = index.get(key).filter(|_| !is_dir) {
+                report.pulled.went(key, was);
+            }
             record(index, key, gone.clone(), 0, 0);
             report.taken += 1;
             report.deleted += 1;
-            if !is_dir {
-                report.files.removed(key);
-            }
         }
         Ok(removed)
     }
@@ -3070,12 +3075,12 @@ impl DeviceSync {
                 None => return Err(Deferred::Later),
             }
             apply.before_record().map_err(later)?;
+            if let Some(was) = index.get(key).filter(|_| was_file) {
+                report.pulled.went(key, was);
+            }
             record(index, key, v.clone(), 0, 0);
             report.taken += 1;
             report.deleted += 1;
-            if was_file {
-                report.files.removed(key);
-            }
             return Ok(());
         }
         if v.is_dir {
@@ -3151,10 +3156,7 @@ impl DeviceSync {
         record_file(index, key, v.clone(), &installed, since);
         report.taken += 1;
         report.received += 1;
-        match exists {
-            Some(d) if !d.is_dir => report.files.changed(key, v.size),
-            _ => report.files.added(key, v.size),
-        }
+        report.pulled.came(key, v, exists.is_some_and(|d| !d.is_dir));
         Ok(())
     }
 

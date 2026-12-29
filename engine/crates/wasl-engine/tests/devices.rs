@@ -433,6 +433,83 @@ async fn a_moved_file_costs_no_transfer_and_a_deletion_goes_to_the_bin() {
     );
 }
 
+/// What the history says of a pull: each file with its action.
+fn rows(r: &PullReport) -> Vec<String> {
+    let rows = r.files.rows();
+    let row = rows.iter().map(|(k, f)| match &f.moved_from {
+        Some(from) => format!("{} {k} from {from}", f.action.as_str()),
+        None => format!("{} {k}", f.action.as_str()),
+    });
+    row.collect()
+}
+
+/// #219: a move is told as one only where all of it is seen, and nothing else is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_another_device_moved_is_told_as_moved() {
+    let (a, b, c) = (Device::new(1), Device::new(2), Device::new(3));
+    for (name, text) in [("a.txt", "one"), ("copy 1.txt", "same"), ("copy 2.txt", "same")] {
+        a.write(name, text.as_bytes());
+    }
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    c.pull_from(&a).await;
+    let mv = |from: &str, to: &str| std::fs::rename(a.root.join(from), a.root.join(to)).unwrap();
+    mv("a.txt", "b.txt");
+    mv("copy 1.txt", "third.txt");
+    std::fs::remove_file(a.root.join("copy 2.txt")).unwrap();
+    a.sync.scan().await.unwrap();
+    let r = b.pull_from(&a).await;
+    assert_eq!(
+        [
+            "MOVED b.txt from a.txt",
+            "REMOVED copy 2.txt",
+            "MOVED third.txt from copy 1.txt"
+        ],
+        *rows(&r)
+    );
+    assert_eq!(
+        (2, 2, 3),
+        (r.moved, r.received, r.deleted),
+        "what was done is counted as before"
+    );
+    assert_eq!(3, b.bin_count());
+    // A device that hears of it from the one that followed.
+    assert_eq!(rows(&r), rows(&c.pull_from(&b).await));
+
+    // Moved and edited: nothing says that it is the same file.
+    mv("b.txt", "d.txt");
+    a.write("d.txt", b"two");
+    a.sync.scan().await.unwrap();
+    assert_eq!(["REMOVED b.txt", "ADDED d.txt"], *rows(&b.pull_from(&a).await));
+
+    // One that is copied, not moved.
+    a.write("e.txt", b"two");
+    a.sync.scan().await.unwrap();
+    assert_eq!(["ADDED e.txt"], *rows(&b.pull_from(&a).await));
+    // Copied in one sync and deleted in the next: each says what it did.
+    std::fs::remove_file(a.root.join("d.txt")).unwrap();
+    a.sync.scan().await.unwrap();
+    assert_eq!(["REMOVED d.txt"], *rows(&b.pull_from(&a).await));
+    assert_eq!(a.files(), b.files());
+}
+
+/// The file that is kept twice has a line of its own in the history, so the old name's deletion must not
+/// be told only there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_moved_to_a_name_made_here_too_is_kept_twice_and_told() {
+    let (a, b) = (Device::new(1), Device::new(2));
+    a.write_at("a.txt", b"the text", 1_900_000_000);
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+    b.write_at("b.txt", b"made here", 1_700_000_000);
+    std::fs::rename(a.root.join("a.txt"), a.root.join("b.txt")).unwrap();
+    a.sync.scan().await.unwrap();
+    let r = b.pull_from(&a).await;
+    assert_eq!((["b.txt".to_owned()].as_slice(), 0), (&*r.kept_both, r.moved));
+    assert!(rows(&r).contains(&"REMOVED a.txt".to_owned()), "{:?}", rows(&r));
+    assert_eq!(2, b.files().len());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_saved_in_the_moment_another_arrives_under_its_name_is_never_lost() {
     // The two texts have one size, so only the time can tell them apart.
