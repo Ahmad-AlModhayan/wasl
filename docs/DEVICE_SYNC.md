@@ -651,9 +651,13 @@ A folder's conditions (only on Wi-Fi, while charging) hold what other devices fe
 device's own runs (FR-P4). While they aren't met the index page is empty and says so (`waits_for_conditions`,
 left out otherwise), and a part of a file reads as gone, so the rest of a file on its way waits. A list that
 was begun is given to its end. The other device's status is `folder.held_there` and its preview says
-`wait.conditions_there`; one from before the field reads an empty page as no news. Whoever was refused is
+`wait.conditions_there`; one from before the field reads an empty page as no news. With either field on a page,
+whichever of the list it is, nothing of that reading counts: how far the device was read, a question about its
+deletions and the answer to it stay as they are, and the list is read again from there. Whoever was refused is
 written down as still to be told, and hears so as soon as the conditions are met. **Sync now** on the device
 with the conditions opens the folder to the others for five minutes, and for as long as they go on fetching.
+A Wi-Fi whose name the system doesn't tell (Android, in the background) holds this device's own runs of a folder
+for some networks only, and not what the others fetch: only a network known to be another one does that.
 A folder that will stay, because something in it is edited or left out, isn't listed as deleted.
 
 Its notes and reasons are catalogue entries, in English and Arabic. A `wait.*` key is something to

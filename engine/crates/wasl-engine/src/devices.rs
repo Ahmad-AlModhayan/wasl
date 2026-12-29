@@ -143,6 +143,10 @@ pub struct PullReport {
     /// The peer had more changes than one pull collects ([`MAX_PULL_ENTRIES`]); the next pull
     /// continues from where this one stopped.
     pub truncated: bool,
+    /// The device gives nothing of the folder for now: it waits for its preview there, or for its conditions
+    /// ([`IndexPage::waits_for_preview`], [`IndexPage::waits_for_conditions`]). Nothing here changed, and what
+    /// was read, asked and answered before stands.
+    pub waits_there: bool,
     /// The run was stopped, and this pull ended between two of its steps. What was left is `deferred`.
     pub stopped: bool,
     /// Entries a peer sent that this device will not act on (ignored or internal paths,
@@ -387,26 +391,29 @@ impl DeviceSync {
     /// How far `link`'s device has been read: 0 when that was another index of it, or this one
     /// before its database was restored. A device on an earlier release counts from 0 again when it
     /// accepts the same share again. The index a mark was read from always has an entry at the mark
-    /// or after it, unless that was a deletion old enough to be dropped, a rule there leaves it out
-    /// now, or the pair waits for its preview there; reading from the start once more does no harm
-    /// then.
-    async fn read_so_far(&self, link: &dyn PeerLink) -> Result<u64> {
+    /// or after it, unless that was a deletion old enough to be dropped, or a rule there leaves it out
+    /// now; reading from the start once more does no harm then. None, and the mark stays, when the
+    /// device gives nothing for now: that says nothing about its index.
+    async fn read_so_far(&self, link: &dyn PeerLink) -> Result<Option<u64>> {
         let peer = link.peer().to_string();
         let since = self.store.lock().peer_since(&self.pair.id, &peer)?;
         if since == 0 {
-            return Ok(0);
+            return Ok(Some(0));
         }
         let last = link
             .changes_since(self.share, since - 1, 1)
             .await
             .map_err(peer_error)?;
+        if waits_there(&last) {
+            return Ok(None);
+        }
         if !last.entries.is_empty() {
-            return Ok(since);
+            return Ok(Some(since));
         }
         // Saved now, not when the pull ends: one that leaves something for later keeps the mark it
         // began with, and the new index may have grown past the old mark by the next.
         self.store.lock().set_peer_since(&self.pair.id, &peer, 0)?;
-        Ok(0)
+        Ok(Some(0))
     }
 
     /// `peer` answers that it doesn't share this folder now. On an earlier release it may be about
@@ -984,6 +991,11 @@ impl DeviceSync {
                 .await
                 .map_err(peer_error)?;
             let asked = asked_on(&page);
+            // How many go isn't known then.
+            if waits_there(&page) {
+                judged.waits = true;
+                return Ok(judged);
+            }
             for (k, v) in &page.entries {
                 note(&mut sorted, k, v, asked.contains(k));
             }
@@ -1175,7 +1187,8 @@ impl DeviceSync {
     }
 
     /// What `link` reports past `since`: the entries, the sequence they reach, and whether it has
-    /// more than one pull collects.
+    /// more than one pull collects. Last, whether it stopped giving any for now: what was read is not all
+    /// there is then.
     async fn collect(
         &self,
         link: &dyn PeerLink,
@@ -1191,6 +1204,7 @@ impl DeviceSync {
                 .changes_since(self.share, since, PAGE)
                 .await
                 .map_err(peer_error)?;
+            waits |= waits_there(&page);
             let said = asked_on(&page);
             for (k, v) in page.entries {
                 // A key that could leave the folder (absolute, `..`, backslash, NUL) is the peer's
@@ -1211,7 +1225,6 @@ impl DeviceSync {
                 return Err(EngineError::Integrity("peer's index pages do not advance".into()));
             }
             since = page.next_since;
-            waits |= page.waits_for_preview || page.waits_for_conditions;
             if !page.more {
                 break;
             }
@@ -1262,13 +1275,14 @@ impl DeviceSync {
             .collect()
     }
 
-    /// What `link` reports up to `start` of the items with one of `names`, and of everything in them.
+    /// What `link` reports up to `start` of the items with one of `names`, and of everything in them. None
+    /// when it gives nothing for now.
     async fn read_before(
         &self,
         link: &dyn PeerLink,
         start: u64,
         names: &HashSet<String>,
-    ) -> Result<BTreeMap<String, Version>> {
+    ) -> Result<Option<BTreeMap<String, Version>>> {
         let mut found = BTreeMap::new();
         let mut at = 0;
         while at < start {
@@ -1276,6 +1290,9 @@ impl DeviceSync {
                 .changes_since(self.share, at, PAGE)
                 .await
                 .map_err(peer_error)?;
+            if waits_there(&page) {
+                return Ok(None);
+            }
             for (k, v) in page.entries {
                 let name = self.name(&k);
                 if may_be_sent(&k) && above(&name).chain([name.as_str()]).any(|n| names.contains(n)) {
@@ -1287,7 +1304,7 @@ impl DeviceSync {
             }
             at = page.next_since;
         }
-        Ok(found)
+        Ok(Some(found))
     }
 
     /// Of what a peer sent, the entries this device acts on; the rest are counted in `report`.
@@ -1433,7 +1450,12 @@ impl DeviceSync {
                 next,
                 truncated,
             };
-            stop = stop.or(self.judge(*link, &index, &read).await?.stop);
+            let judged = self.judge(*link, &index, &read).await?;
+            if judged.waits {
+                waiting.push(link.peer());
+                continue;
+            }
+            stop = stop.or(judged.stop);
             // Reading from the start looks like beginning again there: how far this one is goes last.
             let mark = self
                 .store
@@ -1756,7 +1778,16 @@ impl DeviceSync {
             let before = s.device_holds(&self.pair.id)?.from.remove(&peer);
             (before, s.came(&self.pair.id, &peer)?)
         };
-        let mut start = self.read_so_far(link).await?;
+        // Until something here changes: what was read is dropped, and read again when the device gives it.
+        let waits = || {
+            Ok(PullReport {
+                waits_there: true,
+                ..PullReport::default()
+            })
+        };
+        let Some(mut start) = self.read_so_far(link).await? else {
+            return waits();
+        };
         // The guard was turned off: what it held is read again.
         if let Some(r) = before
             .as_ref()
@@ -1767,11 +1798,17 @@ impl DeviceSync {
         let mut asked = HashSet::new();
         // Nothing here has changed yet, so a stop is free to drop what is being read.
         let read = self.unless_stopped(self.collect(link, start, &mut asked)).await;
-        let (mut remote, mut since, mut truncated, _) = read.ok_or(EngineError::Cancelled)??;
+        let (mut remote, mut since, mut truncated, held) = read.ok_or(EngineError::Cancelled)??;
+        if held {
+            return waits();
+        }
         let mut index = self.load_index()?;
         let both = self.both_renamed(&index, &remote);
         if start > 0 && !both.is_empty() {
-            for (k, v) in self.read_before(link, start, &both).await? {
+            let Some(earlier) = self.read_before(link, start, &both).await? else {
+                return waits();
+            };
+            for (k, v) in earlier {
                 remote.entry(k).or_insert(v);
             }
         }
@@ -1782,8 +1819,11 @@ impl DeviceSync {
                 break;
             }
             in_parts = true;
-            let more;
-            (more, since, truncated, _) = self.collect(link, since, &mut asked).await?;
+            let (more, held);
+            (more, since, truncated, held) = self.collect(link, since, &mut asked).await?;
+            if held {
+                return waits();
+            }
             remote.extend(more);
         }
         let was = |key: &str| index.get(key).filter(|v| v.deleted).map(|v| v.vv.clone());
@@ -1823,6 +1863,9 @@ impl DeviceSync {
                 },
             )
             .await?;
+        if judged.waits {
+            return waits();
+        }
         // Files of a yes that are there again: that yes says nothing about a later deletion of theirs.
         let back: Vec<String> = (remote.iter())
             .filter(|(k, v)| !v.deleted && said.contains(k))
@@ -4980,6 +5023,14 @@ struct Judged {
     said: Vec<String>,
     /// Files of this part whose content is here under another name.
     came: Vec<String>,
+    /// The device stopped giving its list before all of it was counted: the rest here says nothing.
+    waits: bool,
+}
+
+/// Whether the device gives nothing of the folder for now. Such a page has no entries, which doesn't mean
+/// that there are none.
+fn waits_there(page: &IndexPage) -> bool {
+    page.waits_for_preview || page.waits_for_conditions
 }
 
 /// The deletions on `page` that a person agreed to.

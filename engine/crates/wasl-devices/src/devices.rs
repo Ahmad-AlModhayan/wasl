@@ -37,7 +37,7 @@ use futures_util::StreamExt;
 use futures_util::stream::{self, FuturesUnordered};
 use tokio::sync::mpsc;
 use wasl_chunk::{ChunkList, Hash};
-use wasl_core::conditions::{DeviceState, blocker};
+use wasl_core::conditions::{Blocker, DeviceState, blocker};
 use wasl_core::{ErrorKind, FindBy, PlanSummary, RunStatus};
 use wasl_engine::{
     CONDITIONS_MESSAGE, Clock, DeletionReview, DeviceService, DeviceSync, Discovery, EngineError, Phase,
@@ -359,13 +359,20 @@ impl Conditions {
             let by_hand = self.by_hand.lock().unwrap_or_else(|p| p.into_inner());
             by_hand.get(&pair.id).is_some_and(|at| at.elapsed() < ASKED_FOR)
         };
-        !by_hand && self.lately().is_some_and(|now| held_by(pair, &now).is_some())
+        !by_hand
+            && self.lately().is_some_and(|now| {
+                let why = held_by(pair, &now);
+                // Android doesn't always tell an app in the background which Wi-Fi it is on. The folder's
+                // own runs wait then; the others would be kept out for as long as nobody opens the app.
+                let unknown = now.ssid.as_deref().is_none_or(|s| s.trim().is_empty());
+                why.is_some_and(|w| !(unknown && w == Blocker::WifiNotAllowed))
+            })
     }
 }
 
 /// The condition of `pair` that isn't met. Only having no internet connection holds nothing here: the
 /// devices may be on this network, and one that can't be reached is waited for anyway.
-fn held_by(pair: &Pair, now: &DeviceState) -> Option<wasl_core::conditions::Blocker> {
+fn held_by(pair: &Pair, now: &DeviceState) -> Option<Blocker> {
     let state = DeviceState {
         online: true,
         ..now.clone()
@@ -3887,16 +3894,16 @@ impl Devices {
                 };
                 break;
             }
+            let gave = !matches!(&pulled, Ok(r) if r.waits_there);
             // Names that clash wait for a person, and don't run the folder at every connection.
-            let clean = matches!(&pulled, Ok(r) if !r.truncated && r.deferred == r.held);
+            let clean = gave && matches!(&pulled, Ok(r) if !r.truncated && r.deferred == r.held);
             if clean {
                 read();
             }
             // Broken off: read again as soon as there is a connection to it, not a while later. So is one that
             // waits there, for its preview or its conditions, or a restart here would forget that nothing of it was read.
             let cut_short = !clean && (pulled.is_err() || !link.link.is_open());
-            let gives_none = self.unstarted.contains(share, peer) || self.held_there.contains(share, peer);
-            if cut_short || gives_none {
+            if cut_short || !gave {
                 keep_about(&self.group(), &self.store, peer, |s| {
                     let _ = s.note_news_from(&pair.id, &from);
                 });

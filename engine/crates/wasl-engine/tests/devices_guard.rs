@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use wasl_chunk::{ChunkList, Hash};
 use wasl_core::{Action, BlockKind, BlockSide, PlanSummary, Route};
@@ -26,6 +26,23 @@ impl Clock for TestClock {
     }
 }
 
+/// The conditions of a device's folder: nothing of it is given while they don't hold.
+#[derive(Default)]
+struct Kept(AtomicBool);
+
+impl wasl_engine::Holding for Kept {
+    fn holds(&self, _: &Pair, _: DeviceId) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Why a device gives nothing of its folder for now.
+#[derive(Clone, Copy, Debug)]
+enum Hold {
+    Conditions,
+    Preview,
+}
+
 struct Dev {
     key: DeviceKey,
     root: PathBuf,
@@ -36,6 +53,7 @@ struct Dev {
     service: Arc<DeviceService>,
     sync: DeviceSync,
     limit: Option<usize>,
+    kept: Arc<Kept>,
     _dir: tempfile::TempDir,
 }
 
@@ -58,11 +76,10 @@ fn dev(n: u8, guard: bool) -> Dev {
     let key = DeviceKey::from_seed(&[n; 32]);
     let clock = Arc::new(TestClock(AtomicI64::new(1_800_000_000_000)));
     let open = fs.clone();
-    let service = Arc::new(DeviceService::new(
-        store.clone(),
-        move |_| Ok(open.clone()),
-        |_, _, _| {},
-    ));
+    let kept = Arc::new(Kept::default());
+    let service = Arc::new(
+        DeviceService::new(store.clone(), move |_| Ok(open.clone()), |_, _, _| {}).with_holding(kept.clone()),
+    );
     let sync = DeviceSync::new(
         store.clone(),
         fs.clone(),
@@ -81,6 +98,7 @@ fn dev(n: u8, guard: bool) -> Dev {
         service,
         sync,
         limit: None,
+        kept,
         _dir: dir,
     }
 }
@@ -106,6 +124,18 @@ impl Dev {
             sync = sync.with_fault(f);
         }
         self.sync = sync;
+    }
+
+    fn hold(&self, by: Hold, on: bool) {
+        match by {
+            Hold::Conditions => self.kept.0.store(on, Ordering::SeqCst),
+            Hold::Preview => {
+                let s = self.store.lock();
+                let mut status = s.get_pair("p").unwrap().unwrap().status;
+                status.hold_for_preview = on;
+                s.set_pair_status("p", &status).unwrap();
+            }
+        }
     }
 
     fn write(&self, rel: &str, text: &str) {
@@ -610,6 +640,9 @@ struct Meanwhile<'a> {
     /// At which question for changes, and what.
     at: AtomicI64,
     then: Box<dyn Fn() + Send + Sync + 'a>,
+    /// Gives pages of so many entries, and is no longer in the middle of a list once it happened: as a page
+    /// asked for much later.
+    page: Option<usize>,
 }
 
 #[async_trait::async_trait]
@@ -622,8 +655,12 @@ impl PeerLink for Meanwhile<'_> {
     }
     async fn changes_since(&self, pair: ShareId, since: u64, limit: usize) -> PeerResult<IndexPage> {
         if self.at.fetch_sub(1, Ordering::SeqCst) == 1 {
+            if self.page.is_some() {
+                self.link.changes_since(pair, 0, 1).await?;
+            }
             (self.then)();
         }
+        let limit = self.page.map_or(limit, |most| limit.min(most));
         self.link.changes_since(pair, since, limit).await
     }
     async fn chunk_list(&self, pair: ShareId, key: &str, blake3: Hash) -> PeerResult<ChunkList> {
@@ -830,6 +867,7 @@ async fn an_answer_given_while_the_changes_are_read_is_kept() {
         link: a.link(&b),
         at: AtomicI64::new(2),
         then: Box::new(|| a.approve()),
+        page: None,
     };
     a.sync.pull(&link).await.unwrap();
     assert_eq!(None, a.run(&[&b]).await, "asked once");
@@ -973,6 +1011,7 @@ async fn a_restore_asked_for_while_the_changes_are_read_is_kept() {
         link: a.link(&b),
         at: AtomicI64::new(1),
         then: Box::new(|| a.restore()),
+        page: None,
     };
     a.sync.pull(&link).await.unwrap();
     assert_eq!(150, a.there(0..150));
@@ -1048,5 +1087,94 @@ fn nothing_removes_files_past_the_guard() {
     assert_eq!(1, places(".apply_scan("), "the scan");
     for other in ["fs.trash(", "fs.remove(", "fs.delete("] {
         assert_eq!(0, places(other), "{other}");
+    }
+}
+
+/// The other device gives nothing for a while, from any point of what is read of it: the question, its
+/// answer and how far it was read stay as they were, and go on when it gives its files again.
+#[tokio::test]
+async fn a_question_and_its_answer_outlive_a_hold_at_any_page() {
+    let holds = [Hold::Conditions, Hold::Preview];
+    let answers = [None, Some(Answer::Approve), Some(Answer::Restore)];
+    // How much one pull reads, and which question for changes is the first to get nothing: whether the index is
+    // still the same, the first page, a later one, and one that is only counted.
+    let moments = [(None, 1), (None, 2), (None, 4), (Some(10), 3)];
+    for (by, answer) in holds.into_iter().flat_map(|h| answers.map(|a| (h, a))) {
+        for (limit, at) in moments {
+            let what = format!("{by:?}, {answer:?}, {limit:?}, from question {at}");
+            let (mut a, b) = pair_of(100, true, false).await;
+            a.limit = limit;
+            a.restart(None);
+            b.remove(0..60);
+            b.run(&[]).await;
+            asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 60);
+            match answer {
+                Some(Answer::Approve) => a.approve(),
+                Some(Answer::Restore) => a.restore(),
+                None => {}
+            }
+            b.fill(100..130);
+            b.run(&[]).await;
+            let mark = || a.store.lock().peer_since("p", &b.id().to_string()).unwrap();
+            let before = mark();
+            let link = Meanwhile {
+                link: a.link(&b),
+                at: AtomicI64::new(at),
+                then: Box::new(|| b.hold(by, true)),
+                page: Some(10),
+            };
+            a.sync.scan().await.unwrap();
+            // The run that is cut short, and the ones after it.
+            for _ in 0..3 {
+                assert!(a.sync.pull(&link).await.unwrap().waits_there, "{what}");
+                match (a.settle(), answer) {
+                    (open, None) => asks(&open, BlockKind::Deletions, BlockSide::Device, 60),
+                    (open, Some(_)) => assert_eq!(None, open, "{what}"),
+                }
+                assert_eq!((100, 0), (a.there(0..100), a.there(100..130)), "{what}");
+                assert_eq!(before, mark(), "{what}: read on from there");
+            }
+            b.hold(by, false);
+            let open = a.run(&[&b]).await;
+            let left = match answer {
+                None => {
+                    asks(&open, BlockKind::Deletions, BlockSide::Device, 60);
+                    100
+                }
+                Some(Answer::Approve) => 40,
+                Some(Answer::Restore) => 100,
+            };
+            assert_eq!(answer.is_none(), open.is_some(), "{what}");
+            assert_eq!((left, 30), (a.there(0..100), a.there(100..130)), "{what}");
+            b.run(&[&a]).await;
+            let there = if answer == Some(Answer::Restore) { 100 } else { 40 };
+            assert_eq!(there, b.there(0..100), "{what}");
+        }
+    }
+}
+
+/// What more is deleted there is counted before a part of it goes. A device that stops giving its list in the
+/// middle of that has not said that there is no more.
+#[tokio::test]
+async fn deletions_that_could_not_all_be_counted_wait() {
+    for by in [Hold::Conditions, Hold::Preview] {
+        let (mut a, b) = pair_of(204, true, false).await;
+        a.limit = Some(5);
+        a.restart(None);
+        b.remove(0..170);
+        b.run(&[]).await;
+        let link = Meanwhile {
+            link: a.link(&b),
+            at: AtomicI64::new(3),
+            then: Box::new(|| b.hold(by, true)),
+            page: Some(5),
+        };
+        a.sync.scan().await.unwrap();
+        a.sync.pull(&link).await.unwrap();
+        a.settle();
+        assert_eq!(204, a.there(0..204), "{by:?}");
+        b.hold(by, false);
+        asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 170);
+        assert_eq!(204, a.there(0..204), "{by:?}");
     }
 }
