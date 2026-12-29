@@ -62,3 +62,19 @@ pub use store::{
     View, Watch, WatchGap,
 };
 pub use words::{Fix, Lang, Rendered, SignInCause, Values};
+
+/// Bytes as B, KB, MB, GB or TB, counting in 1000 as the apps do, with one decimal from KB up.
+pub fn size_text(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    let mut v = bytes as f64 / 1000.0;
+    let mut unit = 0;
+    // 999.95 would be written as "1000.0".
+    while v >= 999.95 && unit + 1 < UNITS.len() {
+        v /= 1000.0;
+        unit += 1;
+    }
+    format!("{v:.1} {}", UNITS[unit])
+}
