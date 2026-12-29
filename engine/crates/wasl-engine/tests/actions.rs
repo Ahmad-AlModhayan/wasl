@@ -325,9 +325,24 @@ async fn delete_forever_and_empty_the_bin_on_both_sides() {
     );
 }
 
-/// 30 files and a Google Doc are gone from Drive, enough to ask first. Restore brings the files back, and
-/// the Doc out of Drive's bin; its export is never uploaded. Where the Doc can't come back, the export
-/// stays here and is named. Either way the folder goes on syncing (#84).
+/// `Sync/Report`, a Google Doc, and 30 files are synced and then gone from Drive, enough to ask first.
+/// Returns the Doc's id.
+async fn a_doc_and_thirty_files_gone(w: &World, doc: &str) -> String {
+    w.write("keep.txt", "k");
+    for i in 0..30 {
+        w.write(&format!("f{i}.txt"), &format!("file {i}"));
+    }
+    let id = w.drive.put_google_doc(doc, wasl_core::docs::GOOGLE_DOC);
+    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+    for i in 0..30 {
+        assert!(w.drive.trash_path(&format!("Sync/f{i}.txt")));
+    }
+    id
+}
+
+/// Restore brings the files back, and the Doc out of Drive's bin; its export is never uploaded beside
+/// it. Where the Doc can't come back, the export is an ordinary file from then on, and the restore says
+/// so. Either way the folder goes on syncing (#84).
 #[tokio::test]
 async fn restoring_after_a_stop_never_leaves_the_folder_blocked_over_an_export() {
     for case in [
@@ -336,26 +351,17 @@ async fn restoring_after_a_stop_never_leaves_the_folder_blocked_over_an_export()
         "moved away",
         "renamed",
         "folder in the bin",
+        "a plain file in its place",
         "offline",
     ] {
         let w = World::new();
-        w.write("keep.txt", "k");
-        for i in 0..30 {
-            w.write(&format!("f{i}.txt"), &format!("file {i}"));
-        }
         let doc = if case == "folder in the bin" {
             "Sync/D/Report"
         } else {
             "Sync/Report"
         };
-        let id = w.drive.put_google_doc(doc, wasl_core::docs::GOOGLE_DOC);
+        let id = a_doc_and_thirty_files_gone(&w, doc).await;
         let export = format!("{}.docx", doc.trim_start_matches("Sync/"));
-        assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
-        let here = w.local_files();
-        assert_eq!(32, here.len());
-        for i in 0..30 {
-            assert!(w.drive.trash_path(&format!("Sync/f{i}.txt")));
-        }
         match case {
             "moved away" => assert!(w.drive.move_path(doc, "Elsewhere/Report")),
             "renamed" => assert!(w.drive.move_path(doc, "Sync/Minutes")),
@@ -366,21 +372,40 @@ async fn restoring_after_a_stop_never_leaves_the_folder_blocked_over_an_export()
             use wasl_engine::Remote as _;
             w.drive.delete_permanently(&id).await.unwrap();
         }
+        if case == "a plain file in its place" {
+            w.put_drive("Report", "plain");
+        }
         assert_eq!(RunStatus::Blocked, w.sync().await.status, "{case}");
         let back = ["in the bin", "offline"].contains(&case);
         if case == "offline" {
             let e = wasl_drive::DriveError::Network("no connection".into());
             w.drive.fail_next(wasl_engine::Op::Whereabouts, e);
             assert_eq!(30, w.engine.restore_deletions(&w.pair_id).await.unwrap());
-            // Nothing was decided about the Doc: it is asked about again, or is back by now.
-            w.sync().await;
-            assert!(w.read(&export).is_some(), "{case}");
         } else {
-            let n = w.engine.restore_deletions(&w.pair_id).await.unwrap();
-            assert_eq!(30 + u32::from(back), n, "{case}");
+            assert_eq!(
+                31,
+                w.engine.restore_deletions(&w.pair_id).await.unwrap(),
+                "{case}"
+            );
+        }
+        let run = w.engine.store().lock().runs(Some(&w.pair_id), 1).unwrap()[0]
+            .id
+            .clone();
+        let events = w.engine.store().lock().run_events(&run).unwrap();
+        let note = events
+            .iter()
+            .find(|e| e.message.contains("ordinary files from now on"));
+        assert_eq!(!back, note.is_some(), "{case}: {events:?}");
+        if let Some(note) = note {
+            assert!(note.message.contains(&export), "{case}: {note:?}");
+            let in_bin = note.message.contains("may still be in Drive's bin");
+            assert_eq!(case == "folder in the bin", in_bin, "{case}: {note:?}");
         }
         for run in 0..3 {
             w.write("new.txt", &format!("new {run}"));
+            if !back {
+                w.write(&export, &format!("edit {run}"));
+            }
             let r = w.sync().await;
             assert_eq!(RunStatus::Success, r.status, "{case}, {run}: {:?}", r.message);
             let drive = w.drive_files();
@@ -389,20 +414,59 @@ async fn restoring_after_a_stop_never_leaves_the_folder_blocked_over_an_export()
                 drive.get("new.txt"),
                 "{case}: a new file reaches Drive"
             );
-            assert!(!drive.keys().any(|k| k.ends_with(".docx")), "{case}: {drive:?}");
-            assert_eq!(back, w.drive.id_of(doc).is_some(), "{case}");
+            assert_eq!(back, w.drive.id_of(doc).is_some_and(|i| i == id), "{case}");
             assert!(w.read(&export).is_some(), "{case}: the export stays");
-            let events = w.engine.store().lock().run_events(&r.run_id).unwrap();
-            let named = events
-                .iter()
-                .any(|e| e.message.contains("only on this device") && e.message.contains(&export));
-            assert_eq!(!back, named, "{case}: {events:?}");
+            let there = drive.get(&export);
+            assert_eq!((!back).then(|| format!("edit {run}")), there.cloned(), "{case}");
         }
-        if !back {
-            // Under another name it is a file of the person's own.
-            std::fs::rename(w.path(&export), w.path("Mine.docx")).unwrap();
-            assert_eq!(RunStatus::Success, w.sync().await.status, "{case}");
-            assert!(w.drive_files().contains_key("Mine.docx"), "{case}");
+    }
+}
+
+/// The export of a Google Doc that could not come back was edited here. Whatever Drive gets at its name
+/// or the Doc's later, the edit stays a file here and on Drive.
+#[tokio::test]
+async fn an_edit_in_what_was_an_export_outlives_whatever_drive_gets_in_its_place() {
+    for (case, name, folder_here) in [
+        ("a real file", "Report.docx", false),
+        ("a plain file with the title", "Report", false),
+        ("a folder with the title", "Report/in.txt", false),
+        ("a folder on both sides", "Report/in.txt", true),
+        ("a new Google file", "", false),
+    ] {
+        for edited_first in [true, false] {
+            let at = format!("{case}, edited before a sync: {edited_first}");
+            let w = World::new();
+            let id = a_doc_and_thirty_files_gone(&w, "Sync/Report").await;
+            assert!(w.drive.trash_path("Sync/Report"));
+            assert_eq!(RunStatus::Blocked, w.sync().await.status, "{at}");
+            {
+                use wasl_engine::Remote as _;
+                w.drive.delete_permanently(&id).await.unwrap();
+            }
+            w.engine.restore_deletions(&w.pair_id).await.unwrap();
+            if !edited_first {
+                assert_eq!(RunStatus::Success, w.sync().await.status, "{at}");
+            }
+            w.write("Report.docx", "edited here");
+            if folder_here {
+                w.write("Report/mine.txt", "mine");
+            }
+            match name {
+                "" => drop(w.drive.put_google_doc("Sync/Report", wasl_core::docs::GOOGLE_DOC)),
+                name => drop(w.put_drive(name, "from Drive")),
+            }
+            for _ in 0..3 {
+                let r = w.sync().await;
+                assert_eq!(RunStatus::Success, r.status, "{at}: {:?}", r.message);
+                for files in [w.local_files(), w.drive_files()] {
+                    assert!(files.values().any(|c| c == "edited here"), "{at}: {files:?}");
+                }
+            }
+            let here = w.local_files();
+            match name {
+                "" => assert!(here.contains_key("Report (Google Doc).docx"), "{at}: {here:?}"),
+                name => assert_eq!(Some("from Drive"), here.get(name).map(String::as_str), "{at}"),
+            }
         }
     }
 }

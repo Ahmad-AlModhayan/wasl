@@ -10,8 +10,8 @@ use wasl_core::{BaselineEntry, LocalEntry};
 
 /// In how many places the folders left out are looked into in one run. Past it nothing goes that may be
 /// in one: Drive is asked about a synced file before it is removed, and a place with a file here that has
-/// no record waits.
-const LOOKED_INTO: usize = 20;
+/// no record waits. The next run goes on after the ones this run looked into.
+pub(crate) const LOOKED_INTO: usize = 20;
 
 /// What is in the folders of one name that a listing left out.
 #[derive(Default)]
@@ -31,6 +31,17 @@ pub(crate) struct LeftOut(BTreeMap<String, Inside>);
 /// The folder `dir` holds the path `key`: the path in it.
 fn inside<'a>(key: &'a str, dir: &str) -> Option<&'a str> {
     key.strip_prefix(dir)?.strip_prefix('/')
+}
+
+/// The places one run looks into, from the `from`th on and around, and the others.
+fn in_turn(mut places: Vec<&String>, from: usize) -> (Vec<&String>, Vec<&String>) {
+    if places.len() <= LOOKED_INTO {
+        return (places, Vec::new());
+    }
+    let start = from % places.len();
+    places.rotate_left(start);
+    let later = places.split_off(LOOKED_INTO);
+    (places, later)
 }
 
 impl LeftOut {
@@ -77,6 +88,7 @@ impl LeftOut {
         listing: &Listing,
         places: &[String],
         synced: &BTreeMap<String, BaselineEntry>,
+        from: usize,
     ) -> Result<LeftOut> {
         let mut out = LeftOut::default();
         let listed: HashSet<&str> = listing.entries.iter().map(|e| e.id.as_str()).collect();
@@ -92,7 +104,7 @@ impl LeftOut {
                 .map(|e| e.key.as_str())
                 .collect();
             let places: BTreeSet<&String> = places.iter().filter(|p| folders.contains(p.as_str())).collect();
-            for place in places.into_iter().take(LOOKED_INTO) {
+            for place in in_turn(places.into_iter().collect(), from).0 {
                 out.look_into(remote, root_id, drive_id, listing, place).await?;
             }
         }
@@ -124,6 +136,7 @@ impl LeftOut {
     }
 
     /// The `places` with a file here that has no record and isn't listed, but is in the folder left out.
+    #[allow(clippy::too_many_arguments)] // where to look, and at what
     pub(crate) async fn with_unknown_files(
         &mut self,
         remote: &dyn Remote,
@@ -132,20 +145,17 @@ impl LeftOut {
         listing: &Listing,
         places: &[String],
         unknown: &[(&String, &LocalEntry)],
+        from: usize,
     ) -> Result<Vec<String>> {
-        let mut out = Vec::new();
-        for place in places.iter().collect::<BTreeSet<_>>() {
-            let here: Vec<String> = unknown
-                .iter()
-                .filter_map(|(k, _)| inside(k, place).map(name_key))
-                .collect();
-            if here.is_empty() {
-                continue;
-            }
-            if self.0.len() >= LOOKED_INTO && !self.0.contains_key(place) {
-                out.push(place.clone());
-                continue;
-            }
+        let files_in = |place: &str| -> Vec<String> {
+            let inside = unknown.iter().filter_map(|(k, _)| inside(k, place));
+            inside.map(name_key).collect()
+        };
+        let places: BTreeSet<&String> = places.iter().filter(|p| !files_in(p).is_empty()).collect();
+        let (now, later) = in_turn(places.into_iter().collect(), from);
+        let mut out: Vec<String> = later.into_iter().cloned().collect();
+        for place in now {
+            let here = files_in(place);
             self.look_into(remote, root_id, drive_id, listing, place).await?;
             let there = self.0.get(place.as_str());
             if there.is_some_and(|t| {

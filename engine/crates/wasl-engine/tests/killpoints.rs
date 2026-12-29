@@ -562,3 +562,47 @@ async fn a_change_here_after_a_stop_is_not_replaced_by_what_drive_restored() {
     for_each_kill_point_in(make, renamed, |seen| check(seen, "b.txt", "mine")).await;
     assert_eq!(2, before, "one stop of each before the file went");
 }
+
+/// A run is stopped once the file here is in the bin. The file is restored on Drive, and a copy of it
+/// with the same time is here under another name: nobody renamed the first, so it stays on Drive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_here_is_not_taken_for_a_rename_of_what_a_stopped_run_removed() {
+    static OLD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    fn make() -> World {
+        let w = World::new();
+        w.write("a.txt", "mine");
+        w.write("o.txt", "other");
+        futures_block(w.sync());
+        *OLD.lock().unwrap() = w.drive.id_of("Sync/a.txt").unwrap();
+        assert!(w.drive.trash_path("Sync/a.txt"));
+        w
+    }
+    fn stopped(w: &World, _: Arc<FaultPlan>) -> Step<'_> {
+        Box::pin(async move {
+            let time = std::fs::metadata(w.path("a.txt")).unwrap().modified().unwrap();
+            w.sync().await;
+            // Brought back from somewhere else after the stop.
+            w.write("copy.txt", "mine");
+            let copy = std::fs::File::options()
+                .write(true)
+                .open(w.path("copy.txt"))
+                .unwrap();
+            copy.set_modified(time).unwrap();
+            assert!(w.drive.restore(&OLD.lock().unwrap(), false));
+        })
+    }
+    for_each_kill_point_in(make, stopped, |seen| {
+        let at = format!("{} {:?}", seen.index, seen.point);
+        assert_eq!(RunStatus::Success, seen.status, "{at}");
+        for files in [&seen.local, &seen.drive] {
+            assert_eq!(
+                Some("mine"),
+                files.get("a.txt").map(String::as_str),
+                "{at}: {files:?}"
+            );
+            assert_eq!(Some("mine"), files.get("copy.txt").map(String::as_str), "{at}");
+        }
+        assert!(seen.trashed.is_empty(), "{at}: {:?}", seen.trashed);
+    })
+    .await;
+}

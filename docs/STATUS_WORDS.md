@@ -2208,19 +2208,33 @@ falling back to English.
 - Arabic (many): بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن مكانها لنسخ حفظها وصل من ملفات Google، ومحتواها الآن مختلف. تبقى هنا كما هي. إن كان أحدها ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}
 - Arabic (other): بقي {count} ملف على هذا الجهاز دون مزامنة، لأن مكانها لنسخ حفظها وصل من ملفات Google، ومحتواها الآن مختلف. تبقى هنا كما هي. إن كان أحدها ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}
 
-## `note.google_copy_kept`
+## `note.google_copy_own_file`
 
-- Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are. The person chose to restore after many Google files were removed, and these could not come back.
+- Note: A line in the report of a restore. {file} is up to five names, separated by commas; {count} is how many there are.
 - Values: count, file
 - Fix: none
-- English (one): {count} copy of a Google file is only on this device, because the Google file is no longer in this folder on Drive. Wasl leaves it as it is and doesn't upload it. To sync it as a file of your own, give it another name: {file}
-- English (other): {count} copies of Google files are only on this device, because the Google files are no longer in this folder on Drive. Wasl leaves them as they are and doesn't upload them. To sync one as a file of your own, give it another name: {file}
-- Arabic (zero): لا توجد نسخة من ملف Google على هذا الجهاز فقط، لأن ملف Google لم يعد في هذا المجلد على Drive. يتركها وصل كما هي ولا يرفعها. لمزامنتها ملفًا من ملفاتك، غيّر اسمها: {file}
-- Arabic (one): توجد نسخة واحدة من ملف Google على هذا الجهاز فقط، لأن ملف Google لم يعد في هذا المجلد على Drive. يتركها وصل كما هي ولا يرفعها. لمزامنتها ملفًا من ملفاتك، غيّر اسمها: {file}
-- Arabic (two): توجد نسختان من ملفات Google على هذا الجهاز فقط، لأن الملفين الأصليين لم يعودا في هذا المجلد على Drive. يتركهما وصل كما هما ولا يرفعهما. لمزامنة إحداهما ملفًا من ملفاتك، غيّر اسمها: {file}
-- Arabic (few): توجد {count} نسخ من ملفات Google على هذا الجهاز فقط، لأن الملفات الأصلية لم تعد في هذا المجلد على Drive. يتركها وصل كما هي ولا يرفعها. لمزامنة إحداها ملفًا من ملفاتك، غيّر اسمها: {file}
-- Arabic (many): توجد {count} نسخة من ملفات Google على هذا الجهاز فقط، لأن الملفات الأصلية لم تعد في هذا المجلد على Drive. يتركها وصل كما هي ولا يرفعها. لمزامنة إحداها ملفًا من ملفاتك، غيّر اسمها: {file}
-- Arabic (other): توجد {count} نسخة من ملفات Google على هذا الجهاز فقط، لأن الملفات الأصلية لم تعد في هذا المجلد على Drive. يتركها وصل كما هي ولا يرفعها. لمزامنة إحداها ملفًا من ملفاتك، غيّر اسمها: {file}
+- English (one): {count} Google file couldn't be put back in its place on Drive. Its copy on this device is an ordinary file of yours from now on, and syncs like one: {file}
+- English (other): {count} Google files couldn't be put back in their place on Drive. Their copies on this device are ordinary files of yours from now on, and sync like them: {file}
+- Arabic (zero): لم تتعذّر إعادة أي ملف Google إلى مكانه على Drive. نسخته على هذا الجهاز صارت ملفًا عاديًا من ملفاتك، وتُزامَن مثلها: {file}
+- Arabic (one): تعذّرت إعادة ملف Google واحد إلى مكانه على Drive. نسخته على هذا الجهاز صارت ملفًا عاديًا من ملفاتك، وتُزامَن مثلها: {file}
+- Arabic (two): تعذّرت إعادة ملفَي Google إلى مكانهما على Drive. نسختاهما على هذا الجهاز صارتا ملفين عاديين من ملفاتك، وتُزامَنان مثلها: {file}
+- Arabic (few): تعذّرت إعادة {count} ملفات Google إلى أماكنها على Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها: {file}
+- Arabic (many): تعذّرت إعادة {count} ملفًا من ملفات Google إلى أماكنها على Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها: {file}
+- Arabic (other): تعذّرت إعادة {count} ملف من ملفات Google إلى أماكنها على Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها: {file}
+
+## `note.google_copy_own_file_bin`
+
+- Note: A line in the report of a restore. {file} is up to five names, separated by commas; {count} is how many there are.
+- Values: count, file
+- Fix: none
+- English (one): {count} Google file couldn't be put back in its place on Drive, and may still be in Drive's bin. Its copy on this device is an ordinary file of yours from now on, and syncs like one. If you restore the Google file on Drive yourself, Wasl saves a new copy beside the old one: {file}
+- English (other): {count} Google files couldn't be put back in their place on Drive, and may still be in Drive's bin. Their copies on this device are ordinary files of yours from now on, and sync like them. If you restore a Google file on Drive yourself, Wasl saves a new copy beside the old one: {file}
+- Arabic (zero): لم تتعذّر إعادة أي ملف Google إلى مكانه على Drive، وقد يكون ما زال في سلة محذوفات Drive. نسخته على هذا الجهاز صارت ملفًا عاديًا من ملفاتك، وتُزامَن مثلها. إذا استعدت ملف Google بنفسك على Drive، يحفظ وصل نسخة جديدة منه بجانب القديمة: {file}
+- Arabic (one): تعذّرت إعادة ملف Google واحد إلى مكانه على Drive، وقد يكون ما زال في سلة محذوفات Drive. نسخته على هذا الجهاز صارت ملفًا عاديًا من ملفاتك، وتُزامَن مثلها. إذا استعدت ملف Google بنفسك على Drive، يحفظ وصل نسخة جديدة منه بجانب القديمة: {file}
+- Arabic (two): تعذّرت إعادة ملفَي Google إلى مكانهما على Drive، وقد يكونان ما زالا في سلة محذوفات Drive. نسختاهما على هذا الجهاز صارتا ملفين عاديين من ملفاتك، وتُزامَنان مثلها. إذا استعدت ملف Google بنفسك على Drive، يحفظ وصل نسخة جديدة منه بجانب القديمة: {file}
+- Arabic (few): تعذّرت إعادة {count} ملفات Google إلى أماكنها على Drive، وقد تكون ما زالت في سلة محذوفات Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها. إذا استعدت ملف Google بنفسك على Drive، يحفظ وصل نسخة جديدة منه بجانب القديمة: {file}
+- Arabic (many): تعذّرت إعادة {count} ملفًا من ملفات Google إلى أماكنها على Drive، وقد تكون ما زالت في سلة محذوفات Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها. إذا استعدت ملف Google بنفسك على Drive، يحفظ وصل نسخة جديدة منه بجانب القديمة: {file}
+- Arabic (other): تعذّرت إعادة {count} ملف من ملفات Google إلى أماكنها على Drive، وقد تكون ما زالت في سلة محذوفات Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها. إذا استعدت ملف Google بنفسك على Drive، يحفظ وصل نسخة جديدة منه بجانب القديمة: {file}
 
 ## `note.google_copy_edited_binned`
 

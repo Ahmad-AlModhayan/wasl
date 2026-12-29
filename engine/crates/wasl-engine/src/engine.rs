@@ -9,7 +9,7 @@ use crate::executor::Executor;
 use crate::missing::Missing;
 use crate::own_exports;
 use crate::remote::Remote;
-use crate::same_name_folders::LeftOut;
+use crate::same_name_folders::{LOOKED_INTO, LeftOut};
 use crate::support::{
     CancelToken, Clock, Copies, HashCache, Phase, Progress, ProgressListener, Tracker, new_id,
 };
@@ -20,7 +20,7 @@ use std::time::Duration;
 use wasl_core::conditions::{Blocker, DeviceState, blocker};
 use wasl_core::guards::{GuardConfig, GuardInput};
 use wasl_core::identity::{adopt_drive_identity, name_key, same_name, same_name_or_under};
-use wasl_core::planner::{SIZE_LIMIT_SKIP, is_kept_export, mapped_local_rel_with, over_size_limit};
+use wasl_core::planner::{SIZE_LIMIT_SKIP, mapped_local_rel_with, over_size_limit};
 use wasl_core::{
     ErrorKind, LocalEntry, PlanInput, PlanSummary, Planner, PlannerConfig, RemoteEntry, RunStatus, SyncPlan,
 };
@@ -310,6 +310,9 @@ pub struct Engine {
     /// Each pair's file hashes, kept between runs: the sync started from a preview reuses the
     /// preview's hashes instead of reading every file again.
     hash_memos: Mutex<HashMap<String, Arc<HashCache>>>,
+    /// By pair, at which of the places Drive has two folders of one name in the next run begins to look.
+    /// The first begins anywhere, so one that ends with its process has its turn with all of them too.
+    looks_from: Mutex<HashMap<String, usize>>,
     /// Test seam: stops a run at a named point of the apply path.
     #[cfg(any(test, feature = "test-support"))]
     fault: Option<Arc<crate::fault::FaultPlan>>,
@@ -462,6 +465,7 @@ impl Engine {
             previews: Mutex::new(HashMap::new()),
             waiting: Mutex::new(Vec::new()),
             hash_memos: Mutex::new(HashMap::new()),
+            looks_from: Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "test-support"))]
             fault: None,
         }
@@ -1636,7 +1640,7 @@ impl Engine {
     }
 
     /// [`Self::log`] for a note, with the names it lists.
-    fn log_note(&self, run_id: &str, note: &Note) {
+    pub(crate) fn log_note(&self, run_id: &str, note: &Note) {
         let e = RunEvent {
             at: self.clock.now_ms(),
             level: EventLevel::Warn,
@@ -1811,6 +1815,15 @@ impl Engine {
         // The ignore rules are known after the scan; until then every synced file counts.
         let mut waiting = drive_clashes.clone();
         waiting.extend(split_unsure(&exact_dups, &synced, &listing.entries, |_, _| true).folders);
+        let look_from = {
+            let mut from = self.looks_from.lock().unwrap_or_else(|p| p.into_inner());
+            let next = from
+                .entry(pair.id.clone())
+                .or_insert_with(|| usize::try_from(self.clock.now_ms() / 1000).unwrap_or(0));
+            let now = *next;
+            *next = next.wrapping_add(LOOKED_INTO);
+            now
+        };
         let mut left_out = LeftOut::for_missing(
             remote.as_ref(),
             &root_id,
@@ -1818,6 +1831,7 @@ impl Engine {
             &listing,
             &exact_dups,
             &synced,
+            look_from,
         )
         .await?;
         waiting.extend(
@@ -1941,10 +1955,21 @@ impl Engine {
                 scan.entries.clone(),
                 remote_by_key.clone(),
             );
+            let on = pair.docs_export && pair.method.downloads();
+            let binned: HashSet<String> = if rows.values().any(own_exports::is_marked) {
+                let bin = self.store.lock().bin_entries(Some(&pair.id))?;
+                bin.into_iter()
+                    .map(|b| b.entry)
+                    .filter(|b| b.side == wasl_store::BinSide::Local && b.reason == "DELETED")
+                    .map(|b| b.key)
+                    .collect()
+            } else {
+                HashSet::new()
+            };
             tokio::task::spawn_blocking(move || {
                 (
-                    own_exports::look(&fs, &hashes, &rows, &seen),
-                    own_exports::still_here(&fs, &hashes, &rows, &seen, &there),
+                    own_exports::look(&fs, &hashes, &rows, &seen, &there, on),
+                    own_exports::still_here(&fs, &hashes, &rows, &seen, &there, &binned),
                 )
             })
             .await
@@ -1958,7 +1983,7 @@ impl Engine {
             }
             baseline.insert(row.key.clone(), row);
         }
-        for key in &exports.replaced {
+        for key in &exports.own {
             if follow_renames {
                 self.store.lock().remove_baseline(&pair.id, key)?;
             }
@@ -1984,21 +2009,6 @@ impl Engine {
             );
             let note = Note::about("note.google_copy_changed_here", &exports.edited, text);
             notes.push(note.naming_all(&exports.edited));
-        }
-        let mut kept: Vec<String> = baseline
-            .values()
-            .filter(|b| is_kept_export(b) && !remote_by_key.contains_key(&b.key))
-            .filter(|b| scan.entries.iter().any(|e| e.rel == b.local_rel))
-            .map(|b| b.local_rel.clone())
-            .collect();
-        if !kept.is_empty() {
-            own_files_first(&mut kept, |_| false);
-            let text = format!(
-                "{} copy(ies) of Google files are only on this device: the Google file is no longer in this folder on Drive. They stay as they are and aren't uploaded. To sync one as a file of your own, give it another name: {}",
-                kept.len(),
-                kept.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
-            );
-            notes.push(Note::about("note.google_copy_kept", &kept, text).naming_all(&kept));
         }
         // Exports another device brought: their key by their name here.
         let mut brought: HashMap<String, String> = HashMap::new();
@@ -2050,29 +2060,38 @@ impl Engine {
             (!own && e.rel != b.local_rel).then(|| b.clone())
         };
         let mut set_aside: Vec<(String, wasl_core::BaselineEntry)> = Vec::new();
-        {
-            // No run removes an old export of a pair that no longer exports once its Google file is gone,
-            // nor one the person kept. Its row then moves to the
-            // export's own name: the device file gets its key, and the export is still never uploaded.
-            for e in &scan.entries {
-                if let Some(b) = named_like(e, &exports_here)
-                    && (!(pair.docs_export && pair.method.downloads()) || is_kept_export(&b))
-                    && !remote_by_key.contains_key(&b.key)
-                    && !baseline.contains_key(&b.local_rel)
-                {
-                    exports_here.retain(|_, x| x.key != b.key);
-                    baseline.remove(&b.key);
-                    local_rel_by_key.remove(&b.key);
-                    let row = wasl_core::BaselineEntry {
-                        key: b.local_rel.clone(),
-                        // Not that Google file any more: a rename of it on Drive is not followed here.
-                        remote_id: None,
-                        ..b.clone()
-                    };
-                    baseline.insert(row.key.clone(), row.clone());
-                    set_aside.push((b.key, row));
-                }
+        // No run removes an old export of a pair that no longer exports once its Google file is gone. Its
+        // row then moves to the export's own name: the device file gets its key, and the export is still
+        // never uploaded. In every pair, a folder on Drive in a Google file's place gets the key too.
+        let exports_on = pair.docs_export && pair.method.downloads();
+        let in_the_way: Vec<wasl_core::BaselineEntry> = scan
+            .entries
+            .iter()
+            .filter(|_| !exports_on)
+            .filter_map(|e| named_like(e, &exports_here))
+            .filter(|b| !remote_by_key.contains_key(&b.key))
+            .chain(
+                exports_here
+                    .values()
+                    .filter(|b| remote_by_key.get(&b.key).is_some_and(|r| r.is_dir))
+                    .cloned(),
+            )
+            .collect();
+        for b in in_the_way {
+            if !baseline.contains_key(&b.key) || baseline.contains_key(&b.local_rel) {
+                continue;
             }
+            exports_here.retain(|_, x| x.key != b.key);
+            baseline.remove(&b.key);
+            local_rel_by_key.remove(&b.key);
+            let row = wasl_core::BaselineEntry {
+                key: b.local_rel.clone(),
+                // Not that Google file any more: a rename of it on Drive is not followed here.
+                remote_id: None,
+                ..b.clone()
+            };
+            baseline.insert(row.key.clone(), row.clone());
+            set_aside.push((b.key, row));
         }
         let mut held_folders: Vec<String> = Vec::new();
         for e in scan.entries {
@@ -2120,6 +2139,14 @@ impl Engine {
             taken,
             asked,
         };
+        // One that can't be read stays as it is on both sides this time, and is named.
+        let unread: HashSet<String> = exports.unread.iter().map(|(k, ..)| k.clone()).collect();
+        if !unread.is_empty() {
+            input = input.without_ignored(|k, _| unread.contains(k));
+            input
+                .taken
+                .extend(exports.unread.iter().map(|(_, rel, _)| rel.clone()));
+        }
         for folder in &held_folders {
             wasl_core::identity::hold_inside(&mut input, folder);
         }
@@ -2161,6 +2188,7 @@ impl Engine {
                     &listing,
                     &split.rest,
                     &unknown,
+                    look_from,
                 )
                 .await?;
             for place in places {
@@ -2416,7 +2444,8 @@ impl Engine {
             .await
             .map_err(|e| EngineError::Other(e.to_string()))??
         };
-        let (plan, compared, unreadable, vanished, input) = plan;
+        let (plan, compared, mut unreadable, vanished, input) = plan;
+        unreadable.extend(exports.unread.into_iter().map(|(_, rel, why)| (rel, why)));
         copies.only(
             &plan
                 .actions

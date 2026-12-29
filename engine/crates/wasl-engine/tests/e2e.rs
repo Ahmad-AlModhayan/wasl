@@ -5069,29 +5069,191 @@ async fn a_real_file_restored_onto_an_exports_place_stays_and_syncs() {
     }
 }
 
-/// More places with two folders of one name than one run looks into: nothing goes from any of them (#82).
+/// More places with two folders of one name than one run looks into: nothing goes from any of them
+/// before Wasl looked, and each has its turn. A file that is in neither folder on Drive goes, as in any
+/// mirror (#82).
 #[tokio::test]
-async fn a_mirror_with_many_folders_of_one_name_removes_nothing_it_did_not_look_for() {
-    let w = World::with(|p| p.method = SyncMode::DownloadMirror, None);
-    for i in 0..23 {
-        w.put_drive(&format!("X{i}/new.txt"), "new");
-        w.put_drive(&format!("D{i}/d.txt"), "d");
-        assert!(w.drive.move_path(&format!("Sync/X{i}"), &format!("Sync/D{i}")));
-        // In the last ones nothing on Drive has the file here: they wait all the same.
-        w.write(&format!("D{i}/new.txt"), "new");
+async fn a_mirror_with_many_folders_of_one_name_looks_into_each_in_turn() {
+    for many in [21, 45] {
+        let w = World::with(|p| p.method = SyncMode::DownloadMirror, None);
+        for i in 0..many {
+            w.put_drive(&format!("D{i:02}/d.txt"), "d");
+        }
+        assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+        for i in 0..many {
+            let (taken, listed) = (format!("Sync/X{i:02}"), format!("Sync/D{i:02}"));
+            w.drive.put_file(&format!("{taken}/new.txt"), b"new");
+            // The one synced here stays the newer one, so the listed one.
+            assert!(w.drive.restore(&w.drive.id_of(&listed).unwrap(), true));
+            assert!(w.drive.move_path(&taken, &listed));
+            // The last file here is in neither.
+            let name = if i == many - 1 { "alone" } else { "new" };
+            w.write(&format!("D{i:02}/{name}.txt"), "new");
+        }
+        let alone = format!("D{:02}/alone.txt", many - 1);
+        let mut went = None;
+        for run in 0..4 {
+            let calls = w.drive.calls("List");
+            let r = w.sync_from_preview().await;
+            assert_eq!(RunStatus::Success, r.status, "{many}: {:?}", r.message);
+            assert!(w.drive.calls("List") - calls <= 41, "{many}");
+            for i in 0..many - 1 {
+                assert!(
+                    w.read(&format!("D{i:02}/new.txt")).is_some(),
+                    "{many}, {run}: {i}"
+                );
+            }
+            if went.is_none() && w.read(&alone).is_none() {
+                went = Some(run);
+            }
+        }
+        assert!(went.is_some(), "{many}: the last place never had its turn");
     }
-    let calls = w.drive.calls("List");
-    let r = w.sync_from_preview().await;
-    assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
-    assert_eq!(23, w.local_files().len());
-    assert!(
-        said(&w, &r).contains("23 folder(s) weren't synced"),
-        "{}",
-        said(&w, &r)
+}
+
+/// An export edited here whose Google Doc goes, or makes way for something else on Drive: the edit is in
+/// no other place, so it stays as a file of the person's own and syncs. With exports off a real file with
+/// its name does the same.
+#[tokio::test]
+async fn an_edited_export_never_goes_with_its_google_doc() {
+    for exports in [true, false] {
+        for case in ["trashed", "renamed", "a file", "a folder", "its real name"] {
+            let at = format!("exports: {exports}, {case}");
+            let w = World::new();
+            w.write("other.txt", "o");
+            w.drive.put_google_doc("Sync/Report", GOOGLE_DOC);
+            assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+            w.set_pair(|p| p.docs_export = exports);
+            w.write("Report.docx", "edited here");
+            match case {
+                "renamed" => assert!(w.drive.move_path("Sync/Report", "Sync/Minutes")),
+                "its real name" if exports => continue, // Named in the run, and in the bin.
+                "its real name" => drop(w.put_drive("Report.docx", "from Drive")),
+                _ => assert!(w.drive.trash_path("Sync/Report")),
+            }
+            match case {
+                "a file" => drop(w.put_drive("Report", "from Drive")),
+                "a folder" => drop(w.put_drive("Report/in.txt", "from Drive")),
+                _ => {}
+            }
+            for _ in 0..3 {
+                let r = w.sync().await;
+                assert_eq!(RunStatus::Success, r.status, "{at}: {:?}", r.message);
+                for files in [w.local_files(), w.drive_files()] {
+                    assert!(files.values().any(|c| c == "edited here"), "{at}: {files:?}");
+                }
+            }
+            let mut drive = w.drive_files();
+            drive.retain(|_, c| c == "from Drive");
+            assert_eq!(
+                usize::from(!["trashed", "renamed"].contains(&case)),
+                drive.len(),
+                "{at}"
+            );
+            for (name, content) in drive {
+                assert_eq!(Some(content), w.read(&name), "{at}");
+            }
+        }
+    }
+}
+
+/// An untouched export goes with its Google Doc, also when a folder on Drive takes the Doc's title: it is
+/// not a file of its own then, and the folder comes down.
+#[tokio::test]
+async fn a_folder_in_a_google_docs_place_comes_down_and_the_export_goes() {
+    let w = World::new();
+    w.write("other.txt", "o");
+    w.drive.put_google_doc("Sync/Report", GOOGLE_DOC);
+    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+    assert!(w.drive.trash_path("Sync/Report"));
+    w.put_drive("Report/in.txt", "in");
+    for _ in 0..2 {
+        let r = w.sync().await;
+        assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+        let all = map(&[("Report/in.txt", "in"), ("other.txt", "o")]);
+        assert_eq!(all, w.local_files());
+        assert_eq!(all, w.drive_files());
+    }
+}
+
+/// An export that is not as it was recorded and can't be read, its Google Doc gone: nothing tells whether
+/// it was edited, so it stays and is named until it can be read.
+#[tokio::test]
+async fn an_export_that_cannot_be_read_does_not_go_with_its_google_doc() {
+    let w = World::new();
+    w.write("other.txt", "o");
+    w.drive.put_google_doc("Sync/Report", GOOGLE_DOC);
+    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+    let opens = Arc::new(SlowOpens::default());
+    *w.env.slow_opens.lock().unwrap() = Some(opens.clone());
+    w.write("Report.docx", "edited here");
+    *opens.denied.lock().unwrap() = vec!["Report.docx".into()];
+    assert!(w.drive.trash_path("Sync/Report"));
+    let r = w.sync().await;
+    assert_eq!(RunStatus::Partial, r.status, "{:?}", r.message);
+    assert!(said(&w, &r).contains("Report.docx"), "{}", said(&w, &r));
+    assert_eq!(Some("edited here".to_owned()), w.read("Report.docx"));
+    opens.denied.lock().unwrap().clear();
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert_eq!(
+        Some("edited here"),
+        w.drive_files().get("Report.docx").map(String::as_str)
     );
-    assert!(
-        w.drive.calls("List") - calls <= 21,
-        "{}",
-        w.drive.calls("List") - calls
-    );
+}
+
+/// A real file can't go back to its place because the export there is open in another program, or the bin
+/// gives nothing back: the export is still an export, and is not uploaded (#84).
+#[tokio::test]
+async fn a_restore_that_fails_never_turns_an_export_into_a_file() {
+    for way in ["bin", "version"] {
+        for stuck in [true, false] {
+            let at = format!("{way}, the export is stuck: {stuck}");
+            let w = World::new();
+            w.write("other.txt", "o");
+            w.write("Notes.docx", "mine");
+            assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+            assert!(w.drive.trash_path("Sync/Notes.docx"));
+            assert_eq!(RunStatus::Success, w.sync().await.status);
+            w.drive.put_google_doc("Sync/Notes", GOOGLE_DOC);
+            assert_eq!(RunStatus::Success, w.sync().await.status);
+            let versions = w.engine.store().lock().bin_versions(&w.pair_id, "Notes.docx");
+            let id = versions.unwrap()[0].entry.id.clone();
+            let opens = Arc::new(SlowOpens::default());
+            *if stuck { &opens.stuck } else { &opens.no_way_back }
+                .lock()
+                .unwrap() = vec!["Notes.docx".into()];
+            *w.env.slow_opens.lock().unwrap() = Some(opens);
+            if way == "bin" {
+                let r = w
+                    .engine
+                    .restore_bin_entries(std::slice::from_ref(&id))
+                    .await
+                    .unwrap();
+                assert_eq!(1, r.failed.len(), "{at}");
+            } else {
+                let version = VersionRef::Local {
+                    bin_entry_id: id.clone(),
+                };
+                let r = w.engine.restore_version(&w.pair_id, "Notes.docx", &version).await;
+                assert!(r.is_err(), "{at}");
+            }
+            *w.env.slow_opens.lock().unwrap() = None;
+            for _ in 0..2 {
+                let r = w.sync().await;
+                assert_eq!(RunStatus::Success, r.status, "{at}: {:?}", r.message);
+                let mut drive = w.drive_files();
+                assert!(drive.remove("Notes").is_some(), "{at}");
+                assert_eq!(map(&[("other.txt", "o")]), drive, "{at}");
+                assert!(
+                    w.read("Notes.docx").is_some_and(|c| c.starts_with("export of")),
+                    "{at}"
+                );
+            }
+            // The file is still in the bin, and comes back once it can.
+            let r = w.engine.restore_bin_entries(&[id]).await.unwrap();
+            assert!(r.failed.is_empty(), "{at}: {r:?}");
+            assert_eq!(RunStatus::Success, w.sync().await.status, "{at}");
+            assert_eq!(Some("mine".to_owned()), w.read("Notes.docx"), "{at}");
+        }
+    }
 }
