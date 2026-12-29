@@ -315,6 +315,34 @@ would empty a folder that was synced before, asks once before it does. The limit
   replace the text of every file. The files go to this device's bin either way.
 - **Preview** judges in the same way and shows the same stop.
 
+### 4.2 What the history says about a sync between devices
+
+A run between devices leaves a row in the history when it met another device or found something
+changed here (not for a folder that is also on Drive: its row comes from its Drive run, which lists
+what it uploads and downloads). The row's counts are `RunStats`; the files behind them are the run's
+events, one for each file, with level `INFO`:
+
+| `action` | The file | `key` | `moved_from` |
+|---|---|---|---|
+| `ADDED` | is new here | its path | |
+| `CHANGED` | has other content, or was sent back after another device deleted it | its path | |
+| `MOVED` | has another path | the new path | the old path |
+| `REMOVED` | is gone | the path it had | |
+
+- `from_device` is the name of the device the change was fetched from, and is missing for a change made
+  on this device. With three devices it is the one that passed the change on, which may not be where the
+  file was edited.
+- A file that changed in two rounds of one run is one event with what is true at the end. One that came
+  and went within the run is none.
+- Folders are only counted, in `folders` and `changed_here`.
+- A file moved on another device to a really different name arrives as a new file and a deletion, so it is
+  an `ADDED` and a `REMOVED`, as in the counts. Only a change of case or accents is a `MOVED` there.
+- A file kept twice has its `KEPT_BOTH` event and no other.
+- The first look at a folder lists nothing. Files the first sync brings are `ADDED`.
+- At most 2,000 files are listed for a run; `RunStats.files_unlisted` says how many more there were. The
+  events go with their run when the history is cleaned up, and their names are never in the log file or
+  the diagnostics report.
+
 ## 5. Chunked transfer (`wasl-chunk`)
 
 Files are cut with FastCDC in two tiers (COMPRESSION.md §3.1): up to 16 MiB with min 16 KiB,

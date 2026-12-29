@@ -441,6 +441,8 @@ impl Executor {
             detail,
             bytes,
             words: None,
+            from_device: None,
+            moved_from: None,
         });
     }
 

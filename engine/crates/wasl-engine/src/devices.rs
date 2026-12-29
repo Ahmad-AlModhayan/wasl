@@ -22,8 +22,8 @@ use wasl_chunk::{ChunkList, ChunkLocation, ChunkParams, ChunkSource, Hash, plan_
 use wasl_core::guards::{self, Stop};
 use wasl_core::names::{NameRules, to_local_name_with};
 use wasl_core::nway::{
-    ConflictMode, Index, IndexEntry, Scanned, Step, Version, conflict_key, is_racy, numbered_conflict_key,
-    plan_with,
+    ConflictMode, Index, IndexEntry, ScanChanges, Scanned, Step, Version, conflict_key, is_racy,
+    numbered_conflict_key, plan_with,
 };
 use wasl_core::vv::{Causality, ShortId, VersionVector};
 use wasl_core::{Action, LocalEntry, PlanSummary, RemoteEntry, SyncPlan};
@@ -41,6 +41,7 @@ use crate::apply::{Apply, remove_folder};
 use crate::device_runs::{DeviceRun, DeviceRuns};
 use crate::engine::{Preview, PreviewWatch};
 use crate::error::{EngineError, Result};
+use crate::file_list::FileList;
 use crate::support::{CancelToken, Clock, Phase, SystemClock, new_id};
 use futures_util::StreamExt;
 
@@ -75,6 +76,8 @@ pub struct ScanReport {
     /// Of those, what was changed on this device since the last scan, a move once
     /// ([`wasl_store::RunStats::changed_here`]): nothing at the first look at the folder.
     pub changed_here: usize,
+    /// The files among those.
+    pub files: FileList,
     pub moves: usize,
     pub hashed: usize,
     /// Entries of the folder the ignore rules left out ([`wasl_store::RunStats::ignored`]).
@@ -168,6 +171,10 @@ pub struct PullReport {
     pub kept: usize,
     /// Files the peer deleted that are newer here now, because the person wanted them back.
     pub restored: usize,
+    /// The files that became others here because of the peer.
+    pub files: FileList,
+    /// The files of `restored`: a version made here, for the others to get back.
+    pub sent_back: FileList,
     /// Why its deletions wait for an answer.
     pub stop: Option<Stop>,
 }
@@ -730,6 +737,7 @@ impl DeviceSync {
             // What Wasl put aside for a conflict is counted as that, not as a change made here.
             let mine = changes.changed.iter().filter(|k| !aside_for.contains(*k));
             let changed_here = mine.count().saturating_sub(changes.moves.len());
+            let files = files_changed_here(&index, &changes, &aside_for);
             let before = now - TOMBSTONE_RETENTION_MS;
             let mut pruned: Vec<String> = index
                 .entries
@@ -756,6 +764,7 @@ impl DeviceSync {
                 // Saved by every scan: without it this is the first, and what it found was there.
                 if before.is_some() {
                     report.changed_here = changed_here;
+                    report.files = files;
                 }
                 let read_again = back || restoring || before.is_some_and(|b| b != rules_now);
                 let note = (rules_key.as_str(), rules_now.as_str());
@@ -1792,6 +1801,10 @@ impl DeviceSync {
                     !wanted
                 });
                 report.restored = judged.said.len();
+                for k in &judged.said {
+                    let size = index.get(k).map_or(0, |v| v.size);
+                    report.sent_back.changed(k, size);
+                }
             }
             None => {}
         }
@@ -2769,6 +2782,9 @@ impl DeviceSync {
             } else {
                 record(index, from, tomb, 0, 0);
                 report.renamed += 1;
+                if !e.version.is_dir {
+                    report.files.moved(from, dest, e.version.size);
+                }
             }
             self.copy_chunks(from, dest);
             changed.extend([from.clone(), dest.clone()]);
@@ -2834,7 +2850,8 @@ impl DeviceSync {
         report: &mut PullReport,
     ) -> Result<bool> {
         let (rel, apply) = (self.lp(key), self.apply_for(index, &[key]));
-        let removed = match index.get(key).is_some_and(|v| v.is_dir) {
+        let is_dir = index.get(key).is_some_and(|v| v.is_dir);
+        let removed = match is_dir {
             true => apply.remove_empty_dir(&rel).await?,
             false => apply.delete(key, &rel, "DELETED").await?,
         };
@@ -2843,6 +2860,9 @@ impl DeviceSync {
             record(index, key, gone.clone(), 0, 0);
             report.taken += 1;
             report.deleted += 1;
+            if !is_dir {
+                report.files.removed(key);
+            }
         }
         Ok(removed)
     }
@@ -2922,6 +2942,7 @@ impl DeviceSync {
             apply.check_name(&rel).map_err(later)?;
         }
         if v.deleted {
+            let was_file = exists.as_ref().is_some_and(|d| !d.is_dir);
             match exists {
                 Some(d) if d.is_dir => {
                     // Only an empty folder goes; anything left in it keeps it.
@@ -2944,6 +2965,9 @@ impl DeviceSync {
             record(index, key, v.clone(), 0, 0);
             report.taken += 1;
             report.deleted += 1;
+            if was_file {
+                report.files.removed(key);
+            }
             return Ok(());
         }
         if v.is_dir {
@@ -2959,7 +2983,10 @@ impl DeviceSync {
             bring_back_folders(index, key);
             record(index, key, v.clone(), 0, 0);
             report.taken += 1;
-            report.folders += usize::from(!exists.is_some_and(|d| d.is_dir));
+            report.folders += usize::from(!exists.as_ref().is_some_and(|d| d.is_dir));
+            if exists.is_some_and(|d| !d.is_dir) {
+                report.files.removed(key);
+            }
             return Ok(());
         }
         let blake3 = v.hash.as_deref().and_then(parse_hash).ok_or(Deferred::Never)?;
@@ -3016,6 +3043,10 @@ impl DeviceSync {
         record_file(index, key, v.clone(), &installed, since);
         report.taken += 1;
         report.received += 1;
+        match exists {
+            Some(d) if !d.is_dir => report.files.changed(key, v.size),
+            _ => report.files.added(key, v.size),
+        }
         Ok(())
     }
 
@@ -3352,6 +3383,7 @@ impl DeviceSync {
                 let mut gone = local.version;
                 gone.deleted = true;
                 record(index, key, gone, 0, 0);
+                report.files.removed(key);
                 changed.push(copy.to_owned());
             }
             (_, Some(d)) if !d.is_dir => {
@@ -3365,6 +3397,7 @@ impl DeviceSync {
                 let mut gone = local.version;
                 gone.deleted = true;
                 record(index, key, gone, 0, 0);
+                report.files.removed(key);
             }
             _ => return Ok(false),
         }
@@ -3607,6 +3640,35 @@ fn new_participant(s: &Store, device: DeviceId, now_ms: i64) -> Result<(ShortId,
     h.update(&start.to_be_bytes());
     let id = *h.finalize().as_bytes();
     Ok((ShortId::from_be_bytes(std::array::from_fn(|i| id[i])), start))
+}
+
+/// The files among what a scan found changed, as [`ScanReport::changed_here`] counts them: what Wasl put
+/// aside for a conflict (`aside`) is none of them.
+fn files_changed_here(index: &Index, changes: &ScanChanges, aside: &HashSet<String>) -> FileList {
+    let mut files = FileList::default();
+    let size = |key: &str| {
+        let v = index.get(key).filter(|v| !v.deleted && !v.is_dir)?;
+        Some(v.size)
+    };
+    let mut moved: HashSet<&str> = HashSet::new();
+    for (from, to) in &changes.moves {
+        moved.extend([from.as_str(), to.as_str()]);
+        if !aside.contains(from) && !aside.contains(to) {
+            files.moved(from, to, size(to).unwrap_or(0));
+        }
+    }
+    for key in &changes.changed {
+        if moved.contains(key.as_str()) || aside.contains(key) {
+            continue;
+        }
+        match (size(key), changes.were_files.contains(key)) {
+            (Some(bytes), true) => files.changed(key, bytes),
+            (Some(bytes), false) => files.added(key, bytes),
+            (None, true) => files.removed(key),
+            (None, false) => {} // A folder.
+        }
+    }
+    files
 }
 
 /// Changes whenever the rules of the pair do: its own settings, or a rule file in its folder.

@@ -84,6 +84,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0019_other_parents.sql"),
     include_str!("../migrations/0020_between_devices.sql"),
     include_str!("../migrations/0021_bin_outlives_folder.sql"),
+    include_str!("../migrations/0022_run_files.sql"),
 ];
 
 /// Schema versions whose migration rebuilds a table other tables point at. SQLite's way: foreign
@@ -575,6 +576,36 @@ mod tests {
             0,
             one("SELECT COUNT(*) FROM device_held") + one("SELECT COUNT(*) FROM device_holds")
         );
+    }
+
+    /// The schema before runs between devices listed their files (#211).
+    const BEFORE_RUN_FILES: usize = 21;
+
+    #[test]
+    fn events_from_before_files_were_listed_read_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let old = Store::open_with(&path, &MIGRATIONS[..BEFORE_RUN_FILES]).unwrap();
+            old.conn
+                .execute_batch(
+                    "INSERT INTO pairs (id, name, local_root, route, reach, method, conflict_policy)
+                     VALUES ('p', 'Photos', 'C:/x', 'devices', 'lan', 'two_way', 'keep_both');
+                     INSERT INTO runs (id, pair_id, trigger, status, stats_json, started_at)
+                     VALUES ('r', 'p', 'manual', 'SUCCESS', '{\"downloaded\":1}', 5);
+                     INSERT INTO run_events (run_id, seq, level, key, message, at, action, bytes)
+                     VALUES ('r', 1, 'WARN', 'a.txt', 'm', 5, 'KEPT_BOTH', 0);",
+                )
+                .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        let events = s.run_events("r").unwrap();
+        assert_eq!(1, events.len());
+        assert_eq!(
+            (None, None),
+            (events[0].from_device.clone(), events[0].moved_from.clone())
+        );
+        assert_eq!(0, s.run("r").unwrap().unwrap().stats.files_unlisted);
     }
 
     /// A database at schema 2 holding one row, closed (so the file is all of it).

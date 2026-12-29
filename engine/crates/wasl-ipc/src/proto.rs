@@ -384,6 +384,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         notable: bool,
     },
+    /// A run's log, in order: for a sync between devices also each file it changed, up to a limit
+    /// ([`wasl_proto::RunStats::files_unlisted`] says how many more).
     RunEvents {
         run_id: String,
     },

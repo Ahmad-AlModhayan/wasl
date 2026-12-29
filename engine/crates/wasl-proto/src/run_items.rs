@@ -148,7 +148,22 @@ mod tests {
             detail: None,
             bytes: 0,
             words: None,
+            from_device: None,
+            moved_from: None,
         }
+    }
+
+    #[test]
+    fn an_event_of_an_older_service_has_no_device_and_no_old_place() {
+        let old =
+            r#"{"at":1,"level":"Info","action":"ADDED","key":"a","message":"m","detail":null,"bytes":0}"#;
+        let e: RunEvent = serde_json::from_str(old).unwrap();
+        assert_eq!((None, None), (e.from_device.clone(), e.moved_from.clone()));
+        let said = serde_json::to_string(&e).unwrap();
+        assert!(
+            !said.contains("from_device") && !said.contains("moved_from"),
+            "{said}"
+        );
     }
 
     fn events() -> Vec<RunEvent> {

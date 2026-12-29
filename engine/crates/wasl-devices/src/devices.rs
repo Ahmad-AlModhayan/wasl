@@ -43,6 +43,7 @@ use wasl_engine::{
     CONDITIONS_MESSAGE, Clock, DeletionReview, DeviceService, DeviceSync, Discovery, EngineError, Phase,
     Preview, PreviewWatch, RunOutcome, Standing, SystemClock, Trigger,
 };
+use wasl_engine::{FileAction, FileList};
 use wasl_fs::LocalFs;
 use wasl_net::compress;
 use wasl_net::discover::Token;
@@ -447,6 +448,17 @@ struct Retry {
     at: tokio::time::Instant,
 }
 
+/// A file's line in English, for an app that doesn't know its action.
+fn file_message(f: &wasl_engine::FileRow) -> String {
+    match (f.action, &f.moved_from) {
+        (FileAction::Moved, Some(from)) => format!("Moved from {from}"),
+        (FileAction::Moved, None) => "Moved".into(),
+        (FileAction::Added, _) => "Added".into(),
+        (FileAction::Changed, _) => "Changed".into(),
+        (FileAction::Removed, _) => "Removed".into(),
+    }
+}
+
 /// What the rounds of a run did, and what is still to do when one ends.
 #[derive(Default)]
 struct Rest {
@@ -459,6 +471,8 @@ struct Rest {
     renamed: usize,
     folders: usize,
     changed_here: usize,
+    /// The files behind those counts.
+    files: FileList,
     /// The devices it synced with, and those it couldn't, with why: until a later round can.
     synced_with: HashSet<DeviceId>,
     failed: BTreeMap<DeviceId, (ErrorKind, String)>,
@@ -486,8 +500,10 @@ struct Rest {
 }
 
 impl Rest {
-    /// Adds what a pull did.
-    fn count(&mut self, r: &wasl_engine::PullReport) {
+    /// Adds what a pull from `device` did.
+    fn count(&mut self, r: &wasl_engine::PullReport, device: &str) {
+        self.files.absorb(&r.sent_back, None);
+        self.files.absorb(&r.files, Some(device));
         self.taken += r.taken + r.conflicts;
         self.summary.downloads += r.received as u32;
         self.summary.download_bytes += r.bytes_fetched;
@@ -3097,6 +3113,7 @@ impl Devices {
         stats.folders = count(rest.folders);
         stats.changed_here = count(rest.changed_here);
         stats.waiting = count(rest.waiting());
+        stats.files_unlisted = count(rest.files.unlisted());
         let began = now - i64::try_from(took.as_millis()).unwrap_or(0);
         if s.start_run(&run_id, &pair.id, trigger.as_str(), began).is_ok() {
             let left_out = rest.clashes.iter().take(MAX_CLASH_EVENTS).map(|name| RunEvent {
@@ -3108,7 +3125,15 @@ impl Devices {
                 detail: None,
                 bytes: 0,
                 words: None,
+                from_device: None,
+                moved_from: None,
             });
+            let kept: HashSet<&str> = rest
+                .kept_both
+                .iter()
+                .take(MAX_CLASH_EVENTS)
+                .map(String::as_str)
+                .collect();
             let kept_both = rest.kept_both.iter().take(MAX_CLASH_EVENTS).map(|key| RunEvent {
                 at: now,
                 level: EventLevel::Warn,
@@ -3118,8 +3143,25 @@ impl Devices {
                 detail: None,
                 bytes: 0,
                 words: None,
+                from_device: None,
+                moved_from: None,
             });
-            let _ = s.append_events(&run_id, &left_out.chain(kept_both).collect::<Vec<_>>());
+            // A file kept twice has its line already.
+            let files = rest.files.rows().filter(|(key, _)| !kept.contains(key));
+            let files = files.map(|(key, f)| RunEvent {
+                at: now,
+                level: EventLevel::Info,
+                action: f.action.as_str().into(),
+                key: Some(key.to_owned()),
+                message: file_message(f),
+                detail: None,
+                bytes: f.bytes,
+                words: None,
+                from_device: f.from_device.clone(),
+                moved_from: f.moved_from.clone(),
+            });
+            let events: Vec<RunEvent> = left_out.chain(kept_both).chain(files).collect();
+            let _ = s.append_events(&run_id, &events);
             let failure = outcome.error_kind.filter(|_| outcome.status == RunStatus::Failed);
             let _ = s.finish_run_with_kind(
                 &run_id,
@@ -3579,6 +3621,7 @@ impl Devices {
         // With Drive too, what changed here is its Drive run's to report, as uploaded or deleted.
         if pair.route == wasl_core::Route::Devices {
             rest.changed_here += scan.changed_here;
+            rest.files.absorb(&scan.files, None);
         }
         let unread = scan.unread_notes();
         rest.waits |= !unread.is_empty();
@@ -3642,12 +3685,14 @@ impl Devices {
                     continue;
                 }
             }
+            // As it is called now: it may be removed while its files come.
+            let name = self.names_of(&[peer]).device.unwrap_or_default();
             let pulled = sync.pull(link).await;
             if run.is_stopped() {
                 rest.lacks |= match pulled {
                     Ok(r) => {
                         rest.synced_with.insert(peer);
-                        rest.count(&r);
+                        rest.count(&r, &name);
                         r.stopped || r.truncated || r.deferred > r.held
                     }
                     Err(_) => true,
@@ -3697,7 +3742,7 @@ impl Devices {
                         r.later.clear();
                         r.open_here.clear();
                     }
-                    rest.count(&r);
+                    rest.count(&r, &name);
                     rest.open_here.insert(peer, r.open_here);
                     rest.moved |= moved;
                     rest.waits |= r.deferred > r.held;

@@ -1614,6 +1614,8 @@ impl Engine {
             detail: None,
             bytes: 0,
             words: None,
+            from_device: None,
+            moved_from: None,
         };
         let _ = self.store.lock().append_events(run_id, &[e]);
     }
@@ -1629,6 +1631,8 @@ impl Engine {
             detail: note.words.details.clone(),
             bytes: 0,
             words: None,
+            from_device: None,
+            moved_from: None,
         };
         let _ = self.store.lock().append_events(run_id, &[e]);
     }
@@ -1644,6 +1648,8 @@ impl Engine {
             detail: None,
             bytes: 0,
             words: None,
+            from_device: None,
+            moved_from: None,
         };
         let _ = self.store.lock().append_events(run_id, &[e]);
     }
