@@ -200,6 +200,16 @@ fn err(kind: ErrorKind, message: impl Into<String>) -> RemoteError {
     RemoteError::new(kind, message)
 }
 
+/// The keychain can't be read this time: not the same as a vault that is locked.
+fn keys_unreadable(why: String) -> RemoteError {
+    RemoteError::refused(
+        ErrorKind::Network,
+        "vault.keys_unreadable",
+        Values::default(),
+        wasl_drive::DriveError::VaultKeysUnavailable(why).to_string(),
+    )
+}
+
 /// The setting naming the vault an upgrade copies into the vault `new_id` (written when the
 /// upgrade makes it): only that upgrade may resume into it.
 fn upgraded_from_key(new_id: &str) -> String {
@@ -832,13 +842,14 @@ impl Vaults {
                 "The upgraded vault needs a new Drive folder, not the vault's own.",
             ));
         }
-        let old = self.keys(id).map_err(|_| {
-            RemoteError::refused(
+        let old = self.keys(id).map_err(|why| match why {
+            NoKeys::Unavailable(why) => keys_unreadable(why),
+            _ => RemoteError::refused(
                 ErrorKind::Locked,
                 "vault.unlock_first",
                 Values::default().folder(&record.name),
                 format!("Unlock {} on this computer before upgrading it.", record.name),
-            )
+            ),
         })?;
         if matches!(&old, Keys::V2 { manifest, .. } if manifest.format() == Format::LATEST) {
             return Err(RemoteError::refused(
@@ -1064,12 +1075,7 @@ impl Vaults {
                     "The vault's keys on this computer can't be used ({why}). Lock the vault and unlock it again."
                 ),
             )),
-            Err(NoKeys::Unavailable(why)) => Err(RemoteError::refused(
-                ErrorKind::Network,
-                "vault.keys_unreadable",
-                Values::default(),
-                wasl_drive::DriveError::VaultKeysUnavailable(why).to_string(),
-            )),
+            Err(NoKeys::Unavailable(why)) => Err(keys_unreadable(why)),
         }
     }
 }

@@ -1261,3 +1261,22 @@ async fn a_v1_vault_is_upgraded_into_a_new_folder_and_the_old_one_is_left_alone(
         .unwrap_err();
     assert_eq!(ErrorKind::Invalid, e.kind);
 }
+
+/// A keychain that can't be read is not a locked vault: an upgrade says what happened (#194).
+#[tokio::test]
+async fn an_upgrade_says_that_the_keychain_could_not_be_read() {
+    let s = setup();
+    let (keychain, info) = vault_in_a_failing_keychain(&s).await;
+    let vaults = Vaults::new(s.store.clone(), keychain.clone(), s.dir.path().join("t3"));
+    keychain.failing.store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = vaults
+        .upgrade(s.drive.clone(), &info.id, s.folder("New"), Passphrase::new(PASS))
+        .await
+        .unwrap_err();
+    assert_eq!("vault.keys_unreadable", refused.entry.unwrap().key);
+    // A run stored before the sentence changed still reads as this.
+    let before = "The system's keychain couldn't be read just now, so this vault's keys can't be used. \
+                  Wasl tries again later.";
+    let read_as = wasl_proto::words::classify(wasl_proto::ErrorKind::Network, before);
+    assert_eq!("vault.keys_unreadable", read_as);
+}
