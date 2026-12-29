@@ -590,6 +590,26 @@ fn kept_key(pair_id: &str) -> String {
     format!("kept_yes:{pair_id}")
 }
 
+/// The folder doesn't sync with Drive any more: the files whose yes still waited for that are asked about
+/// for the devices, however few they are.
+pub(crate) fn ask_here_instead_of_drive(conn: &Connection, pair_id: &str) -> Result<()> {
+    if !conn
+        .prepare_cached("SELECT 1 FROM settings WHERE key = ?1")?
+        .exists([kept_key(pair_id)])?
+    {
+        return Ok(());
+    }
+    let keys: Vec<String> = held(conn, pair_id, DRIVE, ANSWERED)?.into_iter().collect();
+    leave_out(conn, pair_id, &keys)?;
+    put_held(conn, pair_id, HERE, &keys, ASKED)?;
+    let mut holds = load(conn, pair_id)?;
+    if holds.here_answer.is_some() && held(conn, pair_id, HERE, ANSWERED)?.is_empty() {
+        holds.here_answer = None;
+        save(conn, pair_id, &holds)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn forget_kept_yes(conn: &Connection, pair_id: &str) -> Result<()> {
     if conn.execute("DELETE FROM settings WHERE key = ?1", [kept_key(pair_id)])? > 0 {
         forget(conn, pair_id, DRIVE, ANSWERED)?;
