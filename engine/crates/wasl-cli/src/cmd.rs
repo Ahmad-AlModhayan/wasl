@@ -2704,7 +2704,8 @@ struct HistoryRun {
 
 /// How a run ended, in the catalogue's words: a failed or partial one says why (the engine's own
 /// words when its folder status kept them, else the cause the history holds), a stopped one says it
-/// waits for the person. The rest need no sentence; their result column says it.
+/// waits for the person. A skipped one whose message is one the catalogue knows says why it did not
+/// start. The rest need no sentence; their result column says it.
 fn run_words(
     r: &wasl_proto::RunRecord,
     folder: &str,
@@ -2730,6 +2731,8 @@ fn run_words(
             &Values::default().folder(folder),
             None,
         )),
+        RunStatus::Skipped => wasl_proto::words::not_started_key(raw)
+            .map(|key| words::say_quiet(key, &Values::default().folder(folder), Some(raw))),
         _ => None,
     }
 }

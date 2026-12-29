@@ -3824,3 +3824,26 @@ async fn the_bin_is_filtered_by_a_removed_folder() {
     let r = wasl(d.dir.path(), "en", &["bin", "list", "nothing"]).await;
     assert_eq!(4, r.code, "{}", r.stderr);
 }
+
+/// A run that was skipped because no device was connected says so in the list, not only in JSON
+/// (#194).
+#[tokio::test(flavor = "multi_thread")]
+async fn history_says_why_a_run_did_not_start() {
+    let d = start();
+    *d.fake.run_history.lock().unwrap() = vec![wasl_proto::RunRecord {
+        id: "s1".into(),
+        pair_id: WORK.into(),
+        trigger: "manual".into(),
+        status: RunStatus::Skipped,
+        stats: Default::default(),
+        message: Some(wasl_proto::NO_PEER.into()),
+        words: None,
+        error_kind: None,
+        started_at: 1_790_000_000_000,
+        ended_at: Some(1_790_000_000_001),
+    }];
+    let r = wasl(d.dir.path(), "en", &["history"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    let says = "None of the devices Work syncs with is connected now.";
+    assert!(r.stdout.contains(says), "{}", r.stdout);
+}
