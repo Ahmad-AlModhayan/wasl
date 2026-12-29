@@ -208,7 +208,8 @@ impl Store {
 
     /// [`Store::runs`] without the checks that changed nothing: a run the person didn't start (not
     /// a sync, a preview or a restore of theirs) that ended as success or skipped with every count at zero. Running ones stay. The limit
-    /// counts what is left.
+    /// counts what is left. The first good check of a folder after a run that did not succeed stays
+    /// too, being what ended the problem (#195); a skipped run says nothing either way.
     pub fn notable_runs(&self, pair_id: Option<&str>, limit: u32) -> Result<Vec<RunRecord>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, pair_id, trigger, status, stats_json, message, started_at, ended_at, error_kind FROM runs
@@ -223,7 +224,13 @@ impl Store {
                  AND COALESCE(json_extract(stats_json, '$.errors'), 0) = 0
                  AND COALESCE(json_extract(stats_json, '$.renamed'), 0) = 0
                  AND COALESCE(json_extract(stats_json, '$.folders'), 0) = 0
-                 AND COALESCE(json_extract(stats_json, '$.changed_here'), 0) = 0)
+                 AND COALESCE(json_extract(stats_json, '$.changed_here'), 0) = 0
+                 AND NOT (status = 'SUCCESS' AND COALESCE((
+                     SELECT e.status FROM runs e
+                     WHERE e.pair_id = runs.pair_id AND e.status NOT IN ('SKIPPED', 'RUNNING')
+                       AND (e.started_at, e.rowid) < (runs.started_at, runs.rowid)
+                     ORDER BY e.started_at DESC, e.rowid DESC LIMIT 1
+                 ), 'SUCCESS') != 'SUCCESS'))
              ORDER BY started_at DESC, rowid DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![pair_id, limit], run_from_row)?;
