@@ -2166,6 +2166,20 @@ falling back to English.
 - English: {file} may hold a copy of the Google file {other} that an earlier version of Wasl saved over it. If it isn't the real file, restore it from Drive's version history, which goes back 30 days.
 - Arabic: قد يحتوي {file} على نسخة من ملف Google {other} حفظها إصدار سابق من وصل فوقه. إذا لم يكن الملف الأصلي، فاستعده من سجل الإصدارات في Drive الذي يحتفظ بآخر 30 يومًا.
 
+## `note.google_copy_changed_here`
+
+- Note: A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are. The folder doesn't save copies of Google files any more, but the old ones are still here.
+- Values: count, file
+- Fix: none
+- English (one): {count} file on this device wasn't synced, because it is where Wasl saved a copy of a Google file, and its content is different now. It stays here as it is. If it is a file of your own, give it another name and the next sync picks it up: {file}
+- English (other): {count} files on this device weren't synced, because they are where Wasl saved copies of Google files, and their content is different now. They stay here as they are. If one is a file of your own, give it another name and the next sync picks it up: {file}
+- Arabic (zero): لم يبقَ أي ملف على هذا الجهاز دون مزامنة، لأن مكانه لنسخة حفظها وصل من ملف Google، ومحتواه الآن مختلف. يبقى هنا كما هو. إن كان ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}
+- Arabic (one): بقي ملف واحد على هذا الجهاز دون مزامنة، لأن مكانه لنسخة حفظها وصل من ملف Google، ومحتواه الآن مختلف. يبقى هنا كما هو. إن كان ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}
+- Arabic (two): بقي ملفان على هذا الجهاز دون مزامنة، لأن مكانها لنسخ حفظها وصل من ملفات Google، ومحتواها الآن مختلف. تبقى هنا كما هي. إن كان أحدها ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}
+- Arabic (few): بقيت {count} ملفات على هذا الجهاز دون مزامنة، لأن مكانها لنسخ حفظها وصل من ملفات Google، ومحتواها الآن مختلف. تبقى هنا كما هي. إن كان أحدها ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}
+- Arabic (many): بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن مكانها لنسخ حفظها وصل من ملفات Google، ومحتواها الآن مختلف. تبقى هنا كما هي. إن كان أحدها ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}
+- Arabic (other): بقي {count} ملف على هذا الجهاز دون مزامنة، لأن مكانها لنسخ حفظها وصل من ملفات Google، ومحتواها الآن مختلف. تبقى هنا كما هي. إن كان أحدها ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}
+
 ## `note.google_copy_edited_binned`
 
 - Note: A line under a preview or in a run's report. {file} is the name of the file on this device.

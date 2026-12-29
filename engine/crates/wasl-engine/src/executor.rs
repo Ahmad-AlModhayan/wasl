@@ -5,6 +5,7 @@
 use crate::apply::{Apply, BIN_RETENTION_MS, CHANGED_SINCE_PLANNED, CHANGED_SINCE_PLANNED_MESSAGE};
 use crate::error::{EngineError, FILE_GONE, NAME_REFUSED, Result};
 use crate::missing::{Answer, Missing};
+use crate::own_exports::NOT_IN_PLACE_YET;
 use crate::remote::{Named, Remote, RemoteInfo, UploadSpec};
 use crate::support::{CancelToken, Clock, Copies, HashCache, Phase, Tracker, new_id};
 use std::collections::HashMap;
@@ -1118,7 +1119,7 @@ impl Executor {
         // file, maybe the same file in another case, or one downloaded a moment ago. Where case makes
         // two files, an edited export under the old spelling of the same name goes there too.
         let prev = self.store.lock().baseline_entry(&self.pair.id, key)?;
-        if let Some(p) = prev
+        if let Some(p) = &prev
             && p.export_mime.is_some()
             && p.local_rel != local_rel
         {
@@ -1166,20 +1167,12 @@ impl Executor {
         }
         let binned_as = self.replaced_as(key, local_rel).await?;
         let mtime = self.pair.preserve_mtime.then_some(remote.mtime);
-        let Some(installed) = self
-            .apply
-            .install(staging, key, local_rel, mtime, binned_as)
-            .await?
-        else {
-            return self.changed_since_planned(key);
-        };
-        self.apply.before_record()?;
-        self.put_baseline(&BaselineEntry {
+        let mut row = BaselineEntry {
             key: key.to_owned(),
             local_rel: local_rel.to_owned(),
             is_dir: false,
-            local_size: installed.size,
-            local_mtime: installed.mtime_ms,
+            local_size: hash.size,
+            local_mtime: NOT_IN_PLACE_YET,
             local_hash: Some(hash.md5),
             remote_id: Some(remote.id.clone()),
             remote_md5: None,
@@ -1187,7 +1180,32 @@ impl Executor {
             remote_mtime: Some(remote.mtime),
             remote_version: remote.version,
             export_mime: Some(mime.to_owned()),
-        })?;
+        };
+        // The name and the content are recorded before the file takes a free name: a run stopped before
+        // the end would leave an export nothing tells from a file of the person's own (#101). Over an
+        // earlier export, that one's record does.
+        let rel = local_rel.to_owned();
+        let free = self.fs(move |fs| fs.stat(&rel)).await?.is_none();
+        if free {
+            self.put_baseline(&row)?;
+        }
+        let installed = self
+            .apply
+            .install(staging, key, local_rel, mtime, binned_as)
+            .await;
+        if free && !matches!(installed, Ok(Some(_))) && !self.apply.killed() {
+            match &prev {
+                Some(p) => self.put_baseline(p)?,
+                None => self.store.lock().remove_baseline(&self.pair.id, key)?,
+            }
+        }
+        let Some(installed) = installed? else {
+            return self.changed_since_planned(key);
+        };
+        self.apply.before_record()?;
+        row.local_size = installed.size;
+        row.local_mtime = installed.mtime_ms;
+        self.put_baseline(&row)?;
         {
             let mut s = self.lock(&self.stats);
             s.exported += 1;

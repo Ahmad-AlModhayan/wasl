@@ -4699,3 +4699,71 @@ async fn a_start_that_was_cut_off_before_its_deletions_is_for_what_its_preview_s
         }
     }
 }
+
+/// A synced file moved here onto a Google file's export stays under the name it was given, and syncs
+/// under it; the Google file is exported beside it (#100).
+#[tokio::test]
+async fn a_synced_file_moved_onto_an_export_is_not_taken_for_the_export() {
+    for exports in [true, false] {
+        let w = World::new();
+        w.write("sub/mine.docx", "my own words");
+        w.write("other.txt", "o");
+        w.drive.put_google_doc("Sync/Report", GOOGLE_DOC);
+        assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+        assert!(w.read("Report.docx").is_some_and(|c| c.starts_with("export of")));
+        w.set_pair(|p| p.docs_export = exports);
+        std::fs::remove_file(w.path("Report.docx")).unwrap();
+        std::fs::rename(w.path("sub/mine.docx"), w.path("Report.docx")).unwrap();
+        for _ in 0..2 {
+            let r = w.sync().await;
+            assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+            let here = w.local_files();
+            assert_eq!(
+                Some("my own words"),
+                here.get("Report.docx").map(String::as_str),
+                "exports: {exports}, {here:?}"
+            );
+            assert_eq!(exports, here.contains_key("Report (Google Doc).docx"), "{here:?}");
+            let mut drive = w.drive_files();
+            assert!(drive.remove("Report").is_some());
+            assert_eq!(map(&[("Report.docx", "my own words"), ("other.txt", "o")]), drive);
+            let bin = w.engine.store().lock().bin_entries(None).unwrap();
+            assert!(bin.iter().all(|b| b.entry.side == BinSide::Drive), "{bin:?}");
+        }
+    }
+}
+
+/// A new file saved where an export was, in a pair that no longer exports: nothing tells it from an
+/// edited export, so it stays, and every run names it (#100).
+#[tokio::test]
+async fn a_new_file_where_an_old_export_was_is_named_while_it_does_not_sync() {
+    let w = World::new();
+    w.write("other.txt", "o");
+    w.drive.put_google_doc("Sync/Report", GOOGLE_DOC);
+    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+    w.set_pair(|p| p.docs_export = false);
+    let r = w.sync().await;
+    assert!(
+        !said(&w, &r).contains("Report.docx"),
+        "untouched: {}",
+        said(&w, &r)
+    );
+    w.write("Report.docx", "a new file");
+    for _ in 0..2 {
+        let r = w.sync().await;
+        assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+        let said = said(&w, &r);
+        assert!(
+            said.contains("weren't synced") && said.contains("Report.docx"),
+            "{said}"
+        );
+        assert_eq!(Some("a new file".to_owned()), w.read("Report.docx"));
+        assert!(!w.drive_files().contains_key("Report.docx"));
+    }
+    std::fs::rename(w.path("Report.docx"), w.path("Mine.docx")).unwrap();
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    assert_eq!(
+        Some("a new file"),
+        w.drive_files().get("Mine.docx").map(String::as_str)
+    );
+}

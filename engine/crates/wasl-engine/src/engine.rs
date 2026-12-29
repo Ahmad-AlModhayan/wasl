@@ -7,6 +7,7 @@ use crate::beside_devices;
 use crate::error::{EngineError, Result};
 use crate::executor::Executor;
 use crate::missing::Missing;
+use crate::own_exports;
 use crate::remote::Remote;
 use crate::support::{
     CancelToken, Clock, Copies, HashCache, Phase, Progress, ProgressListener, Tracker, new_id,
@@ -1837,7 +1838,7 @@ impl Engine {
             .iter()
             .map(|(k, b)| (k.clone(), b.local_rel.clone()))
             .collect();
-        let key_by_local_rel: HashMap<String, String> = baseline
+        let mut key_by_local_rel: HashMap<String, String> = baseline
             .iter()
             .map(|(k, b)| (b.local_rel.clone(), k.clone()))
             .collect();
@@ -1846,7 +1847,7 @@ impl Engine {
             .iter()
             .map(|e| (e.key.clone(), e.clone()))
             .collect();
-        let base_input = PlanInput {
+        let mut base_input = PlanInput {
             baseline: baseline.clone(),
             local_rel_by_key: local_rel_by_key.clone(),
             ..PlanInput::default()
@@ -1860,8 +1861,7 @@ impl Engine {
         }
         // Canonical keys: the baseline's mapping first, then a Drive name that maps to this local
         // name, else the local name itself.
-        let key_of = {
-            let a = key_by_local_rel.clone();
+        let keys_with = |a: HashMap<String, String>| {
             let b = key_by_mapped_rel.clone();
             move |rel: &str| {
                 a.get(rel)
@@ -1870,6 +1870,7 @@ impl Engine {
                     .unwrap_or_else(|| rel.to_owned())
             }
         };
+        let key_of = keys_with(key_by_local_rel.clone());
 
         let mut listed_ids: HashMap<String, usize> = HashMap::new();
         for e in &listing.entries {
@@ -1914,6 +1915,53 @@ impl Engine {
         }
 
         let mut baseline = baseline;
+        let hashes = self.hash_memo(&pair.id);
+        let exports = if baseline.values().any(|b| b.export_mime.is_some()) {
+            let (fs, hashes, rows, seen) = (
+                local.clone(),
+                hashes.clone(),
+                baseline.clone(),
+                scan.entries.clone(),
+            );
+            tokio::task::spawn_blocking(move || own_exports::look(&fs, &hashes, &rows, &seen))
+                .await
+                .map_err(|e| EngineError::Other(e.to_string()))?
+        } else {
+            own_exports::Looked::default()
+        };
+        for row in exports.finished {
+            if follow_renames {
+                self.store.lock().put_baseline(&pair.id, &row)?;
+            }
+            baseline.insert(row.key.clone(), row);
+        }
+        for key in &exports.replaced {
+            if follow_renames {
+                self.store.lock().remove_baseline(&pair.id, key)?;
+            }
+            baseline.remove(key);
+            local_rel_by_key.remove(key);
+            key_by_local_rel.retain(|_, k| k != key);
+        }
+        base_input.baseline = baseline.clone();
+        base_input.local_rel_by_key = local_rel_by_key.clone();
+        let key_of = keys_with(key_by_local_rel.clone());
+        if !(pair.docs_export && pair.method.downloads()) && !exports.edited.is_empty() {
+            // A pair that exports says what becomes of each in the plan.
+            let text = format!(
+                "{} file(s) on this device weren't synced: they are where Wasl saved copies of Google files, and hold something else now. They stay here as they are. If one is a file of your own, give it another name and it syncs: {}",
+                exports.edited.len(),
+                exports
+                    .edited
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let note = Note::about("note.google_copy_changed_here", &exports.edited, text);
+            notes.push(note.naming_all(&exports.edited));
+        }
         // Exports another device brought: their key by their name here.
         let mut brought: HashMap<String, String> = HashMap::new();
         if with_devices && remote_by_key.values().any(|r| r.google_mime.is_some()) {
@@ -2176,7 +2224,6 @@ impl Engine {
         let scanned = started.elapsed();
         tracker.update(|p| p.phase = Phase::Planning);
         let cfg = self.planner_config(pair, approve, name_rules)?;
-        let hashes = self.hash_memo(&pair.id);
         let copies = Arc::new(Copies::default());
         let plan = {
             let fs = local.clone();

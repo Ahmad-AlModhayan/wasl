@@ -26,6 +26,7 @@ mod memory_remote;
 mod missing;
 mod on_demand;
 mod oplog;
+mod own_exports;
 mod pair_lock;
 pub mod plain_guard;
 mod remote;

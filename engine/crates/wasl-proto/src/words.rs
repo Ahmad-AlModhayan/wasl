@@ -2766,6 +2766,24 @@ pub const ENTRIES: &[Entry] = &[
         "A line under a preview or in a run's report. {file} is the name of the file on this device. {other} is the Google file.",
     ),
     e(
+        "note.google_copy_changed_here",
+        Forms::one_other(
+            "{count} file on this device wasn't synced, because it is where Wasl saved a copy of a Google file, and its content is different now. It stays here as it is. If it is a file of your own, give it another name and the next sync picks it up: {file}",
+            "{count} files on this device weren't synced, because they are where Wasl saved copies of Google files, and their content is different now. They stay here as they are. If one is a file of your own, give it another name and the next sync picks it up: {file}",
+        ),
+        Forms::six(
+            "لم يبقَ أي ملف على هذا الجهاز دون مزامنة، لأن مكانه لنسخة حفظها وصل من ملف Google، ومحتواه الآن مختلف. يبقى هنا كما هو. إن كان ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}",
+            "بقي ملف واحد على هذا الجهاز دون مزامنة، لأن مكانه لنسخة حفظها وصل من ملف Google، ومحتواه الآن مختلف. يبقى هنا كما هو. إن كان ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}",
+            "بقي ملفان على هذا الجهاز دون مزامنة، لأن مكانها لنسخ حفظها وصل من ملفات Google، ومحتواها الآن مختلف. تبقى هنا كما هي. إن كان أحدها ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}",
+            "بقيت {count} ملفات على هذا الجهاز دون مزامنة، لأن مكانها لنسخ حفظها وصل من ملفات Google، ومحتواها الآن مختلف. تبقى هنا كما هي. إن كان أحدها ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}",
+            "بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن مكانها لنسخ حفظها وصل من ملفات Google، ومحتواها الآن مختلف. تبقى هنا كما هي. إن كان أحدها ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}",
+            "بقي {count} ملف على هذا الجهاز دون مزامنة، لأن مكانها لنسخ حفظها وصل من ملفات Google، ومحتواها الآن مختلف. تبقى هنا كما هي. إن كان أحدها ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are. The folder doesn't save copies of Google files any more, but the old ones are still here.",
+    ),
+    e(
         "note.google_copy_edited_binned",
         Forms::single(
             "{file} is a copy of a Google file, and it was edited on this device. Such edits can't go back to Drive, so the edited copy goes to the recycle bin and the Drive version is saved again.",

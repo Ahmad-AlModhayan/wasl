@@ -371,3 +371,87 @@ async fn what_is_restored_on_drive_after_a_stop_never_goes_to_drives_bin() {
     })
     .await;
 }
+
+/// A run stopped anywhere while it exports a Google file never makes the export a file of its own:
+/// it is not uploaded, there is one of it, and a real file with its name is as it was (#101).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_a_stop_left_behind_is_never_uploaded() {
+    fn make(real: bool) -> World {
+        let w = World::new();
+        w.write("other.txt", "o");
+        if real {
+            w.write("Report.docx", "real");
+        }
+        futures_block(w.sync());
+        w.drive.put_google_doc("Sync/Report", wasl_core::docs::GOOGLE_DOC);
+        w
+    }
+    for real in [false, true] {
+        let mut on_drive = map(&[("other.txt", "o")]);
+        if real {
+            on_drive.insert("Report.docx".into(), "real".into());
+        }
+        for_each_kill_point(
+            move || make(real),
+            |seen| {
+                let at = format!("real: {real}, {} {:?}", seen.index, seen.point);
+                for _ in 0..2 {
+                    assert_eq!(
+                        RunStatus::Success,
+                        futures_block(seen.world.sync()).status,
+                        "{at}"
+                    );
+                }
+                let mut drive = seen.world.drive_files();
+                drive.remove("Report");
+                assert_eq!(on_drive, drive, "{at}");
+                let mut here = seen.world.local_files();
+                here.retain(|_, c| !c.starts_with("export of"));
+                assert_eq!(on_drive, here, "{at}");
+                assert_eq!(
+                    on_drive.len() + 1,
+                    seen.world.local_files().len(),
+                    "{at}: {:?}",
+                    seen.world.local_files()
+                );
+                assert_eq!(0, seen.binned, "{at}");
+            },
+        )
+        .await;
+    }
+}
+
+/// The same stop, and the person saves a file of their own where the export was or was about to be:
+/// it is a real file, and syncs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_saved_where_a_stopped_export_was_going_is_synced() {
+    fn make() -> World {
+        let w = World::new();
+        w.write("other.txt", "o");
+        futures_block(w.sync());
+        w.drive.put_google_doc("Sync/Report", wasl_core::docs::GOOGLE_DOC);
+        w
+    }
+    fn stopped_then_saved(w: &World, plan: Arc<FaultPlan>) -> Step<'_> {
+        Box::pin(async move {
+            w.sync().await;
+            // Not in the run that only counts: its export is finished.
+            if plan.is_dead() {
+                w.write("Report.docx", "my own words");
+            }
+        })
+    }
+    for_each_kill_point_in(make, stopped_then_saved, |seen| {
+        let at = format!("{} {:?}", seen.index, seen.point);
+        for files in [&seen.local, &seen.drive] {
+            assert_eq!(
+                Some("my own words"),
+                files.get("Report.docx").map(String::as_str),
+                "{at}: {files:?}"
+            );
+        }
+        let beside = seen.local.get("Report (Google Doc).docx");
+        assert!(beside.is_some_and(|c| c.starts_with("export of")), "{at}");
+    })
+    .await;
+}
