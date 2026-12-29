@@ -160,6 +160,40 @@ fn chunk_lists_and_locations() {
     assert_eq!(None, s.chunked_blake3("p", "big.bin").unwrap());
 }
 
+/// A stop ends the yes for a deletion the devices have made and Drive has not: what was marked is no longer
+/// agreed to, and waits. One that Drive is done with stays as it is.
+#[test]
+fn a_stop_ends_the_mark_of_a_deletion_that_drive_has_not_made() {
+    let mut s = store();
+    let mut idx = Index::new(1);
+    idx.apply_scan(&[file("left.txt", "h", 1), file("done.txt", "i", 1)], 1);
+    idx.apply_scan(&[], 2);
+    let both = ["left.txt".to_owned(), "done.txt".to_owned()];
+    idx.mark_asked(&both);
+    let row = wasl_core::BaselineEntry {
+        key: "left.txt".into(),
+        local_rel: "left.txt".into(),
+        is_dir: false,
+        local_size: 1,
+        local_mtime: 1,
+        local_hash: None,
+        remote_id: Some("id".into()),
+        remote_md5: None,
+        remote_size: Some(1),
+        remote_mtime: Some(1),
+        remote_version: Some(1),
+        export_mime: None,
+    };
+    s.put_baseline("p", &row).unwrap();
+    // Drive had it before: syncing it again would end the mark by itself.
+    s.save_index("p", &idx, None, &[]).unwrap();
+    assert_eq!(2, s.asked_deletions("p", 0, 99).unwrap().len());
+    assert!(!s.take_answers_back("p").unwrap());
+    let done = std::collections::HashSet::from(["done.txt".to_owned()]);
+    assert_eq!(done, s.asked_deletions("p", 0, 99).unwrap());
+    assert!(s.waiting("p").unwrap().contains("left.txt"));
+}
+
 #[test]
 fn deleting_a_pair_clears_its_device_state() {
     let mut s = store();

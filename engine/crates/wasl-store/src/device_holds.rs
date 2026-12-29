@@ -281,6 +281,49 @@ impl Store {
         }
     }
 
+    /// The files whose yes still waits for Drive: the devices part neither uses that yes nor asks about them.
+    pub fn waits_for_drive(&self, pair_id: &str) -> Result<HashSet<String>> {
+        Ok(self
+            .kept_yes(pair_id)?
+            .map(|(files, _)| files)
+            .unwrap_or_default())
+    }
+
+    /// Drive failed to delete these: the devices don't go by the yes for them either. They are judged as any
+    /// other file that is gone.
+    pub fn not_agreed_here(&self, pair_id: &str, keys: &[String]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        leave_out(&tx, pair_id, keys)?;
+        let mut holds = load(&tx, pair_id)?;
+        if holds.here_answer.is_some() && held(&tx, pair_id, HERE, ANSWERED)?.is_empty() {
+            holds.here_answer = None;
+            save(&tx, pair_id, &holds)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The person stopped the folder. Deletions they agreed to for the devices that Drive still has to make
+    /// are agreed to no more: Drive asks about them, however few they are.
+    pub fn doubt_agreed(&self, pair_id: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let left = "pair_id = ?1 AND asked = 1 AND deleted = 1
+             AND key IN (SELECT key FROM file_state WHERE pair_id = ?1)";
+        tx.execute(
+            &format!(
+                "INSERT OR IGNORE INTO device_held (pair_id, peer, key, what)
+                 SELECT ?1, ?2, key, ?3 FROM device_index WHERE {left}"
+            ),
+            params![pair_id, DRIVE, UNSEEN],
+        )?;
+        tx.execute(
+            &format!("UPDATE device_index SET asked = 0 WHERE {left}"),
+            [pair_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Whatever yes comes next is not the one that was kept.
     pub fn drop_kept_yes(&self, pair_id: &str) -> Result<()> {
         forget_kept_yes(&self.conn, pair_id)
@@ -289,7 +332,9 @@ impl Store {
     /// The run an answer about what is gone from here was for didn't come to it: the next one asks
     /// again.
     pub fn drop_answer_here(&self, pair_id: &str) -> Result<()> {
+        let for_drive: Vec<String> = self.waits_for_drive(pair_id)?.into_iter().collect();
         let tx = self.conn.unchecked_transaction()?;
+        leave_out(&tx, pair_id, &for_drive)?;
         let mut holds = load(&tx, pair_id)?;
         holds.here_answer = None;
         save(&tx, pair_id, &holds)?;
@@ -301,7 +346,10 @@ impl Store {
     /// The person stopped the run: every answer it didn't carry out ends, wherever the files are, and the
     /// questions are there again. Returns whether there was one.
     pub fn take_answers_back(&self, pair_id: &str) -> Result<bool> {
+        // A yes of Drive's that stands (the app closed) goes on: nothing is asked about its files.
+        let for_drive: Vec<String> = self.waits_for_drive(pair_id)?.into_iter().collect();
         let tx = self.conn.unchecked_transaction()?;
+        leave_out(&tx, pair_id, &for_drive)?;
         let mut holds = load(&tx, pair_id)?;
         let mut any = holds.here_answer.take().is_some();
         if any {
@@ -343,6 +391,8 @@ impl Store {
             save(&tx, pair_id, &holds)?;
         }
         tx.commit()?;
+        // Also what the run saved after the stop was pressed.
+        self.doubt_agreed(pair_id)?;
         Ok(any)
     }
 
@@ -639,6 +689,17 @@ fn forget(conn: &Connection, pair_id: &str, peer: &str, what: i64) -> Result<()>
         "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?3",
         params![pair_id, peer, what],
     )?;
+    Ok(())
+}
+
+/// The answer about what is gone from here is not about `keys`.
+fn leave_out(conn: &Connection, pair_id: &str, keys: &[String]) -> Result<()> {
+    for k in keys {
+        conn.prepare_cached(
+            "DELETE FROM device_held WHERE pair_id = ?1 AND peer = ?2 AND what = ?3 AND key = ?4",
+        )?
+        .execute(params![pair_id, HERE, ANSWERED, k])?;
+    }
     Ok(())
 }
 

@@ -4,6 +4,7 @@ use crate::{
     Result, SIDE_LOCAL, Store, StoreError, mode_str, parse_mode, parse_policy, policy_str, to_i64, to_u64,
 };
 use rusqlite::{OptionalExtension, Row, params};
+use std::collections::HashSet;
 use wasl_core::{DocsFormat, ErrorKind, Reach, Route, RunStatus};
 
 pub use wasl_proto::store::{Pair, PairStatus, StorageMode};
@@ -45,9 +46,9 @@ fn first_drive_key(pair_id: &str) -> String {
     format!("drive_first:{pair_id}")
 }
 
-/// The settings row that says the last preview of a pair deletes no file ([`Store::note_preview`]).
+/// The settings row with what the last preview of a pair would delete ([`Store::note_preview`]).
 fn preview_key(pair_id: &str) -> String {
-    format!("preview_deletes_nothing:{pair_id}")
+    format!("preview_deletes:{pair_id}")
 }
 
 /// What that row names: the folders and the way they sync, as they were for the preview. NULL, which
@@ -239,8 +240,6 @@ impl Store {
     pub fn update_pair(&self, p: &Pair) -> Result<bool> {
         self.ensure_account(p)?;
         let tx = self.conn.unchecked_transaction()?;
-        // With other options the next preview may show something else.
-        tx.execute("DELETE FROM settings WHERE key = ?1", [preview_key(&p.id)])?;
         let before = tx
             .query_row(
                 &format!("SELECT {} FROM pairs WHERE id = ?1", read_columns()),
@@ -392,34 +391,42 @@ impl Store {
         Ok(())
     }
 
-    /// Keeps whether the last preview of a pair showed that nothing is deleted, also over a restart: its
-    /// start is no yes to a deletion then. A row of `settings`, as for a Drive side that waits.
-    pub fn note_preview(&self, pair_id: &str, deletes_nothing: bool) -> Result<()> {
-        let key = preview_key(pair_id);
-        self.remove_setting(&key)?;
-        if deletes_nothing {
-            self.conn.execute(
-                &format!(
-                    "INSERT INTO settings (key, value) SELECT ?2, {PREVIEWED} FROM pairs
-                     WHERE id = ?1 AND {PREVIEWED} IS NOT NULL"
-                ),
-                [pair_id, &key],
-            )?;
+    /// Keeps what the last preview of a pair would delete, also over a restart: its start is a yes to that
+    /// and to nothing else. A row of `settings`, as for a Drive side that waits.
+    pub fn note_preview(&self, pair_id: &str, deletes: &HashSet<String>) -> Result<()> {
+        match self.previewed_as(pair_id)? {
+            Some(of) => {
+                let row = serde_json::to_string(&(of, deletes)).expect("names are JSON");
+                self.set_setting(&preview_key(pair_id), &row)
+            }
+            None => self.forget_preview(pair_id),
         }
-        Ok(())
     }
 
-    /// Whether the last preview of the pair, as it is now, showed that nothing is deleted
-    /// ([`Store::note_preview`]). False when that isn't known.
-    pub fn preview_deletes_nothing(&self, pair_id: &str) -> Result<bool> {
-        Ok(self.conn.query_row(
-            &format!(
-                "SELECT EXISTS (SELECT 1 FROM pairs JOIN settings ON key = ?2 AND value = {PREVIEWED}
-                 WHERE pairs.id = ?1)"
-            ),
-            [pair_id, &preview_key(pair_id)],
-            |r| r.get(0),
-        )?)
+    pub fn forget_preview(&self, pair_id: &str) -> Result<()> {
+        self.remove_setting(&preview_key(pair_id))
+    }
+
+    /// What the last preview of the pair, as it is now, would delete ([`Store::note_preview`]). `None` when
+    /// that isn't known.
+    pub fn previewed(&self, pair_id: &str) -> Result<Option<HashSet<String>>> {
+        let row = self.setting(&preview_key(pair_id))?;
+        let row = row.and_then(|r| serde_json::from_str::<(String, HashSet<String>)>(&r).ok());
+        let now = self.previewed_as(pair_id)?;
+        Ok(row.filter(|(of, _)| now.as_ref() == Some(of)).map(|(_, d)| d))
+    }
+
+    /// The folders and the direction a preview is of.
+    fn previewed_as(&self, pair_id: &str) -> Result<Option<String>> {
+        let of = self
+            .conn
+            .query_row(
+                &format!("SELECT {PREVIEWED} FROM pairs WHERE id = ?1"),
+                [pair_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(of.flatten())
     }
 
     /// Whether Drive was added to a pair that syncs with devices ([`Store::add_drive`]) and no run
@@ -569,7 +576,7 @@ impl Store {
             self.decline_offers_of(&share)?;
         }
         self.remove_setting(&folder_bytes_key(pair_id))?;
-        self.note_preview(pair_id, false)?;
+        self.forget_preview(pair_id)?;
         self.drop_kept_yes(pair_id)?;
         crate::devices::forget_what_peers_have(&self.conn, pair_id)?;
         forget_drive_marks(&self.conn, pair_id)

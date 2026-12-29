@@ -4596,3 +4596,83 @@ async fn renames_followed_and_folders_made_are_counted() {
     let run = w.sync().await;
     assert_eq!((0, 0), counts(stats(&w, &run)));
 }
+
+/// A start is a yes to what its preview showed, also when its run never came to a deletion and the app was
+/// started again since: it closed, or the run was dropped while it still compared.
+#[tokio::test]
+async fn a_start_that_was_cut_off_before_its_deletions_is_for_what_its_preview_showed() {
+    for guard in [true, false] {
+        for (shown, cut, more) in [
+            (3, "dropped", 50),
+            (3, "dropped", 0),
+            (3, "never began", 50),
+            (3, "never began", 0),
+            (0, "dropped", 0),
+            (0, "dropped", 2),
+            (0, "never began", 0),
+            // The preview is not known: it was made by an app that didn't keep it.
+            (3, "not known", 0),
+            (3, "looked again", 50),
+            (0, "looked again", 50),
+        ] {
+            let what = format!("guard: {guard}, shown: {shown}, {cut}, more: {more}");
+            let mut w = World::with(
+                |p| {
+                    p.status.hold_for_preview = true;
+                    p.method = SyncMode::UploadMirror;
+                    p.mass_delete_guard = guard;
+                },
+                None,
+            );
+            w.write("mine.txt", "mine");
+            for i in 0..shown {
+                w.put_drive(&format!("old{i}.txt"), "old");
+            }
+            if cut != "not known" {
+                w.engine.preview(&w.pair_id).await.unwrap();
+            }
+            // Other options saved in between: the yes is still to the files that were shown.
+            let mut pair = w.pair();
+            pair.name = "Renamed".into();
+            w.engine.update_pair(&pair).unwrap();
+            if cut == "dropped" {
+                let mut run = Box::pin(w.sync_from_preview());
+                // One step: it is started, and hasn't compared anything.
+                let first = std::future::poll_fn(|cx| std::task::Poll::Ready(run.as_mut().poll(cx))).await;
+                assert!(first.is_pending(), "{what}");
+            } else {
+                w.engine.approve_once(&w.pair_id).unwrap();
+            }
+            w.reopen(None);
+            for i in 0..more {
+                w.put_drive(&format!("new{i}.txt"), "new");
+            }
+            if cut == "looked again" {
+                // Seeing more in another preview is no yes to it.
+                w.engine.preview(&w.pair_id).await.unwrap();
+            }
+            let next = w.engine.sync(&w.pair_id, Trigger::Schedule).await;
+            let on_drive = w.drive_files().len();
+            if more == 0 && cut != "not known" {
+                assert_eq!((RunStatus::Success, 1), (next.status, on_drive), "{what}");
+                continue;
+            }
+            assert_eq!(
+                (RunStatus::Blocked, shown + more),
+                (next.status, on_drive),
+                "{what}"
+            );
+            assert!(asked_about(&w).is_some(), "{what}");
+            let next = w.engine.sync(&w.pair_id, Trigger::Schedule).await;
+            assert_ne!(RunStatus::Success, next.status, "{what}");
+            assert_eq!(shown + more, w.drive_files().len(), "{what}");
+            w.engine.approve_once(&w.pair_id).unwrap();
+            let next = w.engine.sync(&w.pair_id, Trigger::Schedule).await;
+            assert_eq!(
+                (RunStatus::Success, 1),
+                (next.status, w.drive_files().len()),
+                "{what}"
+            );
+        }
+    }
+}
