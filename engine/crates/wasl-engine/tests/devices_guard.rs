@@ -761,6 +761,205 @@ async fn an_answer_about_one_device_is_not_one_about_another() {
     assert_eq!(94, a.there(0..204));
 }
 
+/// A folder of 204 files on three devices, where B deleted `b` and C deleted `c`. The person said yes to B's
+/// deletions, which weren't carried out yet, and then to keep C's.
+async fn yes_for_b_then_keep_for_c(
+    b_gone: std::ops::Range<usize>,
+    c_gone: std::ops::Range<usize>,
+) -> [Dev; 3] {
+    let (a, b) = pair_of(204, true, false).await;
+    let c = dev(3, false);
+    assert_eq!(None, c.run(&[&a]).await);
+    let (n, m) = (b_gone.len() as u32, c_gone.len() as u32);
+    b.remove(b_gone);
+    c.remove(c_gone);
+    b.run(&[]).await;
+    c.run(&[]).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, n);
+    a.approve();
+    asks(&a.run(&[&c]).await, BlockKind::Deletions, BlockSide::Device, m);
+    a.restore();
+    [a, b, c]
+}
+
+/// #224: the older yes for one device won over the newer "Keep them" for another.
+#[tokio::test]
+async fn the_newest_answer_about_a_file_wins_whichever_device_it_was_for() {
+    for b_first in [true, false] {
+        // C deleted more than B, so all of B's are kept, and nothing is asked again.
+        let [a, b, c] = yes_for_b_then_keep_for_c(0..50, 0..60).await;
+        let order = if b_first { [&b, &c] } else { [&c, &b] };
+        for other in order {
+            assert_eq!(None, a.run(&[other]).await);
+            assert_eq!(204, a.there(0..204), "B first: {b_first}");
+        }
+        for _ in 0..2 {
+            for (one, others) in [(&b, [&a, &c]), (&c, [&a, &b]), (&a, [&b, &c])] {
+                assert_eq!(None, one.run(&others).await);
+            }
+        }
+        assert_eq!([204; 3], [&a, &b, &c].map(|d| d.there(0..204)));
+        // Nothing of the answers is left: a few deletions go without a question.
+        b.remove(0..3);
+        b.run(&[]).await;
+        assert_eq!(None, a.run(&[&b]).await);
+        assert_eq!(201, a.there(0..204));
+    }
+}
+
+/// B's deletions that C has nothing to do with go, as the person said. The others are asked about once more
+/// where B is read first, and are never deleted without that.
+#[tokio::test]
+async fn a_newer_keep_takes_back_only_its_own_files() {
+    let [a, b, c] = yes_for_b_then_keep_for_c(0..50, 30..80).await;
+    asks(&a.run(&[&b]).await, BlockKind::Deletions, BlockSide::Device, 20);
+    assert_eq!((0, 174), (a.there(0..30), a.there(30..204)));
+    // C's answer ends the question.
+    a.run(&[&c]).await;
+    assert_eq!(None, a.run(&[&b]).await);
+    assert_eq!(None, a.run(&[&b, &c]).await);
+    assert_eq!((0, 174), (a.there(0..30), a.there(30..204)));
+
+    let [a, b, c] = yes_for_b_then_keep_for_c(0..50, 30..80).await;
+    assert_eq!(None, a.run(&[&c, &b]).await);
+    assert_eq!((0, 174), (a.there(0..30), a.there(30..204)));
+
+    // C never comes back: the question can be answered all the same.
+    let [a, b, _] = yes_for_b_then_keep_for_c(0..50, 30..80).await;
+    assert!(a.run(&[&b]).await.is_some());
+    a.approve();
+    assert_eq!(None, a.run(&[&b]).await);
+    assert_eq!(154, a.there(0..204));
+}
+
+/// The answer comes while B's part, which goes by the older yes, is read in several parts.
+#[tokio::test]
+async fn a_newer_keep_given_while_an_older_yes_is_carried_out_stops_the_rest_of_it() {
+    let (mut a, b) = pair_of(204, true, false).await;
+    let c = dev(3, false);
+    assert_eq!(None, c.run(&[&a]).await);
+    for d in [&b, &c] {
+        d.remove(0..50);
+        d.run(&[]).await;
+    }
+    assert!(a.run(&[&b]).await.is_some());
+    a.approve();
+    assert!(a.run(&[&c]).await.is_some());
+    a.limit = Some(20);
+    a.restart(None);
+    a.sync.scan().await.unwrap();
+    let link = Meanwhile {
+        link: a.link(&b),
+        at: AtomicI64::new(3),
+        then: Box::new(|| a.restore()),
+        page: Some(20),
+    };
+    a.sync.pull(&link).await.unwrap();
+    let left = a.there(0..50);
+    assert!((30..50).contains(&left), "some of it went by the yes: {left}");
+    for _ in 0..3 {
+        a.run(&[&b, &c]).await;
+        assert_eq!(left, a.there(0..50));
+    }
+    assert_eq!(None, a.settle());
+}
+
+/// Whatever B and C delete and however the person answers, in whatever order: a file they last wanted kept
+/// stays until somebody deletes it again, and no question stays open for ever.
+#[tokio::test]
+async fn random_answers_about_two_devices_keep_what_was_last_wanted() {
+    const FILES: usize = 60;
+    let seeds = std::env::var("WASL_SEEDS").ok().and_then(|s| s.parse().ok());
+    for seed in 0..seeds.unwrap_or(16u64) {
+        let mut x = (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut pick = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 8) as usize % n
+        };
+        let (mut a, b) = pair_of(FILES, true, false).await;
+        let c = dev(3, false);
+        assert_eq!(None, c.run(&[&a]).await);
+        let mut wanted: std::collections::HashSet<String> = Default::default();
+        let mut log = Vec::new();
+        for _ in 0..24 {
+            let on_a = |k: &String| a.root.join(k).exists();
+            let before: Vec<String> = (0..FILES).map(name).filter(on_a).collect();
+            let other = [&b, &c][pick(2)];
+            let who = if other.id() == b.id() { "B" } else { "C" };
+            match pick(8) {
+                0 | 1 => {
+                    let from = pick(FILES);
+                    for k in (from..(from + 1 + pick(25)).min(FILES)).map(name) {
+                        if std::fs::remove_file(other.root.join(&k)).is_ok() {
+                            wanted.remove(&k);
+                        }
+                    }
+                    other.run(&[]).await;
+                    log.push(format!("{who} deletes from {from}"));
+                }
+                2 => {
+                    other.run(&[&a]).await;
+                    log.push(format!("{who} reads A"));
+                }
+                3 => {
+                    // One part of a reading.
+                    a.limit = Some(8);
+                    a.restart(None);
+                    a.sync.scan().await.unwrap();
+                    let link = Meanwhile {
+                        link: a.link(other),
+                        at: AtomicI64::new(0),
+                        then: Box::new(|| {}),
+                        page: Some(8),
+                    };
+                    a.sync.pull(&link).await.unwrap();
+                    a.settle();
+                    a.limit = None;
+                    a.restart(None);
+                    log.push(format!("A reads a part of {who}"));
+                }
+                4 | 5 => {
+                    a.run(&[other]).await;
+                    log.push(format!("A reads {who}"));
+                }
+                _ => {
+                    let shown = a.store.lock().device_holds("p").unwrap().shown;
+                    if let Some(shown) = shown {
+                        let asked = a.store.lock().asked_about("p", &shown.at).unwrap();
+                        let keep = pick(2) == 0;
+                        if keep {
+                            wanted.extend(asked.into_iter().filter(|k| a.root.join(k).is_file()));
+                            a.restore();
+                        } else {
+                            wanted.retain(|k| !asked.contains(k));
+                            a.approve();
+                        }
+                        a.settle();
+                        log.push(format!("the person keeps: {keep}, {:?}", shown.at));
+                    }
+                }
+            }
+            for k in before.iter().filter(|k| !a.root.join(k).exists()) {
+                assert!(!wanted.contains(k), "seed {seed}: {k} went, {log:#?}");
+            }
+        }
+        let mut open = true;
+        for _ in 0..12 {
+            open = a.run(&[&b, &c]).await.is_some();
+            if open {
+                a.restore();
+            }
+            b.run(&[&a, &c]).await;
+            c.run(&[&a, &b]).await;
+        }
+        assert!(!open, "seed {seed}: still asked, {log:#?}");
+        let all = [&a, &b, &c].map(|d| (0..FILES).filter(|i| d.root.join(name(*i)).exists()).count());
+        assert_eq!([all[0]; 3], all, "seed {seed}: {log:#?}");
+    }
+}
+
 #[tokio::test]
 async fn files_with_one_content_do_not_go_in_batches() {
     let (a, b) = pair_of(100, true, false).await;

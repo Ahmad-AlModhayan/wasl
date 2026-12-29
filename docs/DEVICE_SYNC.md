@@ -293,6 +293,10 @@ would empty a folder that was synced before, asks once before it does. The limit
   stored stop), and an app sends it back with the answer. If the stop is another one by now, nothing is
   approved or restored, and the answer is `refused.stop_changed`. An app that sends none (0.5.0) answers the
   stop there is.
+- **The newest "keep" wins.** Restore for one device's deletions takes back a yes for another device's that
+  wasn't carried out yet, for the files both were about. If that yes was for no other files, it becomes
+  a restore too. Otherwise it goes on for the others, and the files taken out of it are asked about again
+  if that device is read before the restore is done. A newer yes doesn't take back a restore.
 - **A held file stays held** until the person answers or it is back. That most of the files are back, or that
   the folder grew, answers for nobody, here or in Drive's part: the rest is still a question, however few it
   is about. A restore that ends early leaves what is still missing held too.
