@@ -973,6 +973,26 @@ async fn upload_small_file_uses_a_single_multipart_related_request() {
     assert_eq!(Some(&(10, 10)), progress.last());
 }
 
+/// Linux lists what is under /proc as empty, as Android may a file it has just written (#214).
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn upload_sends_a_file_the_disk_lists_as_empty_whole() {
+    let t = env().await;
+    let src = Path::new("/proc/version");
+    let text = std::fs::read_to_string(src).unwrap();
+    assert_eq!(0, std::fs::metadata(src).unwrap().len());
+    t.server
+        .enqueue(json_response(&file_json("new1", "v.txt", "text/plain", None, "")));
+    let request = UploadRequest {
+        parent_id: Some("parent1"),
+        size: Some(text.len() as u64),
+        ..UploadRequest::new(src, "v.txt")
+    };
+    t.api.upload(ACCOUNT, request, no_upload_progress).await.unwrap();
+    let body = body_text(&t.server.take().await);
+    assert!(body.contains(&format!("\r\n\r\n{text}\r\n--")), "{body}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn upload_small_file_to_an_existing_file_patches_without_parents() {
     let t = env().await;

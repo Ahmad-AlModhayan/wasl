@@ -265,6 +265,7 @@ fn bench_nway_planner() {
             key: format!("d{}/sub{}/file{i}.bin", i % 100, i % 1000),
             is_dir: false,
             size: 1000,
+            listed: 1000,
             mtime: 1_000,
             hash: Some(format!("h{i:08x}")),
         })

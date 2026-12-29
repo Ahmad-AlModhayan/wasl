@@ -538,7 +538,8 @@ impl DeviceSync {
                 index.get(rel).filter(|v| !v.deleted).map(|v| Scanned {
                     key: rel.to_owned(),
                     is_dir: v.is_dir,
-                    size: index.entries[rel].local_size,
+                    size: v.size,
+                    listed: index.entries[rel].local_size,
                     mtime: index.entries[rel].local_mtime,
                     hash: None,
                 })
@@ -583,7 +584,15 @@ impl DeviceSync {
                 let stale_cut = recut && !e.is_dir && medium.contains(&e.size);
                 // The size of what was read, not of what was listed: the file may have been saved in
                 // between, and the others refuse a version whose size isn't its content's.
-                let (hash, size) = if e.is_dir || !(stale_cut || index.needs_hash(&key, e.size, e.mtime)) {
+                // One the disk lists with another size than it has was read once before (#214), which its
+                // chunk list tells.
+                let known = index
+                    .listed_otherwise(&key, e.size, e.mtime)
+                    .filter(|v| chunked_size(&store, &pair_id, &key, v) == Some(v.size))
+                    .map(|v| v.size);
+                let (hash, size) = if let Some(size) = known {
+                    (None, size)
+                } else if e.is_dir || !(stale_cut || index.needs_hash(&key, e.size, e.mtime)) {
                     (None, e.size)
                 } else {
                     let params = ChunkParams::for_size(e.size);
@@ -615,6 +624,7 @@ impl DeviceSync {
                     key,
                     is_dir: e.is_dir,
                     size,
+                    listed: e.size,
                     mtime: e.mtime,
                     hash,
                 });
@@ -745,7 +755,8 @@ impl DeviceSync {
                     Some(Scanned {
                         key: k.clone(),
                         is_dir: e.version.is_dir,
-                        size: e.local_size,
+                        size: e.version.size,
+                        listed: e.local_size,
                         mtime: e.local_mtime,
                         hash: None,
                     })
@@ -1466,7 +1477,7 @@ impl DeviceSync {
                 if e.seq == 0 || e.version.deleted || gone_here.contains(k) || self.held(&clashing, k) {
                     continue;
                 }
-                let here = local_entry(&self.lp(k), &e.version, e.local_size, e.local_mtime);
+                let here = local_entry(&self.lp(k), &e.version, e.local_mtime);
                 match live.get(k.as_str()) {
                     // It has another version: ours is newer, or both changed and ours is kept.
                     Some(v) if !v.deleted => {
@@ -1650,18 +1661,18 @@ impl DeviceSync {
                 Action::MkdirLocal { .. } | Action::MkdirRemote { .. } => s.mkdirs += 1,
                 Action::DeleteLocal { key, .. } => {
                     s.delete_local += 1;
-                    sizes.insert(key.clone(), mine(key).map_or(0, |e| e.local_size));
+                    sizes.insert(key.clone(), mine(key).map_or(0, |e| e.version.size));
                 }
                 Action::DeleteRemote { key, .. } => {
                     s.delete_remote += 1;
                     if let Some(e) = mine(key) {
-                        sizes.insert(key.clone(), e.local_size);
+                        sizes.insert(key.clone(), e.version.size);
                     }
                 }
                 Action::Skip { key, .. } => {
                     s.skips += 1;
                     if let Some(e) = mine(key) {
-                        sizes.insert(key.clone(), e.local_size);
+                        sizes.insert(key.clone(), e.version.size);
                     }
                 }
                 _ => {}
@@ -3593,11 +3604,11 @@ pub fn same_names_note<S: AsRef<str>>(clashes: impl IntoIterator<Item = S>) -> S
     wasl_proto::words::names_clash_message(&names)
 }
 
-fn local_entry(rel: &str, v: &Version, size: u64, mtime: i64) -> LocalEntry {
+fn local_entry(rel: &str, v: &Version, mtime: i64) -> LocalEntry {
     LocalEntry {
         rel: rel.to_owned(),
         is_dir: v.is_dir,
-        size,
+        size: v.size,
         mtime,
     }
 }
@@ -4151,6 +4162,13 @@ fn remember_chunks(store: &SharedStore, pair_id: &str, key: &str, list: &ChunkLi
         .lock()
         .put_chunk_list(pair_id, key, &list.blake3, &list.to_bytes(), &rows)?;
     Ok(())
+}
+
+/// The size of `v`'s content as its chunk list has it, which was made by reading the file.
+fn chunked_size(store: &SharedStore, pair_id: &str, key: &str, v: &Version) -> Option<u64> {
+    let blake3 = parse_hash(v.hash.as_deref()?)?;
+    let list = store.lock().chunk_list(pair_id, key, &blake3).ok()??;
+    Some(ChunkList::from_bytes(&list).ok()?.size)
 }
 
 /// The local path of an index key on `fs`: each part named as this disk accepts it (see
@@ -4795,7 +4813,7 @@ pub fn held_deletions(s: &Store, pair_id: &str) -> Result<Option<crate::Deletion
         summary,
         blocked: true,
     };
-    let size = |a: &Action| entry(a.key()).map_or(0, |e| e.local_size);
+    let size = |a: &Action| entry(a.key()).map_or(0, |e| e.version.size);
     Ok(Some(crate::DeletionReview {
         stop_id: s.shown_id(pair_id)?,
         ..crate::review(&plan, size, true)

@@ -241,6 +241,7 @@ async fn upload(vault: &dyn Remote, dir: &Path, parent: &str, name: &str, conten
                 parent_id: parent,
                 existing_id: None,
                 mtime_ms: 1_760_000_123_000,
+                size: None,
                 session_key: None,
             },
             &|_| {},

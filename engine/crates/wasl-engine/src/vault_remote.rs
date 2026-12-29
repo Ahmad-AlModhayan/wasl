@@ -305,6 +305,7 @@ impl Remote for VaultRemote {
                     parent_id: spec.parent_id,
                     existing_id: spec.existing_id,
                     mtime_ms: spec.mtime_ms,
+                    size: None,
                     session_key: inner_session.as_deref(),
                 },
                 progress,

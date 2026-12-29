@@ -126,6 +126,7 @@ impl Remote for DriveRemote {
         req.parent_id = Some(spec.parent_id);
         req.existing_file_id = spec.existing_id;
         req.modified_time_ms = (spec.mtime_ms > 0).then_some(spec.mtime_ms);
+        req.size = spec.size;
         req.session = spec.session_key.map(|key| SessionRef {
             store: self.sessions.as_ref(),
             key,
@@ -260,6 +261,7 @@ impl Remote for DriveRemote {
         req.parent_id = Some(spec.parent_id);
         req.existing_file_id = spec.existing_id;
         req.modified_time_ms = (spec.mtime_ms > 0).then_some(spec.mtime_ms);
+        req.size = spec.size;
         req.session = spec.session_key.map(|key| SessionRef {
             store: self.sessions.as_ref(),
             key,

@@ -104,7 +104,11 @@ pub struct Index {
 pub struct Scanned {
     pub key: String,
     pub is_dir: bool,
+    /// The size of the content.
     pub size: u64,
+    /// The size the disk lists for it. Nearly always the same, but Android may go on listing a file it
+    /// has just written as empty (#214).
+    pub listed: u64,
     pub mtime: i64,
     pub hash: Option<String>,
 }
@@ -146,6 +150,16 @@ impl Index {
             }
             _ => true,
         }
+    }
+
+    /// The version at `key`, when the file is as it was last recorded and the disk only lists another size
+    /// for it than its content has. Whoever can tell that the version is right needn't hash it again
+    /// ([`Index::needs_hash`]).
+    pub fn listed_otherwise(&self, key: &str, listed: u64, mtime: i64) -> Option<&Version> {
+        let e = self.entries.get(key)?;
+        let file = !e.version.deleted && !e.version.is_dir && !e.read_again;
+        (file && (e.local_size, e.local_mtime) == (listed, mtime) && e.version.size != listed)
+            .then_some(&e.version)
     }
 
     fn put(&mut self, key: &str, version: Version) {
@@ -287,7 +301,7 @@ impl Index {
             let content_same = match &old {
                 Some(e) if !e.version.deleted && e.version.is_dir == s.is_dir => {
                     s.is_dir
-                        || (s.hash.is_none() && e.local_size == s.size && e.local_mtime == s.mtime)
+                        || (s.hash.is_none() && e.local_size == s.listed && e.local_mtime == s.mtime)
                         // A version with its content's hash and another size was recorded wrongly
                         // by an earlier release, and the others refused it: it is made again.
                         || (e.version.hash == s.hash && e.version.size == s.size)
@@ -299,7 +313,7 @@ impl Index {
                     && let Some(e) = self.entries.get_mut(&s.key)
                 {
                     // Touched, not changed: the version stays as it was; only what this disk shows moves.
-                    e.local_size = s.size;
+                    e.local_size = s.listed;
                     e.local_mtime = s.mtime;
                     if s.hash.is_some() {
                         e.read_again = read_again;
@@ -330,6 +344,7 @@ impl Index {
             }
             self.put(&s.key, version);
             if let Some(e) = self.entries.get_mut(&s.key) {
+                e.local_size = if s.is_dir { 0 } else { s.listed };
                 e.read_again = read_again;
             }
             changes.changed.push(s.key.clone());

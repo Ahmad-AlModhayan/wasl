@@ -639,7 +639,7 @@ impl Executor {
                 fresh = Some(read);
             }
             let session_key = format!("{}|{}|{}", self.pair.id, key, hash.md5);
-            let progress = self.progress_fn(local.size);
+            let progress = self.progress_fn(hash.size);
             let info = self
                 .remote
                 .upload(
@@ -650,6 +650,7 @@ impl Executor {
                         existing_id: replace.as_deref(),
                         mtime_ms: fresh.as_ref().unwrap_or(local).mtime,
                         // A second attempt starts over: the first one's session finished.
+                        size: Some(hash.size),
                         session_key: (attempt == 1).then_some(session_key.as_str()),
                     },
                     &progress,
@@ -741,7 +742,7 @@ impl Executor {
         {
             let mut s = self.lock(&self.stats);
             s.uploaded += 1;
-            s.bytes_up += local.size;
+            s.bytes_up += hash.size;
         }
         self.event(
             EventLevel::Info,
@@ -749,7 +750,7 @@ impl Executor {
             Some(key),
             &format!("Uploaded ({reason})"),
             Some(format!("md5:{}", hash.md5)),
-            local.size,
+            hash.size,
         );
 
         if self.pair.method == SyncMode::UploadThenDelete {

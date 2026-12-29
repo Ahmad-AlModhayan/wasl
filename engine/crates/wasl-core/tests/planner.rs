@@ -754,6 +754,21 @@ fn files_of_different_sizes_are_never_read_to_compare() {
     assert!(r.hash_calls.is_empty(), "the sizes already differ");
 }
 
+/// Android may list a file it has just written as empty (#214): it is read before it counts as different.
+#[test]
+fn a_file_listed_as_empty_is_read_to_compare() {
+    let first = |hash| {
+        plan(
+            cfg(),
+            vec![],
+            vec![local("a.txt").size(0).hash(hash)],
+            vec![remote("a.txt").md5(Some("h2")).size(Some(300))],
+        )
+    };
+    first("h2").single("Adopt");
+    assert!(first("h0").actions().iter().all(|a| a.kind() != "Adopt"));
+}
+
 #[test]
 fn same_content_ignores_md5_case() {
     let r = plan(

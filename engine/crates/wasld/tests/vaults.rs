@@ -98,6 +98,7 @@ async fn upload(remote: &dyn Remote, src: &Path, name: &str, parent: &str) {
                 parent_id: parent,
                 existing_id: None,
                 mtime_ms: 1_760_000_000_000,
+                size: None,
                 session_key: None,
             },
             &|_| {},

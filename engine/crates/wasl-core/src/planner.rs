@@ -392,7 +392,8 @@ impl<'a> Ctx<'a> {
     /// True when the local file has the same content as the Drive file (MD5, case-insensitive).
     fn same_content(&mut self, l: Option<&LocalEntry>, r: Option<&RemoteEntry>) -> Result<bool, NeedHash> {
         match (l, r) {
-            // Different sizes are different content: no need to read the file.
+            // Different sizes are different content: no need to read the file. One listed as empty is read:
+            // it costs nothing when it is, and Android may list a file it has just written so (#214).
             (
                 Some(l),
                 Some(RemoteEntry {
@@ -400,7 +401,7 @@ impl<'a> Ctx<'a> {
                     md5: Some(_),
                     ..
                 }),
-            ) if *size != l.size => Ok(false),
+            ) if *size != l.size && l.size != 0 => Ok(false),
             (Some(l), Some(RemoteEntry { md5: Some(md5), .. })) => {
                 Ok(self.hash_of(l)?.eq_ignore_ascii_case(md5))
             }

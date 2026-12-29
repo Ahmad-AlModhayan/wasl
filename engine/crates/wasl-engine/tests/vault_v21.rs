@@ -97,6 +97,7 @@ async fn put(v: &dyn Remote, src: &Path, parent: &str, name: &str, existing: Opt
             parent_id: parent,
             existing_id: existing,
             mtime_ms: MTIME,
+            size: None,
             session_key: None,
         },
         &|_| {},
