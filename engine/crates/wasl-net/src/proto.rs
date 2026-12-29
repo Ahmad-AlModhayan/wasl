@@ -605,6 +605,7 @@ mod tests {
                     next_since,
                     more,
                     waits_for_preview: false,
+                    waits_for_conditions: false,
                     asked: Vec::new(),
                 })),
             chunk_list().prop_map(Response::ChunkList),
@@ -624,10 +625,10 @@ mod tests {
         &frame[4..]
     }
 
-    /// That a folder waits for its preview is an optional field: a device from before it neither says
-    /// it nor trips on it.
+    /// That a folder waits, for its preview or its conditions, is an optional field: a device from before
+    /// it neither says it nor trips on it.
     #[test]
-    fn waiting_for_a_preview_is_optional_on_a_page() {
+    fn that_a_folder_waits_is_optional_on_a_page() {
         #[derive(Serialize, Deserialize)]
         struct Before {
             entries: Vec<(String, Version)>,
@@ -650,6 +651,10 @@ mod tests {
                 .unwrap()
                 .waits_for_preview
         );
+        (page.waits_for_preview, page.waits_for_conditions) = (false, true);
+        let read: Before = decode(body(&encode(&page))).unwrap();
+        assert_eq!(7, read.next_since);
+        assert_eq!(page, decode(body(&encode(&page))).unwrap());
     }
 
     proptest! {
@@ -851,6 +856,7 @@ mod tests {
             next_since: 0,
             more: false,
             waits_for_preview: false,
+            waits_for_conditions: false,
             asked: Vec::new(),
         });
         assert!(matches!(

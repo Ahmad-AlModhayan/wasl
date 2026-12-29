@@ -1211,7 +1211,7 @@ impl DeviceSync {
                 return Err(EngineError::Integrity("peer's index pages do not advance".into()));
             }
             since = page.next_since;
-            waits |= page.waits_for_preview;
+            waits |= page.waits_for_preview || page.waits_for_conditions;
             if !page.more {
                 break;
             }
@@ -4248,6 +4248,33 @@ impl ChunkSource for StoreChunks {
     }
 }
 
+/// Whether a folder's own conditions (only on Wi-Fi, while charging) keep it from the other devices now.
+pub trait Holding: Send + Sync {
+    /// Asked before each answer that has something of `pair` in it.
+    fn holds(&self, pair: &Pair, peer: DeviceId) -> bool;
+    /// A part of one of its files was sent.
+    fn sent(&self, _pair_id: &str) {}
+}
+
+/// What this device answers a request for a folder's files with.
+enum Gives {
+    Files(Box<Pair>),
+    /// Nothing: the folder waits here for its first preview.
+    WaitsForPreview,
+    /// Nothing for now: its conditions don't hold.
+    WaitsForConditions(Box<Pair>),
+}
+
+impl Gives {
+    /// The pair, for a request that only makes sense after the index was given.
+    fn files(self) -> PeerResult<Pair> {
+        match self {
+            Gives::Files(pair) => Ok(*pair),
+            Gives::WaitsForPreview | Gives::WaitsForConditions(_) => Err(PeerError::Gone),
+        }
+    }
+}
+
 /// Opens a pair's local folder.
 type OpenFolder = dyn Fn(&Pair) -> Result<Arc<dyn LocalFs>> + Send + Sync;
 
@@ -4267,6 +4294,8 @@ pub struct DeviceService {
     refusals_changed: Arc<std::sync::atomic::AtomicBool>,
     /// What the other devices fetch and have.
     runs: DeviceRuns,
+    /// Without it nothing holds a folder.
+    holding: Option<Arc<dyn Holding>>,
 }
 
 /// What is in the folders offered before their first sync, when there is no index to ask, by pair
@@ -4342,6 +4371,7 @@ impl DeviceService {
             refused: Arc::default(),
             refusals_changed: Arc::default(),
             runs: DeviceRuns::default(),
+            holding: None,
         }
     }
 
@@ -4355,6 +4385,12 @@ impl DeviceService {
     /// again whether it still goes a way its folder takes.
     pub fn with_saves(mut self, saved: Arc<tokio::sync::watch::Sender<()>>) -> Self {
         self.saved = saved;
+        self
+    }
+
+    /// Asks `holding` before anything of a folder is given to another device.
+    pub fn with_holding(mut self, holding: Arc<dyn Holding>) -> Self {
+        self.holding = Some(holding);
         self
     }
 
@@ -4399,6 +4435,7 @@ impl DeviceService {
             refused: self.refused.clone(),
             refusals_changed: self.refusals_changed.clone(),
             runs: self.runs.clone(),
+            holding: self.holding.clone(),
         }
     }
 
@@ -4500,17 +4537,27 @@ impl DeviceService {
         Ok(pair)
     }
 
-    /// [`DeviceService::pair`] for a request for the files themselves: `None` while the pair waits
+    /// [`DeviceService::pair`] for a request for the files themselves: nothing while the pair waits
     /// for its preview. It is still listed and offered then, but nothing of it leaves this device,
     /// also when it has an index from an earlier share. Once the person starts it the hold can stay
     /// a while longer, until a Drive run gets past its plan; this device takes files then, so it
-    /// gives them too. A pair whose Drive side alone waits goes on giving them.
-    fn started(&self, share: ShareId, peer: DeviceId) -> PeerResult<Option<Pair>> {
+    /// gives them too. A pair whose Drive side alone waits goes on giving them. Nothing leaves it either
+    /// while its own conditions hold its runs: another device's fetching uses the same network and battery.
+    fn started(&self, share: ShareId, peer: DeviceId) -> PeerResult<Gives> {
         let pair = self.pair(share, peer)?;
         if self.refused().remove(&(pair.id.clone(), peer)).is_some() {
             self.note_refusals_changed();
         }
-        Ok((!pair.status.waits_for_preview()).then_some(pair))
+        if pair.status.waits_for_preview() {
+            return Ok(Gives::WaitsForPreview);
+        }
+        let pair = Box::new(pair);
+        Ok(
+            match self.holding.as_ref().is_some_and(|h| h.holds(&pair, peer)) {
+                true => Gives::WaitsForConditions(pair),
+                false => Gives::Files(pair),
+            },
+        )
     }
 }
 
@@ -4568,14 +4615,31 @@ impl PeerService for DeviceService {
         since: u64,
         limit: usize,
     ) -> PeerResult<IndexPage> {
-        let Some(pair) = self.started(pair, peer)? else {
-            return Ok(IndexPage {
-                entries: Vec::new(),
-                next_since: since,
-                more: false,
-                waits_for_preview: true,
-                asked: Vec::new(),
-            });
+        let nothing = IndexPage {
+            entries: Vec::new(),
+            next_since: since,
+            more: false,
+            waits_for_preview: false,
+            waits_for_conditions: false,
+            asked: Vec::new(),
+        };
+        let pair = match self.started(pair, peer)? {
+            Gives::Files(pair) => pair,
+            // A list it is in the middle of ends as it began: half of one can have a file that moved as
+            // deleted, and not where it went.
+            Gives::WaitsForConditions(pair) if self.runs.reads_on(&pair.id, peer, since) => pair,
+            Gives::WaitsForPreview => {
+                return Ok(IndexPage {
+                    waits_for_preview: true,
+                    ..nothing
+                });
+            }
+            Gives::WaitsForConditions(_) => {
+                return Ok(IndexPage {
+                    waits_for_conditions: true,
+                    ..nothing
+                });
+            }
         };
         let failed = |e: wasl_store::StoreError| PeerError::Remote(e.to_string());
         let (rows, more, next_since, asked) = {
@@ -4594,6 +4658,7 @@ impl PeerService for DeviceService {
             next_since,
             more,
             waits_for_preview: false,
+            waits_for_conditions: false,
             asked,
         })
     }
@@ -4605,7 +4670,7 @@ impl PeerService for DeviceService {
         key: &str,
         blake3: Hash,
     ) -> PeerResult<ChunkList> {
-        let pair = self.started(pair, peer)?.ok_or(PeerError::Gone)?;
+        let pair = self.started(pair, peer)?.files()?;
         let bytes = self
             .store
             .lock()
@@ -4616,7 +4681,7 @@ impl PeerService for DeviceService {
     }
 
     async fn chunk(&self, peer: DeviceId, pair: ShareId, hash: Hash) -> PeerResult<Vec<u8>> {
-        let pair = self.started(pair, peer)?.ok_or(PeerError::Gone)?;
+        let pair = self.started(pair, peer)?.files()?;
         let _sending = self.runs.sends(&pair.id, peer);
         let fs = (self.local_fs)(&pair).map_err(|e| PeerError::Remote(e.to_string()))?;
         let rows = self
@@ -4644,6 +4709,9 @@ impl PeerService for DeviceService {
         .map_err(|e| PeerError::Remote(e.to_string()))??;
         let limit = self.store.lock().upload_limiter();
         limit.acquire(found.len()).await;
+        if let Some(h) = &self.holding {
+            h.sent(&pair.id);
+        }
         Ok(found)
     }
 

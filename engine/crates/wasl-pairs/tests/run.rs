@@ -267,6 +267,10 @@ async fn news_during_an_automatic_run_waits_when_the_phone_left_its_wifi() {
 fn leaves_wifi(a: &Node) {
     let mut s = a.env.state.lock().unwrap();
     (s.wifi, s.metered) = (false, true);
+    drop(s);
+    // What the platform said a moment ago doesn't stand.
+    let env = a.env.clone();
+    a.devices.set_device_state(move || env.device_state());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -287,6 +291,94 @@ async fn an_automatic_run_waits_for_the_folders_conditions_with_devices_too() {
         let r = a.run(Trigger::Manual).await;
         assert!(a.has("theirs.txt"), "{route:?}: Sync now goes on: {r:?}");
     }
+}
+
+/// Waits for `f`: what the platform says of a device stands for a second there.
+async fn soon(what: &str, f: impl AsyncFn() -> bool) {
+    for _ in 0..100 {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("never: {what}");
+}
+
+/// What the other device's person reads of the folder there.
+fn told(n: &Node) -> wasl_proto::FolderStatus {
+    let statuses = n
+        .engine
+        .folder_statuses(Lang::En, &|_| None, &mut |_| ())
+        .unwrap();
+    n.devices.with_peers(statuses, Lang::En).remove(0)
+}
+
+/// wasl#216: the conditions hold what another device fetches too, not only this device's own runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_folder_gives_nothing_to_another_device_and_goes_on_by_itself() {
+    let a = node("Phone", Route::Devices);
+    let peer = with_a_peer(&a).await;
+    std::fs::write(a.root.join("first.txt"), b"on wifi").unwrap();
+    a.run(Trigger::Instant).await;
+    peer.run(Trigger::Instant).await;
+    assert!(peer.has("first.txt") && a.has("theirs.txt"));
+    assert_eq!(FolderState::Synced, told(&peer).state, "{:?}", told(&peer));
+
+    // Known to the phone, and not fetched yet when it leaves its Wi-Fi.
+    std::fs::write(a.root.join("mine.txt"), b"mine").unwrap();
+    std::fs::remove_file(a.root.join("first.txt")).unwrap();
+    a.run(Trigger::Instant).await;
+    leaves_wifi(&a);
+    let r = peer.run(Trigger::Manual).await;
+    assert_eq!(RunStatus::Success, r.outcome.status, "no failure: {r:?}");
+    assert!(!peer.has("mine.txt"), "nothing comes over mobile data");
+    assert!(
+        peer.has("first.txt") && peer.has("theirs.txt"),
+        "nothing is deleted"
+    );
+    let status = told(&peer);
+    assert_eq!(FolderState::Waiting, status.state, "{status:?}");
+    assert_eq!("folder.held_there", status.words.key, "{status:?}");
+    assert_eq!(Some("Phone"), status.words.values.device.as_deref());
+
+    // Back on Wi-Fi: the phone's next automatic run tells the laptop, which goes on.
+    let news = || peer.store.lock().news_from(&a.devices.id().to_string()).unwrap();
+    let before = news();
+    a.env.state.lock().unwrap().wifi = true;
+    soon("the laptop is told", async || {
+        a.run(Trigger::Instant).await;
+        news() != before
+    })
+    .await;
+    peer.run(Trigger::Instant).await;
+    assert!(peer.has("mine.txt") && !peer.has("first.txt"));
+    assert_eq!(FolderState::Synced, told(&peer).state, "{:?}", told(&peer));
+}
+
+/// "Sync now" on the device with the conditions: the others fetch what it brought.
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_now_gives_a_held_folder_to_the_other_devices() {
+    let a = node("Phone", Route::Devices);
+    let peer = with_a_peer(&a).await;
+    leaves_wifi(&a);
+    std::fs::write(a.root.join("mine.txt"), b"mine").unwrap();
+    a.run(Trigger::Instant).await;
+    peer.run(Trigger::Instant).await;
+    assert!(!peer.has("mine.txt"));
+    a.run(Trigger::Manual).await;
+    peer.run(Trigger::Instant).await;
+    assert!(peer.has("mine.txt"), "{:?}", told(&peer));
+}
+
+/// A preview says why the other device's files aren't in it, and never that it has none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_says_that_the_other_device_waits_for_its_conditions() {
+    let a = node("Phone", Route::Devices);
+    let peer = with_a_peer(&a).await;
+    leaves_wifi(&a);
+    let preview = peer.devices.preview(&peer.saved()).await.unwrap();
+    let keys: Vec<&str> = preview.note_words.iter().map(|w| w.key.as_str()).collect();
+    assert_eq!(vec!["wait.conditions_there"], keys, "{:?}", preview.notes);
 }
 
 #[tokio::test(flavor = "multi_thread")]

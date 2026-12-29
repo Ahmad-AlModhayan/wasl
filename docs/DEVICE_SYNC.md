@@ -639,6 +639,14 @@ files are then not counted as to be sent: the preview says how many here aren't 
 (`not_compared`, `wait.not_compared_yet`), and the folder can be started on either device first. Once
 it is started here, only the other one is left to start (`wait.start_on_that_device`).
 Names that differ only in case or accents are one name (ADR-0004): they are listed and held.
+
+A folder's conditions (only on Wi-Fi, while charging) hold what other devices fetch from it as well as this
+device's own runs (FR-P4). While they aren't met the index page is empty and says so (`waits_for_conditions`,
+left out otherwise), and a part of a file reads as gone, so the rest of a file on its way waits. A list that
+was begun is given to its end. The other device's status is `folder.held_there` and its preview says
+`wait.conditions_there`; one from before the field reads an empty page as no news. Whoever was refused is
+written down as still to be told, and hears so as soon as the conditions are met. **Sync now** on the device
+with the conditions opens the folder to the others for five minutes, and for as long as they go on fetching.
 A folder that will stay, because something in it is edited or left out, isn't listed as deleted.
 
 Its notes and reasons are catalogue entries, in English and Arabic. A `wait.*` key is something to

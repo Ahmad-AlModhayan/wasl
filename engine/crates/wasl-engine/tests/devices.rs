@@ -1034,6 +1034,7 @@ impl PeerService for Endless {
             next_since: since + limit as u64,
             more: true,
             waits_for_preview: false,
+            waits_for_conditions: false,
             asked: Vec::new(),
         })
     }
@@ -1507,6 +1508,87 @@ async fn a_pull_counts_only_what_it_changed_here() {
     a.sync.scan().await.unwrap();
     let r = b.pull_from(&a).await;
     assert_eq!((0, 1), (r.received, r.deleted), "{r:?}");
+}
+
+/// Keeps the folder from the others while it is set.
+#[derive(Default)]
+struct Kept(std::sync::atomic::AtomicBool);
+
+impl wasl_engine::Holding for Kept {
+    fn holds(&self, _: &Pair, _: DeviceId) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// wasl#216: the conditions of `a`'s folder stop holding in the middle of what `b` fetches. What came stays,
+/// the rest waits, nothing goes and nothing fails; `b` is any release, as all it has to know is an empty page
+/// and a part that is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_is_kept_midway_gives_the_rest_later() {
+    let (mut a, b) = (Device::new(1), Device::new(2));
+    let kept = Arc::new(Kept::default());
+    let fs = a.fs.clone();
+    a.service = Arc::new(
+        DeviceService::new(a.store.clone(), move |_| Ok(fs.clone()), |_, _, _| {}).with_holding(kept.clone()),
+    );
+    a.write("old.txt", b"old");
+    a.sync.scan().await.unwrap();
+    b.pull_from(&a).await;
+
+    a.write("big.bin", &noise(3_000_000, 5));
+    std::fs::remove_file(a.root.join("old.txt")).unwrap();
+    a.sync.scan().await.unwrap();
+    let leaves = kept.clone();
+    let link = HookLink {
+        inner: b.link_to(&a),
+        hook: Mutex::new(Some(Box::new(move || leaves.0.store(true, Ordering::SeqCst)))),
+    };
+    let r = b.sync.pull(&link).await.unwrap();
+    assert!(r.deferred > 0, "it waits: {r:?}");
+    assert!(!b.files().contains_key("big.bin"));
+
+    b.write("mine.txt", b"mine");
+    b.sync.scan().await.unwrap();
+    let before = b.files();
+    let r = b.pull_from(&a).await;
+    assert_eq!((0, 0), (r.taken, r.deferred), "{r:?}");
+    assert_eq!(before, b.files(), "nothing goes");
+
+    kept.0.store(false, Ordering::SeqCst);
+    b.pull_from(&a).await;
+    assert_eq!(Some(&noise(3_000_000, 5)), b.files().get("big.bin"));
+    assert!(!b.files().contains_key("old.txt"));
+}
+
+/// Half of a list can have a file that moved as deleted and not where it went, so a list that was begun is
+/// given to its end. A new one isn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_was_begun_is_given_to_its_end() {
+    let mut a = Device::new(1);
+    let kept = Arc::new(Kept::default());
+    let fs = a.fs.clone();
+    a.service = Arc::new(
+        DeviceService::new(a.store.clone(), move |_| Ok(fs.clone()), |_, _, _| {}).with_holding(kept.clone()),
+    );
+    for n in 0..5 {
+        a.write(&format!("{n}.txt"), b"text");
+    }
+    a.sync.scan().await.unwrap();
+    let link = Device::new(2).link_to(&a);
+    let first = link.changes_since(SHARE, 0, 2).await.unwrap();
+    assert!(first.more);
+    kept.0.store(true, Ordering::SeqCst);
+    let second = link.changes_since(SHARE, first.next_since, 2).await.unwrap();
+    assert_eq!((2, false), (second.entries.len(), second.waits_for_conditions));
+    let again = link.changes_since(SHARE, 0, 2).await.unwrap();
+    assert_eq!(
+        (0, true, false),
+        (again.entries.len(), again.waits_for_conditions, again.more)
+    );
+    let hash = *blake3::hash(b"text").as_bytes();
+    assert_eq!(Err(wasl_net::PeerError::Gone), link.chunk(SHARE, hash).await);
+    let list = link.chunk_list(SHARE, "0.txt", hash).await;
+    assert_eq!(Err(wasl_net::PeerError::Gone), list);
 }
 
 // ---------------------------------------------------------------- the apply layer (wasl#17)

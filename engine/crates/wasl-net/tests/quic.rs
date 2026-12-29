@@ -128,6 +128,7 @@ impl PeerService for Fake {
             next_since: page.last().map_or(since, |(seq, ..)| *seq),
             more: after.len() > page.len(),
             waits_for_preview: false,
+            waits_for_conditions: false,
             asked: Vec::new(),
         })
     }
