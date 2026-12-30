@@ -34,7 +34,8 @@
 //! ends the wait ([`Standing`]).
 //!
 //! A pair whose own folder wasn't there (a drive unplugged, a folder moved or closed to Wasl) is looked
-//! for on every tick, on a thread of its own ([`Looks`]). Until it opens again it isn't watched. Then it
+//! for on every tick, on a thread of its own ([`Looks`]), whoever started the run that found it gone
+//! ([`found_gone`]). Until it opens again it isn't watched. Then it
 //! is, also when the pair syncs on its interval only, and the pair runs once the folder has been quiet
 //! for the settle time: files still being copied back must not be taken for deleted ones.
 //!
@@ -276,6 +277,19 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
             let mut back = false;
             {
                 let mut waiting = lock(&retry_at);
+                if runs_on_its_own(p) && found_gone(p, waiting.get(&p.id)) {
+                    waiting.insert(
+                        p.id.clone(),
+                        Held {
+                            since: now,
+                            until: now,
+                            failures: 0,
+                            as_of: Standing::of(p, &no_sign_in),
+                            folder: Folder::Gone,
+                            last_run_at: p.status.last_run_at,
+                        },
+                    );
+                }
                 if let Some(held) = waiting.get_mut(&p.id) {
                     if matches!(held.folder, Folder::Unsure | Folder::Gone) && runs_on_its_own(p) {
                         let (d, pair) = (daemon.clone(), p.clone());
@@ -350,10 +364,15 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                 let (skip_wait, policy) = (timing.skip_wait, timing.retry);
                 let as_of = Standing::of(p, &no_sign_in);
                 let only_devices = p.route == wasl_core::Route::Devices;
+                let pair = p.clone();
                 let _started = Started(started.clone(), id.clone());
                 tokio::spawn(async move {
                     let _started = _started;
                     let outcome = d.run(&id, trigger).await;
+                    // It waits for something else, and may not have come as far as the folder.
+                    if back && outcome.status == RunStatus::Skipped && d.engine.look_if_back(&pair).await {
+                        d.emit(wasl_ipc::Event::Changed);
+                    }
                     // The run's own record says whether the policy retries it.
                     // One in part that names its cause is a device's: that has a pause of its own.
                     let named = |k: ErrorKind| k != ErrorKind::Other;
@@ -379,6 +398,7 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                     // A partial run can still have a success to note (its Drive half): its own
                     // doesn't end the wait.
                     let after = d.store.lock().get_pair(&id).ok().flatten();
+                    let last_run_at = after.as_ref().and_then(|p| p.status.last_run_at);
                     let as_of = after.map(|p| Standing {
                         last_success_at: p.status.last_success_at,
                         ..as_of
@@ -409,6 +429,7 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                                         RunStatus::Skipped => folder,
                                         _ => Folder::after(outcome.error_kind),
                                     },
+                                    last_run_at,
                                 },
                             );
                         }
@@ -436,6 +457,17 @@ struct Held {
     failures: u32,
     as_of: Standing,
     folder: Folder,
+    /// When the pair had last run, as it stood when this was noted.
+    last_run_at: Option<i64>,
+}
+
+/// Whether the pair's last run found its folder gone and nothing notes that yet: the person asked for that
+/// run, or it was before the service started. Noted once for each run, so that one skipped after the
+/// folder came back, which leaves the pair's status as it was, isn't tried again and again.
+fn found_gone(p: &Pair, noted: Option<&Held>) -> bool {
+    p.status.last_status == Some(RunStatus::Failed)
+        && p.status.last_error_kind == Some(ErrorKind::FolderMissing)
+        && noted.is_none_or(|h| h.folder == Folder::There && h.last_run_at != p.status.last_run_at)
 }
 
 impl Held {
@@ -1236,6 +1268,7 @@ mod tests {
             failures: 4,
             as_of: Standing::of(&pair(5, None), &HashSet::new()),
             folder: Folder::after(Some(kind)),
+            last_run_at: None,
         }
     }
 

@@ -1012,6 +1012,11 @@ impl Devices {
         Some(held)
     }
 
+    async fn look_if_back(&self, pair: &Pair) {
+        let (open, held) = (self.open_folder.clone(), pair.clone());
+        wasl_engine::look_if_back(&self.store, &pair.id, move || open(&held)).await;
+    }
+
     fn asked_lately(&self, pair_id: &str) -> bool {
         let asked = self.asked.lock().unwrap_or_else(|p| p.into_inner());
         asked.get(pair_id).is_some_and(|at| at.elapsed() < ASKED_FOR)
@@ -2958,6 +2963,7 @@ impl Devices {
         }
         // Before the preview's approval is used up below.
         if let Some(held) = self.held_by_conditions(pair, trigger) {
+            self.look_if_back(pair).await;
             return held;
         }
         if let Some(held) = self.held_for_preview(pair) {
@@ -3005,6 +3011,7 @@ impl Devices {
         // now pressed meanwhile was left to this run, which then goes on for it.
         let mut by_hand = trigger.manual() || self.asked_lately(&pair.id);
         if !by_hand && let Some(held) = self.held_by_conditions(pair, trigger) {
+            self.look_if_back(pair).await;
             return held;
         }
         // An offer accepted onto this pair meanwhile holds it.
@@ -3266,6 +3273,8 @@ impl Devices {
         let skipped = outcome.status == RunStatus::Skipped;
         if skipped {
             if outcome.message.as_deref().is_some_and(found_nobody) {
+                // It read the folder before it looked for a device.
+                let _ = self.store.lock().folder_is_back(&pair.id);
                 self.nobody_to_retry_with(pair, |k| k != ErrorKind::Other);
             }
             // What its scan recorded is counted now or never: no later run finds it changed again.

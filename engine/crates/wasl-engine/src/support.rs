@@ -279,6 +279,26 @@ pub(crate) fn root_gone(fs: &dyn LocalFs) -> Option<std::io::Error> {
     })
 }
 
+/// A run that waits for something else (the pair's conditions) doesn't read the pair's folder. One the last
+/// run found gone is looked for, so that the pair doesn't go on saying so once it is back. Returns whether
+/// it did until now.
+pub async fn look_if_back(
+    store: &wasl_store::SharedStore,
+    pair_id: &str,
+    open: impl FnOnce() -> crate::Result<std::sync::Arc<dyn LocalFs>> + Send + 'static,
+) -> bool {
+    let gone = {
+        let last = store.lock().get_pair(pair_id).ok().flatten().map(|p| p.status);
+        last.is_some_and(|st| st.last_error_kind == Some(wasl_core::ErrorKind::FolderMissing))
+    };
+    if !gone {
+        return false;
+    }
+    // Opening alone doesn't touch the disk on every platform, and the place may take long to answer.
+    let there = tokio::task::spawn_blocking(move || open().is_ok_and(|fs| root_gone(fs.as_ref()).is_none()));
+    there.await.unwrap_or(false) && store.lock().folder_is_back(pair_id).unwrap_or(false)
+}
+
 /// What [`root_gone`] puts inside its `io::Error`: the typed mark that turns it into
 /// [`crate::EngineError::FolderMissing`] wherever it travels as a plain I/O error.
 #[derive(Debug)]

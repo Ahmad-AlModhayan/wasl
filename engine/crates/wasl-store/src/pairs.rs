@@ -684,6 +684,24 @@ impl Store {
         Ok(())
     }
 
+    /// The pair's folder is there again, and the run for it waits for something else (another device, its
+    /// conditions): a last run that couldn't find the folder no longer speaks for the pair. Until the
+    /// next one the pair would go on saying that the folder is gone. Returns whether it did.
+    pub fn folder_is_back(&self, id: &str) -> Result<bool> {
+        let Some(mut st) = self.get_pair(id)?.map(|p| p.status) else {
+            return Ok(false);
+        };
+        if st.last_status != Some(RunStatus::Failed) || st.last_error_kind != Some(ErrorKind::FolderMissing) {
+            return Ok(false);
+        }
+        st.last_status = Some(RunStatus::Skipped);
+        st.last_error = None;
+        st.last_error_kind = None;
+        st.consecutive_failures = 0;
+        self.set_pair_status(id, &st)?;
+        Ok(true)
+    }
+
     pub fn set_pair_status(&self, pair_id: &str, s: &PairStatus) -> Result<()> {
         self.conn.execute(
             "UPDATE pairs SET last_run_at = ?2, last_success_at = ?3, last_status = ?4, last_error = ?5,
