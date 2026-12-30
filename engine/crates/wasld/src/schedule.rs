@@ -364,16 +364,14 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                 let (skip_wait, policy) = (timing.skip_wait, timing.retry);
                 let as_of = Standing::of(p, &no_sign_in);
                 let only_devices = p.route == wasl_core::Route::Devices;
+                let pair = p.clone();
                 let _started = Started(started.clone(), id.clone());
                 tokio::spawn(async move {
                     let _started = _started;
                     let outcome = d.run(&id, trigger).await;
-                    // It waits for something else (another device, its conditions), with its folder there.
-                    if back && outcome.status == RunStatus::Skipped {
-                        let was_gone = d.store.lock().folder_is_back(&id);
-                        if was_gone.unwrap_or_default() {
-                            d.emit(wasl_ipc::Event::Changed);
-                        }
+                    // It waits for something else, and may not have come as far as the folder.
+                    if back && outcome.status == RunStatus::Skipped && d.engine.look_if_back(&pair).await {
+                        d.emit(wasl_ipc::Event::Changed);
                     }
                     // The run's own record says whether the policy retries it.
                     // One in part that names its cause is a device's: that has a pause of its own.

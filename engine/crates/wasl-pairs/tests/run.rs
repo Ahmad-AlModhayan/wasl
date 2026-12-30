@@ -293,6 +293,29 @@ async fn an_automatic_run_waits_for_the_folders_conditions_with_devices_too() {
     }
 }
 
+/// The conditions hold the run before it reads the folder. One the last run found gone is said to be gone for
+/// as long as it is, and no longer once it is back (#231). Opening it, as here and on a phone, touches no
+/// disk, so that alone says nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_folder_says_it_is_gone_only_while_it_is() {
+    for route in [Route::Devices, Route::Drive, Route::DriveAndDevices] {
+        let a = node("Phone", route);
+        let away = a.root.with_file_name("card out");
+        std::fs::rename(&a.root, &away).unwrap();
+        let r = a.run(Trigger::Manual).await;
+        let gone = || a.saved().status.last_error_kind == Some(ErrorKind::FolderMissing);
+        assert!(gone(), "{route:?}: {r:?}");
+        leaves_wifi(&a);
+        let r = a.run(Trigger::Instant).await;
+        assert_eq!((RunStatus::Skipped, Some(CONDITIONS_MESSAGE)), said(&r));
+        assert!(gone(), "{route:?}: the card is still out");
+        std::fs::rename(&away, &a.root).unwrap();
+        a.run(Trigger::Instant).await;
+        assert!(!gone(), "{route:?}: it is back");
+        assert_eq!(Some(Blocker::WaitingForWifi), told(&a).blocker, "{route:?}");
+    }
+}
+
 /// Waits for `f`: what the platform says of a device stands for a second there.
 async fn soon(what: &str, f: impl AsyncFn() -> bool) {
     for _ in 0..100 {

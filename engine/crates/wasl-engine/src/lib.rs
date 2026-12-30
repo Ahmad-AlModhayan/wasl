@@ -70,7 +70,9 @@ pub use plain_guard::PlainGuard;
 pub use remote::{
     ItemUpdate, Listing, Named, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec, Whereabouts,
 };
-pub use support::{CancelToken, Clock, Phase, Progress, ProgressListener, SystemClock, stamp_utc};
+pub use support::{
+    CancelToken, Clock, Phase, Progress, ProgressListener, SystemClock, look_if_back, stamp_utc,
+};
 pub use syncthing::syncthing_folder;
 pub use undo::{
     KeepBy, SnapshotStats, UndoStore, WatchSnapshots, check_watch_root, hash_clones, snapshot_folder,

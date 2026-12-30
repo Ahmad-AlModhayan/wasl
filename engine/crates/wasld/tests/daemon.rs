@@ -2758,7 +2758,17 @@ async fn a_folder_that_came_back_is_not_said_to_be_gone_while_its_run_waits() {
         let st = c.pair("p1").await.unwrap().unwrap().status;
         assert_eq!((None, Some(1_000)), (st.last_error, st.last_success_at));
         assert_eq!(Some(RunStatus::Skipped), st.last_status);
-        assert!(c.runs(Some("p1"), 9).await.unwrap().len() <= 1, "alone: {alone}");
+        // Such a run leaves no row in the history. The log has a line for each look for a device.
+        let log = d.paths.data.join("logs").join("wasl.log");
+        let looks = || {
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .matches("devices.start")
+                .count()
+        };
+        let before = looks();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(looks() - before <= 1, "alone: {alone}, {} more", looks() - before);
         c.shutdown().await.unwrap();
     }
 }

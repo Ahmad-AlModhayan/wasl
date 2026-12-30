@@ -537,6 +537,12 @@ impl Engine {
             .is_ok_and(|fs| crate::support::root_gone(fs.as_ref()).is_none())
     }
 
+    /// [`crate::look_if_back`] for a run of `pair` that waits.
+    pub async fn look_if_back(&self, pair: &Pair) -> bool {
+        let (env, waits) = (self.env.clone(), pair.clone());
+        crate::support::look_if_back(&self.store, &pair.id, move || env.local_fs(&waits)).await
+    }
+
     /// Whether the local path `rel` (local names, `/`-separated) is as the last sync left it: a
     /// file with the size and mtime the baseline holds, a folder the baseline holds, or nothing
     /// where neither the baseline nor the index a sync with devices keeps has anything. A run's own writes pass once the run has recorded them; an
@@ -1233,6 +1239,7 @@ impl Engine {
             return skipped(pair.pause_reason.as_deref().unwrap_or("Paused"), None);
         }
         if let Some(b) = blocker(&pair.conditions, &self.env.device_state(), trigger.manual()) {
+            self.look_if_back(&pair).await;
             return skipped(CONDITIONS_MESSAGE, Some(b));
         }
         if trigger != Trigger::Preview {

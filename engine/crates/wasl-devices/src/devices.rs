@@ -1008,13 +1008,13 @@ impl Devices {
         // While the Drive side waits, or there is none, the folder's status is the devices'.
         if pair.route == wasl_core::Route::Devices || pair.status.only_drive_waits() {
             self.nobody_to_retry_with(&pair, ErrorKind::transient);
-            if pair.status.last_error_kind == Some(ErrorKind::FolderMissing)
-                && (self.open_folder)(&pair).is_ok()
-            {
-                let _ = self.store.lock().folder_is_back(&pair.id);
-            }
         }
         Some(held)
+    }
+
+    async fn look_if_back(&self, pair: &Pair) {
+        let (open, held) = (self.open_folder.clone(), pair.clone());
+        wasl_engine::look_if_back(&self.store, &pair.id, move || open(&held)).await;
     }
 
     fn asked_lately(&self, pair_id: &str) -> bool {
@@ -2963,6 +2963,7 @@ impl Devices {
         }
         // Before the preview's approval is used up below.
         if let Some(held) = self.held_by_conditions(pair, trigger) {
+            self.look_if_back(pair).await;
             return held;
         }
         if let Some(held) = self.held_for_preview(pair) {
@@ -3010,6 +3011,7 @@ impl Devices {
         // now pressed meanwhile was left to this run, which then goes on for it.
         let mut by_hand = trigger.manual() || self.asked_lately(&pair.id);
         if !by_hand && let Some(held) = self.held_by_conditions(pair, trigger) {
+            self.look_if_back(pair).await;
             return held;
         }
         // An offer accepted onto this pair meanwhile holds it.
