@@ -223,13 +223,14 @@ async fn a_missing_folder_fails_once_when_a_change_waits() {
         tick: Duration::from_millis(100),
         ..Default::default()
     };
-    alive(&a, timing);
     let (ra, rb) = fresh_folder(&a, &b, "once", 79);
     a.daemon.run("once", Trigger::Manual).await;
     b.daemon.run("once", Trigger::Manual).await;
     within("once on both", Duration::from_secs(30), || files_in(&rb) == 100)
         .await
         .unwrap();
+    // Only now: a run of its own on the way would have turned the first one away.
+    alive(&a, timing);
     tokio::time::sleep(Duration::from_secs(2)).await;
     drop(b);
     // Its run looks for a device, finds none and waits for a minute with the change.
