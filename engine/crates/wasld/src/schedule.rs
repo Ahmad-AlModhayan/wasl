@@ -269,7 +269,8 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
             if daemon.engine.is_running(&p.id) || lock(&started).contains(&p.id) {
                 continue;
             }
-            // The person is waiting for what they answered: no wait holds it back.
+            // The person is waiting for what they answered: no wait holds it back, but that for a folder
+            // that isn't there.
             let answer = runs_on_its_own(p) && newly_answered(&mut answered, &p.id, answers(&daemon, p));
             if answer {
                 lock(&retry_at).remove(&p.id);
@@ -282,7 +283,8 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                         p.id.clone(),
                         Held {
                             since: now,
-                            until: now,
+                            // Only a look ends this wait: a run before one has answered fails again.
+                            until: now + backoff(timing.skip_wait, u32::MAX),
                             failures: 0,
                             as_of: Standing::of(p, &no_sign_in),
                             folder: Folder::Gone,
