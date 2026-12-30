@@ -1008,6 +1008,11 @@ impl Devices {
         // While the Drive side waits, or there is none, the folder's status is the devices'.
         if pair.route == wasl_core::Route::Devices || pair.status.only_drive_waits() {
             self.nobody_to_retry_with(&pair, ErrorKind::transient);
+            if pair.status.last_error_kind == Some(ErrorKind::FolderMissing)
+                && (self.open_folder)(&pair).is_ok()
+            {
+                let _ = self.store.lock().folder_is_back(&pair.id);
+            }
         }
         Some(held)
     }
@@ -3266,6 +3271,8 @@ impl Devices {
         let skipped = outcome.status == RunStatus::Skipped;
         if skipped {
             if outcome.message.as_deref().is_some_and(found_nobody) {
+                // It read the folder before it looked for a device.
+                let _ = self.store.lock().folder_is_back(&pair.id);
                 self.nobody_to_retry_with(pair, |k| k != ErrorKind::Other);
             }
             // What its scan recorded is counted now or never: no later run finds it changed again.

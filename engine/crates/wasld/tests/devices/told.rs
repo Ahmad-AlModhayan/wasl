@@ -463,3 +463,41 @@ async fn a_folder_that_is_gone_is_said_to_be_gone() {
     b.daemon.run("p", Trigger::Manual).await;
     assert!(b.root.join("one.txt").exists());
 }
+
+/// It is back while no device is near, or while its conditions hold it: the run that waits for them saw it,
+/// and the folder is no longer said to be gone (#231). While it is gone, that stays said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_is_back_is_not_said_to_be_gone_while_its_run_waits() {
+    for by_conditions in [false, true] {
+        let (a, b) = pair_up().await;
+        std::fs::write(a.root.join("one.txt"), b"one").unwrap();
+        for n in [&a, &b] {
+            n.daemon.run("p", Trigger::Manual).await;
+        }
+        drop(b);
+        let held = async |on: bool| {
+            let mut p = a.daemon.store.lock().get_pair("p").unwrap().unwrap();
+            p.conditions.ssid_allow = if on {
+                vec!["no such network".into()]
+            } else {
+                Vec::new()
+            };
+            a.daemon.store.lock().update_pair(&p).unwrap();
+        };
+        let gone = || {
+            let needs = folder(&a, Lang::En).needs_you;
+            needs.iter().any(|w| w.key == "error.folder_missing")
+        };
+        let away = a.root.with_file_name("Moved");
+        std::fs::rename(&a.root, &away).unwrap();
+        a.daemon.run("p", Trigger::Manual).await;
+        assert!(gone());
+        held(by_conditions).await;
+        let waits = a.daemon.run("p", Trigger::Schedule).await;
+        assert!(gone(), "by conditions: {by_conditions}, {waits:?}");
+        std::fs::rename(&away, &a.root).unwrap();
+        let waits = a.daemon.run("p", Trigger::Schedule).await;
+        assert_eq!(RunStatus::Skipped, waits.status, "{waits:?}");
+        assert!(!gone(), "by conditions: {by_conditions}");
+    }
+}

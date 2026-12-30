@@ -2660,6 +2660,109 @@ async fn a_folder_that_comes_back_gets_a_run_at_once_also_on_an_interval() {
     c.shutdown().await.unwrap();
 }
 
+/// Waits until the last run of `p1` did, or didn't, find its folder gone.
+async fn found_gone(c: &Client, gone: bool) {
+    let said = async {
+        while (c.pair("p1").await.unwrap().unwrap().status.last_error_kind
+            == Some(wasl_proto::ErrorKind::FolderMissing))
+            != gone
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), said).await.unwrap();
+}
+
+/// The run that found it gone was one the person asked for: it comes back all the same (#231). On an
+/// interval of ten hours, and synced on every change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_that_sync_now_found_gone_is_synced_once_it_is_back() {
+    for instant in [false, true] {
+        let g = google().await;
+        let d = start_timed(&g, true, None, None, None, test_timing()).await;
+        let c = Client::connect(&d.paths).await.unwrap();
+        std::fs::write(d.root.join("notes.txt"), "one").unwrap();
+        let mut p = pair(&d.root);
+        p.instant_sync = instant;
+        c.create_pair(p).await.unwrap();
+        c.sync("p1", Trigger::Preview).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        let away = d.root.with_file_name("unplugged");
+        // Twice: what was noted of the first time doesn't hide the second.
+        for _ in 0..2 {
+            std::fs::rename(&d.root, &away).unwrap();
+            let run = c.sync("p1", Trigger::Manual).await.unwrap();
+            assert_eq!(RunStatus::Failed, run.status);
+            found_gone(&c, true).await;
+            let runs = c.runs(Some("p1"), 100).await.unwrap().len();
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let since = c.runs(Some("p1"), 100).await.unwrap().len() - runs;
+            assert_eq!(0, since, "no run while it is away");
+            std::fs::rename(&away, &d.root).unwrap();
+            found_gone(&c, false).await;
+        }
+        c.shutdown().await.unwrap();
+    }
+}
+
+/// The service ended while the folder was away, and starts when it is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_that_came_back_while_the_service_was_off_is_synced_when_it_starts() {
+    let g = google().await;
+    let seed = |store: &wasl_store::Store, root: &std::path::Path| {
+        let mut p = pair(root);
+        p.status.hold_for_preview = false;
+        p.status.last_run_at = Some(wasl_engine::Clock::now_ms(&wasl_engine::SystemClock));
+        p.status.last_status = Some(RunStatus::Failed);
+        p.status.last_error_kind = Some(wasl_proto::ErrorKind::FolderMissing);
+        store.create_pair(&p).unwrap();
+        store.set_pair_status("p1", &p.status).unwrap();
+    };
+    let d = start_timed(&g, true, None, None, Some(&seed), test_timing()).await;
+    let c = Client::connect(&d.paths).await.unwrap();
+    found_gone(&c, false).await;
+    c.shutdown().await.unwrap();
+}
+
+/// It is back, and its run waits for something else: no device near, or its conditions. It isn't said to
+/// be gone any longer, and isn't tried again and again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_that_came_back_is_not_said_to_be_gone_while_its_run_waits() {
+    let g = google().await;
+    for alone in [true, false] {
+        let seed = |store: &wasl_store::Store, root: &std::path::Path| {
+            let mut p = pair(root);
+            if alone {
+                (p.route, p.account_id, p.drive_folder_id) = (wasl_core::Route::Devices, None, None);
+            } else {
+                p.conditions.ssid_allow = vec!["no such network".into()];
+            }
+            store.create_pair(&p).unwrap();
+            p.status.hold_for_preview = false;
+            p.status.last_run_at = Some(wasl_engine::Clock::now_ms(&wasl_engine::SystemClock));
+            p.status.last_success_at = Some(1_000);
+            p.status.last_status = Some(RunStatus::Failed);
+            p.status.last_error = Some("gone".into());
+            p.status.last_error_kind = Some(wasl_proto::ErrorKind::FolderMissing);
+            store.set_pair_status("p1", &p.status).unwrap();
+        };
+        let devices = wasl_devices::DeviceConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            discover: false,
+            ..Default::default()
+        };
+        let d = start_timed(&g, true, None, Some(devices), Some(&seed), test_timing()).await;
+        let c = Client::connect(&d.paths).await.unwrap();
+        found_gone(&c, false).await;
+        let st = c.pair("p1").await.unwrap().unwrap().status;
+        assert_eq!((None, Some(1_000)), (st.last_error, st.last_success_at));
+        assert_eq!(Some(RunStatus::Skipped), st.last_status);
+        assert!(c.runs(Some("p1"), 9).await.unwrap().len() <= 1, "alone: {alone}");
+        c.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn drive_is_added_to_a_folder_that_syncs_with_devices() {
     let g = google().await;
