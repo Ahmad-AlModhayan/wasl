@@ -14,6 +14,10 @@ pair's route keeps the pair; it doesn't make a new one.
 this person's devices, with no Drive folder and no Google account needed. Any device can make one
 or accept an offer as one. _Avoid_: local pair, offline pair.
 
+**Adding Drive**: giving a Devices-only pair a Drive folder ("Also sync with Drive"). The pair stays
+the same pair: its devices go on syncing, and only its Drive side waits for a first preview.
+_Avoid_: moving, converting.
+
 **Preview hold**: every new pair waits for its first preview. Nothing moves (scheduled, on a folder
 change, or "sync now") until the person has seen the first plan and started it from the preview.
 Whichever app or device created the pair, the hold is the same.
@@ -24,10 +28,10 @@ to its vault. Checked when a pair is created or changed, in one place (ADR-0001)
 is a typed reason, worded by the error catalogue (ADR-0003); Wasl is English first.
 
 **Same name**: two names whose name keys (Unicode NFC, then lower case) are equal, on every device
-and remote (ADR-0004). `Foo.txt` and `foo.txt`, or `أحمد` in NFC and NFD, are one name. A pair holds
+and remote (ADR-0004). `Foo.txt` and `foo.txt`, or `أخبار` in NFC and NFD, are one name. A pair holds
 one item per name in a folder; a name held twice on one side is a **name clash**, left out of the
 sync and reported until one is renamed. _Avoid_: duplicate (that is Drive's word for two items with
-exactly the same name).
+exactly the same name; the newest of them syncs, unless a file synced in that folder isn't in it).
 
 **Vault**: a Drive folder whose files Wasl encrypts, names included, before they leave the device.
 A pair on a vault folder is linked to that vault; a plain pair never writes into one.
@@ -79,12 +83,9 @@ on one tap; a fix that would change files only opens the place to do it.
 never holds tokens or account IDs, shows paths only from the pair's folder down, and is never
 sent anywhere by Wasl.
 
-## Parked at 0.5.0 (2026-11-21)
+## 1.0.0 (December 2026)
 
-- **Shipped**: engine v0.5.0 (`ea362a0`), GitHub release with the Windows `x86_64` archive. The Kahf Labs apps build on
-  this tag through a pinned git dependency.
-- **Accepted limitations**: macOS and Linux archives and the crates.io publish are still to come; hosted CI is paused,
-  so checks run on our own machines and results are pasted in each pull request.
-- **Top `next-release` items**: #53 (a partial device sync retries), #60 item 2 (one connect loop), #66 (machine-readable
-  CLI errors), #68 (keychain errors), #9 (nearby pairing, with a security review), #1 (event hooks), #2 (relay).
-- **Next entry point**: the next direction is being worked out in the internal tracker; engine work resumes from it.
+- **Release**: the engine, the `wasl` command and the Kahf Labs apps for Windows and Android carry one number, 1.0.0. The
+  apps build on this tag through a pinned git dependency. The Mac app follows.
+- **Still to come**: the crates.io publish, and the open small cases listed in the issues.
+- **Next**: #9 (nearby pairing, with a security review), #1 (event hooks), #2 (relay).

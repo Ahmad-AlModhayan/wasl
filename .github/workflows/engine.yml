@@ -64,6 +64,10 @@ jobs:
         env:
           # On Linux a missing FUSE fails the mount tests instead of skipping them.
           WASL_FUSE_TESTS: ${{ runner.os == 'Linux' && 'require' || '' }}
+      # These open ports on every address, so on Windows they are not part of an ordinary test run
+      # (the firewall would ask on a person's computer).
+      - if: runner.os == 'Windows'
+        run: cargo test -p wasl-net --lib discover -- --ignored
       # Two real wasld processes, paired, syncing and removing (test build, loopback only).
       - run: cargo test -p wasld --features miqyas --test two_daemons
         timeout-minutes: 15

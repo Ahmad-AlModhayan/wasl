@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 pub const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 pub const SHORTCUT_MIME: &str = "application/vnd.google-apps.shortcut";
 pub const GOOGLE_APPS_PREFIX: &str = "application/vnd.google-apps.";
+/// The ID Drive takes for the top of My Drive in place of the real one. A folder can be saved by
+/// it, but an item always names the real one as its parent, so never compare the two as they are.
+pub const MY_DRIVE: &str = "root";
 
 /// Fields requested for every file resource. Quota cost is per request, not per field, but payload
 /// size matters, so keep it lean.
@@ -28,6 +31,9 @@ pub struct DriveFile {
     pub md5_checksum: Option<String>,
     #[serde(default)]
     pub modified_time: Option<String>,
+    /// Only where it is asked for ([`crate::DriveClient::list_named`]).
+    #[serde(default)]
+    pub created_time: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
     #[serde(default)]
@@ -61,6 +67,10 @@ impl DriveFile {
     }
     pub fn version_u64(&self) -> Option<u64> {
         self.version.as_deref().and_then(|s| s.parse().ok())
+    }
+    /// When Drive made it (epoch milliseconds); last of all where that wasn't asked for.
+    pub fn created_ms(&self) -> i64 {
+        crate::parse_rfc3339(self.created_time.as_deref()).unwrap_or(i64::MAX)
     }
 }
 

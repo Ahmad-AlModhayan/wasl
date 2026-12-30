@@ -15,7 +15,7 @@ use wasl_store::Pair;
 pub const CURRENT: &str = env!("CARGO_BIN_EXE_wasld");
 /// How long any one wait lasts before the test fails with the daemon logs.
 pub const WAIT: Duration = Duration::from_secs(60);
-const PAIR_ID: &str = "two-daemons";
+pub const PAIR_ID: &str = "two-daemons";
 
 /// One `wasld` process and the folders it owns.
 pub struct Device {
@@ -24,10 +24,12 @@ pub struct Device {
     pub folder: PathBuf,
     pub log: PathBuf,
     bin: String,
+    drive: Option<String>,
+    listen: Option<String>,
     child: Child,
 }
 
-fn spawn(bin: &str, home: &Path, log: &Path, name: &str) -> Child {
+fn spawn(bin: &str, home: &Path, log: &Path, name: &str, drive: Option<&str>, listen: Option<&str>) -> Child {
     // Appended, so a restarted device keeps the log of its first run.
     let out = std::fs::OpenOptions::new()
         .create(true)
@@ -35,11 +37,19 @@ fn spawn(bin: &str, home: &Path, log: &Path, name: &str) -> Child {
         .open(log)
         .unwrap();
     let err = out.try_clone().unwrap();
-    Command::new(bin)
+    let mut command = Command::new(bin);
+    match drive {
+        Some(url) => command.env("WASL_MIQYAS_DRIVE_URL", url),
+        None => command.env_remove("WASL_MIQYAS_DRIVE_URL"),
+    };
+    match listen {
+        Some(at) => command.env("WASL_MIQYAS_LISTEN", at),
+        None => command.env_remove("WASL_MIQYAS_LISTEN"),
+    };
+    command
         .arg("--home")
         .arg(home)
         .env("WASL_MIQYAS_NAME", name)
-        .env_remove("WASL_MIQYAS_LISTEN")
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err)
@@ -50,18 +60,44 @@ fn spawn(bin: &str, home: &Path, log: &Path, name: &str) -> Child {
 impl Device {
     /// Starts the daemon `bin` for `name` under `root`, and waits until it answers.
     pub async fn start(bin: &str, root: &Path, name: &str) -> Device {
+        Self::start_with(bin, root, name, None, None).await
+    }
+
+    /// As [`Device::start`], at a port of its own that it keeps when it starts again, as an installed
+    /// one does. Without it each start listens at another one.
+    pub async fn start_with_a_port(bin: &str, root: &Path, name: &str) -> Device {
+        let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = free.local_addr().unwrap().to_string();
+        drop(free);
+        Self::start_with(bin, root, name, None, Some(at)).await
+    }
+
+    /// As [`Device::start`], with a fake Drive at `drive`.
+    pub async fn start_with_drive(bin: &str, root: &Path, name: &str, drive: Option<String>) -> Device {
+        Self::start_with(bin, root, name, drive, None).await
+    }
+
+    async fn start_with(
+        bin: &str,
+        root: &Path,
+        name: &str,
+        drive: Option<String>,
+        listen: Option<String>,
+    ) -> Device {
         let dir = root.join(name);
         let (home, folder, log) = (dir.join("home"), dir.join("folder"), dir.join("wasld.log"));
         for d in [&home, &folder] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let child = spawn(bin, &home, &log, name);
+        let child = spawn(bin, &home, &log, name, drive.as_deref(), listen.as_deref());
         let mut device = Device {
             name: name.into(),
             home,
             folder,
             log,
             bin: bin.into(),
+            drive,
+            listen,
             child,
         };
         device.wait_ready().await;
@@ -77,7 +113,14 @@ impl Device {
     /// Stops the daemon and starts it again on the same home, and waits until it answers.
     pub async fn restart(&mut self) {
         self.stop();
-        self.child = spawn(&self.bin, &self.home, &self.log, &self.name);
+        self.child = spawn(
+            &self.bin,
+            &self.home,
+            &self.log,
+            &self.name,
+            self.drive.as_deref(),
+            self.listen.as_deref(),
+        );
         self.wait_ready().await;
     }
 
@@ -139,22 +182,23 @@ impl Device {
             return format!("(device {} does not answer)", self.name);
         };
         match c.status().await {
-            Ok(s) => s
-                .pairs
-                .iter()
-                .map(|p| {
-                    format!(
-                        "pair {} on {}: running={} hold={} last={:?} error={:?}",
+            Ok(s) => {
+                let mut said = Vec::new();
+                for p in &s.pairs {
+                    let runs = c.runs(Some(&p.pair.id), 6).await.unwrap_or_default();
+                    let runs: Vec<_> = runs.into_iter().map(|r| (r.status, r.message)).collect();
+                    said.push(format!(
+                        "pair {} on {}: running={} hold={} last={:?} error={:?} runs={runs:#?}",
                         p.pair.id,
                         self.name,
                         p.running,
                         p.pair.status.hold_for_preview,
                         p.pair.status.last_status,
-                        p.pair.status.last_error
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
+                        p.pair.status.last_error,
+                    ));
+                }
+                said.join("\n")
+            }
             Err(e) => format!("(status of {}: {e})", self.name),
         }
     }
@@ -337,4 +381,93 @@ pub async fn expect_file_with(d: &Device, all: &[&Device], rel: &str, content: O
         None
     })
     .await;
+}
+
+/// How many files `d` has of the ones [`share_many`] made.
+pub fn how_many(d: &Device) -> usize {
+    let names = std::fs::read_dir(&d.folder).unwrap();
+    names
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("many-")
+        })
+        .count()
+}
+
+/// Pairs the two and gives both the same `n` files.
+pub async fn share_many(a: &Device, b: &Device, n: usize) {
+    pair(a, b).await;
+    share_folder(a, b).await;
+    for i in 0..n {
+        std::fs::write(a.path(&format!("many-{i}.txt")), format!("text of {i}")).unwrap();
+    }
+    has(b, &[a, b], n).await;
+    // The runs their coming started are over before anything is deleted.
+    some_rounds(&[a, b]).await;
+}
+
+/// Waits until `d` has `n` of them.
+pub async fn has(d: &Device, all: &[&Device], n: usize) {
+    eventually(&format!("{n} files on {}", d.name), all, || async {
+        for d in all {
+            d.sync_now().await;
+        }
+        (how_many(d) == n).then_some(())
+    })
+    .await;
+}
+
+/// Deletes the first `n` of them on `d`, all between two runs: one that looks at the folder meanwhile
+/// would find a few gone, which is no reason to ask, and then the rest.
+pub async fn remove_many(d: &Device, n: usize) {
+    let (c, id) = (d.client().await, folder_id(d).await);
+    c.set_paused(&id, true, None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    for i in 0..n {
+        std::fs::remove_file(d.path(&format!("many-{i}.txt"))).unwrap();
+    }
+    c.set_paused(&id, false, None).await.unwrap();
+}
+
+/// The ID `d` gave the folder: the device that joins makes its own.
+pub async fn folder_id(d: &Device) -> String {
+    let s = d.client().await.status().await.unwrap();
+    s.pairs[0].pair.id.clone()
+}
+
+/// Waits until `d` stops to ask about `n` files. A run that began while they were being deleted asks
+/// about the ones gone by then, and the next one about all of them.
+pub async fn asks(d: &Device, all: &[&Device], n: u32) {
+    let id = &folder_id(d).await;
+    eventually(
+        &format!("a question about {n} files on {}", d.name),
+        all,
+        || async {
+            for d in all {
+                d.sync_now().await;
+            }
+            let c = d.client().await;
+            let held = c.pair(id).await.ok()??.status.pending_approval;
+            let review = c.deletion_review(id).await;
+            if let (true, Err(e)) = (held, &review) {
+                panic!("no review: {e}");
+            }
+            let review = review.ok().filter(|_| held)?;
+            (review.files_on_device + review.files_on_other_devices == n).then_some(())
+        },
+    )
+    .await
+}
+
+/// Both sync a few times, so what should not happen has had its chance to.
+pub async fn some_rounds(all: &[&Device]) {
+    for _ in 0..3 {
+        for d in all {
+            d.sync_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
 }

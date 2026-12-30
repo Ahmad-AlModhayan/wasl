@@ -84,6 +84,10 @@ pub fn styled(text: &str, tone: Tone) -> String {
     format!("{}{}", style_tag(), paint(text, tone))
 }
 
+/// The widest a column is padded to. A longer cell (a deep path) is printed whole and pushes only
+/// its own row.
+const PAD_UP_TO: usize = 60;
+
 /// Rows padded into columns two spaces apart; the first row is the header. Cells are data and
 /// pass through [`clean`], except cells made with [`styled`].
 pub fn table(rows: &[Vec<String>]) -> String {
@@ -102,7 +106,7 @@ pub fn table(rows: &[Vec<String>]) -> String {
     let mut widths = vec![0; cols];
     for row in &rows {
         for (i, cell) in row.iter().enumerate() {
-            widths[i] = widths[i].max(width(cell));
+            widths[i] = widths[i].max(width(cell).min(PAD_UP_TO));
         }
     }
     let mut s = String::new();
@@ -116,7 +120,7 @@ pub fn table(rows: &[Vec<String>]) -> String {
             };
             line.push_str(&cell);
             if i + 1 < row.len() {
-                line.push_str(&" ".repeat(widths[i] - width(&cell) + 2));
+                line.push_str(&" ".repeat(widths[i].saturating_sub(width(&cell)) + 2));
             }
         }
         s.push_str(line.trim_end());
@@ -140,8 +144,13 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// Bytes as B, KB, MB or GB (1024-based, one decimal from KB up).
+/// Bytes as the apps say them ([`wasl_proto::size_text`]).
 pub fn size(bytes: u64) -> String {
+    wasl_proto::size_text(bytes)
+}
+
+/// The space of a view in units of 1024, as the desktop window shows it and `--cache-limit` reads it.
+pub fn binary_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if bytes < 1024 {
         return format!("{bytes} B");
@@ -187,9 +196,11 @@ mod tests {
     #[test]
     fn sizes() {
         assert_eq!("512 B", size(512));
-        assert_eq!("1.5 KB", size(1536));
-        assert_eq!("2.0 MB", size(2 * 1024 * 1024));
-        assert_eq!("3.2 GB", size(3_435_973_837));
+        assert_eq!("1.5 KB", size(1500));
+        assert_eq!("2.0 MB", size(2_000_000));
+        assert_eq!("1.7 GB", size(1_700_000_000));
+        // Never "1000.0" of a unit: the next one says it.
+        assert_eq!("1.0 MB", size(999_960));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! in step with the pair's tree (`sync`) and the pin-state watcher (`watch`).
 
 mod cf;
+pub(crate) use cf::user_sid;
 mod fetch;
 mod sync;
 mod watch;
@@ -15,6 +16,7 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use tokio::runtime::{Builder, Handle, Runtime};
 use wasl_vfs::{FileRef, Hydrator, VfsError};
@@ -25,7 +27,8 @@ use windows::Storage::Provider::{
     StorageProviderSyncRootInfo, StorageProviderSyncRootManager,
 };
 use windows::Storage::StorageFolder;
-use windows::core::HSTRING;
+use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, WIN32_ERROR};
+use windows::core::{HRESULT, HSTRING, Result as WinResult};
 
 use crate::identity::{self, Identity};
 use crate::{Error, FetchRecord, PROVIDER, PlaceholderState, Result, RootConfig};
@@ -56,6 +59,9 @@ pub(crate) struct Shared {
     /// One pin or unpin at a time (the CLI's and the watcher's for the same change would
     /// otherwise fetch the same blocks twice at once).
     pinning: Mutex<()>,
+    /// The watcher is stopping: a pin being fetched is given up, and no queued one is started.
+    /// The next sync acts on them again.
+    stopping: AtomicBool,
     /// The file ids of the tree the folder shows (`None` until the first `sync`). A fetch is
     /// served only for these: a placeholder's identity is written into the file, so a program
     /// that makes its own placeholder in the folder could otherwise have Wasl fetch any file
@@ -119,15 +125,31 @@ impl Shared {
         v.push(p);
     }
 
+    fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
     /// Runs a future on Wasl's runtime and waits for it (from a thread that is not a runtime
-    /// worker: the CLI, the watcher).
+    /// worker: the CLI, the watcher), or gives it up when the watcher stops.
     fn run<T: Send + 'static>(&self, fut: impl Future<Output = T> + Send + 'static) -> Result<T> {
+        let unavailable = |why: &str| Error::Vfs(VfsError::Unavailable(why.into()));
         let (tx, rx) = mpsc::sync_channel(1);
-        self.rt.spawn(async move {
+        let task = self.rt.spawn(async move {
             let _ = tx.send(fut.await);
         });
-        rx.recv()
-            .map_err(|_| Error::Vfs(VfsError::Unavailable("Wasl's runtime has stopped".into())))
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(v) => return Ok(v),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(unavailable("Wasl's runtime has stopped"));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if self.stopping() => {
+                    task.abort();
+                    return Err(unavailable("Wasl is stopping"));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
     }
 
     /// The file a placeholder stands for (`None` for a folder).
@@ -143,14 +165,19 @@ impl Shared {
     }
 
     /// Keeps a file complete on the device: its blocks pinned in the cache, the placeholder
-    /// hydrated.
+    /// hydrated. Only while the file's pin state still asks for it: one freed since stays free.
     fn pin_file(&self, path: &Path) -> Result<()> {
         let _one = lock(&self.pinning);
         let f = cf::open(path, true).map_err(|e| os("opening", path, e))?;
         let (Some(r), info) = self.file_ref(path, &f)? else {
             return Ok(());
         };
-        if !self.hydrator.cache().is_pinned(&r.id) {
+        if info.pin != CF_PIN_STATE_PINNED {
+            return Ok(());
+        }
+        // Fetched here, where stopping can interrupt it: `cf::hydrate` cannot be, and then finds
+        // everything in the cache. A pin given up or failed before is marked but not complete.
+        if !self.hydrator.cache().is_pinned(&r.id) || (info.on_disk < r.size && !self.hydrator.complete(&r)) {
             let (h, r) = (self.hydrator.clone(), r.clone());
             self.run(async move { h.pin(&r).await })??;
         }
@@ -183,9 +210,7 @@ impl Shared {
     /// `path` is the root).
     fn apply_pin_state(&self, path: &Path) {
         if path == self.root {
-            for p in walk(&self.root).into_iter().map(|e| e.path) {
-                self.apply_pin_state(&p);
-            }
+            self.apply_to_files(path);
             return;
         }
         let Ok(meta) = fs::symlink_metadata(path) else {
@@ -194,10 +219,14 @@ impl Shared {
         let attrs = meta.file_attributes();
         let result = if meta.is_dir() {
             if attrs & FILE_ATTRIBUTE_PINNED != 0 {
-                self.each_file(path, |p| self.pin_file(p))
+                self.apply_to_files(path);
+                Ok(())
             } else if attrs & FILE_ATTRIBUTE_UNPINNED != 0 {
                 // "Free up space" on a folder is a one-off request, like on a file.
                 let r = self.each_file(path, |p| self.free_file(p));
+                if self.stopping() {
+                    return;
+                }
                 cf::open(path, true)
                     .and_then(|f| cf::set_pin(&f, CF_PIN_STATE_UNSPECIFIED, false))
                     .map_err(|e| os("setting the pin state", path, e))
@@ -218,6 +247,18 @@ impl Shared {
         }
     }
 
+    /// Acts on each file under `dir` by the file's own pin state. Explorer, and [`OnDemandRoot::pin`],
+    /// set a folder's state on everything in it too, so the folder's own says nothing more, and a
+    /// file freed on its own in an "always keep" folder stays free.
+    fn apply_to_files(&self, dir: &Path) {
+        for e in walk(dir).into_iter().filter(|e| !e.is_dir) {
+            if self.stopping() {
+                return;
+            }
+            self.apply_pin_state(&e.path);
+        }
+    }
+
     /// Runs `f` on every placeholder file at or under `path`; the first error after trying all.
     fn each_file(&self, path: &Path, f: impl Fn(&Path) -> Result<()>) -> Result<()> {
         let files: Vec<PathBuf> = if fs::symlink_metadata(path)?.is_dir() {
@@ -231,6 +272,9 @@ impl Shared {
         };
         let mut first = None;
         for p in files {
+            if self.stopping() {
+                break;
+            }
             match f(&p) {
                 Ok(()) | Err(Error::NotOurs(_)) => {}
                 Err(e) => {
@@ -364,6 +408,7 @@ impl OnDemandRoot {
             problems: Mutex::new(Vec::new()),
             fetches: Mutex::new(VecDeque::new()),
             pinning: Mutex::new(()),
+            stopping: AtomicBool::new(false),
             known: Mutex::new(None),
         });
         let context = Box::into_raw(Box::new(shared.clone()));
@@ -666,9 +711,27 @@ fn register_sync_root_unlocked(config: &RootConfig, root: &Path, id: &str) -> Re
         info.SetContext(&CryptographicBuffer::CreateFromByteArray(
             config.pair_id.as_bytes(),
         )?)?;
-        StorageProviderSyncRootManager::Register(&info)
+        // "No more data is available": seen once, beside other sync roots being registered and
+        // removed; the cause isn't known.
+        again_on(ERROR_NO_MORE_ITEMS, || {
+            StorageProviderSyncRootManager::Register(&info)
+        })
     })()
     .map_err(e("registering the sync root"))
+}
+
+/// Calls `f` again, up to three times over about a second, while Windows answers `passing`:
+/// an error that goes away by itself. Any other answer is returned as it is.
+fn again_on(passing: WIN32_ERROR, mut f: impl FnMut() -> WinResult<()>) -> WinResult<()> {
+    for wait in [50, 200, 800] {
+        match f() {
+            Err(e) if e.code() == HRESULT::from_win32(passing.0) => {
+                std::thread::sleep(Duration::from_millis(wait));
+            }
+            done => return done,
+        }
+    }
+    f()
 }
 
 /// Whether `path` is a registered sync root or inside one.
@@ -743,5 +806,40 @@ pub fn unregister_sync_root(id: &str) -> Result<()> {
         r
     } else {
         Err(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failing(code: u32, times: u32) -> (WinResult<()>, u32) {
+        let mut calls = 0;
+        let out = again_on(ERROR_NO_MORE_ITEMS, || {
+            calls += 1;
+            if calls <= times {
+                Err(HRESULT::from_win32(code).into())
+            } else {
+                Ok(())
+            }
+        });
+        (out, calls)
+    }
+
+    #[test]
+    fn only_the_passing_answer_is_asked_again() {
+        let (out, calls) = failing(ERROR_NO_MORE_ITEMS.0, 2);
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!(3, calls);
+
+        // Not for ever.
+        let (out, calls) = failing(ERROR_NO_MORE_ITEMS.0, u32::MAX);
+        assert_eq!(HRESULT(0x8007_0103_u32 as i32), out.unwrap_err().code());
+        assert_eq!(4, calls);
+
+        // Any other answer is the answer.
+        let (out, calls) = failing(5, 1);
+        assert!(out.is_err());
+        assert_eq!(1, calls);
     }
 }

@@ -87,7 +87,7 @@ Priority: **M** must, **S** should, **C** could. Milestones refer to PRD §8.
 | FR-P1 | Create, edit, pause, resume and remove pairs; a pair binds a local folder, optionally a Drive folder (My Drive or shared drive), and optionally the same pair on other devices in the group | M | |
 | FR-P2 | Seven methods: two-way, upload only, upload then delete, upload mirror, download only, download then delete, download mirror. On device routes, "upload" means from this device, "download" means to this device | M | Planner tests per method and route |
 | FR-P3 | Route per pair: `drive`, `drive_and_devices`, `devices`. Reach per pair: `lan`, `lan_and_internet` | M | |
-| FR-P4 | Conditions per pair: Wi-Fi only, Wi-Fi name allow/deny, metered, roaming, VPN, charging, battery floor; manual **Sync now** overrides them, automation does not | M | |
+| FR-P4 | Conditions per pair: Wi-Fi only, Wi-Fi name allow/deny, metered, roaming, VPN, charging, battery floor; manual **Sync now** overrides them, automation does not. They hold a run with Drive and a run with the devices alike, and what another device fetches from this one; having no internet holds only Drive | M | |
 | FR-P5 | Conflict policy per pair: keep both (default), newer wins, this device wins, other side wins, skip and report | M | |
 | FR-P6 | Size limit per pair (default 2 GB on Android, none on desktop); selective sync of subfolders | M | |
 | FR-P7 | Schedule: instant (watchers plus remote polling) with a periodic fallback; global default 60 min on Android | M | |
@@ -115,6 +115,7 @@ Priority: **M** must, **S** should, **C** could. Milestones refer to PRD §8.
 | FR-G5 | Adding a rule never deletes copies that already exist elsewhere; removal from remote sides only through an explicit "Remove ignored from other sides" action with preview | M | |
 | FR-G6 | Ignored-items view: folders and files with counts, sizes and the rule (file and line) that matched; same data from `wasl ignore --explain <path>` | S | |
 | FR-G7 | `.waslignore` files sync like normal files so every device applies the same rules | M | |
+| FR-G9 | A folder that Syncthing kept in step is taken over in place: its `.stignore` becomes the pair's ordered rules (the first match decides, `!` keeps), every line not carried over is named with its reason, and Syncthing's own files never sync | S | Importer and two-device tests |
 | FR-G8 | The include/exclude glob patterns of 1.1.4 keep working and are shown as pair-level rules | M | Migration test |
 
 ### 3.5 Drive transport
@@ -133,13 +134,13 @@ Priority: **M** must, **S** should, **C** could. Milestones refer to PRD §8.
 | FR-N2 | Pairing: the existing device shows a QR code (or 8-character code) holding its public key, its device ID and a one-time secret; the new device connects, both show the same four confirmation words derived from both keys; on confirmation each adds the other to the group list | M | Wrong code or mismatched words never add a device |
 | FR-N3 | The group list (device IDs, names, public keys) is stored in the Drive app-data folder, signed by the device that last changed it; devices accept only lists signed by a key already in their trusted set | M | Tampered list in Drive is rejected |
 | FR-N4 | Transport: QUIC (quinn) with TLS 1.3; each side authenticates the other's Ed25519 key pinned from the group list; no certificate authorities | M | Connection from a key outside the group is refused |
-| FR-N5 | LAN discovery by mDNS/DNS-SD (`_wasl._udp`), announcing only a random per-boot token; the device ID is revealed only after a successful authenticated handshake | M | Packet capture shows no device name or ID in announcements |
+| FR-N5 | LAN discovery by mDNS/DNS-SD (`_wasl._udp`), announcing only a random per-boot token, never the device ID | M | Packet capture shows no device name or ID in announcements |
 | FR-N6 | Rendezvous for reach `lan_and_internet`: each device publishes a signed, short-lived candidate file in the Drive app-data folder (`peers/<device_id>.json`: LAN addresses, IPv6 addresses, public address learned through STUN, UPnP/NAT-PMP mapped port if obtained, expiry). To connect, a device writes a signed `offers/<from>-<to>.json` with a start time; the other device, polling its offers while active, replies; both start simultaneous UDP sends at the agreed time to open the path (hole punching) | M | Connection succeeds between two home routers with endpoint-independent NAT |
 | FR-N7 | Candidate order: same LAN → IPv6 direct → mapped port → hole punching. STUN/discovery nodes are configurable, including free rate-limited public STUN/discovery nodes | M | |
 | FR-N8 | When no direct path exists or devices are rarely online together: route `drive_and_devices` continues through Drive with no user action; route `devices` waits, shows "Can't reach <device> from this network", and accepts a user-supplied address (Tailscale/WireGuard IP, a self-hosted `AGPL-3.0-only` relay URL, or an optional Kahf Managed Relay / Blind-Cache endpoint) | M | |
 | FR-N9 | Chunked transfer between devices: files above 16 MB are split by FastCDC (1 MB min, 4 MB average, 16 MB max); the receiver requests only chunks it does not have (from any version of any file in the pair); chunks verified by BLAKE3; resume at chunk granularity | M | 1 MB change in a 10 GB file moves < 32 MB |
 | FR-N10 | Files are written to a temporary file in the target folder and atomically renamed after verification | M | Kill mid-transfer leaves no partial target file |
-| FR-N11 | Reach `lan` never attempts rendezvous, STUN or any internet connection for that pair | M | Packet capture test |
+| FR-N11 | Reach `lan` never attempts rendezvous, STUN or any internet connection for that pair; a link over this device's own Tailscale network is allowed | M | Packet capture test |
 | FR-N12 | Android joins device sync while the app is open, while charging on Wi-Fi (if enabled), and during a user-started foreground session; outside those, Android pairs with route `devices` show "Waiting for <device>" | M | |
 
 ### 3.7 Safety
@@ -262,7 +263,7 @@ Snapshot, file journal and restore for any folder an agent can reach, synced or 
 - `file_state(pair_id, key, side, is_dir, size, mtime_ns, blake3, md5?, version_vector, drive_id?, drive_version?, local_name?)` (baseline per side)
 - `chunks(blake3, size, refcount)` and `file_chunks(pair_id, key, idx, offset, blake3)`
 - `ignore_hits(pair_id, path, source_file, line, bytes, files)` (cache for the ignored-items view)
-- `runs(id, pair_id, trigger, route_used, status, stats_json, started_at, ended_at)` and `run_events(run_id, level, key, message)`
+- `runs(id, pair_id, trigger, route_used, status, stats_json, started_at, ended_at)` and `run_events(run_id, seq, at, level, action, key, message, detail, bytes, from_device?, moved_from?)`
 - `conflicts(pair_id, key, versions_json, status)`
 - `trash(id, pair_id, side, key, reason, location, version_no, deleted_at, expires_at)`
 - `drive_nodes(account_id, id, parent_id, name, mime, md5, version, app_properties_json)`

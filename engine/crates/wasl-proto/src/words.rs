@@ -376,6 +376,22 @@ pub const ENTRIES: &[Entry] = &[
         "A folder is syncing now.",
     ),
     e(
+        "folder.sending",
+        Forms::single("Sending {folder} to {device}…"),
+        Forms::single("يجري إرسال {folder} إلى {device}…"),
+        None,
+        &[Folder, Device],
+        "Another device is getting files of the folder from this one now. {device} is that device's name.",
+    ),
+    e(
+        "folder.device_behind",
+        Forms::single("{folder} isn't up to date on {device} yet."),
+        Forms::single("لم يُحدَّث {folder} على {device} بعد."),
+        None,
+        &[Folder, Device],
+        "A folder that syncs only between devices: {device} is connected, isn't getting files now, and doesn't have the folder as it is here: it lacks files, or keeps ones deleted here until its person is asked.",
+    ),
+    e(
         "folder.off",
         Forms::single("{folder} is turned off."),
         Forms::single("{folder} غير مفعّل."),
@@ -422,6 +438,74 @@ pub const ENTRIES: &[Entry] = &[
         None,
         &[Folder, Device],
         "A folder that syncs only between devices has a device Wasl hasn't reached for a long time (or never). {device} is that device's name.",
+    ),
+    e(
+        "folder.none_at_home",
+        Forms::single("None of the devices {folder} syncs with is on your home network now."),
+        Forms::single("لا يوجد الآن على شبكة منزلك أي من الأجهزة التي تتزامن معها {folder}."),
+        None,
+        &[Folder],
+        "The folder's devices are to find each other on the home network only, and none is there.",
+    ),
+    e(
+        "folder.none_on_tailscale",
+        Forms::single("None of the devices {folder} syncs with can be reached over Tailscale now."),
+        Forms::single("لا يمكن الآن الوصول عبر Tailscale إلى أي من الأجهزة التي تتزامن معها {folder}."),
+        None,
+        &[Folder],
+        "The folder's devices are to find each other over Tailscale only, and none is reached that way: Tailscale is off here or there, or the device is.",
+    ),
+    e(
+        "folder.none_at_address",
+        Forms::single("No device answers at {device}, so {folder} isn't syncing with your devices."),
+        Forms::single("لا يستجيب أي جهاز على العنوان {device}، لذلك لا تتم مزامنة {folder} مع أجهزتك."),
+        None,
+        &[Folder, Device],
+        "The folder's devices are to find each other at a typed address, and nobody is reached there. `{device}` is the address.",
+    ),
+    e(
+        "folder.asked_another_way",
+        Forms::single(
+            "{device} looks for {folder} another way than you chose here, so your files don't reach it. Choose the same way on both devices.",
+        ),
+        Forms::single(
+            "يبحث {device} عن {folder} بطريقة غير التي اخترتها هنا، لذلك لا تصل إليه ملفاتك. اختر الطريقة نفسها على الجهازين.",
+        ),
+        None,
+        &[Folder, Device],
+        "Beside a folder's status on the device whose person chose how the folder's devices find each other. {device} asked for the folder another way and was refused, so this device's changes don't get there. It goes away when {device} syncs the folder again.",
+    ),
+    e(
+        "folder.refused_way",
+        Forms::single(
+            "{device} shares {folder} only the way chosen there, so its files don't reach this device. Choose the same way on both devices.",
+        ),
+        Forms::single(
+            "يشارك {device} المجلد {folder} بالطريقة المختارة عليه فقط، لذلك لا تصل ملفاته إلى هذا الجهاز. اختر الطريقة نفسها على الجهازين.",
+        ),
+        None,
+        &[Folder, Device],
+        "Beside a folder's status on the device that was refused: the person of {device} chose another way for the folder's devices to find each other than the one this device uses. It goes away when the folder syncs again.",
+    ),
+    e(
+        "folder.drive_kept_by",
+        Forms::single("Syncs with your devices; Drive copy is kept by {device}"),
+        Forms::single("يتزامن مع أجهزتك، ويتولى {device} النسخة المحفوظة على Drive"),
+        None,
+        &[Device],
+        "A line that says how a folder syncs, on a device where it syncs only with the person's other devices. {device} is the name of the one that also syncs it with Google Drive.",
+    ),
+    e(
+        "offer.also_with_drive",
+        Forms::single(
+            "{device} also syncs this folder with Google Drive. You don't need a Google account here: it can sync with your devices only.",
+        ),
+        Forms::single(
+            "يزامن {device} هذا المجلد مع Google Drive أيضًا. لا تحتاج إلى حساب Google هنا، إذ يمكن أن يتزامن المجلد مع أجهزتك فقط.",
+        ),
+        None,
+        &[Device],
+        "Beside a folder another device offers, before the person accepts it, on a device with no Google account. {device} is the name of the device that offers it.",
     ),
     // ---- a device in "my devices"
     e(
@@ -501,11 +585,21 @@ pub const ENTRIES: &[Entry] = &[
         &[Device],
         "Status of a device that was never reached from here, or not for more than 30 days.",
     ),
+    e(
+        "device.removed_this_device",
+        Forms::single("Removed this device"),
+        Forms::single("أزال جهازك هذا من أجهزته"),
+        None,
+        &[Device],
+        "Status of another device that said this one was removed from its devices. This device can't connect to it any more.",
+    ),
     // ---- pairing a device
     e(
         "pair.bad_code",
-        Forms::single("That isn't a pairing code. It is 8 letters and numbers, like K7QM-2XNP."),
-        Forms::single("هذا ليس رمز اقتران. هو 8 أحرف وأرقام، مثل K7QM-2XNP."),
+        Forms::single(
+            "That isn't a code for adding a device. The code is 8 letters and numbers, like K7QM-2XNP.",
+        ),
+        Forms::single("هذا ليس رمز إضافة جهاز. الرمز 8 أحرف وأرقام، مثل K7QM-2XNP."),
         None,
         &[],
         "The person typed something that isn't an 8-character pairing code (or a scanned code). Case, spaces and dashes don't matter. Shown beside the code field.",
@@ -528,7 +622,35 @@ pub const ENTRIES: &[Entry] = &[
         Forms::single("انتهت صلاحية هذا الرمز. أنشئ رمزًا جديدًا على الجهاز الآخر وحاول مجددًا."),
         None,
         &[],
-        "A pairing code works for 10 minutes. Shown on either device.",
+        "A pairing code works for 10 minutes. Shown on the device the code was scanned or typed on.",
+    ),
+    e(
+        "pair.your_code_expired",
+        Forms::single("That code has expired. Make a new code here and try again."),
+        Forms::single("انتهت صلاحية هذا الرمز. أنشئ رمزًا جديدًا هنا وحاول مجددًا."),
+        None,
+        &[],
+        "A pairing code works for 10 minutes. Shown on the device that showed the code.",
+    ),
+    e(
+        "pair.this_needs_update",
+        Forms::single(
+            "This device needs an update before you can add the other one. Update Wasl on this device.",
+        ),
+        Forms::single("يحتاج هذا الجهاز إلى تحديث قبل إضافة الجهاز الآخر. حدّث وصل على هذا الجهاز."),
+        Some(UpdateWasl),
+        &[],
+        "Pairing was refused because this device's Wasl is too old for the other device. No name: the two have not told each other their names yet.",
+    ),
+    e(
+        "pair.other_needs_update",
+        Forms::single(
+            "The other device needs an update before you can add it. Update Wasl on the other device.",
+        ),
+        Forms::single("يحتاج الجهاز الآخر إلى تحديث قبل إضافته. حدّث وصل على الجهاز الآخر."),
+        None,
+        &[],
+        "Pairing was refused because the other device's Wasl is too old for this one. No name: the two have not told each other their names yet. No fix here: the update happens on the other device.",
     ),
     e(
         "pair.code_used",
@@ -553,7 +675,7 @@ pub const ENTRIES: &[Entry] = &[
     e(
         "pair.device_removed",
         Forms::single(
-            "This device was removed from your group. Restart Wasl on it, then pair it again as a new device.",
+            "This device was removed from your group. Restart Wasl on it, then add it again as a new device.",
         ),
         Forms::single("أُزيل هذا الجهاز من مجموعتك. أعد تشغيل وصل عليه، ثم أضِفه من جديد كجهاز جديد."),
         None,
@@ -563,10 +685,10 @@ pub const ENTRIES: &[Entry] = &[
     e(
         "pair.cancelled",
         Forms::single(
-            "Pairing was stopped on one of the devices. A mistyped code stops it too. Make a new code to try again.",
+            "Adding the device was stopped on one of the two devices. A mistyped code stops it too. Make a new code to try again.",
         ),
         Forms::single(
-            "أُوقف الاقتران على أحد الجهازين. وإدخال رمز خاطئ يوقفه أيضًا. أنشئ رمزًا جديدًا للمحاولة مجددًا.",
+            "أُوقفت إضافة الجهاز على أحد الجهازين. وإدخال رمز خاطئ يوقفها أيضًا. أنشئ رمزًا جديدًا للمحاولة مجددًا.",
         ),
         None,
         &[],
@@ -594,11 +716,21 @@ pub const ENTRIES: &[Entry] = &[
     ),
     e(
         "pair.other",
-        Forms::single("Pairing didn't work. Make a new code and try again."),
-        Forms::single("لم ينجح الاقتران. أنشئ رمزًا جديدًا وحاول مجددًا."),
+        Forms::single("The device couldn't be added. Make a new code and try again."),
+        Forms::single("تعذّرت إضافة الجهاز. أنشئ رمزًا جديدًا وحاول مجددًا."),
         None,
         &[],
         "Catch-all for a pairing that ended for a reason the catalogue doesn't name (the other device went quiet, the network broke).",
+    ),
+    e(
+        "device.port_taken",
+        Forms::single(
+            "Another app is using Wasl's port, so Wasl is using a different one until it starts again.",
+        ),
+        Forms::single("يستخدم تطبيق آخر منفذ وصل، لذلك يستخدم وصل منفذًا آخر حتى يبدأ من جديد."),
+        None,
+        &[],
+        "Beside the port in advanced device settings: the port this device listens on was in use when Wasl started. Devices still find each other; only a firewall rule or an address typed with the usual port may not reach this one.",
     ),
     e(
         "device.this_needs_update",
@@ -617,6 +749,22 @@ pub const ENTRIES: &[Entry] = &[
         "A connection to another device was refused because that device's Wasl is too old for this one. {device} is its name, or its ID when this device has no name for it. No fix here: the update happens on the other device.",
     ),
     e(
+        "device.this_was_reset",
+        Forms::single("This device was reset. Add it to your devices again."),
+        Forms::single("أُعيد ضبط هذا الجهاز. أضِفه إلى أجهزتك من جديد."),
+        None,
+        &[],
+        "A connection to a device this one was paired with was refused because this device has a new key since (its key was cleared, or Wasl was installed again on its old data). The other device still lists the old one.",
+    ),
+    e(
+        "device.peer_was_reset",
+        Forms::single("{device} was reset. Add it again."),
+        Forms::single("أُعيد ضبط {device}. أضِفه من جديد."),
+        None,
+        &[Device],
+        "A connection to one of the person's devices was refused because a device with another key answered at an address saved for {device}. {device} is the old entry's name; the app offers to remove that entry and asks first.",
+    ),
+    e(
         "folder.needs_you",
         Forms::single("{folder} needs you."),
         Forms::single("{folder} يحتاج إليك."),
@@ -631,6 +779,30 @@ pub const ENTRIES: &[Entry] = &[
         Some(Review),
         &[Folder],
         "A new folder waits for the person to start it from the first preview. Nothing moves until then.",
+    ),
+    e(
+        "folder.drive_first_preview",
+        Forms::single(
+            "Look over what Wasl will do between {folder} and Google Drive, then start syncing with it. Your devices don't wait for this.",
+        ),
+        Forms::single(
+            "راجع ما سيفعله وصل بين {folder} وGoogle Drive ثم ابدأ المزامنة معه. أجهزتك لا تنتظر ذلك.",
+        ),
+        Some(Review),
+        &[Folder],
+        "Google Drive was added to a folder that syncs with devices. The devices go on; only the Drive side waits for the person to start it from the first preview.",
+    ),
+    e(
+        "folder.drive_starts_next",
+        Forms::single(
+            "{folder} is starting with Google Drive. If your devices are syncing it now, Drive comes right after them.",
+        ),
+        Forms::single(
+            "يبدأ {folder} المزامنة مع Google Drive. إن كانت أجهزتك تزامنه الآن فسيأتي دور Drive بعدها مباشرة.",
+        ),
+        None,
+        &[Folder],
+        "The person started the Google Drive side of a folder that also syncs with devices. It begins now, or as soon as the run with the devices ends.",
     ),
     e(
         "folder.needs_approval",
@@ -657,6 +829,16 @@ pub const ENTRIES: &[Entry] = &[
         Some(Review),
         &[Folder, Count],
         "Open conflicts wait for the person. {count} is the number of files.",
+    ),
+    e(
+        "run.kept_both",
+        Forms::single(
+            "{file} was changed on two devices, so Wasl kept both versions. One of them has \"conflict\" in its name.",
+        ),
+        Forms::single("تغيّر {file} على جهازين، فاحتفظ وصل بالنسختين. في اسم إحداهما كلمة «conflict»."),
+        None,
+        &[File],
+        "A line in a run's log, for a folder that syncs between the person's devices. {file} is the file's name; the word conflict is part of the second file's name and stays in English.",
     ),
     // ---- a run that finished but not every item synced
     e(
@@ -685,6 +867,140 @@ pub const ENTRIES: &[Entry] = &[
         &[Folder],
         "Shown after a run that finished with some items failing when the message doesn't say how many (one failing item, or an older engine). Details has the first cause.",
     ),
+    e(
+        "run.file_open",
+        Forms::one_other(
+            "{count} file in {folder} is open in another program on this device, so it can't sync yet. Wasl keeps trying. Close it to let it sync.",
+            "{count} files in {folder} are open in another program on this device, so they can't sync yet. Wasl keeps trying. Close them to let them sync.",
+        ),
+        Forms::six(
+            "لا ملفات في {folder} مفتوحة في برنامج آخر على هذا الجهاز.",
+            "ملف واحد في {folder} مفتوح في برنامج آخر على هذا الجهاز، لذلك لا تمكن مزامنته بعد. يواصل وصل المحاولة. أغلقه لتتم مزامنته.",
+            "ملفان في {folder} مفتوحان في برنامج آخر على هذا الجهاز، لذلك لا تمكن مزامنتهما بعد. يواصل وصل المحاولة. أغلقهما لتتم مزامنتهما.",
+            "{count} ملفات في {folder} مفتوحة في برنامج آخر على هذا الجهاز، لذلك لا تمكن مزامنتها بعد. يواصل وصل المحاولة. أغلقها لتتم مزامنتها.",
+            "{count} ملفًا في {folder} مفتوحة في برنامج آخر على هذا الجهاز، لذلك لا تمكن مزامنتها بعد. يواصل وصل المحاولة. أغلقها لتتم مزامنتها.",
+            "{count} ملف في {folder} مفتوحة في برنامج آخر على هذا الجهاز، لذلك لا تمكن مزامنتها بعد. يواصل وصل المحاولة. أغلقها لتتم مزامنتها.",
+        ),
+        Some(Retry),
+        &[Folder, Count],
+        "Shown after a sync between devices that left files a program on this device has open. {count} is how many; Details names them. The rest of the folder synced.",
+    ),
+    e(
+        "folder.names_clash",
+        Forms::single(
+            "These names in {folder} clash: {file}. Your devices can't tell them apart, so they don't sync until you rename one.",
+        ),
+        Forms::single(
+            "هذه الأسماء في {folder} متعارضة: {file}. لا تميّز أجهزتك بينها، لذلك لن تتم مزامنتها حتى تغيّر أحدها.",
+        ),
+        Some(OpenToRename),
+        &[Folder, File],
+        "The headline and needs-you item of a folder synced between devices that has the same name twice, spelled in two ways (`Song.mp3` and `song.mp3`). {file} is up to five of the names, separated by commas. Trying again doesn't help; a new name does.",
+    ),
+    e(
+        "run.name_clash",
+        Forms::single(
+            "{file} wasn't synced, because another item in its folder has the same name in another spelling. Rename one of the two.",
+        ),
+        Forms::single(
+            "لم تتم مزامنة {file}، لأن عنصرًا آخر في مجلده يحمل الاسم نفسه بكتابة مختلفة. غيّر أحد الاسمين.",
+        ),
+        Some(OpenToRename),
+        &[File],
+        "A line in the report of a sync between devices, one for each name of a clash (`folder.names_clash`).",
+    ),
+    e(
+        "folder.device_removed",
+        Forms::single(
+            "This device was removed from your devices, so {folder} no longer syncs with them. Restart Wasl here, then add this device again.",
+        ),
+        Forms::single(
+            "أُزيل هذا الجهاز من أجهزتك، لذلك لم تعد {folder} تتزامن معها. أعد تشغيل وصل هنا، ثم أضِف هذا الجهاز من جديد.",
+        ),
+        None,
+        &[Folder],
+        "The headline and needs-you item of a folder on a device that another one of the group says was removed. The restart gives the device a new identity, which it needs to be added again.",
+    ),
+    e(
+        "folder.device_removed_add",
+        Forms::single(
+            "This device was removed from your devices, so {folder} no longer syncs with them. Add this device again to go on.",
+        ),
+        Forms::single(
+            "أُزيل هذا الجهاز من أجهزتك، لذلك لم تعد {folder} تتزامن معها. أضِف هذا الجهاز من جديد للمتابعة.",
+        ),
+        None,
+        &[Folder],
+        "`folder.device_removed` once Wasl has been restarted on the removed device.",
+    ),
+    e(
+        "folder.no_device_connected",
+        Forms::single("None of the devices {folder} syncs with is connected now."),
+        Forms::single("لا يوجد الآن أي جهاز متصل من الأجهزة التي تتزامن معها {folder}."),
+        None,
+        &[Folder],
+        "Why a sync asked for by hand did nothing: the folder syncs with devices only, and none that has it is connected.",
+    ),
+    e(
+        "folder.no_other_device",
+        Forms::single(
+            "None of your other devices syncs {folder}. Add a device, or choose one for this folder.",
+        ),
+        Forms::single("لا يوجد جهاز آخر يزامن {folder}. أضِف جهازًا، أو اختر جهازًا لهذا المجلد."),
+        None,
+        &[Folder],
+        "A folder that syncs only between devices, when none of the others has it: it was never shared, or the device that had it was removed.",
+    ),
+    e(
+        "folder.not_there",
+        Forms::single(
+            "{device} doesn't sync {folder} with this device. Open Wasl there to add the folder, or to choose this device for it.",
+        ),
+        Forms::single(
+            "{device} لا يزامن {folder} مع هذا الجهاز. افتح وصل هناك لإضافة المجلد، أو لاختيار هذا الجهاز له.",
+        ),
+        None,
+        &[Folder, Device],
+        "A folder that syncs only between devices, when none of those it is shared with syncs it: it was offered and not added there yet, removed or turned off there, or kept there to other devices. {device} is one of them.",
+    ),
+    e(
+        "folder.start_there",
+        Forms::single("{device} hasn't started syncing {folder} yet. Open Wasl there and start it."),
+        Forms::single("لم يبدأ {device} مزامنة {folder} بعد. افتح وصل هناك وابدأها."),
+        None,
+        &[Folder, Device],
+        "A folder that syncs only between devices, when every other device that has it still waits for its first preview to be started. {device} is one of them.",
+    ),
+    e(
+        "folder.held_there",
+        Forms::single(
+            "{folder} will sync when its conditions on {device} are met, such as Wi-Fi or charging.",
+        ),
+        Forms::single("ستتم مزامنة {folder} عندما تتحقق شروطه على {device}، مثل Wi-Fi أو الشحن."),
+        None,
+        &[Folder, Device],
+        "A folder that syncs only between devices, when a connected device sends nothing of it because the conditions set there (Wi-Fi, charging, battery, VPN) don't hold now. {device} is that device's name.",
+    ),
+    e(
+        "folder.device_retry",
+        Forms::single("Wasl couldn't finish syncing {folder} with another device. It will try again soon."),
+        Forms::single("لم يتمكن وصل من إكمال مزامنة {folder} مع جهاز آخر. سيحاول مجددًا قريبًا."),
+        Some(Retry),
+        &[Folder],
+        "A sync between devices was broken off by the connection or by the other device, and Wasl tries again by itself. Details names the device.",
+    ),
+    e(
+        "folder.device_gave_up",
+        Forms::single(
+            "Wasl still can't finish syncing {folder} with another device. Check that Wasl is open and connected on both, then try again.",
+        ),
+        Forms::single(
+            "ما زال وصل لا يستطيع إكمال مزامنة {folder} مع جهاز آخر. تأكد من أن وصل مفتوح ومتصل على الجهازين، ثم حاول مجددًا.",
+        ),
+        Some(Retry),
+        &[Folder],
+        "Several syncs in a row between devices were broken off, so the folder needs the person. Details names the device.",
+    ),
     // ---- errors a run can end with (one per coarse error kind)
     e(
         "error.auth",
@@ -698,7 +1014,7 @@ pub const ENTRIES: &[Entry] = &[
         "error.permission",
         Forms::single("Wasl isn't allowed to use {folder} any more, so it stopped syncing there."),
         Forms::single("لم يعد وصل مسموحًا له باستخدام {folder}، لذلك توقفت المزامنة هناك."),
-        Some(OpenFolder),
+        Some(GrantAccessAgain),
         &[Folder],
         "The folder or the account refused Wasl access; the run stops (a fatal error). {folder} is the synced folder.",
     ),
@@ -999,6 +1315,14 @@ pub const ENTRIES: &[Entry] = &[
         "Refusing to point a folder at other files (another device folder, Drive folder or vault) while it syncs. `{folder}` is the pair's name. The words say \"folders\" because the change is to its device folder or its Drive folder.",
     ),
     e(
+        "pair.bad_rule",
+        Forms::single("Wasl can't read the rule {other}. Correct it or delete it."),
+        Forms::single("لا يستطيع وصل قراءة القاعدة {other}. صححها أو احذفها."),
+        None,
+        &[Other],
+        "Saving a folder with an ordered ignore rule that isn't valid. `{other}` is the rule.",
+    ),
+    e(
         "pair.agent_changes",
         Forms::single(
             "This folder has an agent's changes waiting for your review. Accept or revert them in the Wasl app first.",
@@ -1009,6 +1333,90 @@ pub const ENTRIES: &[Entry] = &[
         Some(Review),
         &[],
         "Refusing to remove a folder, or point it at other files, while an agent's changes on it wait. Review is where the person accepts or reverts them.",
+    ),
+    // Adding Google Drive to a folder that syncs with devices only.
+    e(
+        "pair.has_drive",
+        Forms::single("{folder} already syncs with Google Drive."),
+        Forms::single("{folder} يتزامن مع Google Drive بالفعل."),
+        None,
+        &[Folder],
+        "Refusing to add Google Drive to a folder that already syncs with it. `{folder}` is the synced folder's name.",
+    ),
+    e(
+        "pair.drive_syncing",
+        Forms::single("{folder} is syncing right now. Let it finish or stop it, then add Google Drive."),
+        Forms::single("{folder} قيد المزامنة الآن. دعه ينتهِ أو أوقفه، ثم أضف Google Drive."),
+        None,
+        &[Folder],
+        "Refusing to add Google Drive to a folder while it syncs. `{folder}` is the synced folder's name.",
+    ),
+    e(
+        "pair.drive_agent_changes",
+        Forms::single(
+            "{folder} has an agent's changes waiting for your review. Accept or revert them, then add Google Drive.",
+        ),
+        Forms::single(
+            "في {folder} تغييرات من وكيل بانتظار مراجعتك. اقبلها أو تراجع عنها، ثم أضف Google Drive.",
+        ),
+        Some(Review),
+        &[Folder],
+        "Refusing to add Google Drive to a folder while an agent's changes on it wait. Review is where the person accepts or reverts them.",
+    ),
+    e(
+        "pair.drive_signed_out",
+        Forms::single(
+            "Wasl isn't signed in to this Google account. Sign in, then add Google Drive to {folder}.",
+        ),
+        Forms::single("لم يُسجَّل دخول وصل إلى حساب Google هذا. سجّل الدخول، ثم أضف Google Drive إلى {folder}."),
+        Some(SignInAgain),
+        &[Folder],
+        "Refusing to add Google Drive to a folder when the chosen account isn't signed in, or its sign-in has ended.",
+    ),
+    e(
+        "pair.drive_no_access",
+        Forms::single(
+            "This Google account can't open the Drive folder you chose. It may be deleted or not shared with this account. Choose another Drive folder.",
+        ),
+        Forms::single(
+            "لا يستطيع حساب Google هذا فتح مجلد Drive الذي اخترته. ربما حُذف أو لم يُشارَك مع هذا الحساب. اختر مجلدًا آخر على Drive.",
+        ),
+        None,
+        &[],
+        "Refusing to add Google Drive to a folder when the account can't open the chosen Drive folder: gone, in the bin, not shared with it, or access to Drive wasn't given.",
+    ),
+    e(
+        "pair.drive_overlaps",
+        Forms::single(
+            "{folder} on Drive is the same as, inside or around the Drive folder Wasl already syncs as {other}. Choose another Drive folder.",
+        ),
+        Forms::single(
+            "المجلد {folder} على Drive هو نفسه مجلد Drive الذي يزامنه وصل باسم {other} أو داخله أو حوله. اختر مجلدًا آخر على Drive.",
+        ),
+        None,
+        &[Folder, Other],
+        "Refusing a Drive folder that another synced folder on this device uses. `{folder}` is the chosen Drive folder; `{other}` is the other synced folder's name.",
+    ),
+    // ---- refusing to accept another device's offer (ADR-0001): `{folder}` is the pair on this device.
+    e(
+        "pair.offer_synced",
+        Forms::single(
+            "{folder} already syncs the offered folder on this device. Open it to change how it syncs.",
+        ),
+        Forms::single("{folder} يزامن المجلد المعروض على هذا الجهاز بالفعل. افتحه لتغيير طريقة مزامنته."),
+        None,
+        &[Folder],
+        "Refusing to accept an offer of a folder a pair here already syncs. `{folder}` is that pair's name.",
+    ),
+    e(
+        "pair.offer_syncing",
+        Forms::single(
+            "{folder} is syncing right now. Let it finish or stop it, then accept the offer again.",
+        ),
+        Forms::single("{folder} قيد المزامنة الآن. دعها تنتهِ أو أوقفها، ثم اقبل العرض من جديد."),
+        None,
+        &[Folder],
+        "Refusing to accept an offer onto a folder while it syncs. `{folder}` is the pair's name.",
     ),
     // ---- reaching the engine (the CLI and apps talk to a background program)
     e(
@@ -1056,6 +1464,2164 @@ pub const ENTRIES: &[Entry] = &[
         Some(Retry),
         &[],
         "The link to the background program broke in the middle of a request.",
+    ),
+    e(
+        "refused.path_not_full",
+        Forms::single("{file} is not a full path. Give the whole path, starting from the drive or the root."),
+        Forms::single("{file} ليس مسارًا كاملًا. اكتب المسار كله بدءًا من القرص أو الجذر."),
+        None,
+        &[File],
+        "A command was given a relative path.",
+    ),
+    e(
+        "refused.path_not_synced",
+        Forms::single("{file} is not in a folder Wasl syncs."),
+        Forms::single("{file} ليس في مجلد يزامنه وصل."),
+        None,
+        &[File],
+        "A command about a file that is outside every synced folder.",
+    ),
+    e(
+        "refused.stop_changed",
+        Forms::single("This changed while you were looking. Look again."),
+        Forms::single("تغيّر هذا وأنت تنظر إليه. انظر مرة أخرى."),
+        None,
+        &[],
+        "An answer to a question about deletions that is another question by now. Nothing was approved or restored.",
+    ),
+    e(
+        "refused.devices_off",
+        Forms::single("Device sync is off on this computer."),
+        Forms::single("المزامنة بين الأجهزة متوقفة على هذا الحاسوب."),
+        None,
+        &[],
+        "A device command while device sync is off.",
+    ),
+    e(
+        "refused.device_name_empty",
+        Forms::single("Type a name for this device."),
+        Forms::single("اكتب اسمًا لهذا الجهاز."),
+        None,
+        &[],
+        "Naming this computer or phone with nothing in the name.",
+    ),
+    e(
+        "refused.device_name_long",
+        Forms::single("That name is too long. Type a shorter one."),
+        Forms::single("هذا الاسم طويل. اكتب اسمًا أقصر."),
+        None,
+        &[],
+        "Naming this computer or phone with more than a device name can hold.",
+    ),
+    e(
+        "syncthing.bad_pattern",
+        Forms::single(
+            "Syncthing can't read this rule either, so it wasn't carried over. Correct it or delete it.",
+        ),
+        Forms::single("لا يستطيع Syncthing قراءة هذه القاعدة أيضًا، لذا لم تُنقل. صححها أو احذفها."),
+        None,
+        &[],
+        "A line of `.stignore` that isn't a valid pattern.",
+    ),
+    e(
+        "syncthing.include_missing",
+        Forms::single("The file this line includes isn't in the folder, so its rules weren't carried over."),
+        Forms::single("الملف الذي يضمّه هذا السطر ليس في المجلد، لذا لم تُنقل قواعده."),
+        None,
+        &[],
+        "`#include` in `.stignore` of a file that isn't there.",
+    ),
+    e(
+        "syncthing.include_outside",
+        Forms::single(
+            "This line includes a file outside the folder. Copy its rules into .stignore to carry them over.",
+        ),
+        Forms::single("يضمّ هذا السطر ملفًا خارج المجلد. انسخ قواعده إلى .stignore حتى تُنقل."),
+        None,
+        &[],
+        "`#include` in `.stignore` of a file outside the synced folder.",
+    ),
+    e(
+        "syncthing.include_twice",
+        Forms::single("This file is already included, so its rules were carried over once."),
+        Forms::single("هذا الملف مضموم من قبل، لذا نُقلت قواعده مرة واحدة."),
+        None,
+        &[],
+        "`#include` in `.stignore` of a file a second time.",
+    ),
+    e(
+        "syncthing.unreadable",
+        Forms::single("Wasl can't read this file, so its rules weren't carried over."),
+        Forms::single("لا يستطيع وصل قراءة هذا الملف، لذا لم تُنقل قواعده."),
+        None,
+        &[],
+        "`.stignore`, or a file it includes, that is too large, isn't text or is a link.",
+    ),
+    e(
+        "syncthing.bad_escape",
+        Forms::single(
+            "This line doesn't name one escape character at the top of the file, so it was left out.",
+        ),
+        Forms::single("لا يحدد هذا السطر رمز إفلات واحدًا في أول الملف، لذا تُرك."),
+        None,
+        &[],
+        "An `#escape=` line in `.stignore` that Syncthing refuses.",
+    ),
+    e(
+        "syncthing.too_many",
+        Forms::single("This folder has more rules than Wasl can carry over, so this one was left out."),
+        Forms::single("في هذا المجلد قواعد أكثر مما يستطيع وصل نقله، لذا تُركت هذه القاعدة."),
+        None,
+        &[],
+        "A line of `.stignore` past the most rules a folder can hold.",
+    ),
+    e(
+        "syncthing.keeps_ignored",
+        Forms::single(
+            "This rule was carried over. Wasl doesn't delete ignored files, so a deleted folder that still holds some stays.",
+        ),
+        Forms::single(
+            "نُقلت هذه القاعدة. لا يحذف وصل الملفات المتجاهَلة، لذا يبقى المجلد المحذوف الذي ما زال يحتوي على بعضها.",
+        ),
+        None,
+        &[],
+        "A `(?d)` rule in `.stignore`: carried over without the permission to delete.",
+    ),
+    e(
+        "refused.bad_share_code",
+        Forms::single("That is not a share code. Copy the whole code and try again."),
+        Forms::single("هذا ليس رمز مشاركة. انسخ الرمز كاملًا ثم أعد المحاولة."),
+        None,
+        &[],
+        "Joining a folder with a code that cannot be read.",
+    ),
+    e(
+        "refused.share_code_damaged",
+        Forms::single("This folder's share code is damaged. Stop sharing it and share it again."),
+        Forms::single("رمز مشاركة هذا المجلد تالف. أوقف مشاركته ثم شاركه من جديد."),
+        None,
+        &[],
+        "The stored code of a shared folder cannot be read.",
+    ),
+    e(
+        "refused.bin_changed",
+        Forms::one_other(
+            "The bin changed since you looked: it now holds {count} item. Nothing was deleted. Look again, then empty it.",
+            "The bin changed since you looked: it now holds {count} items. Nothing was deleted. Look again, then empty it.",
+        ),
+        Forms::six(
+            "تغيّرت السلة منذ أن نظرت إليها: لم يعد فيها شيء. لم يُحذف شيء.",
+            "تغيّرت السلة منذ أن نظرت إليها: فيها الآن عنصر واحد. لم يُحذف شيء. راجعها ثم أفرغها.",
+            "تغيّرت السلة منذ أن نظرت إليها: فيها الآن عنصران. لم يُحذف شيء. راجعها ثم أفرغها.",
+            "تغيّرت السلة منذ أن نظرت إليها: فيها الآن {count} عناصر. لم يُحذف شيء. راجعها ثم أفرغها.",
+            "تغيّرت السلة منذ أن نظرت إليها: فيها الآن {count} عنصرًا. لم يُحذف شيء. راجعها ثم أفرغها.",
+            "تغيّرت السلة منذ أن نظرت إليها: فيها الآن {count} عنصر. لم يُحذف شيء. راجعها ثم أفرغها.",
+        ),
+        None,
+        &[Count],
+        "Emptying the bin was asked for with the number of items shown, and the bin holds another number now. {count} is what it holds now.",
+    ),
+    e(
+        "refused.share_in_use",
+        Forms::single("A folder on this computer already syncs that share. Open it to change how it syncs."),
+        Forms::single("يوجد على هذا الحاسوب مجلد يزامن هذه المشاركة بالفعل. افتحه لتغيير طريقة مزامنته."),
+        None,
+        &[],
+        "Accepting or joining a share this computer already has.",
+    ),
+    e(
+        "refused.cant_use_folder",
+        Forms::single("Wasl can't use {folder}. Choose another folder."),
+        Forms::single("لا يستطيع وصل استخدام {folder}. اختر مجلدًا آخر."),
+        None,
+        &[Folder],
+        "The folder picked for an accepted offer cannot be made.",
+    ),
+    e(
+        "refused.no_drive_folder_named",
+        Forms::single("There is no folder named {file} in {folder} on Drive."),
+        Forms::single("لا يوجد مجلد باسم {file} داخل {folder} على Drive."),
+        None,
+        &[File, Folder],
+        "A Drive path that names a missing folder. `{file}` is the missing name, `{folder}` the folder searched.",
+    ),
+    e(
+        "refused.no_session",
+        Forms::single("Say which session to end."),
+        Forms::single("حدّد الجلسة التي تريد إنهاءها."),
+        None,
+        &[],
+        "Ending an agent session without naming it.",
+    ),
+    e(
+        "refused.agent_cant_accept",
+        Forms::single("Agents can't accept changes. Accept them in the Wasl app or in your own terminal."),
+        Forms::single("لا يستطيع الوكلاء قبول التغييرات. اقبلها من تطبيق وصل أو من طرفيتك."),
+        None,
+        &[],
+        "An agent tried to accept its own changes.",
+    ),
+    e(
+        "refused.needs_app",
+        Forms::single(
+            "Accepting an agent's changes needs the Wasl app, which shows the confirmation. Install or open it, then accept again.",
+        ),
+        Forms::single(
+            "قبول تغييرات الوكيل يحتاج إلى تطبيق وصل الذي يعرض التأكيد. ثبّته أو افتحه ثم اقبل من جديد.",
+        ),
+        None,
+        &[],
+        "Accept was asked for and no app can show the confirmation.",
+    ),
+    e(
+        "refused.confirm_waiting",
+        Forms::single(
+            "Another agent's changes are waiting for you to confirm in the Wasl app. Answer that first.",
+        ),
+        Forms::single("تغييرات وكيل آخر تنتظر تأكيدك في تطبيق وصل. أجب عليها أولًا."),
+        None,
+        &[],
+        "Only one confirmation waits at a time.",
+    ),
+    e(
+        "refused.confirm_cooling",
+        Forms::single("A confirmation was just refused. Wait a moment before asking again."),
+        Forms::single("رُفض تأكيد قبل قليل. انتظر لحظة ثم أعد الطلب."),
+        None,
+        &[],
+        "Asking again too soon after a refused confirmation.",
+    ),
+    e(
+        "refused.account_has_views",
+        Forms::single("This account still has views. Remove them first."),
+        Forms::single("ما زالت لهذا الحساب عروض. أزلها أولًا."),
+        None,
+        &[],
+        "Removing a Google account that views still use.",
+    ),
+    e(
+        "refused.account_has_pairs",
+        Forms::single("This account still has synced folders. Remove them first."),
+        Forms::single("ما زالت لهذا الحساب مجلدات متزامنة. أزلها أولًا."),
+        None,
+        &[],
+        "Removing a Google account that synced folders still use.",
+    ),
+    e(
+        "refused.bad_device_id",
+        Forms::single("That is not a device ID."),
+        Forms::single("هذا ليس معرّف جهاز."),
+        None,
+        &[],
+        "A command naming a device with an unreadable ID.",
+    ),
+    e(
+        "refused.remove_self",
+        Forms::single("To remove this computer, remove it from another of your devices."),
+        Forms::single("لإزالة هذا الحاسوب، أزله من جهاز آخر من أجهزتك."),
+        None,
+        &[],
+        "Trying to remove this computer from the group on itself.",
+    ),
+    e(
+        "refused.address_not_found",
+        Forms::single(
+            "Can't find {device}. Check the address and that both devices are on the same network.",
+        ),
+        Forms::single("تعذّر العثور على {device}. تحقق من العنوان ومن أن الجهازين على الشبكة نفسها."),
+        None,
+        &[Device],
+        "Connecting to an address that cannot be resolved. `{device}` is the address typed.",
+    ),
+    e(
+        "refused.group_unreachable",
+        Forms::single(
+            "Couldn't reach a device of your group at {device}. Check that Wasl is open there and both are on the same network.",
+        ),
+        Forms::single(
+            "تعذّر الوصول إلى جهاز من مجموعتك على {device}. تأكد أن وصل مفتوح هناك وأن الجهازين على الشبكة نفسها.",
+        ),
+        None,
+        &[Device],
+        "Connecting by address found no device of the group. `{device}` is the address typed.",
+    ),
+    e(
+        "refused.not_group_member",
+        Forms::single("That device is not in your group. Add it first."),
+        Forms::single("هذا الجهاز ليس في مجموعتك. أضفه أولًا."),
+        None,
+        &[],
+        "A command naming a device that is not in the group.",
+    ),
+    e(
+        "refused.no_pair",
+        Forms::single("That synced folder is not on this computer."),
+        Forms::single("هذا المجلد المتزامن غير موجود على هذا الحاسوب."),
+        None,
+        &[],
+        "A command naming a folder pair that does not exist.",
+    ),
+    e(
+        "refused.no_view",
+        Forms::single("That view is not on this computer."),
+        Forms::single("هذا العرض غير موجود على هذا الحاسوب."),
+        None,
+        &[],
+        "A command naming a view that does not exist.",
+    ),
+    e(
+        "refused.view_needs_name",
+        Forms::single("A view needs a name."),
+        Forms::single("يحتاج العرض إلى اسم."),
+        None,
+        &[],
+        "Creating a view without a name.",
+    ),
+    e(
+        "refused.view_needs_folder",
+        Forms::single("Choose a Google account and a Drive folder."),
+        Forms::single("اختر حساب Google ومجلدًا على Drive."),
+        None,
+        &[],
+        "Creating a view without choosing where it comes from.",
+    ),
+    e(
+        "refused.view_whole_drive",
+        Forms::single("A view can't be a whole drive. Choose a folder in it."),
+        Forms::single("لا يمكن أن يكون العرض قرصًا كاملًا. اختر مجلدًا داخله."),
+        None,
+        &[],
+        "Creating a view of a whole drive.",
+    ),
+    e(
+        "refused.view_folder_unusable",
+        Forms::single("Wasl can't use {folder} for this view. Choose another folder."),
+        Forms::single("لا يستطيع وصل استخدام {folder} لهذا العرض. اختر مجلدًا آخر."),
+        None,
+        &[Folder],
+        "The folder picked for a view cannot be used.",
+    ),
+    e(
+        "refused.view_cache",
+        Forms::single(
+            "The view's cache can't be opened. Check the free space on this computer and try again.",
+        ),
+        Forms::single("تعذّر فتح ذاكرة العرض المؤقتة. تحقق من المساحة المتاحة على هذا الحاسوب وأعد المحاولة."),
+        Some(Retry),
+        &[],
+        "The local cache of a view fails to open.",
+    ),
+    e(
+        "refused.view_off",
+        Forms::single("{folder} is turned off. Turn it on first."),
+        Forms::single("{folder} متوقف. شغّله أولًا."),
+        None,
+        &[Folder],
+        "A command on a view that is turned off. `{folder}` is the view name.",
+    ),
+    e(
+        "refused.not_in_view",
+        Forms::single("{file} isn't in this view on Drive."),
+        Forms::single("{file} غير موجود في هذا العرض على Drive."),
+        None,
+        &[File],
+        "A file asked for that the view does not hold.",
+    ),
+    e(
+        "refused.already_watched",
+        Forms::single("{folder} is watched already."),
+        Forms::single("{folder} مراقَب بالفعل."),
+        None,
+        &[Folder],
+        "Watching a folder twice.",
+    ),
+    e(
+        "refused.bad_ignore_pattern",
+        Forms::single("{file} is not an ignore pattern. Fix it and try again."),
+        Forms::single("{file} ليس نمط تجاهل صالحًا. صحّحه وأعد المحاولة."),
+        None,
+        &[File],
+        "An ignore rule that cannot be read. `{file}` is the pattern.",
+    ),
+    e(
+        "refused.no_watch",
+        Forms::single("That watched folder is not on this computer."),
+        Forms::single("هذا المجلد المراقَب غير موجود على هذا الحاسوب."),
+        None,
+        &[],
+        "A command naming a watched folder that does not exist.",
+    ),
+    e(
+        "refused.session_not_open",
+        Forms::single("That agent session is not open."),
+        Forms::single("جلسة الوكيل هذه غير مفتوحة."),
+        None,
+        &[],
+        "A command on a session that has ended or never started.",
+    ),
+    e(
+        "vault.unknown",
+        Forms::single("This computer doesn't have that vault."),
+        Forms::single("هذه الخزنة غير موجودة على هذا الحاسوب."),
+        None,
+        &[],
+        "A command naming a vault this computer does not know.",
+    ),
+    e(
+        "vault.needs_name",
+        Forms::single("A vault needs a name."),
+        Forms::single("تحتاج الخزنة إلى اسم."),
+        None,
+        &[],
+        "Creating a vault without a name.",
+    ),
+    e(
+        "vault.bad_name",
+        Forms::single("A vault's name can't contain / or \\."),
+        Forms::single("لا يمكن أن يحتوي اسم الخزنة على / أو \\."),
+        None,
+        &[],
+        "Creating a vault with a name that is not a folder name.",
+    ),
+    e(
+        "vault.passphrase_missing",
+        Forms::single("Type the vault's passphrase."),
+        Forms::single("اكتب عبارة مرور الخزنة."),
+        None,
+        &[],
+        "An empty passphrase.",
+    ),
+    e(
+        "vault.wrong_passphrase",
+        Forms::single("Wrong passphrase for this vault. Type it again."),
+        Forms::single("عبارة المرور غير صحيحة لهذه الخزنة. اكتبها من جديد."),
+        Some(UnlockVault),
+        &[],
+        "Unlocking with the wrong passphrase.",
+    ),
+    e(
+        "vault.damaged",
+        Forms::single(
+            "This vault's vault.json is damaged or can't be read, so Wasl didn't open it. Restore vault.json from Drive's version history.",
+        ),
+        Forms::single(
+            "ملف vault.json لهذه الخزنة تالف أو لا يمكن قراءته، فلم يفتحها وصل. استعد الملف من سجل الإصدارات في Drive.",
+        ),
+        None,
+        &[],
+        "The vault manifest cannot be used.",
+    ),
+    e(
+        "vault.not_a_vault",
+        Forms::single("{folder} isn't a vault: it has no vault.json. Choose a vault's folder."),
+        Forms::single("{folder} ليس خزنة، إذ لا يحتوي على vault.json. اختر مجلد خزنة."),
+        None,
+        &[Folder],
+        "A plain folder where a vault is expected.",
+    ),
+    e(
+        "vault.not_kept_unlocked",
+        Forms::single(
+            "{folder} can't be kept unlocked on this computer. Check the system keychain and unlock it again.",
+        ),
+        Forms::single(
+            "تعذّر إبقاء الخزنة {folder} مفتوحة على هذا الحاسوب. تحقق من سلسلة مفاتيح النظام ثم افتحها من جديد.",
+        ),
+        Some(UnlockVault),
+        &[Folder],
+        "The system keychain refused the vault key. `{folder}` is the vault name.",
+    ),
+    e(
+        "vault.locked",
+        Forms::single("This vault is locked. Unlock it with its passphrase."),
+        Forms::single("هذه الخزنة مقفلة. افتحها بعبارة مرورها."),
+        Some(UnlockVault),
+        &[],
+        "Something needed the vault keys while it is locked.",
+    ),
+    e(
+        "vault.keys_damaged",
+        Forms::single(
+            "This vault's keys on this computer can't be used. Lock the vault and unlock it again.",
+        ),
+        Forms::single("تعذّر استخدام مفاتيح هذه الخزنة على هذا الحاسوب. اقفلها ثم افتحها من جديد."),
+        Some(UnlockVault),
+        &[],
+        "The keychain holds something that is not the vault keys.",
+    ),
+    e(
+        "vault.keys_unreadable",
+        Forms::single(
+            "The system's keychain couldn't be read just now, so this vault's keys can't be used. Try again in a moment.",
+        ),
+        Forms::single(
+            "تعذّرت قراءة سلسلة مفاتيح النظام الآن، فلا يمكن استخدام مفاتيح هذه الخزنة. أعد المحاولة بعد قليل.",
+        ),
+        Some(Retry),
+        &[],
+        "The system keychain, where a vault's keys are kept, could not be read this time.",
+    ),
+    e(
+        "vault.check_failed",
+        Forms::single(
+            "Wasl couldn't check whether {folder} on Drive is an encrypted vault, so it stopped there. Try again when Drive can be reached.",
+        ),
+        Forms::single(
+            "تعذّر على وصل التحقق مما إذا كان {folder} على Drive خزنة مشفّرة، فتوقف هنا. أعد المحاولة عند الوصول إلى Drive.",
+        ),
+        Some(Retry),
+        &[Folder],
+        "Drive did not answer while checking for a vault.",
+    ),
+    e(
+        "vault.folder_unknown",
+        Forms::single("Wasl doesn't know where {folder} is on Drive. Unlock it from its folder first."),
+        Forms::single("لا يعرف وصل مكان الخزنة {folder} على Drive. افتحها من مجلدها أولًا."),
+        None,
+        &[Folder],
+        "A vault whose Drive folder was never recorded. `{folder}` is the vault name.",
+    ),
+    e(
+        "vault.upgrade_same_folder",
+        Forms::single("The upgraded vault needs a new Drive folder, not the vault's own."),
+        Forms::single("تحتاج الخزنة المُرقّاة إلى مجلد جديد على Drive غير مجلدها."),
+        None,
+        &[],
+        "Upgrading a vault into itself.",
+    ),
+    e(
+        "vault.unlock_first",
+        Forms::single("Unlock {folder} on this computer before upgrading it."),
+        Forms::single("افتح الخزنة {folder} على هذا الحاسوب قبل ترقيتها."),
+        Some(UnlockVault),
+        &[Folder],
+        "Upgrading a locked vault. `{folder}` is the vault name.",
+    ),
+    e(
+        "vault.folder_not_empty",
+        Forms::single("{folder} already holds files. Choose an empty folder for the vault."),
+        Forms::single("{folder} يحتوي على ملفات بالفعل. اختر مجلدًا فارغًا للخزنة."),
+        None,
+        &[Folder],
+        "The folder for a new or upgraded vault is in use.",
+    ),
+    e(
+        "pair.already_open",
+        Forms::single("A device is already being added. Finish or cancel that first."),
+        Forms::single("توجد عملية إضافة جهاز مفتوحة. أكملها أو ألغها أولًا."),
+        None,
+        &[],
+        "Starting a second pairing.",
+    ),
+    e(
+        "pair.no_network",
+        Forms::single(
+            "This computer has no network address other devices could reach. Connect it to a network and try again.",
+        ),
+        Forms::single(
+            "ليس لهذا الحاسوب عنوان شبكة تستطيع الأجهزة الأخرى الوصول إليه. صِله بشبكة وأعد المحاولة.",
+        ),
+        Some(Retry),
+        &[],
+        "Adding a device while offline.",
+    ),
+    e(
+        "pair.bad_address",
+        Forms::single("{device} is not an address like 192.168.1.5:4242."),
+        Forms::single("{device} ليس عنوانًا على صورة 192.168.1.5:4242."),
+        None,
+        &[Device],
+        "A typed address that cannot be read. `{device}` is what was typed.",
+    ),
+    e(
+        "pair.tailscale_off",
+        Forms::single(
+            "Tailscale isn't on here. Turn it on and try again, or choose another way to reach this device.",
+        ),
+        Forms::single(
+            "Tailscale غير مفعّل هنا. فعّله وأعد المحاولة، أو اختر طريقة أخرى للوصول إلى هذا الجهاز.",
+        ),
+        Some(Retry),
+        &[],
+        "Making a code to add a device over Tailscale while Tailscale is off on this device.",
+    ),
+    e(
+        "pair.not_at_home",
+        Forms::single(
+            "This device isn't on a home network now. Connect it to one and try again, or choose another way to reach it.",
+        ),
+        Forms::single(
+            "هذا الجهاز غير متصل بشبكة منزلية الآن. صِله بواحدة وأعد المحاولة، أو اختر طريقة أخرى للوصول إليه.",
+        ),
+        Some(Retry),
+        &[],
+        "Making a code to add a device over the home network while this device is on none.",
+    ),
+    e(
+        "pair.address_too_far",
+        Forms::single(
+            "{device} is outside your home network and Tailscale, so a new device can't be added there.",
+        ),
+        Forms::single("{device} خارج شبكة منزلك وخارج Tailscale، لذلك لا يمكن إضافة جهاز جديد عبره."),
+        None,
+        &[Device],
+        "Making a code with a typed address on the internet while no folder uses the internet. `{device}` is the address.",
+    ),
+    e(
+        "pair.address_needs_internet",
+        Forms::single(
+            "{device} is outside your home network and Tailscale. Type an address on your home network or its Tailscale address.",
+        ),
+        Forms::single(
+            "{device} خارج شبكة منزلك وخارج Tailscale. اكتب عنوانًا على شبكة منزلك، أو عنوانه في Tailscale.",
+        ),
+        None,
+        &[Device],
+        "Saving a typed address on the internet for a folder that is kept to the home network. `{device}` is the address.",
+    ),
+    e(
+        "plan.held_delete_drive",
+        Forms::one_other(
+            "This sync would delete {count} file on Drive, so Wasl stopped to ask. Drive keeps it until you decide.",
+            "This sync would delete {count} files on Drive, so Wasl stopped to ask. Drive keeps them until you decide.",
+        ),
+        Forms::six(
+            "لن تحذف هذه المزامنة أي ملف على Drive، لكن وصل توقف ليسألك.",
+            "ستحذف هذه المزامنة ملفًا واحدًا على Drive، فتوقف وصل ليسألك. يبقى الملف على Drive حتى تقرر.",
+            "ستحذف هذه المزامنة ملفين على Drive، فتوقف وصل ليسألك. يبقيان على Drive حتى تقرر.",
+            "ستحذف هذه المزامنة {count} ملفات على Drive، فتوقف وصل ليسألك. تبقى على Drive حتى تقرر.",
+            "ستحذف هذه المزامنة {count} ملفًا على Drive، فتوقف وصل ليسألك. تبقى على Drive حتى تقرر.",
+            "ستحذف هذه المزامنة {count} ملف على Drive، فتوقف وصل ليسألك. تبقى على Drive حتى تقرر.",
+        ),
+        Some(Review),
+        &[Count],
+        "A first look at a held sync: it would delete `{count}` files on Drive.",
+    ),
+    e(
+        "plan.held_delete_device",
+        Forms::one_other(
+            "This sync would delete {count} file on this device, so Wasl stopped to ask. This device keeps it until you decide.",
+            "This sync would delete {count} files on this device, so Wasl stopped to ask. This device keeps them until you decide.",
+        ),
+        Forms::six(
+            "لن تحذف هذه المزامنة أي ملف على هذا الجهاز، لكن وصل توقف ليسألك.",
+            "ستحذف هذه المزامنة ملفًا واحدًا على هذا الجهاز، فتوقف وصل ليسألك. يبقى الملف على الجهاز حتى تقرر.",
+            "ستحذف هذه المزامنة ملفين على هذا الجهاز، فتوقف وصل ليسألك. يبقيان على الجهاز حتى تقرر.",
+            "ستحذف هذه المزامنة {count} ملفات على هذا الجهاز، فتوقف وصل ليسألك. تبقى على الجهاز حتى تقرر.",
+            "ستحذف هذه المزامنة {count} ملفًا على هذا الجهاز، فتوقف وصل ليسألك. تبقى على الجهاز حتى تقرر.",
+            "ستحذف هذه المزامنة {count} ملف على هذا الجهاز، فتوقف وصل ليسألك. تبقى على الجهاز حتى تقرر.",
+        ),
+        Some(Review),
+        &[Count],
+        "A held sync that would delete `{count}` files on this device.",
+    ),
+    e(
+        "plan.held_empty_folder",
+        Forms::single(
+            "The folder on this device is empty but was synced before, so Wasl won't empty Drive to match it. Look at the changes first.",
+        ),
+        Forms::single(
+            "المجلد على هذا الجهاز فارغ مع أنه زومن من قبل، لذلك لن يُفرغ وصل Drive ليطابقه. راجع التغييرات أولًا.",
+        ),
+        Some(Review),
+        &[],
+        "A held sync: the local folder is empty.",
+    ),
+    e(
+        "plan.held_empty_drive",
+        Forms::single(
+            "The Drive folder is empty but was synced before, so Wasl won't empty this device's folder to match it. Look at the changes first.",
+        ),
+        Forms::single(
+            "مجلد Drive فارغ مع أنه زومن من قبل، لذلك لن يُفرغ وصل مجلد هذا الجهاز ليطابقه. راجع التغييرات أولًا.",
+        ),
+        Some(Review),
+        &[],
+        "A held sync: the Drive folder is empty.",
+    ),
+    e(
+        "plan.held_delete_devices",
+        Forms::one_other(
+            "This sync would delete {count} file on your other devices, so Wasl stopped to ask. They keep it until you decide.",
+            "This sync would delete {count} files on your other devices, so Wasl stopped to ask. They keep them until you decide.",
+        ),
+        Forms::six(
+            "لن تحذف هذه المزامنة أي ملف على أجهزتك الأخرى، لكن وصل توقف ليسألك.",
+            "ستحذف هذه المزامنة ملفًا واحدًا على أجهزتك الأخرى، فتوقف وصل ليسألك. يبقى الملف عليها حتى تقرر.",
+            "ستحذف هذه المزامنة ملفين على أجهزتك الأخرى، فتوقف وصل ليسألك. يبقيان عليها حتى تقرر.",
+            "ستحذف هذه المزامنة {count} ملفات على أجهزتك الأخرى، فتوقف وصل ليسألك. تبقى عليها حتى تقرر.",
+            "ستحذف هذه المزامنة {count} ملفًا على أجهزتك الأخرى، فتوقف وصل ليسألك. تبقى عليها حتى تقرر.",
+            "ستحذف هذه المزامنة {count} ملف على أجهزتك الأخرى، فتوقف وصل ليسألك. تبقى عليها حتى تقرر.",
+        ),
+        Some(Review),
+        &[Count],
+        "A held sync between devices: `{count}` files are gone here and would be deleted on the others.",
+    ),
+    e(
+        "plan.held_empty_folder_devices",
+        Forms::single(
+            "The folder on this device is empty but was synced before, so Wasl won't empty it on your other devices to match. Look at the changes first.",
+        ),
+        Forms::single(
+            "المجلد على هذا الجهاز فارغ مع أنه زومن من قبل، لذلك لن يُفرغه وصل على أجهزتك الأخرى ليطابقه. راجع التغييرات أولًا.",
+        ),
+        Some(Review),
+        &[],
+        "A held sync between devices: the folder here is empty.",
+    ),
+    e(
+        "plan.held_empty_devices",
+        Forms::single(
+            "This folder was emptied on another device, so Wasl won't empty it here to match. Look at the changes first.",
+        ),
+        Forms::single("أُفرغ هذا المجلد على جهاز آخر، لذلك لن يُفرغه وصل هنا ليطابقه. راجع التغييرات أولًا."),
+        Some(Review),
+        &[],
+        "A held sync between devices: the folder is empty on another device.",
+    ),
+    e(
+        "plan.held_first_merge",
+        Forms::single(
+            "Both folders already have files. Look at what the first sync will do before it starts.",
+        ),
+        Forms::single("في المجلدين ملفات بالفعل. راجع ما ستفعله المزامنة الأولى قبل أن تبدأ."),
+        Some(Review),
+        &[],
+        "A held first sync of two folders that both have files.",
+    ),
+    e(
+        "vault.passphrase_short",
+        Forms::one_other(
+            "A vault's passphrase needs at least {count} character. Choose a longer one.",
+            "A vault's passphrase needs at least {count} characters. Choose a longer one.",
+        ),
+        Forms::six(
+            "يجب ألا تكون عبارة مرور الخزنة فارغة. اختر عبارة أطول.",
+            "تحتاج عبارة مرور الخزنة إلى حرف واحد على الأقل. اختر عبارة أطول.",
+            "تحتاج عبارة مرور الخزنة إلى حرفين على الأقل. اختر عبارة أطول.",
+            "تحتاج عبارة مرور الخزنة إلى {count} أحرف على الأقل. اختر عبارة أطول.",
+            "تحتاج عبارة مرور الخزنة إلى {count} حرفًا على الأقل. اختر عبارة أطول.",
+            "تحتاج عبارة مرور الخزنة إلى {count} حرف على الأقل. اختر عبارة أطول.",
+        ),
+        None,
+        &[Count],
+        "A new vault with a passphrase that is too short. `{count}` is the minimum.",
+    ),
+    e(
+        "refused.offer_gone",
+        Forms::single(
+            "That device no longer offers this folder. Ask on that device to share it with this one again.",
+        ),
+        Forms::single("لم يعد ذلك الجهاز يعرض هذا المجلد. اطلب منه أن يشاركه مع هذا الجهاز من جديد."),
+        None,
+        &[],
+        "Accepting or declining an offer that is gone.",
+    ),
+    e(
+        "refused.other_version_not_here",
+        Forms::single(
+            "The other version of {file} hasn't arrived on this device yet. Choose again after the next sync.",
+        ),
+        Forms::single("لم تصل النسخة الأخرى من {file} إلى هذا الجهاز بعد. اختر من جديد بعد المزامنة التالية."),
+        None,
+        &[File],
+        "Refused choice for a file changed on two devices: the person wants to keep the other device's version, which is still on its way. Nothing was changed.",
+    ),
+    e(
+        "refused.not_shared",
+        Forms::single("This folder isn't shared with any device yet."),
+        Forms::single("هذا المجلد غير مشارك مع أي جهاز بعد."),
+        None,
+        &[],
+        "A sharing command on a folder that is shared with no device.",
+    ),
+    e(
+        "refused.already_syncs_here",
+        Forms::single("That folder already syncs here. Remove it here to stop it."),
+        Forms::single("هذا المجلد يُزامَن هنا بالفعل. أزله من هنا لإيقافه."),
+        None,
+        &[],
+        "Declining an offer for a folder that already syncs here.",
+    ),
+    e(
+        "refused.pick_other_devices",
+        Forms::single("A folder is always on this device. Pick other devices."),
+        Forms::single("المجلد موجود على هذا الجهاز دائمًا. اختر أجهزة أخرى."),
+        None,
+        &[],
+        "Sharing a folder with this device itself.",
+    ),
+    e(
+        "refused.share_first",
+        Forms::single("Share this folder with your devices first."),
+        Forms::single("شارك هذا المجلد مع أجهزتك أولًا."),
+        None,
+        &[],
+        "A sharing command before the folder is shared.",
+    ),
+    e(
+        "refused.group_not_ready",
+        Forms::single("That group doesn't list this computer yet. Try again in a moment."),
+        Forms::single("هذه المجموعة لا تضم هذا الحاسوب بعد. أعد المحاولة بعد لحظة."),
+        Some(Retry),
+        &[],
+        "Joining a group before it has added this computer.",
+    ),
+    e(
+        "pair.none_waiting",
+        Forms::single("No device is waiting to be added."),
+        Forms::single("لا يوجد جهاز ينتظر إضافته."),
+        None,
+        &[],
+        "Confirming when no pairing is open.",
+    ),
+    e(
+        "refused.watch_whole_disk",
+        Forms::single("{folder} is the top of a disk. Watch the folders an agent works in instead."),
+        Forms::single("{folder} هو أعلى القرص. راقب المجلدات التي يعمل فيها الوكيل بدلًا منه."),
+        None,
+        &[Folder],
+        "Watching a whole disk.",
+    ),
+    e(
+        "refused.not_a_folder",
+        Forms::single("{folder} is not a folder."),
+        Forms::single("{folder} ليس مجلدًا."),
+        None,
+        &[Folder],
+        "Watching something that is not a folder.",
+    ),
+    e(
+        "refused.views_unsupported",
+        Forms::single("This computer can't show views."),
+        Forms::single("لا يستطيع هذا الحاسوب عرض العروض."),
+        None,
+        &[],
+        "Views are not supported on this system.",
+    ),
+    e(
+        "refused.view_overlaps",
+        Forms::single(
+            "{folder} is in or around {other}, which Wasl already uses. A view needs a folder of its own.",
+        ),
+        Forms::single("{folder} داخل {other} أو حوله، ووصل يستخدمه بالفعل. يحتاج العرض إلى مجلد خاص به."),
+        None,
+        &[Folder, Other],
+        "A view folder that overlaps a synced folder or another view. `{other}` is its name.",
+    ),
+    e(
+        "refused.view_not_empty",
+        Forms::single("{folder} isn't empty. Choose a new or empty folder for the view."),
+        Forms::single("{folder} ليس فارغًا. اختر مجلدًا جديدًا أو فارغًا للعرض."),
+        None,
+        &[Folder],
+        "The folder picked for a view holds files.",
+    ),
+    e(
+        "refused.not_waiting",
+        Forms::single("Only changes that wait for you can be accepted. The agent session has to end first."),
+        Forms::single("لا يمكن قبول إلا التغييرات التي تنتظرك. يجب أن تنتهي جلسة الوكيل أولًا."),
+        None,
+        &[],
+        "Accepting a changeset that is not held.",
+    ),
+    e(
+        "vault.already_a_vault",
+        Forms::single("{folder} already holds a vault. Unlock it instead."),
+        Forms::single("{folder} يحتوي على خزنة بالفعل. افتحها بدلًا من ذلك."),
+        None,
+        &[Folder],
+        "Creating a vault where one already is.",
+    ),
+    e(
+        "vault.already_newest",
+        Forms::single("{folder} is already in the newest format."),
+        Forms::single("{folder} بأحدث صيغة بالفعل."),
+        None,
+        &[Folder],
+        "Upgrading a vault that needs none. `{folder}` is the vault name.",
+    ),
+    e(
+        "vault.holds_other_vault",
+        Forms::single("{folder} already holds another vault. Choose a new or empty folder."),
+        Forms::single("{folder} يحتوي على خزنة أخرى بالفعل. اختر مجلدًا جديدًا أو فارغًا."),
+        None,
+        &[Folder],
+        "The folder for an upgraded vault holds a different vault.",
+    ),
+    e(
+        "refused.not_in_any_view",
+        Forms::single("{file} isn't in a view."),
+        Forms::single("{file} ليس داخل أي عرض."),
+        None,
+        &[File],
+        "Keeping or freeing a file that no view holds.",
+    ),
+    e(
+        "refused.view_not_showing",
+        Forms::single("{folder} isn't showing its files right now. Open Wasl to see why."),
+        Forms::single("لا يعرض {folder} ملفاته حاليًا. افتح وصل لمعرفة السبب."),
+        None,
+        &[Folder],
+        "A view that is not mounted. `{folder}` is the view name.",
+    ),
+    e(
+        "refused.watch_overlaps",
+        Forms::single(
+            "{folder} is in or around {other}, which is watched already. Stop watching that one first.",
+        ),
+        Forms::single("{folder} داخل {other} أو حوله، وهو مراقَب بالفعل. أوقف مراقبته أولًا."),
+        None,
+        &[Folder, Other],
+        "Watching a folder that overlaps a watched one.",
+    ),
+    e(
+        "refused.no_such_folder",
+        Forms::single("Wasl can't open {folder}. Check that the folder is there and try again."),
+        Forms::single("لا يستطيع وصل فتح {folder}. تأكد من وجود المجلد ثم أعد المحاولة."),
+        None,
+        &[Folder],
+        "Watching a folder that is not there or cannot be read.",
+    ),
+    e(
+        "refused.already_shared",
+        Forms::single(
+            "This folder is already shared with other devices. Choose another folder, or stop sharing this one first.",
+        ),
+        Forms::single("هذا المجلد مشارك مع أجهزة أخرى بالفعل. اختر مجلدًا آخر، أو أوقف مشاركة هذا أولًا."),
+        None,
+        &[],
+        "Accepting an offer into a folder that is already shared.",
+    ),
+    e(
+        "refused.agent_already_working",
+        Forms::single("An agent is already working in this folder. End that session first."),
+        Forms::single("يعمل وكيل في هذا المجلد بالفعل. أنهِ تلك الجلسة أولًا."),
+        None,
+        &[],
+        "Starting a second agent session on the same files.",
+    ),
+    e(
+        "refused.session_working",
+        Forms::single("That agent session is still working. End it first."),
+        Forms::single("جلسة الوكيل هذه ما زالت تعمل. أنهِها أولًا."),
+        None,
+        &[],
+        "Deciding on changes before the session ended.",
+    ),
+    e(
+        "refused.already_decided",
+        Forms::single("These changes were already accepted or discarded."),
+        Forms::single("سبق قبول هذه التغييرات أو تجاهلها."),
+        None,
+        &[],
+        "Deciding on the same changes twice.",
+    ),
+    e(
+        "refused.bad_agent_name",
+        Forms::single("That agent name can't be used. Use letters, digits, dots, dashes or underscores."),
+        Forms::single(
+            "لا يمكن استخدام اسم الوكيل هذا. استخدم الحروف والأرقام والنقاط والشرطات العادية أو السفلية.",
+        ),
+        None,
+        &[],
+        "An agent name with other characters.",
+    ),
+    e(
+        "refused.agent_changes_unavailable",
+        Forms::single("Agent changes are not set up on this device."),
+        Forms::single("تغييرات الوكلاء غير مُعدّة على هذا الجهاز."),
+        None,
+        &[],
+        "An agent command where there is no agent folder.",
+    ),
+    e(
+        "refused.session_not_pair",
+        Forms::single("That agent session works in a watched folder, not a synced folder."),
+        Forms::single("تعمل جلسة الوكيل هذه في مجلد مراقَب، لا في مجلد متزامن."),
+        None,
+        &[],
+        "A command that needs a synced folder, given a watched-folder session.",
+    ),
+    e(
+        "vault.check_failed_data",
+        Forms::single(
+            "Something in this vault on Drive didn't pass its check, so Wasl stopped. The details say what.",
+        ),
+        Forms::single("لم يجتز شيء في هذه الخزنة على Drive الفحص، فتوقف وصل. التفاصيل توضح ما هو."),
+        None,
+        &[],
+        "A vault operation stopped on a damaged or unexpected item. The details carry the cause.",
+    ),
+    e(
+        "plan.held_first_merge_removes_here",
+        Forms::one_other(
+            "Both folders already have files. The first sync would move {count} file that is only on this device to its bin. Look at it before it starts.",
+            "Both folders already have files. The first sync would move {count} files that are only on this device to its bin. Look at it before it starts.",
+        ),
+        Forms::six(
+            "في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى صفر ملف موجود على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.",
+            "في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى ملفًا واحدًا موجودًا على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.",
+            "في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى ملفين موجودين على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.",
+            "في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملفات موجودةً على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.",
+            "في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملفًا موجودًا على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.",
+            "في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملف موجود على هذا الجهاز فقط إلى سلة محذوفاته. راجعها قبل أن تبدأ.",
+        ),
+        Some(Review),
+        &[Count],
+        "A held first sync of a mirror that removes files on this device.",
+    ),
+    e(
+        "plan.held_first_merge_removes_drive",
+        Forms::one_other(
+            "Both folders already have files. The first sync would move {count} file that is only on Drive to Drive's bin. Look at it before it starts.",
+            "Both folders already have files. The first sync would move {count} files that are only on Drive to Drive's bin. Look at it before it starts.",
+        ),
+        Forms::six(
+            "في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى صفر ملف موجود على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.",
+            "في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى ملفًا واحدًا موجودًا على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.",
+            "في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى ملفين موجودين على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.",
+            "في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملفات موجودةً على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.",
+            "في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملفًا موجودًا على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.",
+            "في المجلدين ملفات بالفعل. ستنقل المزامنة الأولى {count} ملف موجود على Drive فقط إلى سلة محذوفات Drive. راجعها قبل أن تبدأ.",
+        ),
+        Some(Review),
+        &[Count],
+        "A held first sync of a mirror that removes files on Drive.",
+    ),
+    e(
+        "refused.view_not_shown",
+        Forms::single("Wasl isn't showing this view right now. Open Wasl to see why."),
+        Forms::single("لا يعرض وصل هذا العرض حاليًا. افتح وصل لمعرفة السبب."),
+        None,
+        &[],
+        "The file system extension asked about a view that is not mounted.",
+    ),
+    e(
+        "refused.bad_port",
+        Forms::single("Choose a port from 1024 to 65535."),
+        Forms::single("اختر منفذًا من 1024 إلى 65535."),
+        None,
+        &[],
+        "Setting the device port below the lowest one allowed.",
+    ),
+    // ---- notes, warnings and reasons of a plan (`plan_words`)
+    e(
+        "overall.off",
+        Forms::single("Off"),
+        Forms::single("غير مفعّل"),
+        None,
+        &[],
+        "Short status of one folder the person turned off. Never the whole app's.",
+    ),
+    e(
+        "note.folders_unreadable",
+        Forms::one_other(
+            "{count} folder on this device couldn't be read, so what is in there wasn't synced this time. Check that Wasl still has access: {file}",
+            "{count} folders on this device couldn't be read, so what is in there wasn't synced this time. Check that Wasl still has access: {file}",
+        ),
+        Forms::six(
+            "لم تتعذّر قراءة أي مجلد على هذا الجهاز، فلم تجرِ مزامنة ما هناك هذه المرة. تأكد من أن وصل ما زال مسموحًا له بالوصول: {file}",
+            "تعذّرت قراءة مجلد واحد على هذا الجهاز، فلم تجرِ مزامنة ما هناك هذه المرة. تأكد من أن وصل ما زال مسموحًا له بالوصول: {file}",
+            "تعذّرت قراءة مجلدين على هذا الجهاز، فلم تجرِ مزامنة ما هناك هذه المرة. تأكد من أن وصل ما زال مسموحًا له بالوصول: {file}",
+            "تعذّرت قراءة {count} مجلدات على هذا الجهاز، فلم تجرِ مزامنة ما هناك هذه المرة. تأكد من أن وصل ما زال مسموحًا له بالوصول: {file}",
+            "تعذّرت قراءة {count} مجلدًا على هذا الجهاز، فلم تجرِ مزامنة ما هناك هذه المرة. تأكد من أن وصل ما زال مسموحًا له بالوصول: {file}",
+            "تعذّرت قراءة {count} مجلد على هذا الجهاز، فلم تجرِ مزامنة ما هناك هذه المرة. تأكد من أن وصل ما زال مسموحًا له بالوصول: {file}",
+        ),
+        Some(GrantAccessAgain),
+        &[Count, File],
+        "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
+        "note.files_unreadable",
+        Forms::one_other(
+            "{count} file on this device couldn't be read this time. It stays as it is on both sides until the next sync: {file}",
+            "{count} files on this device couldn't be read this time. They stay as they are on both sides until the next sync: {file}",
+        ),
+        Forms::six(
+            "لم تتعذّر قراءة أي ملف على هذا الجهاز هذه المرة. يبقى كل شيء كما هو على الطرفين حتى المزامنة التالية: {file}",
+            "تعذّرت قراءة ملف واحد على هذا الجهاز هذه المرة. يبقى كل شيء كما هو على الطرفين حتى المزامنة التالية: {file}",
+            "تعذّرت قراءة ملفين على هذا الجهاز هذه المرة. يبقى كل شيء كما هو على الطرفين حتى المزامنة التالية: {file}",
+            "تعذّرت قراءة {count} ملفات على هذا الجهاز هذه المرة. يبقى كل شيء كما هو على الطرفين حتى المزامنة التالية: {file}",
+            "تعذّرت قراءة {count} ملفًا على هذا الجهاز هذه المرة. يبقى كل شيء كما هو على الطرفين حتى المزامنة التالية: {file}",
+            "تعذّرت قراءة {count} ملف على هذا الجهاز هذه المرة. يبقى كل شيء كما هو على الطرفين حتى المزامنة التالية: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
+        "note.folder_twice",
+        Forms::one_other(
+            "{count} folder wasn't synced, because Drive has another item with the same name in the same place. Wasl left what is in there alone on both sides. On Drive, rename one of them, or move everything into one and remove the other: {file}",
+            "{count} folders weren't synced, because Drive has another item with the same name in the same place. Wasl left what is in there alone on both sides. On Drive, rename one of them, or move everything into one and remove the other: {file}",
+        ),
+        Forms::six(
+            "لم يبقَ أي مجلد دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، غيّر اسم أحدهما، أو انقل كل شيء إلى أحدهما ثم احذف الآخر: {file}",
+            "بقي مجلد واحد دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، غيّر اسم أحدهما، أو انقل كل شيء إلى أحدهما ثم احذف الآخر: {file}",
+            "بقي مجلدان دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، غيّر اسم أحدهما، أو انقل كل شيء إلى أحدهما ثم احذف الآخر: {file}",
+            "بقيت {count} مجلدات دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، غيّر اسم أحدهما، أو انقل كل شيء إلى أحدهما ثم احذف الآخر: {file}",
+            "بقي {count} مجلدًا دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، غيّر اسم أحدهما، أو انقل كل شيء إلى أحدهما ثم احذف الآخر: {file}",
+            "بقي {count} مجلد دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، غيّر اسم أحدهما، أو انقل كل شيء إلى أحدهما ثم احذف الآخر: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
+        "note.folder_twice_vault",
+        Forms::one_other(
+            "{count} folder wasn't synced, because Drive has another item with the same name in the same place. Wasl left what is in there alone on both sides. On Drive, put the one that came back in the bin again, and don't move files between them, because an encrypted file can't be read in another folder: {file}",
+            "{count} folders weren't synced, because Drive has another item with the same name in the same place. Wasl left what is in there alone on both sides. On Drive, put the one that came back in the bin again, and don't move files between them, because an encrypted file can't be read in another folder: {file}",
+        ),
+        Forms::six(
+            "لم يبقَ أي مجلد دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، أعد المجلد الذي رجع إلى سلة المحذوفات، ولا تنقل الملفات بينهما، لأن الملف المشفّر لا يُقرأ في مجلد آخر: {file}",
+            "بقي مجلد واحد دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، أعد المجلد الذي رجع إلى سلة المحذوفات، ولا تنقل الملفات بينهما، لأن الملف المشفّر لا يُقرأ في مجلد آخر: {file}",
+            "بقي مجلدان دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، أعد المجلد الذي رجع إلى سلة المحذوفات، ولا تنقل الملفات بينهما، لأن الملف المشفّر لا يُقرأ في مجلد آخر: {file}",
+            "بقيت {count} مجلدات دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، أعد المجلد الذي رجع إلى سلة المحذوفات، ولا تنقل الملفات بينهما، لأن الملف المشفّر لا يُقرأ في مجلد آخر: {file}",
+            "بقي {count} مجلدًا دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، أعد المجلد الذي رجع إلى سلة المحذوفات، ولا تنقل الملفات بينهما، لأن الملف المشفّر لا يُقرأ في مجلد آخر: {file}",
+            "بقي {count} مجلد دون مزامنة، لأن على Drive عنصرًا آخر بالاسم نفسه في المكان نفسه. ترك وصل ما هناك كما هو على الطرفين. على Drive، أعد المجلد الذي رجع إلى سلة المحذوفات، ولا تنقل الملفات بينهما، لأن الملف المشفّر لا يُقرأ في مجلد آخر: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are. The folder syncs through a vault.",
+    ),
+    e(
+        "note.same_name_on_drive",
+        Forms::one_other(
+            "{count} item on Drive wasn't synced, because another item in the same Drive folder has the same name. Rename or remove one of them on Drive, and the next sync picks it up: {file}",
+            "{count} items on Drive weren't synced, because another item in the same Drive folder has the same name. Rename or remove one of each on Drive, and the next sync picks them up: {file}",
+        ),
+        Forms::six(
+            "لم يبقَ أي عنصر على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. غيّر اسم أحدهما على Drive أو احذفه، وستشمله المزامنة التالية: {file}",
+            "بقي عنصر واحد على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. غيّر اسم أحدهما على Drive أو احذفه، وستشمله المزامنة التالية: {file}",
+            "بقي عنصران على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. غيّر اسم أحدهما على Drive أو احذفه، وستشمله المزامنة التالية: {file}",
+            "بقيت {count} عناصر على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. غيّر اسم أحدهما على Drive أو احذفه، وستشمله المزامنة التالية: {file}",
+            "بقي {count} عنصرًا على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. غيّر اسم أحدهما على Drive أو احذفه، وستشمله المزامنة التالية: {file}",
+            "بقي {count} عنصر على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. غيّر اسم أحدهما على Drive أو احذفه، وستشمله المزامنة التالية: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
+        "note.same_name_on_drive_dot",
+        Forms::one_other(
+            "{count} item on Drive wasn't synced, because another item in the same Drive folder has the same name. It is inside {other}. If you don't need that folder synced, leave it out with a skip rule. Otherwise rename or remove one of the two on Drive, and the next sync picks it up: {file}",
+            "{count} items on Drive weren't synced, because another item in the same Drive folder has the same name. Most of them are inside folders like {other}. If you don't need those synced, leave them out with a skip rule. Otherwise rename or remove one of each on Drive, and the next sync picks them up: {file}",
+        ),
+        Forms::six(
+            "لم يبقَ أي عنصر على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. معظمها داخل مجلدات مثل {other}، فإن لم تكن تحتاج إلى مزامنتها فأضف قاعدة تستثنيها. وإلا فغيّر اسم أحد العنصرين على Drive أو احذفه، وستشمله المزامنة التالية: {file}",
+            "بقي عنصر واحد على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. وهو داخل {other}، فإن لم تكن تحتاج إلى مزامنة هذا المجلد فأضف قاعدة تستثنيه. وإلا فغيّر اسم أحد العنصرين على Drive أو احذفه، وستشمله المزامنة التالية: {file}",
+            "بقي عنصران على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. وهما داخل مجلدات مثل {other}، فإن لم تكن تحتاج إلى مزامنتها فأضف قاعدة تستثنيها. وإلا فغيّر اسم أحد العنصرين على Drive أو احذفه، وستشمله المزامنة التالية: {file}",
+            "بقيت {count} عناصر على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. معظمها داخل مجلدات مثل {other}، فإن لم تكن تحتاج إلى مزامنتها فأضف قاعدة تستثنيها. وإلا فغيّر اسم أحد العنصرين على Drive أو احذفه، وستشمله المزامنة التالية: {file}",
+            "بقي {count} عنصرًا على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. معظمها داخل مجلدات مثل {other}، فإن لم تكن تحتاج إلى مزامنتها فأضف قاعدة تستثنيها. وإلا فغيّر اسم أحد العنصرين على Drive أو احذفه، وستشمله المزامنة التالية: {file}",
+            "بقي {count} عنصر على Drive دون مزامنة، لأن في مجلد Drive نفسه عنصرًا آخر بالاسم نفسه. معظمها داخل مجلدات مثل {other}، فإن لم تكن تحتاج إلى مزامنتها فأضف قاعدة تستثنيها. وإلا فغيّر اسم أحد العنصرين على Drive أو احذفه، وستشمله المزامنة التالية: {file}",
+        ),
+        None,
+        &[Count, File, Other],
+        "note.same_name_on_drive when more than half of the items are inside folders whose names start with a dot, which programs keep for themselves. {other} is the name of the one that holds the most, like .git; a skip rule is a rule that leaves files out of the sync.",
+    ),
+    e(
+        "note.and_more",
+        Forms::one_other("and {count} more", "and {count} more"),
+        Forms::six(
+            "ولا شيء غيرها",
+            "وعنصر واحد آخر",
+            "وعنصران آخران",
+            "و{count} عناصر أخرى",
+            "و{count} عنصرًا آخر",
+            "و{count} عنصر آخر",
+        ),
+        None,
+        &[Count],
+        "The last line of a long list of names, one per line, in a note's details. {count} is how many are not in the list.",
+    ),
+    e(
+        "note.moved_into_waiting",
+        Forms::one_other(
+            "{count} file moved into a folder that isn't syncing now, so the other side keeps it where it was: {file}",
+            "{count} files moved into a folder that isn't syncing now, so the other side keeps them where they were: {file}",
+        ),
+        Forms::six(
+            "لم يُنقل أي ملف إلى مجلد لا تجري مزامنته الآن، فيبقى كل شيء في مكانه على الطرف الآخر: {file}",
+            "نُقل ملف واحد إلى مجلد لا تجري مزامنته الآن، فيبقى كل شيء في مكانه على الطرف الآخر: {file}",
+            "نُقل ملفان إلى مجلد لا تجري مزامنته الآن، فيبقى كل شيء في مكانه على الطرف الآخر: {file}",
+            "نُقلت {count} ملفات إلى مجلد لا تجري مزامنته الآن، فيبقى كل شيء في مكانه على الطرف الآخر: {file}",
+            "نُقل {count} ملفًا إلى مجلد لا تجري مزامنته الآن، فيبقى كل شيء في مكانه على الطرف الآخر: {file}",
+            "نُقل {count} ملف إلى مجلد لا تجري مزامنته الآن، فيبقى كل شيء في مكانه على الطرف الآخر: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
+        "note.same_as_google_file",
+        Forms::one_other(
+            "{count} file on this device wasn't synced, because a Google file on Drive has the same name. Rename one of them, on Drive or here, and the next sync picks it up: {file}",
+            "{count} files on this device weren't synced, because a Google file on Drive has the same name. Rename one of each, on Drive or here, and the next sync picks them up: {file}",
+        ),
+        Forms::six(
+            "لم يبقَ أي ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}",
+            "بقي ملف واحد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}",
+            "بقي ملفان على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}",
+            "بقيت {count} ملفات على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}",
+            "بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}",
+            "بقي {count} ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. غيّر اسم أحدهما على Drive أو هنا، وستشمله المزامنة التالية: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
+        "note.same_as_google_file_mirror",
+        Forms::one_other(
+            "{count} file on this device wasn't synced, because a Google file on Drive has the same name. This device follows Drive, so if the Google file goes or gets another name, the next sync moves the file here to the recycle bin: {file}",
+            "{count} files on this device weren't synced, because a Google file on Drive has the same name. This device follows Drive, so if the Google file goes or gets another name, the next sync moves the file here to the recycle bin: {file}",
+        ),
+        Forms::six(
+            "لم يبقَ أي ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}",
+            "بقي ملف واحد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}",
+            "بقي ملفان على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}",
+            "بقيت {count} ملفات على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}",
+            "بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}",
+            "بقي {count} ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية الملف الموجود هنا إلى سلة المحذوفات: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are. The folder mirrors Drive.",
+    ),
+    e(
+        "note.same_as_google_file_download",
+        Forms::one_other(
+            "{count} file on this device wasn't synced, because a Google file on Drive has the same name. This folder only downloads, so nothing here is uploaded: {file}",
+            "{count} files on this device weren't synced, because a Google file on Drive has the same name. This folder only downloads, so nothing here is uploaded: {file}",
+        ),
+        Forms::six(
+            "لم يبقَ أي ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}",
+            "بقي ملف واحد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}",
+            "بقي ملفان على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}",
+            "بقيت {count} ملفات على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}",
+            "بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}",
+            "بقي {count} ملف على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا المجلد للتنزيل فقط، فلا يُرفع منه شيء: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are. The folder only downloads.",
+    ),
+    e(
+        "note.folder_same_as_google_file",
+        Forms::one_other(
+            "{count} folder on this device wasn't synced, because a Google file on Drive has the same name. It stays here as it is until the folder or the Google file has another name: {file}",
+            "{count} folders on this device weren't synced, because a Google file on Drive has the same name. They stay here as they are until the folder or the Google file has another name: {file}",
+        ),
+        Forms::six(
+            "لم يبقَ أي مجلد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. يبقى هنا كما هو إلى أن يتغيّر اسم المجلد أو اسم ملف Google: {file}",
+            "بقي مجلد واحد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. يبقى هنا كما هو إلى أن يتغيّر اسم المجلد أو اسم ملف Google: {file}",
+            "بقي مجلدان على هذا الجهاز دون مزامنة، لأن على Drive ملفَي Google بالاسمين نفسيهما. يبقيان هنا كما هما إلى أن يتغيّر اسم المجلد أو اسم ملف Google: {file}",
+            "بقيت {count} مجلدات على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها. تبقى هنا كما هي إلى أن يتغيّر اسم المجلد أو اسم ملف Google: {file}",
+            "بقي {count} مجلدًا على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها. تبقى هنا كما هي إلى أن يتغيّر اسم المجلد أو اسم ملف Google: {file}",
+            "بقي {count} مجلد على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها. تبقى هنا كما هي إلى أن يتغيّر اسم المجلد أو اسم ملف Google: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
+        "note.folder_same_as_google_file_mirror",
+        Forms::one_other(
+            "{count} folder on this device wasn't synced, because a Google file on Drive has the same name. This device follows Drive, so if the Google file goes or gets another name, the next sync moves what is in the folder here to the recycle bin: {file}",
+            "{count} folders on this device weren't synced, because a Google file on Drive has the same name. This device follows Drive, so if the Google file goes or gets another name, the next sync moves what is in the folder here to the recycle bin: {file}",
+        ),
+        Forms::six(
+            "لم يبقَ أي مجلد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية ما في المجلد هنا إلى سلة المحذوفات: {file}",
+            "بقي مجلد واحد على هذا الجهاز دون مزامنة، لأن على Drive ملف Google بالاسم نفسه. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية ما في المجلد هنا إلى سلة المحذوفات: {file}",
+            "بقي مجلدان على هذا الجهاز دون مزامنة، لأن على Drive ملفَي Google بالاسمين نفسيهما. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية ما في المجلد هنا إلى سلة المحذوفات: {file}",
+            "بقيت {count} مجلدات على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية ما في المجلد هنا إلى سلة المحذوفات: {file}",
+            "بقي {count} مجلدًا على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية ما في المجلد هنا إلى سلة المحذوفات: {file}",
+            "بقي {count} مجلد على هذا الجهاز دون مزامنة، لأن على Drive ملفات Google بالأسماء نفسها. هذا الجهاز يتبع Drive، فإذا حُذف ملف Google أو تغيّر اسمه، تنقل المزامنة التالية ما في المجلد هنا إلى سلة المحذوفات: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are. The folder mirrors Drive.",
+    ),
+    e(
+        "note.waits_for_google_file",
+        Forms::one_other(
+            "{count} file on this device waits for a later sync, because the Google file with the same name is no longer in its place on Drive but its copy is still here: {file}",
+            "{count} files on this device wait for a later sync, because the Google file with the same name is no longer in its place on Drive but its copy is still here: {file}",
+        ),
+        Forms::six(
+            "لا ينتظر أي ملف مزامنة لاحقة، لأن ملف Google الذي يحمل الاسم نفسه لم يعد في مكانه على Drive ونسخته ما زالت هنا: {file}",
+            "ينتظر ملف واحد مزامنة لاحقة، لأن ملف Google الذي يحمل الاسم نفسه لم يعد في مكانه على Drive ونسخته ما زالت هنا: {file}",
+            "ينتظر ملفان مزامنة لاحقة، لأن ملف Google الذي يحمل الاسم نفسه لم يعد في مكانه على Drive ونسخته ما زالت هنا: {file}",
+            "تنتظر {count} ملفات مزامنة لاحقة، لأن ملف Google الذي يحمل الاسم نفسه لم يعد في مكانه على Drive ونسخته ما زالت هنا: {file}",
+            "ينتظر {count} ملفًا مزامنة لاحقة، لأن ملف Google الذي يحمل الاسم نفسه لم يعد في مكانه على Drive ونسخته ما زالت هنا: {file}",
+            "ينتظر {count} ملف مزامنة لاحقة، لأن ملف Google الذي يحمل الاسم نفسه لم يعد في مكانه على Drive ونسخته ما زالت هنا: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
+        "note.same_name_twice",
+        Forms::one_other(
+            "{count} name wasn't synced, because one folder has the same name twice, with only capital letters, accents or special characters different. Rename one of each, and the next sync picks them up: {file}",
+            "{count} names weren't synced, because one folder has the same name twice, with only capital letters, accents or special characters different. Rename one of each, and the next sync picks them up: {file}",
+        ),
+        Forms::six(
+            "لم يبقَ أي اسم دون مزامنة، لأن في المجلد الواحد الاسم نفسه مرتين، ولا يختلفان إلا في حالة الأحرف أو التشكيل أو الرموز الخاصة. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}",
+            "بقي اسم واحد دون مزامنة، لأن في المجلد الواحد الاسم نفسه مرتين، ولا يختلفان إلا في حالة الأحرف أو التشكيل أو الرموز الخاصة. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}",
+            "بقي اسمان دون مزامنة، لأن في المجلد الواحد الاسم نفسه مرتين، ولا يختلفان إلا في حالة الأحرف أو التشكيل أو الرموز الخاصة. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}",
+            "بقيت {count} أسماء دون مزامنة، لأن في المجلد الواحد الاسم نفسه مرتين، ولا يختلفان إلا في حالة الأحرف أو التشكيل أو الرموز الخاصة. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}",
+            "بقي {count} اسمًا دون مزامنة، لأن في المجلد الواحد الاسم نفسه مرتين، ولا يختلفان إلا في حالة الأحرف أو التشكيل أو الرموز الخاصة. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}",
+            "بقي {count} اسم دون مزامنة، لأن في المجلد الواحد الاسم نفسه مرتين، ولا يختلفان إلا في حالة الأحرف أو التشكيل أو الرموز الخاصة. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
+        "note.agent_changes",
+        Forms::one_other(
+            "An agent's changes to {count} item wait until you accept or revert them: {file}",
+            "An agent's changes to {count} items wait until you accept or revert them: {file}",
+        ),
+        Forms::six(
+            "لا تغييرات من وكيل تنتظر قرارك: {file}",
+            "تغييرات أجراها وكيل على عنصر واحد تنتظر أن تقبلها أو تتراجع عنها: {file}",
+            "تغييرات أجراها وكيل على عنصرين تنتظر أن تقبلها أو تتراجع عنها: {file}",
+            "تغييرات أجراها وكيل على {count} عناصر تنتظر أن تقبلها أو تتراجع عنها: {file}",
+            "تغييرات أجراها وكيل على {count} عنصرًا تنتظر أن تقبلها أو تتراجع عنها: {file}",
+            "تغييرات أجراها وكيل على {count} عنصر تنتظر أن تقبلها أو تتراجع عنها: {file}",
+        ),
+        Some(Review),
+        &[Count, File],
+        "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
+        "note.may_hold_google_copy",
+        Forms::single(
+            "{file} may hold a copy of the Google file {other} that an earlier version of Wasl saved over it. If it isn't the real file, restore it from Drive's version history, which goes back 30 days.",
+        ),
+        Forms::single(
+            "قد يحتوي {file} على نسخة من ملف Google {other} حفظها إصدار سابق من وصل فوقه. إذا لم يكن الملف الأصلي، فاستعده من سجل الإصدارات في Drive الذي يحتفظ بآخر 30 يومًا.",
+        ),
+        None,
+        &[File, Other],
+        "A line under a preview or in a run's report. {file} is the name of the file on this device. {other} is the Google file.",
+    ),
+    e(
+        "note.google_copy_changed_here",
+        Forms::one_other(
+            "{count} file on this device wasn't synced, because it is where Wasl saved a copy of a Google file, and its content is different now. It stays here as it is. If it is a file of your own, give it another name and the next sync picks it up: {file}",
+            "{count} files on this device weren't synced, because they are where Wasl saved copies of Google files, and their content is different now. They stay here as they are. If one is a file of your own, give it another name and the next sync picks it up: {file}",
+        ),
+        Forms::six(
+            "لم يبقَ أي ملف على هذا الجهاز دون مزامنة، لأن مكانه لنسخة حفظها وصل من ملف Google، ومحتواه الآن مختلف. يبقى هنا كما هو. إن كان ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}",
+            "بقي ملف واحد على هذا الجهاز دون مزامنة، لأن مكانه لنسخة حفظها وصل من ملف Google، ومحتواه الآن مختلف. يبقى هنا كما هو. إن كان ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}",
+            "بقي ملفان على هذا الجهاز دون مزامنة، لأن مكانهما لنسختين حفظهما وصل من ملفات Google، ومحتواهما الآن مختلف. يبقيان هنا كما هما. إن كان أحدهما ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}",
+            "بقيت {count} ملفات على هذا الجهاز دون مزامنة، لأن مكانها لنسخ حفظها وصل من ملفات Google، ومحتواها الآن مختلف. تبقى هنا كما هي. إن كان أحدها ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}",
+            "بقي {count} ملفًا على هذا الجهاز دون مزامنة، لأن مكانها لنسخ حفظها وصل من ملفات Google، ومحتواها الآن مختلف. تبقى هنا كما هي. إن كان أحدها ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}",
+            "بقي {count} ملف على هذا الجهاز دون مزامنة، لأن مكانها لنسخ حفظها وصل من ملفات Google، ومحتواها الآن مختلف. تبقى هنا كما هي. إن كان أحدها ملفًا من ملفاتك فغيّر اسمه وستشمله المزامنة: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a preview or in a run's report. {file} is up to five names, separated by commas; {count} is how many there are. The folder doesn't save copies of Google files any more, but the old ones are still here.",
+    ),
+    e(
+        "note.google_copies_replaced",
+        Forms::one_other(
+            "{count} old copy of a Google file was replaced, because a file on Drive now has its name. The old copy is in the recycle bin: {file}",
+            "{count} old copies of Google files were replaced, because files on Drive now have their names. The old copies are in the recycle bin: {file}",
+        ),
+        Forms::six(
+            "لم تُستبدل أي نسخة قديمة من ملفات Google: {file}",
+            "استُبدلت نسخة قديمة واحدة من ملف Google، لأن ملفًا على Drive يحمل اسمها الآن. النسخة القديمة في سلة المحذوفات: {file}",
+            "استُبدلت نسختان قديمتان من ملفات Google، لأن ملفين على Drive يحملان اسميهما الآن. النسختان القديمتان في سلة المحذوفات: {file}",
+            "استُبدلت {count} نسخ قديمة من ملفات Google، لأن ملفات على Drive تحمل أسماءها الآن. النسخ القديمة في سلة المحذوفات: {file}",
+            "استُبدلت {count} نسخة قديمة من ملفات Google، لأن ملفات على Drive تحمل أسماءها الآن. النسخ القديمة في سلة المحذوفات: {file}",
+            "استُبدلت {count} نسخة قديمة من ملفات Google، لأن ملفات على Drive تحمل أسماءها الآن. النسخ القديمة في سلة المحذوفات: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line in a run's report. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
+        "note.google_copy_own_file",
+        Forms::one_other(
+            "{count} Google file couldn't be put back in its place on Drive. Its copy on this device is an ordinary file of yours from now on, and syncs like one: {file}",
+            "{count} Google files couldn't be put back in their place on Drive. Their copies on this device are ordinary files of yours from now on, and sync like them: {file}",
+        ),
+        Forms::six(
+            "لم تتعذّر إعادة أي ملف Google إلى مكانه على Drive. نسخته على هذا الجهاز صارت ملفًا عاديًا من ملفاتك، وتُزامَن مثلها: {file}",
+            "تعذّرت إعادة ملف Google واحد إلى مكانه على Drive. نسخته على هذا الجهاز صارت ملفًا عاديًا من ملفاتك، وتُزامَن مثلها: {file}",
+            "تعذّرت إعادة ملفَي Google إلى مكانهما على Drive. نسختاهما على هذا الجهاز صارتا ملفين عاديين من ملفاتك، وتُزامَنان مثلها: {file}",
+            "تعذّرت إعادة {count} ملفات Google إلى أماكنها على Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها: {file}",
+            "تعذّرت إعادة {count} ملفًا من ملفات Google إلى أماكنها على Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها: {file}",
+            "تعذّرت إعادة {count} ملف من ملفات Google إلى أماكنها على Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line in the report of a restore. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
+        "note.google_copy_goes_mirror",
+        Forms::one_other(
+            "{count} Google file couldn't be put back in its place on Drive. This folder mirrors Drive, so the next sync moves its copy on this device to the recycle bin. To keep it, copy it out of the folder first: {file}",
+            "{count} Google files couldn't be put back in their place on Drive. This folder mirrors Drive, so the next sync moves their copies on this device to the recycle bin. To keep them, copy them out of the folder first: {file}",
+        ),
+        Forms::six(
+            "لم تتعذّر إعادة أي ملف Google إلى مكانه على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخته على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}",
+            "تعذّرت إعادة ملف Google واحد إلى مكانه على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخته على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}",
+            "تعذّرت إعادة ملفَي Google إلى مكانهما على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسختيهما على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بهما، انسخهما خارج المجلد أولًا: {file}",
+            "تعذّرت إعادة {count} ملفات Google إلى أماكنها على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخها على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}",
+            "تعذّرت إعادة {count} ملفًا من ملفات Google إلى أماكنها على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخها على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}",
+            "تعذّرت إعادة {count} ملف من ملفات Google إلى أماكنها على Drive. هذا المجلد نسخة مطابقة لما على Drive، فتنقل المزامنة التالية نسخها على هذا الجهاز إلى سلة المحذوفات. للاحتفاظ بها، انسخها خارج المجلد أولًا: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line in the report of a restore. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
+        "note.google_copy_own_file_bin",
+        Forms::one_other(
+            "{count} Google file couldn't be put back in its place on Drive, and may still be in Drive's bin. Its copy on this device is an ordinary file of yours from now on, and syncs like one. If you restore the Google file on Drive yourself, Wasl saves a new copy beside the old one: {file}",
+            "{count} Google files couldn't be put back in their place on Drive, and may still be in Drive's bin. Their copies on this device are ordinary files of yours from now on, and sync like them. If you restore a Google file on Drive yourself, Wasl saves a new copy beside the old one: {file}",
+        ),
+        Forms::six(
+            "لم تتعذّر إعادة أي ملف Google إلى مكانه على Drive، وقد يكون ما زال في سلة محذوفات Drive. نسخته على هذا الجهاز صارت ملفًا عاديًا من ملفاتك، وتُزامَن مثلها. إذا استعدت ملف Google بنفسك على Drive، يحفظ وصل نسخة جديدة منه بجانب القديمة: {file}",
+            "تعذّرت إعادة ملف Google واحد إلى مكانه على Drive، وقد يكون ما زال في سلة محذوفات Drive. نسخته على هذا الجهاز صارت ملفًا عاديًا من ملفاتك، وتُزامَن مثلها. إذا استعدت ملف Google بنفسك على Drive، يحفظ وصل نسخة جديدة منه بجانب القديمة: {file}",
+            "تعذّرت إعادة ملفَي Google إلى مكانهما على Drive، وقد يكونان ما زالا في سلة محذوفات Drive. نسختاهما على هذا الجهاز صارتا ملفين عاديين من ملفاتك، وتُزامَنان مثلها. إذا استعدت ملف Google بنفسك على Drive، يحفظ وصل نسخة جديدة منه بجانب القديمة: {file}",
+            "تعذّرت إعادة {count} ملفات Google إلى أماكنها على Drive، وقد تكون ما زالت في سلة محذوفات Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها. إذا استعدت ملف Google بنفسك على Drive، يحفظ وصل نسخة جديدة منه بجانب القديمة: {file}",
+            "تعذّرت إعادة {count} ملفًا من ملفات Google إلى أماكنها على Drive، وقد تكون ما زالت في سلة محذوفات Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها. إذا استعدت ملف Google بنفسك على Drive، يحفظ وصل نسخة جديدة منه بجانب القديمة: {file}",
+            "تعذّرت إعادة {count} ملف من ملفات Google إلى أماكنها على Drive، وقد تكون ما زالت في سلة محذوفات Drive. نسخها على هذا الجهاز صارت ملفات عادية من ملفاتك، وتُزامَن مثلها. إذا استعدت ملف Google بنفسك على Drive، يحفظ وصل نسخة جديدة منه بجانب القديمة: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line in the report of a restore. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
+        "note.google_copy_edited_binned",
+        Forms::single(
+            "{file} is a copy of a Google file, and it was edited on this device. Such edits can't go back to Drive, so the edited copy goes to the recycle bin and the Drive version is saved again.",
+        ),
+        Forms::single(
+            "عُدّل {file} على هذا الجهاز، وهو نسخة من ملف Google. لا يمكن رفع هذا التعديل إلى Drive، لذلك تنتقل النسخة المعدّلة إلى سلة المحذوفات وتُحفظ نسخة Drive من جديد.",
+        ),
+        None,
+        &[File],
+        "A line under a preview or in a run's report. {file} is the name of the file on this device.",
+    ),
+    e(
+        "note.google_copy_edited_name_taken",
+        Forms::single(
+            "{file} is a copy of a Google file, and it was edited on this device. Such edits can't go back to Drive, so the Drive version is saved as {other}. The edited copy stays, unless another file takes its name here: then it goes to the recycle bin.",
+        ),
+        Forms::single(
+            "عُدّل {file} على هذا الجهاز، وهو نسخة من ملف Google. لا يمكن رفع هذا التعديل إلى Drive، لذلك تُحفظ نسخة Drive باسم {other}. تبقى النسخة المعدّلة، إلا إذا أخذ ملف آخر اسمها هنا، فتنتقل عندها إلى سلة المحذوفات.",
+        ),
+        None,
+        &[File, Other],
+        "A line under a preview or in a run's report. {file} is the name of the file on this device. {other} is the new copy.",
+    ),
+    e(
+        "note.google_copy_edited_mirror",
+        Forms::single(
+            "{file} is a copy of a Google file, and it was edited on this device. Such edits can't go back to Drive, so the Drive version is saved as {other}. This device follows Drive, so the next sync moves the edited copy to the recycle bin.",
+        ),
+        Forms::single(
+            "عُدّل {file} على هذا الجهاز، وهو نسخة من ملف Google. لا يمكن رفع هذا التعديل إلى Drive، لذلك تُحفظ نسخة Drive باسم {other}. هذا الجهاز يتبع Drive، فتنقل المزامنة التالية النسخة المعدّلة إلى سلة المحذوفات.",
+        ),
+        None,
+        &[File, Other],
+        "A line under a preview or in a run's report. {file} is the name of the file on this device. {other} is the new copy.",
+    ),
+    e(
+        "note.google_copy_edited_kept",
+        Forms::single(
+            "{file} is a copy of a Google file, and it was edited on this device. Such edits can't go back to Drive, so the edited copy stays as a file of its own and the Drive version is saved as {other}.",
+        ),
+        Forms::single(
+            "عُدّل {file} على هذا الجهاز، وهو نسخة من ملف Google. لا يمكن رفع هذا التعديل إلى Drive، لذلك تبقى النسخة المعدّلة ملفًا مستقلًا وتُحفظ نسخة Drive باسم {other}.",
+        ),
+        None,
+        &[File, Other],
+        "A line under a preview or in a run's report. {file} is the name of the file on this device. {other} is the new copy.",
+    ),
+    e(
+        "note.changed_since_planned",
+        Forms::one_other(
+            "{count} file changed on this device while Wasl was getting ready, so Wasl left it alone until the next sync: {file}",
+            "{count} files changed on this device while Wasl was getting ready, so Wasl left them alone until the next sync: {file}",
+        ),
+        Forms::six(
+            "لم يتغير أي ملف على هذا الجهاز أثناء تحضير المزامنة، فتأجل ذلك إلى المزامنة التالية: {file}",
+            "تغيّر ملف واحد على هذا الجهاز أثناء تحضير المزامنة، فتأجل ذلك إلى المزامنة التالية: {file}",
+            "تغيّر ملفان على هذا الجهاز أثناء تحضير المزامنة، فتأجل ذلك إلى المزامنة التالية: {file}",
+            "تغيّرت {count} ملفات على هذا الجهاز أثناء تحضير المزامنة، فتأجل ذلك إلى المزامنة التالية: {file}",
+            "تغيّر {count} ملفًا على هذا الجهاز أثناء تحضير المزامنة، فتأجل ذلك إلى المزامنة التالية: {file}",
+            "تغيّر {count} ملف على هذا الجهاز أثناء تحضير المزامنة، فتأجل ذلك إلى المزامنة التالية: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a run between devices. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
+        "note.cant_hold_names",
+        Forms::one_other(
+            "This device can't hold this name, so it is left out: {file}",
+            "This device can't hold these names, so they are left out: {file}",
+        ),
+        Forms::six(
+            "لا يوجد اسم لا يستطيع هذا الجهاز حفظه: {file}",
+            "لا يستطيع هذا الجهاز حفظ هذا الاسم، لذلك يُترك خارج المزامنة: {file}",
+            "لا يستطيع هذا الجهاز حفظ هذين الاسمين، لذلك يُتركان خارج المزامنة: {file}",
+            "لا يستطيع هذا الجهاز حفظ هذه الأسماء، لذلك تُترك خارج المزامنة: {file}",
+            "لا يستطيع هذا الجهاز حفظ هذه الأسماء، لذلك تُترك خارج المزامنة: {file}",
+            "لا يستطيع هذا الجهاز حفظ هذه الأسماء، لذلك تُترك خارج المزامنة: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a preview between devices. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
+        "note.other_device_partly_compared",
+        Forms::one_other(
+            "Only the first {other} items on the other device were compared. {count} more item here isn't counted.",
+            "Only the first {other} items on the other device were compared. {count} more items here aren't counted.",
+        ),
+        Forms::six(
+            "قورنت أول {other} من العناصر على الجهاز الآخر فقط. لا عناصر أخرى هنا خارج العدّ.",
+            "قورنت أول {other} من العناصر على الجهاز الآخر فقط. عنصر واحد آخر هنا غير محسوب.",
+            "قورنت أول {other} من العناصر على الجهاز الآخر فقط. عنصران آخران هنا غير محسوبين.",
+            "قورنت أول {other} من العناصر على الجهاز الآخر فقط. {count} عناصر أخرى هنا غير محسوبة.",
+            "قورنت أول {other} من العناصر على الجهاز الآخر فقط. {count} عنصرًا آخر هنا غير محسوب.",
+            "قورنت أول {other} من العناصر على الجهاز الآخر فقط. {count} عنصر آخر هنا غير محسوب.",
+        ),
+        None,
+        &[Count, Other],
+        "A line under a preview between devices that holds more items than one preview reads. {other} is how many were compared; {count} is how many here are not counted.",
+    ),
+    e(
+        "wait.start_there_first",
+        Forms::single(
+            "{device} reports no files in this folder yet. If the folder waits for its preview there, start it there first, then look here again.",
+        ),
+        Forms::single(
+            "لا يذكر {device} أي ملفات في هذا المجلد بعد. إن كان المجلد ينتظر معاينته هناك، فابدأه هناك أولًا، ثم انظر هنا من جديد.",
+        ),
+        Some(Retry),
+        &[Device],
+        "A line under a preview between devices: wait for the other device, then look again. {device} is its name.",
+    ),
+    e(
+        "wait.not_started_there",
+        Forms::single(
+            "{device} hasn't started this folder yet, so its files aren't listed here. Start the folder on {device} too.",
+        ),
+        Forms::single(
+            "لم يبدأ {device} هذا المجلد بعد، لذلك لا تظهر ملفاته هنا. ابدأ المجلد على {device} أيضًا.",
+        ),
+        Some(Retry),
+        &[Device],
+        "A line under a preview between devices when this device has no files in the folder: the other device still waits for its own preview, so what it has isn't known here. {device} is its name.",
+    ),
+    e(
+        "wait.conditions_there",
+        Forms::single(
+            "{device} waits until this folder's conditions there are met, such as Wi-Fi or charging, so its files aren't listed here yet.",
+        ),
+        Forms::single(
+            "ينتظر {device} أن تتحقق شروط هذا المجلد لديه، مثل Wi-Fi أو الشحن، لذلك لا تظهر ملفاته هنا بعد.",
+        ),
+        Some(Retry),
+        &[Device],
+        "A line under a preview between devices: the other device sends nothing of the folder while the conditions set there (Wi-Fi, charging, battery, VPN) don't hold, so what it has isn't known here. {device} is its name.",
+    ),
+    e(
+        "wait.not_compared_yet",
+        Forms::one_other(
+            "{device} still waits for its preview of this folder, so the one file here isn't compared with it yet. Files that are the same on both aren't copied again. Start the folder on either device first.",
+            "{device} still waits for its preview of this folder, so the {count} files here aren't compared with it yet. Files that are the same on both aren't copied again. Start the folder on either device first.",
+        ),
+        Forms::six(
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، ولا ملفات هنا للمقارنة. ابدأ المجلد على أيٍّ من الجهازين أولًا.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد الملف الموجود هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد الملفان الموجودان هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم تُقارَن معه بعد {count} ملفات موجودة هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد {count} ملفًا موجودًا هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد {count} ملف موجود هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على أيٍّ من الجهازين أولًا.",
+        ),
+        Some(Retry),
+        &[Count, Device],
+        "A line under a preview between devices: the other device still waits for its own preview, so the files here aren't counted as to be sent to it. {device} is its name; {count} is how many files are here.",
+    ),
+    e(
+        "wait.start_on_that_device",
+        Forms::one_other(
+            "{device} still waits for its preview of this folder, so the one file here isn't compared with it yet. Files that are the same on both aren't copied again. Start the folder on {device}.",
+            "{device} still waits for its preview of this folder, so the {count} files here aren't compared with it yet. Files that are the same on both aren't copied again. Start the folder on {device}.",
+        ),
+        Forms::six(
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، ولا ملفات هنا للمقارنة. ابدأ المجلد على {device}.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد الملف الموجود هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد الملفان الموجودان هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم تُقارَن معه بعد {count} ملفات موجودة هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد {count} ملفًا موجودًا هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.",
+            "لا يزال {device} ينتظر معاينته لهذا المجلد، لذلك لم يُقارَن معه بعد {count} ملف موجود هنا. الملفات المتطابقة على الجهازين لا تُنسخ من جديد. ابدأ المجلد على {device}.",
+        ),
+        Some(Retry),
+        &[Count, Device],
+        "A line under a preview between devices: this folder is started here and the other device still waits for its own preview, so the files here aren't counted as to be sent to it. {device} is its name; {count} is how many files are here.",
+    ),
+    e(
+        "wait.device_not_connected",
+        Forms::single("Not connected: {device}. Open Wasl there, then look again."),
+        Forms::single("غير متصل: {device}. افتح وصل هناك، ثم انظر من جديد."),
+        Some(Retry),
+        &[Device],
+        "No preview yet, wait: the devices that sync the folder are not connected. {device} is their names, separated by commas.",
+    ),
+    e(
+        "wait.device_no_answer",
+        Forms::single("Wasl couldn't finish comparing {folder} with {device}. Look again in a moment."),
+        Forms::single("لم يتمكن وصل من إكمال مقارنة {folder} مع {device}. انظر من جديد بعد قليل."),
+        Some(Retry),
+        &[Folder, Device],
+        "No preview yet, wait: the device {device} is connected but couldn't answer, or the connection to it broke again and again.",
+    ),
+    e(
+        "wait.folder_not_accepted",
+        Forms::single(
+            "Waiting for this folder to be accepted on {device}. Accept it there, then look again.",
+        ),
+        Forms::single("بانتظار قبول هذا المجلد على {device}. اقبله هناك، ثم انظر من جديد."),
+        Some(Retry),
+        &[Device],
+        "No preview yet, wait: a connected device has not accepted the folder. {device} is the names of the devices, separated by commas.",
+    ),
+    e(
+        "wait.already_syncing",
+        Forms::single("{folder} is syncing right now. Look again when it finishes."),
+        Forms::single("{folder} قيد المزامنة الآن. انظر من جديد عند انتهائها."),
+        Some(Retry),
+        &[Folder],
+        "No preview yet, wait: the folder is syncing or saving.",
+    ),
+    e(
+        "refused.no_device_for_folder",
+        Forms::single("This folder isn't offered to any device. Add a device, or offer it to one."),
+        Forms::single("هذا المجلد غير معروض على أي جهاز. أضف جهازًا، أو اعرضه على أحد الأجهزة."),
+        None,
+        &[],
+        "No preview, and none will come until the person adds or picks a device.",
+    ),
+    e(
+        "note.names_read_the_same",
+        Forms::one_other(
+            "{count} name wasn't synced, because your devices can't tell it apart from another name in the same folder. Rename one of them, and the next sync picks them up: {file}",
+            "{count} names weren't synced, because your devices can't tell them apart from other names in the same folder. Rename one of each, and the next sync picks them up: {file}",
+        ),
+        Forms::six(
+            "لم يبقَ أي اسم دون مزامنة، لأن أجهزتك لا تميّز بين الاسم واسم آخر في المجلد نفسه. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}",
+            "بقي اسم واحد دون مزامنة، لأن أجهزتك لا تميّز بين الاسم واسم آخر في المجلد نفسه. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}",
+            "بقي اسمان دون مزامنة، لأن أجهزتك لا تميّز بين الاسم واسم آخر في المجلد نفسه. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}",
+            "بقيت {count} أسماء دون مزامنة، لأن أجهزتك لا تميّز بين الاسم واسم آخر في المجلد نفسه. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}",
+            "بقي {count} اسمًا دون مزامنة، لأن أجهزتك لا تميّز بين الاسم واسم آخر في المجلد نفسه. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}",
+            "بقي {count} اسم دون مزامنة، لأن أجهزتك لا تميّز بين الاسم واسم آخر في المجلد نفسه. غيّر أحد الاسمين، وستشملهما المزامنة التالية: {file}",
+        ),
+        None,
+        &[Count, File],
+        "A line under a run between devices. {file} is up to five names, separated by commas; {count} is how many there are.",
+    ),
+    e(
+        "vault.locked_files_set_aside",
+        Forms::single(
+            "This vault is locked. Files you had changed in it were set aside on this computer without encryption, in {other}. Delete them when you no longer need them.",
+        ),
+        Forms::single(
+            "هذه الخزنة مقفلة. نُقلت الملفات التي عدّلتها فيها إلى {other} على هذا الحاسوب دون تشفير. احذفها عندما لا تعود بحاجة إليها.",
+        ),
+        Some(UnlockVault),
+        &[Other],
+        "A view of a vault was locked while it held changed files. {other} is the folder they are in.",
+    ),
+    e(
+        "vault.plain_folder",
+        Forms::single(
+            "The Drive folder of {folder} is an encrypted vault, but {folder} isn't linked to it. Wasl synced nothing, so no file went up unencrypted. Remove {folder} from Wasl and add it again to sync through the vault.",
+        ),
+        Forms::single(
+            "مجلد Drive الخاص بـ {folder} خزنة مشفّرة، لكن {folder} غير مرتبط بها. لم يزامن وصل شيئًا، فلم يُرفع أي ملف دون تشفير. أزل {folder} من وصل ثم أضفه من جديد لتجري مزامنته عبر الخزنة.",
+        ),
+        None,
+        &[Folder],
+        "A plain folder's Drive side turned out to be a vault. The run stopped before anything moved. {folder} is the synced folder.",
+    ),
+    e(
+        "vault.plain_folder_damaged",
+        Forms::single(
+            "The Drive folder of {folder} has a vault.json that is damaged or too large to read, so it may be an encrypted vault. Wasl synced nothing, so no file went up unencrypted. Check the folder on Drive.",
+        ),
+        Forms::single(
+            "في مجلد Drive الخاص بـ {folder} ملف vault.json تالف أو أكبر من أن يُقرأ، فقد يكون خزنة مشفّرة. لم يزامن وصل شيئًا، فلم يُرفع أي ملف دون تشفير. افحص المجلد على Drive.",
+        ),
+        None,
+        &[Folder],
+        "A plain folder's Drive side turned out to be a folder with a vault.json that can't be read. The run stopped before anything moved. {folder} is the synced folder.",
+    ),
+    e(
+        "vault.plain_folder_inside",
+        Forms::single(
+            "The folder {other}, inside the Drive folder of {folder}, is an encrypted vault. Wasl synced nothing, so no file went up unencrypted. Leave {other} out of {folder} and sync it as a vault of its own.",
+        ),
+        Forms::single(
+            "المجلد {other}، داخل مجلد Drive الخاص بـ {folder}، خزنة مشفّرة. لم يزامن وصل شيئًا، فلم يُرفع أي ملف دون تشفير. استثنِ {other} من {folder} وزامِنه كخزنة مستقلة.",
+        ),
+        None,
+        &[Folder, Other],
+        "A plain folder's Drive side turned out to be around a vault. The run stopped before anything moved. {folder} is the synced folder. {other} is the folder inside.",
+    ),
+    e(
+        "reason.folder_removed_on_drive",
+        Forms::single("This folder was removed on Drive"),
+        Forms::single("حُذف هذا المجلد من Drive"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.mirror_folder_not_on_drive",
+        Forms::single("This device follows Drive, and this folder isn't there"),
+        Forms::single("هذا الجهاز يتبع Drive، وهذا المجلد غير موجود هناك"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.folder_kept_on_drive",
+        Forms::single("Kept on Drive because it has new or changed files"),
+        Forms::single("بقي على Drive لأن فيه ملفات جديدة أو معدّلة"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.folder_removed_here",
+        Forms::single("This folder was removed on this device"),
+        Forms::single("حُذف هذا المجلد من هذا الجهاز"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.mirror_folder_not_here",
+        Forms::single("Drive follows this device, and this folder isn't here"),
+        Forms::single("يتبع Drive هذا الجهاز، وهذا المجلد غير موجود هنا"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.google_file_replaced",
+        Forms::single("A regular file took the place of this Google file on Drive"),
+        Forms::single("حلّ ملف عادي محل ملف Google هذا على Drive"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.google_file_left_out",
+        Forms::single("Google files in this folder aren't copied to this device"),
+        Forms::single("ملفات Google في هذا المجلد لا تُنسخ إلى هذا الجهاز"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.google_file_removed",
+        Forms::single("The Google file this copy was made from was removed on Drive"),
+        Forms::single("حُذف من Drive ملف Google الذي أُخذت منه هذه النسخة"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.google_file_no_format",
+        Forms::single("This kind of Google file can't be saved as a file on this device"),
+        Forms::single("لا يمكن حفظ هذا النوع من ملفات Google على هذا الجهاز"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.google_copy_edited",
+        Forms::single("The copy here was edited, so the Google file is saved here again"),
+        Forms::single("عُدّلت النسخة الموجودة هنا، لذلك يُحفظ ملف Google هنا من جديد"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.google_file_changed",
+        Forms::single("This Google file is new or changed on Drive"),
+        Forms::single("ملف Google هذا جديد أو معدّل على Drive"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.size_limit",
+        Forms::single("Larger than the size limit set for this folder"),
+        Forms::single("أكبر من حد الحجم المحدد لهذا المجلد"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.new_on_drive",
+        Forms::single("New on Drive"),
+        Forms::single("جديد على Drive"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.new_here",
+        Forms::single("New on this device"),
+        Forms::single("جديد على هذا الجهاز"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.changed_on_drive",
+        Forms::single("Changed on Drive"),
+        Forms::single("عُدّل على Drive"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.deleted_on_drive",
+        Forms::single("Deleted on Drive"),
+        Forms::single("حُذف من Drive"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.deleted_on_drive_sent_again",
+        Forms::single("Deleted on Drive, but this folder doesn't pass deletions on, so it is uploaded again"),
+        Forms::single("حُذف من Drive، لكن هذا المجلد لا ينقل الحذف، لذلك يُرفع من جديد"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.missing_on_drive",
+        Forms::single("Not on Drive"),
+        Forms::single("غير موجود على Drive"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.changed_here",
+        Forms::single("Changed on this device"),
+        Forms::single("عُدّل على هذا الجهاز"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.deleted_here",
+        Forms::single("Deleted on this device"),
+        Forms::single("حُذف من هذا الجهاز"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.deleted_here_brought_back",
+        Forms::single(
+            "Deleted on this device, but this folder doesn't pass deletions on, so it is downloaded again",
+        ),
+        Forms::single("حُذف من هذا الجهاز، لكن هذا المجلد لا ينقل الحذف، لذلك يُنزَّل من جديد"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.changed_on_drive_after_delete",
+        Forms::single("Changed on Drive after it was deleted here"),
+        Forms::single("عُدّل على Drive بعد حذفه من هنا"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.new_or_changed_here",
+        Forms::single("New or changed on this device"),
+        Forms::single("جديد أو معدّل على هذا الجهاز"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.already_uploaded",
+        Forms::single("Uploaded before and then deleted on Drive, so it isn't uploaded again"),
+        Forms::single("رُفع من قبل ثم حُذف من Drive، لذلك لا يُرفع مرة أخرى"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.mirror_here",
+        Forms::single("Drive follows this device, so this version is uploaded"),
+        Forms::single("يتبع Drive هذا الجهاز، لذلك تُرفع هذه النسخة"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.mirror_here_over_drive",
+        Forms::single("Drive follows this device, so this version replaces the change made on Drive"),
+        Forms::single("يتبع Drive هذا الجهاز، لذلك تحل هذه النسخة محل ما عُدّل على Drive"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.mirror_missing_on_drive",
+        Forms::single("Drive follows this device, and this file is missing there, so it is uploaded"),
+        Forms::single("يتبع Drive هذا الجهاز، وهذا الملف غير موجود هناك، لذلك يُرفع"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.mirror_not_here",
+        Forms::single("Drive follows this device, and this file isn't here"),
+        Forms::single("يتبع Drive هذا الجهاز، وهذا الملف غير موجود هنا"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.new_or_changed_on_drive",
+        Forms::single("New or changed on Drive"),
+        Forms::single("جديد أو معدّل على Drive"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.already_downloaded",
+        Forms::single("Downloaded before and then removed here, so it isn't downloaded again"),
+        Forms::single("نُزّل من قبل ثم حُذف من هنا، لذلك لا يُنزَّل مرة أخرى"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.mirror_drive",
+        Forms::single("This device follows Drive, so the Drive version is downloaded"),
+        Forms::single("هذا الجهاز يتبع Drive، لذلك تُنزَّل نسخة Drive"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.mirror_drive_over_here",
+        Forms::single("This device follows Drive, so the Drive version replaces the change made here"),
+        Forms::single("هذا الجهاز يتبع Drive، لذلك تحل نسخة Drive محل ما عُدّل هنا"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.mirror_missing_here",
+        Forms::single("This device follows Drive, and this file is missing here, so it is downloaded"),
+        Forms::single("هذا الجهاز يتبع Drive، وهذا الملف غير موجود هنا، لذلك يُنزَّل"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.mirror_not_on_drive",
+        Forms::single("This device follows Drive, and this file isn't there"),
+        Forms::single("هذا الجهاز يتبع Drive، وهذا الملف غير موجود هناك"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.conflict_here_wins",
+        Forms::single("Changed on both sides, and this folder keeps this device's version"),
+        Forms::single("عُدّل على الطرفين، وهذا المجلد يُبقي نسخة هذا الجهاز"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.conflict_drive_wins",
+        Forms::single("Changed on both sides, and this folder keeps the Drive version"),
+        Forms::single("عُدّل على الطرفين، وهذا المجلد يُبقي نسخة Drive"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.conflict_here_newer",
+        Forms::single("Changed on both sides, and the copy on this device is newer"),
+        Forms::single("عُدّل على الطرفين، والنسخة على هذا الجهاز أحدث"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.conflict_drive_newer",
+        Forms::single("Changed on both sides, and the copy on Drive is newer"),
+        Forms::single("عُدّل على الطرفين، والنسخة على Drive أحدث"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.changed_on_both_sides",
+        Forms::single("Changed on both sides, so Wasl left both copies as they are"),
+        Forms::single("عُدّل على الطرفين، لذلك ترك وصل النسختين كما هما"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.restored_after_stop",
+        Forms::single("Brought back instead of being deleted"),
+        Forms::single("أُعيد بدلًا من حذفه"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.flagged_by_drive",
+        Forms::single(
+            "Google Drive flagged this file as malware or spam, and only its owner can download it",
+        ),
+        Forms::single("صنّف Google Drive هذا الملف كبرنامج ضار أو محتوى مزعج، ولا يستطيع تنزيله إلا مالكه"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.changed_on_drive_during_sync",
+        Forms::single(
+            "Changed on Drive during this sync, so it wasn't uploaded. The next sync keeps both versions",
+        ),
+        Forms::single("عُدّل على Drive أثناء هذه المزامنة، لذلك لم يُرفع. ستُبقي المزامنة التالية النسختين"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.deleted_while_uploading",
+        Forms::single("Deleted on this device while it was uploading. The next sync treats it as deleted"),
+        Forms::single("حُذف من هذا الجهاز أثناء رفعه. ستعدّه المزامنة التالية محذوفًا"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.changed_while_uploading",
+        Forms::single("Changed while it was uploading. The next sync uploads the latest version"),
+        Forms::single("عُدّل أثناء رفعه. سترفع المزامنة التالية أحدث نسخة"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.kept_changed_while_uploading",
+        Forms::single("Kept on this device because it changed while it was uploading"),
+        Forms::single("بقي على هذا الجهاز لأنه عُدّل أثناء رفعه"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.changed_while_downloading",
+        Forms::single(
+            "Changed on Drive while it was downloading. The next sync downloads the latest version",
+        ),
+        Forms::single("عُدّل على Drive أثناء تنزيله. ستُنزّل المزامنة التالية أحدث نسخة"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.folder_not_empty",
+        Forms::single("This folder isn't empty on this device, so it was left in place"),
+        Forms::single("هذا المجلد ليس فارغًا على هذا الجهاز، لذلك بقي في مكانه"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.changed_since_planned",
+        Forms::single("Changed on this device while Wasl was getting ready. The next sync picks it up"),
+        Forms::single("عُدّل على هذا الجهاز أثناء تحضير المزامنة. ستشمله المزامنة التالية"),
+        None,
+        &[],
+        "Why a preview or a run moves, deletes or skips one item; a short line beside its name.",
+    ),
+    e(
+        "reason.deleted_on_other_device",
+        Forms::single("Deleted on the other device"),
+        Forms::single("حُذف من الجهاز الآخر"),
+        None,
+        &[],
+        "Beside a file or folder in the first preview of a folder that syncs between devices.",
+    ),
+    e(
+        "reason.changed_on_other_device",
+        Forms::single("Changed on the other device"),
+        Forms::single("عُدّل على الجهاز الآخر"),
+        None,
+        &[],
+        "Beside a file in the preview of a folder that syncs between devices.",
+    ),
+    e(
+        "reason.new_on_other_device",
+        Forms::single("New on the other device"),
+        Forms::single("جديد على الجهاز الآخر"),
+        None,
+        &[],
+        "Beside a file in the preview of a folder that syncs between devices.",
+    ),
+    e(
+        "reason.deleted_here_changed_there",
+        Forms::single("Deleted here and changed on the other device, so it comes back"),
+        Forms::single("حُذف من هنا وعُدّل على الجهاز الآخر، فيعود"),
+        None,
+        &[],
+        "Beside a file in the preview of a folder that syncs between devices.",
+    ),
+    e(
+        "reason.same_name_two_spellings",
+        Forms::single("The same name is spelled in two ways, so it doesn't sync until one is renamed"),
+        Forms::single("الاسم نفسه مكتوب بطريقتين، فلا يُزامَن حتى تُعاد تسمية أحدهما"),
+        None,
+        &[],
+        "Beside a skipped item in the preview of a folder that syncs between devices.",
+    ),
+    e(
+        "reason.other",
+        Forms::single("A reason this version of Wasl doesn't know"),
+        Forms::single("سبب لا تعرفه هذه النسخة من وصل"),
+        None,
+        &[],
+        "A plan from a newer Wasl gave a reason this one has no words for.",
     ),
 ];
 
@@ -1118,7 +3684,7 @@ impl Platform {
 /// The most specific entry for a failure that came as a coarse `kind` and its raw cause, for callers
 /// that hold nothing more typed (the CLI and apps read the daemon's reply). It only trusts the numbers
 /// the operating system itself puts in an I/O message (`(os error 28)`), read with this system's table,
-/// never words, so a file called "Disk full notes.txt" can't change the answer.
+/// and the engine's own whole sentences for a plain folder on a vault, never a word in a message, so a file called "Disk full notes.txt" can't change the answer.
 pub fn classify(kind: crate::run::ErrorKind, raw: &str) -> &'static str {
     classify_for(Platform::current(), kind, raw)
 }
@@ -1140,6 +3706,17 @@ pub fn classify_for(platform: Platform, kind: crate::run::ErrorKind, raw: &str) 
             return "error.name_refused";
         }
     }
+    // The engine's own whole sentence, so no file's name can be taken for it.
+    if kind == K::Network
+        && (raw == english("vault.keys_unreadable", &Values::default()) || raw == KEYS_UNREADABLE_BEFORE)
+    {
+        return "vault.keys_unreadable";
+    }
+    if kind == K::Integrity
+        && let Some(key) = crate::plan_words::plain_vault_key(raw)
+    {
+        return key;
+    }
     key_for_kind(kind)
 }
 
@@ -1159,6 +3736,65 @@ pub fn partial_count(message: &str) -> Option<u64> {
     message
         .split_once(" items couldn't sync. First: ")
         .and_then(|(n, _)| n.parse().ok())
+}
+
+/// What a sync between devices says about files a program here has open. [`files_open_count`] reads
+/// the count back.
+pub fn files_open_message(names: &[String]) -> String {
+    format!("{}{FILES_OPEN}{}", names.len(), names.join(", "))
+}
+
+/// What a sync between devices says about names that are one name to the devices, spelled in more than
+/// one way. [`names_clash`] reads them back.
+pub fn names_clash_message(names: &[String]) -> String {
+    format!("{NAMES_CLASH}{}", names.join(BETWEEN_NAMES))
+}
+
+/// Between two of those names: a comma can be part of one.
+const BETWEEN_NAMES: &str = " | ";
+
+/// What `vault.keys_unreadable` said up to 0.5, as runs stored then still say it.
+const KEYS_UNREADABLE_BEFORE: &str = "The system's keychain couldn't be read just now, so this vault's keys can't be used. Wasl tries again later.";
+
+const NAMES_CLASH: &str = "These names are the same name, so they don't sync until one is renamed: ";
+/// What such a sync says last: the devices it couldn't finish with.
+pub const NOT_WITH: &str = "; couldn't sync with ";
+
+/// Up to five of the names a run's message says clash ([`names_clash_message`]), separated by commas.
+pub fn names_clash(message: &str) -> Option<String> {
+    let (_, names) = message.split_once(NAMES_CLASH)?;
+    let names = names.split_once(NOT_WITH).map_or(names, |(n, _)| n);
+    let mut parts = names.split(BETWEEN_NAMES);
+    let some: Vec<&str> = parts.by_ref().take(5).collect();
+    let more = if parts.next().is_some() { ", …" } else { "" };
+    Some(format!("{}{more}", some.join(", ")))
+}
+
+/// Why a run didn't start, for one that says so in a sentence of its own.
+pub fn not_started_key(message: &str) -> Option<&'static str> {
+    match message {
+        crate::engine::NO_PEER => Some("folder.no_device_connected"),
+        crate::engine::DEVICE_REMOVED => Some("folder.device_removed"),
+        crate::engine::DEVICE_REMOVED_ADD => Some("folder.device_removed_add"),
+        crate::engine::HOLD_MESSAGE => Some("folder.first_preview"),
+        _ => None,
+    }
+}
+
+const FILES_OPEN: &str = " file(s) here are open in another program: ";
+
+/// How many files a run's message says are open in another program ([`files_open_message`]); None
+/// when it says what failed with Drive too: that comes first.
+pub fn files_open_count(message: &str) -> Option<u64> {
+    let (before, _) = message.split_once(FILES_OPEN)?;
+    // A folder that syncs with both: Drive's part comes before the devices'.
+    if before
+        .split_once("Devices: ")
+        .is_some_and(|(drive, _)| !drive.is_empty())
+    {
+        return None;
+    }
+    before.rsplit(' ').next()?.parse().ok()
 }
 
 /// The number in a trailing `(os error N)`, as `std::io::Error` prints it.
@@ -1217,6 +3853,10 @@ impl SignInCause {
 pub const EVENT_FILE_GONE: &str = "FILE_GONE";
 /// The run-event code of an item whose name Drive or this device refuses.
 pub const EVENT_NAME_REFUSED: &str = "NAME_REFUSED";
+/// The action of a run event for a name left out because another item there has the same one.
+pub const EVENT_NAME_CLASH: &str = "NAME_CLASH";
+/// A file changed on two devices, of which both versions are in the folder now.
+pub const EVENT_KEPT_BOTH: &str = "KEPT_BOTH";
 
 /// The entry that words a run event of this `action` code, for the codes that are failures people
 /// act on; `None` for the routine ones (`UPLOAD`, `SKIP`, …). Typed: the code is the engine's.
@@ -1224,6 +3864,8 @@ pub fn event_key(action: &str) -> Option<&'static str> {
     match action {
         EVENT_FILE_GONE => Some("error.file_gone"),
         EVENT_NAME_REFUSED => Some("error.name_refused"),
+        EVENT_NAME_CLASH => Some("run.name_clash"),
+        EVENT_KEPT_BOTH => Some("run.kept_both"),
         _ => None,
     }
 }
@@ -1269,7 +3911,8 @@ pub struct Rendered {
     pub fix: Option<Fix>,
     #[serde(default, skip_serializing_if = "Values::is_empty")]
     pub values: Values,
-    /// The raw cause, made safe by [`redact`]; shown collapsed.
+    /// The raw cause, made safe by [`redact`]; shown collapsed. For a note about several items
+    /// (`note.*`), their names, whole, as in the sentence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
 }
@@ -1294,6 +3937,19 @@ fn stand_in(slot: Slot, lang: Lang) -> &'static str {
     }
 }
 
+/// `n` as the apps write it, in both languages: Western digits, a comma between each three.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
+}
+
 fn fill(template: &str, values: &Values, lang: Lang) -> String {
     let mut out = String::with_capacity(template.len() + 24);
     let mut rest = template;
@@ -1307,7 +3963,7 @@ fn fill(template: &str, values: &Values, lang: Lang) -> String {
                     Slot::Folder => values.folder.clone(),
                     Slot::File => values.file.clone(),
                     Slot::Device => values.device.clone(),
-                    Slot::Count => values.count.map(|c| c.to_string()),
+                    Slot::Count => values.count.map(grouped),
                     Slot::Other => values.other.clone(),
                 };
                 out.push_str(&v.unwrap_or_else(|| stand_in(slot, lang).to_owned()));
@@ -1566,6 +4222,23 @@ mod tests {
 
     fn quiet() -> impl FnMut(String) {
         |_| {}
+    }
+
+    /// As both apps write a number: a title said "2,456" above a sentence that said "2456" (#214).
+    #[test]
+    fn a_large_number_is_written_in_groups_of_three() {
+        let said = |n, lang| fill("{count} x", &Values::default().count(n), lang);
+        for (n, text) in [
+            (0, "0"),
+            (999, "999"),
+            (1000, "1,000"),
+            (2456, "2,456"),
+            (1_234_567, "1,234,567"),
+        ] {
+            for lang in [Lang::En, Lang::Ar] {
+                assert_eq!(format!("{text} x"), said(n, lang));
+            }
+        }
     }
 
     #[test]
@@ -2496,6 +5169,46 @@ mod tests {
         );
         assert_eq!(Some(Fix::Review), r.fix);
         assert!(!r.text.contains('{'), "{}", r.text);
+    }
+
+    #[test]
+    fn open_files_are_counted_unless_drive_has_failures_of_its_own() {
+        let open = files_open_message(&["a.txt".into(), "b, c.txt".into()]);
+        let run = format!("1 change(s) here, 0 received from 2 device(s). {open}");
+        assert_eq!(Some(2), files_open_count(&run));
+        assert_eq!(Some(2), files_open_count(&format!("Devices: {run}")));
+        for drive in ["The file is too large.", "3 items couldn't sync. First: no room."] {
+            assert_eq!(None, files_open_count(&format!("{drive} Devices: {run}")));
+        }
+        assert_eq!(None, files_open_count("0 change(s) here"));
+    }
+
+    #[test]
+    fn names_that_clash_are_read_back_from_a_runs_message() {
+        let names = |n: usize| (0..n).map(|i| format!("{i}.mp3")).collect::<Vec<_>>();
+        let two = names_clash_message(&names(2));
+        let run = format!("1 change(s) here, 0 received from 2 device(s). {two}");
+        assert_eq!(Some("0.mp3, 1.mp3"), names_clash(&run).as_deref());
+        let commas = names_clash_message(&["A, B, C.mp3".into(), "a, b, c.mp3".into()]);
+        assert_eq!(Some("A, B, C.mp3, a, b, c.mp3"), names_clash(&commas).as_deref());
+        let failed = format!("{run}{NOT_WITH}Phone: no answer");
+        assert_eq!(Some("0.mp3, 1.mp3"), names_clash(&failed).as_deref());
+        let seven = names_clash(&names_clash_message(&names(7))).unwrap();
+        assert_eq!("0.mp3, 1.mp3, 2.mp3, 3.mp3, 4.mp3, …", seven);
+        assert_eq!(None, names_clash("0 change(s) here"));
+    }
+
+    #[test]
+    fn a_run_between_devices_that_found_nobody_says_why() {
+        for (said, key) in [
+            (crate::NO_PEER, "folder.no_device_connected"),
+            (crate::DEVICE_REMOVED, "folder.device_removed"),
+            (crate::DEVICE_REMOVED_ADD, "folder.device_removed_add"),
+        ] {
+            assert_eq!(Some(key), not_started_key(said));
+            assert!(entry(key).is_some());
+        }
+        assert_eq!(None, not_started_key("Already syncing"));
     }
 
     #[test]

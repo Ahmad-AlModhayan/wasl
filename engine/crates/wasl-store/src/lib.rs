@@ -18,10 +18,12 @@ mod agent_undo;
 mod backup;
 mod baseline;
 mod bin;
+mod device_holds;
 mod devices;
 mod drive_cache;
 mod history;
 mod introductions;
+mod log;
 mod oplog;
 mod pairs;
 mod queries;
@@ -34,7 +36,7 @@ mod views;
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 pub use agent::{
     AgentEntry, Changeset, ChangesetExt, ChangesetStatus, EarlierVersion, EntryKind, ManifestRow, SavedCopy,
@@ -42,10 +44,13 @@ pub use agent::{
 pub use agent_undo::{
     DEFAULT_WATCH_IGNORES, JournalEntry, NextMeta, SnapshotOrigin, SnapshotRow, StatKey, Watch, WatchGap,
 };
-pub use bin::{BinEntry, BinSide, NewBinEntry};
-pub use devices::{ChunkRow, IndexRow};
-pub use history::{ConflictRecord, EventLevel, RunEvent, RunRecord, RunStats};
+pub use baseline::{RACY_MS, marked_at};
+pub use bin::{BinEntry, BinSide, NewBinEntry, OVERWRITTEN};
+pub use device_holds::{Answer, DeviceHolds, Reading, ReadingNote, Shown, StopAt};
+pub use devices::{ChunkRow, IndexRow, OLD_INDEX_LIMIT, ScanNotes};
+pub use history::{ConflictFiles, ConflictRecord, EventLevel, RunEvent, RunRecord, RunStats};
 pub use introductions::{NewOffer, OfferState, ReceivedOffer};
+pub use log::{Log, Value as LogValue, stamp as log_stamp};
 pub use oplog::{
     Decision, ImportOp, NewChangeset, NewOp, OPLOG_HISTORY_MS, OpOutcome, OplogChangeset, OplogError,
     OplogFilter, OplogKey, OplogListed, OplogOp, OplogStatus, check_actor, check_entity_uri, file_uri,
@@ -72,6 +77,14 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0012_agent_undo.sql"),
     include_str!("../migrations/0013_device_seen.sql"),
     include_str!("../migrations/0014_run_error_kind.sql"),
+    include_str!("../migrations/0015_device_kind.sql"),
+    include_str!("../migrations/0016_ordered_rules.sql"),
+    include_str!("../migrations/0017_find_by.sql"),
+    include_str!("../migrations/0018_device_news.sql"),
+    include_str!("../migrations/0019_other_parents.sql"),
+    include_str!("../migrations/0020_between_devices.sql"),
+    include_str!("../migrations/0021_bin_outlives_folder.sql"),
+    include_str!("../migrations/0022_run_files.sql"),
 ];
 
 /// Schema versions whose migration rebuilds a table other tables point at. SQLite's way: foreign
@@ -130,6 +143,11 @@ pub struct Store {
     /// agent changes are written to the op-log under it. `None` (no device key yet): only the
     /// agent tables are written, and the one-time copy brings those changesets in later.
     oplog_device: Option<String>,
+    /// Where runs are noted for diagnostics ([`Store::set_log`]).
+    log: Option<Log>,
+    /// The speed limits, as the settings have them: handed to whatever moves file bytes.
+    up: wasl_drive::BandwidthLimiter,
+    down: wasl_drive::BandwidthLimiter,
     /// The operating system's lock on the data folder, held until the store is dropped (or the
     /// process dies: the system then releases it, so a crash leaves nothing stale). `None` for an
     /// in-memory store.
@@ -143,7 +161,9 @@ impl Store {
     /// fails, the copy is put back and the open fails with [`StoreError::MigrationFailed`]. The
     /// copy is deleted once the new schema is in place.
     pub fn open(path: impl AsRef<Path>) -> Result<Store> {
-        Self::open_with(path.as_ref(), MIGRATIONS)
+        let store = Self::open_with(path.as_ref(), MIGRATIONS)?;
+        store.load_speed_limits()?;
+        Ok(store)
     }
 
     fn open_with(path: &Path, migrations: &[&str]) -> Result<Store> {
@@ -215,7 +235,9 @@ impl Store {
     }
 
     pub fn open_in_memory() -> Result<Store> {
-        Self::init(Connection::open_in_memory()?)
+        let store = Self::init(Connection::open_in_memory()?)?;
+        store.load_speed_limits()?;
+        Ok(store)
     }
 
     fn init(conn: Connection) -> Result<Store> {
@@ -229,8 +251,29 @@ impl Store {
         Ok(Store {
             conn,
             oplog_device: None,
+            log: None,
+            up: Default::default(),
+            down: Default::default(),
             _lock: None,
         })
+    }
+
+    /// From now on each run's start and end are written to `log`.
+    pub fn set_log(&mut self, log: Log) {
+        self.log = Some(log);
+    }
+
+    pub fn log(&self) -> Option<&Log> {
+        self.log.as_ref()
+    }
+
+    /// Runs `f` with nothing written to the log: for history brought in from elsewhere, which
+    /// would read as if it had just happened.
+    pub fn unlogged<T>(&mut self, f: impl FnOnce(&mut Store) -> T) -> T {
+        let log = self.log.take();
+        let out = f(self);
+        self.log = log;
+        out
     }
 
     /// Sets the device id (`DeviceKey::id()`, as Wasl writes it) that agent changes are recorded
@@ -386,6 +429,15 @@ impl SharedStore {
     pub fn lock(&self) -> MutexGuard<'_, Store> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
+
+    /// The store, if nobody else holds it now: for code that must not wait.
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, Store>> {
+        match self.0.try_lock() {
+            Ok(s) => Some(s),
+            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
 }
 
 /// SQLite integers are signed 64-bit; sizes above i64::MAX (8 EiB) do not occur.
@@ -467,6 +519,93 @@ mod tests {
                    DROP TABLE child;
                    ALTER TABLE child2 RENAME TO child;";
         apply(&mut c, sql, 99, true).unwrap();
+    }
+
+    /// Every table, index and column with its type, and what each column is when nothing is said.
+    fn schema(s: &Store) -> Vec<String> {
+        let list = |sql: &str| -> Vec<String> {
+            let mut q = s.conn.prepare(sql).unwrap();
+            let rows = q.query_map([], |r| r.get(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        list(
+            "SELECT m.type || ' ' || m.name || ' ' || COALESCE(c.name || ' ' || c.type || ' ' || c.\"notnull\" || ' ' || COALESCE(c.dflt_value, '-'), '')
+             FROM sqlite_schema m LEFT JOIN pragma_table_info(m.name) c ORDER BY 1",
+        )
+    }
+
+    /// The schema of release 0.5.0.
+    const V0_5_0: usize = 14;
+
+    #[test]
+    fn a_database_of_the_last_release_and_an_empty_one_end_up_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = Store::open(dir.path().join("new.db")).unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let old = Store::open_with(&path, &MIGRATIONS[..V0_5_0]).unwrap();
+            old.conn
+                .execute_batch(
+                    "INSERT INTO pairs (id, name, local_root, route, reach, method, conflict_policy)
+                     VALUES ('p', 'Photos', 'C:/x', 'devices', 'lan', 'two_way', 'keep_both');
+                     INSERT INTO conflicts (id, pair_id, key, detected_at, policy, message)
+                     VALUES ('c', 'p', 'a.txt', 5, 'keep_both', 'm');
+                     INSERT INTO blocked_plans (pair_id, reason, summary_json) VALUES ('p', 'r', '{}');
+                     INSERT INTO device_index (pair_id, key, is_dir, deleted, size, mtime, vv, author, seq, local_size, local_mtime)
+                     VALUES ('p', 'a.txt', 0, 0, 1, 1, '[]', 1, 3, 1, 1);",
+                )
+                .unwrap();
+        }
+        let old = Store::open(&path).unwrap();
+        assert_eq!(MIGRATIONS.len() as i64, old.schema_version().unwrap());
+        assert_eq!(schema(&empty), schema(&old));
+
+        let open = old.open_conflicts(Some("p")).unwrap();
+        assert_eq!(1, open.len());
+        assert_eq!(
+            (false, None),
+            (open[0].between_devices, open[0].other_device.as_deref())
+        );
+        let one = |sql: &str| -> i64 { old.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(
+            1,
+            one("SELECT COUNT(*) FROM device_index WHERE key = 'a.txt' AND seq = 3 AND asked = 0")
+        );
+        assert_eq!(1, one("SELECT COUNT(*) FROM blocked_plans WHERE stop_id IS NULL"));
+        assert_eq!(
+            0,
+            one("SELECT COUNT(*) FROM device_held") + one("SELECT COUNT(*) FROM device_holds")
+        );
+    }
+
+    /// The schema before runs between devices listed their files (#211).
+    const BEFORE_RUN_FILES: usize = 21;
+
+    #[test]
+    fn events_from_before_files_were_listed_read_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let old = Store::open_with(&path, &MIGRATIONS[..BEFORE_RUN_FILES]).unwrap();
+            old.conn
+                .execute_batch(
+                    "INSERT INTO pairs (id, name, local_root, route, reach, method, conflict_policy)
+                     VALUES ('p', 'Photos', 'C:/x', 'devices', 'lan', 'two_way', 'keep_both');
+                     INSERT INTO runs (id, pair_id, trigger, status, stats_json, started_at)
+                     VALUES ('r', 'p', 'manual', 'SUCCESS', '{\"downloaded\":1}', 5);
+                     INSERT INTO run_events (run_id, seq, level, key, message, at, action, bytes)
+                     VALUES ('r', 1, 'WARN', 'a.txt', 'm', 5, 'KEPT_BOTH', 0);",
+                )
+                .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        let events = s.run_events("r").unwrap();
+        assert_eq!(1, events.len());
+        assert_eq!(
+            (None, None),
+            (events[0].from_device.clone(), events[0].moved_from.clone())
+        );
+        assert_eq!(0, s.run("r").unwrap().unwrap().stats.files_unlisted);
     }
 
     /// A database at schema 2 holding one row, closed (so the file is all of it).

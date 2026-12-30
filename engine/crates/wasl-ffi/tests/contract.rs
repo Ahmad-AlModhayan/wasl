@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 use wasl_core::conditions::{Conditions, DeviceState};
 use wasl_core::{RunStatus, SyncMode};
 use wasl_engine::Trigger;
-use wasl_mobile::{EngineInit, Platform, SafBridge, TokenSource, WaslEngine, WaslError};
+use wasl_mobile::{
+    DeviceNameError, EngineInit, Platform, PreviewError, SafBridge, TokenSource, WaslEngine, WaslError,
+};
+use wasl_proto::Lang;
 use wasl_store::{Pair, StorageMode};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -207,6 +210,15 @@ async fn the_binding_surface_runs_a_pair_end_to_end() {
             .iter()
             .any(|e| e.action == "UPLOAD")
     );
+    // A check that finds nothing is one of the runs, and not one of the notable ones.
+    let quiet = engine.sync("p".into(), Trigger::Schedule).await;
+    assert_eq!(RunStatus::Success, quiet.status, "{:?}", quiet.message);
+    assert_eq!(3, engine.runs(Some("p".into()), 10).unwrap().len());
+    let notable = engine.notable_runs(Some("p".into()), 2).unwrap();
+    assert_eq!(
+        runs.iter().map(|r| &r.id).collect::<Vec<_>>(),
+        notable.iter().map(|r| &r.id).collect::<Vec<_>>()
+    );
     // The files a run left out come worded for the screen (issue #56): none here, and a run that
     // isn't there is an error, not an empty list.
     assert!(
@@ -246,6 +258,21 @@ async fn the_binding_surface_runs_a_pair_end_to_end() {
         got.status.hold_for_preview,
         "the first run after the move is a preview"
     );
+    // The speed limits: what is set is what holds, and a very low one is raised.
+    let limits = wasl_proto::engine::SpeedLimits { up: 1, down: 500_000 };
+    let held = engine.set_speed_limits(limits).unwrap();
+    assert_eq!((131_072, 500_000), (held.up, held.down));
+    assert_eq!(held, engine.speed_limits());
+    // This phone's own name, with device sync off.
+    let named = engine.device_name().unwrap();
+    assert_eq!(("Pixel", false), (named.name.as_str(), named.chosen));
+    let named = engine.set_device_name(" هاتفي 📱 ".into(), Lang::En).unwrap();
+    assert_eq!(("هاتفي 📱", true), (named.name.as_str(), named.chosen));
+    let Err(DeviceNameError::Refused { words }) = engine.set_device_name("  ".into(), Lang::Ar) else {
+        panic!("an empty name is refused in words")
+    };
+    assert_eq!("refused.device_name_empty", words.key);
+    assert!(engine.set_setting("device_name".into(), " ".into()).is_err());
     engine.set_setting("device_name".into(), "جهازي".into()).unwrap();
     assert_eq!(
         Some("جهازي".into()),
@@ -258,6 +285,77 @@ async fn the_binding_surface_runs_a_pair_end_to_end() {
 
 /// ADR-0001, ticket #35: the phone's `create_pair` wrote any pair to the store, while the desktop
 /// checked it. Now both go through the same rules, and every new pair waits for its preview.
+/// A folder Syncthing kept in step says so and what its rules become; any other says it isn't one.
+/// A pair that syncs only with devices is never previewed against Drive.
+#[tokio::test]
+async fn a_syncthing_folder_says_what_its_rules_become() {
+    let server = mock_drive("x").await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = WaslEngine::new(
+        init(dir.path(), &server),
+        Arc::new(Tokens { asked: Mutex::new(0) }),
+        Arc::new(Device { saf: None }),
+        None,
+    )
+    .unwrap();
+    let root = dir.path().join("Music");
+    std::fs::create_dir_all(root.join(".stfolder")).unwrap();
+    let at = root.to_str().unwrap().to_owned();
+    let ask = |lang| engine.syncthing_folder(at.clone(), StorageMode::Files, lang);
+    let bare = ask(Lang::En).unwrap();
+    assert!(bare.is_syncthing && bare.rules.is_empty() && bare.problems.is_empty());
+
+    std::fs::write(root.join(".stignore"), "!/Keep\n*.tmp\n[a-\n").unwrap();
+    let (en, ar) = (ask(Lang::En).unwrap(), ask(Lang::Ar).unwrap());
+    assert_eq!((2, 1), (en.rules.len(), en.problems.len()));
+    let (p, words) = (&en.problems[0], &ar.problems[0].words);
+    assert_eq!(
+        (".stignore", 3, "[a-", false),
+        (p.file.as_str(), p.line, p.text.as_str(), p.carried)
+    );
+    assert_eq!(
+        ("syncthing.bad_pattern", "syncthing.bad_pattern"),
+        (p.words.key.as_str(), words.key.as_str())
+    );
+    assert_ne!(p.words.text, words.text, "worded in each language");
+
+    let mut taken = pair(&at, StorageMode::Files);
+    taken.route = wasl_core::Route::Devices;
+    taken.ordered_rules = Some(en.rules.clone());
+    let mut bad = taken.clone();
+    bad.ordered_rules = Some(vec!["![a-".into(), "*".into()]);
+    let e = engine.create_pair(bad).unwrap_err();
+    assert!(e.to_string().contains("![a-"), "{e}");
+    engine.create_pair(taken).unwrap();
+    assert_eq!(
+        Some(en.rules),
+        engine.pair("p".into()).unwrap().unwrap().ordered_rules
+    );
+    let e = engine.preview("p".into()).await.unwrap_err();
+    assert!(e.to_string().contains("Device sync is off"), "{e}");
+    let e = engine.preview_typed("p".into(), Lang::Ar).await.unwrap_err();
+    let PreviewError::Refused { words } = e else {
+        panic!("{e}");
+    };
+    assert_eq!("refused.devices_off", words.key);
+    assert!(words.text.contains("متوقفة"), "{}", words.text);
+
+    std::fs::create_dir_all(dir.path().join("Plain")).unwrap();
+    let plain = dir.path().join("Plain").to_str().unwrap().to_owned();
+    assert!(
+        !engine
+            .syncthing_folder(plain, StorageMode::Files, Lang::En)
+            .unwrap()
+            .is_syncthing
+    );
+    let gone = dir.path().join("Gone").to_str().unwrap().to_owned();
+    assert!(
+        engine
+            .syncthing_folder(gone, StorageMode::Files, Lang::En)
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn creating_a_pair_checks_the_pair_rules_and_holds_it_for_its_preview() {
     let server = mock_drive("x").await;
@@ -443,6 +541,80 @@ async fn the_typed_pair_methods_word_a_refusal_in_the_language_asked_for() {
         .delete_pair_typed("q".into(), wasl_proto::Lang::En)
         .unwrap();
     assert!(engine.pair("q".into()).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn drive_is_added_to_a_folder_that_syncs_with_devices_only() {
+    let server = mock_drive("x").await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = WaslEngine::new(
+        init(dir.path(), &server),
+        Arc::new(Tokens { asked: Mutex::new(0) }),
+        Arc::new(Device { saf: None }),
+        None,
+    )
+    .unwrap();
+    let root = dir.path().join("pair");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut p = pair(root.to_str().unwrap(), StorageMode::Files);
+    let drive = wasl_mobile::DriveSide {
+        account_id: p.account_id.take().unwrap(),
+        folder_id: p.drive_folder_id.take().unwrap(),
+        drive_id: None,
+        remote_path: "My Drive/Photos".into(),
+        vault_id: None,
+    };
+    p.route = wasl_core::Route::Devices;
+    engine.create_pair(p.clone()).unwrap();
+    engine.can_add_drive(p.id.clone(), wasl_proto::Lang::En).unwrap();
+
+    // Asked before a new folder is made inside another folder's Drive folder: refused, in the
+    // language asked for, and nothing is added. My Drive itself is no such place.
+    let mut other = pair(dir.path().join("other").to_str().unwrap(), StorageMode::Files);
+    std::fs::create_dir_all(&other.local_root).unwrap();
+    other.id = "other".into();
+    other.name = "Papers".into();
+    engine.create_pair(other).unwrap();
+    let inside = engine
+        .can_add_drive_in(p.id.clone(), drive.clone(), wasl_proto::Lang::Ar)
+        .await;
+    let Err(wasl_mobile::PairRuleError::Refused { words }) = inside else {
+        panic!("{inside:?}");
+    };
+    assert_eq!("pair.drive_overlaps", words.key);
+    assert!(words.text.contains("Papers"), "{}", words.text);
+    assert!(words.text.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)));
+    let top = wasl_mobile::DriveSide {
+        folder_id: "root".into(),
+        remote_path: "My Drive".into(),
+        ..drive.clone()
+    };
+    engine
+        .can_add_drive_in(p.id.clone(), top.clone(), wasl_proto::Lang::En)
+        .await
+        .unwrap();
+    assert_eq!(None, engine.pair(p.id.clone()).unwrap().unwrap().drive_folder_id);
+    engine
+        .delete_pair_typed("other".into(), wasl_proto::Lang::En)
+        .unwrap();
+    let added = engine
+        .add_drive(p.id.clone(), drive.clone(), wasl_proto::Lang::En)
+        .await
+        .unwrap();
+    assert_eq!(Some(drive.folder_id.clone()), added.drive_folder_id);
+    assert!(added.status.hold_for_preview);
+    let asked = engine
+        .can_add_drive_in(p.id.clone(), top, wasl_proto::Lang::En)
+        .await;
+    assert!(
+        matches!(&asked, Err(wasl_mobile::PairRuleError::Refused { words }) if words.key == "pair.has_drive"),
+        "{asked:?}"
+    );
+    let again = engine.add_drive(p.id, drive, wasl_proto::Lang::Ar).await;
+    let Err(wasl_mobile::PairRuleError::Refused { words }) = again else {
+        panic!("{again:?}");
+    };
+    assert_eq!("pair.has_drive", words.key);
 }
 
 #[tokio::test]
@@ -728,4 +900,107 @@ mod saf {
             "staging is cleaned up"
         );
     }
+}
+
+/// Five failed runs of one folder, the newest first in the list, and what is left in their causes.
+fn failed_runs(store: &wasl_store::Store, pair: &str) {
+    use wasl_proto::ErrorKind as K;
+    let cause = "refused at C:\\Users\\sam\\Private\\tax.pdf for me@example.com, \
+                 Authorization: Bearer ya29.a0AfH6SMBsecret";
+    for (n, kind) in [
+        None,
+        Some(K::Quota),
+        Some(K::Network),
+        Some(K::Network),
+        Some(K::Network),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (id, at) = (format!("r{n}"), 1_000 * (n as i64 + 1));
+        store.start_run(&id, pair, "manual", at).unwrap();
+        let stats = wasl_store::RunStats::default();
+        store
+            .finish_run_with_kind(
+                &id,
+                wasl_core::RunStatus::Failed,
+                &stats,
+                Some(cause),
+                kind,
+                at + 1,
+            )
+            .unwrap();
+    }
+}
+
+fn clean(words: &wasl_proto::Rendered) {
+    let all = format!("{words:?}");
+    for secret in ["ya29", "me@example.com", "Private"] {
+        assert!(!all.contains(secret), "{secret} in {all}");
+    }
+    assert!(words.details.is_some(), "{all}");
+}
+
+fn arabic(text: &str) -> bool {
+    text.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c))
+}
+
+/// The run list, one run and a run's log carry the catalogue's words, for the runs the folder's
+/// status no longer lists too.
+#[tokio::test]
+async fn every_run_and_its_log_carry_their_words() {
+    let server = mock_drive("x").await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut store = wasl_store::Store::open(dir.path().join("wasl.db")).unwrap();
+        store
+            .create_pair(&pair(dir.path().to_str().unwrap(), StorageMode::Files))
+            .unwrap();
+        failed_runs(&store, "p");
+        let line = |action: &str, message: &str| wasl_store::RunEvent {
+            at: 1,
+            level: wasl_store::EventLevel::Warn,
+            action: action.into(),
+            key: Some("a/b.txt".into()),
+            message: message.into(),
+            detail: None,
+            bytes: 0,
+            words: None,
+            from_device: None,
+            moved_from: None,
+        };
+        let gone = line("FILE_GONE", "b.txt was moved");
+        store
+            .append_events("r0", &[gone, line("UPLOAD", "Uploaded (new here)")])
+            .unwrap();
+    }
+    let engine = WaslEngine::new(
+        init(dir.path(), &server),
+        Arc::new(Tokens { asked: Mutex::new(0) }),
+        Arc::new(Device { saf: None }),
+        None,
+    )
+    .unwrap();
+    let runs = engine.runs(Some("p".into()), 10).unwrap();
+    assert_eq!(5, runs.len());
+    let quota = &runs[3];
+    let words = quota.words.clone().unwrap();
+    assert_eq!("error.quota", words.key);
+    clean(&words);
+    let ar = wasl_mobile::words_in(words.clone(), Lang::Ar);
+    assert!(
+        !arabic(&words.text) && arabic(&ar.text),
+        "{} {}",
+        words.text,
+        ar.text
+    );
+    clean(&ar);
+    assert_eq!(quota, &engine.run(quota.id.clone()).unwrap().unwrap());
+    let unknown = engine.run("r0".into()).unwrap().unwrap().words.unwrap();
+    assert_eq!(wasl_proto::words::FALLBACK, unknown.key);
+    assert_eq!(None, engine.run("none".into()).unwrap());
+
+    let log = engine.run_events("r0".into()).unwrap();
+    assert_eq!("error.file_gone", log[0].words.as_ref().unwrap().key);
+    assert_eq!(None, log[1].words, "a routine line has none");
 }

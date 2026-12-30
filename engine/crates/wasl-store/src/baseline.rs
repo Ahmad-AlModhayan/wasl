@@ -1,11 +1,13 @@
 //! The per-file sync baseline, one row per side.
 
 use crate::{Result, SIDE_DRIVE, SIDE_LOCAL, Store, StoreError, to_i64, to_u64};
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use std::collections::BTreeMap;
 use wasl_core::BaselineEntry;
 
 const NS_PER_MS: i64 = 1_000_000;
+
+pub use wasl_core::nway::RACY_MS;
 
 impl Store {
     /// The baseline of a pair, by key.
@@ -84,6 +86,36 @@ impl Store {
         Ok(())
     }
 
+    /// [`Store::put_baseline`] for a file that took the place of the ones `over` has, which nothing is
+    /// recorded about any more: in one step, or a stop between the two would leave one file two records.
+    pub fn put_baseline_over(&mut self, pair_id: &str, entry: &BaselineEntry, over: &[String]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for key in over {
+            tx.execute(
+                "DELETE FROM file_state WHERE pair_id = ?1 AND key = ?2",
+                params![pair_id, key],
+            )?;
+        }
+        put(&tx, pair_id, entry)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether the local row of `key` was written so soon after the file was modified that a
+    /// later edit could carry the same time (git's racy-clean rule).
+    pub fn baseline_was_racy(&self, pair_id: &str, key: &str) -> Result<bool> {
+        let racy = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(mtime_ns % ?4 != 0, 0) FROM file_state
+                 WHERE pair_id = ?1 AND key = ?2 AND side = ?3",
+                params![pair_id, key, SIDE_LOCAL, NS_PER_MS],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(racy.unwrap_or(false))
+    }
+
     /// Records several keys in one transaction (for bookkeeping-only plans).
     pub fn put_baselines<'a>(
         &mut self,
@@ -95,6 +127,39 @@ impl Store {
             put(&tx, pair_id, e)?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Notes that Drive no longer has `key`, before it is deleted here: should the row outlive the
+    /// deletion, whatever Drive has there later is new, and what is missing here was not deleted by a
+    /// person. A file keeps its Drive id, so that Drive can still be asked about it. `at` (now) takes the
+    /// place of the time Drive had for it, below zero to tell it from one: [`marked_at`].
+    pub fn mark_gone_on_drive(&self, pair_id: &str, key: &str, at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE file_state SET md5 = NULL, drive_version = NULL,
+                 drive_id = CASE WHEN is_dir THEN NULL ELSE drive_id END,
+                 mtime_ns = CASE WHEN is_dir THEN mtime_ns ELSE ?4 END
+             WHERE pair_id = ?1 AND key = ?2 AND side = ?3",
+            params![pair_id, key, SIDE_DRIVE, to_ns(-at)?],
+        )?;
+        Ok(())
+    }
+
+    /// Takes [`Store::mark_gone_on_drive`] back: `was` is the row from before it.
+    pub fn unmark_gone_on_drive(&self, pair_id: &str, was: &BaselineEntry) -> Result<()> {
+        self.conn.execute(
+            "UPDATE file_state SET md5 = ?4, drive_version = ?5, drive_id = ?6, mtime_ns = ?7
+             WHERE pair_id = ?1 AND key = ?2 AND side = ?3",
+            params![
+                pair_id,
+                was.key,
+                SIDE_DRIVE,
+                was.remote_md5,
+                was.remote_version,
+                was.remote_id,
+                was.remote_mtime.map(to_ns).transpose()?,
+            ],
+        )?;
         Ok(())
     }
 
@@ -118,7 +183,16 @@ impl Store {
     }
 }
 
+/// When [`Store::mark_gone_on_drive`] marked this row; `None` when an earlier version of Wasl did, which
+/// didn't note it.
+pub fn marked_at(marked: &BaselineEntry) -> Option<i64> {
+    marked.remote_mtime.filter(|t| *t < 0).map(|t| -t)
+}
+
 fn put(tx: &Transaction<'_>, pair_id: &str, e: &BaselineEntry) -> Result<()> {
+    // It is on Drive (again): that a person agreed to delete it before says nothing about this one.
+    tx.prepare_cached("UPDATE device_index SET asked = 0 WHERE pair_id = ?1 AND key = ?2 AND asked = 1")?
+        .execute(params![pair_id, e.key])?;
     tx.execute(
         "INSERT OR REPLACE INTO file_state
             (pair_id, key, side, is_dir, size, mtime_ns, md5, local_name, export_mime)
@@ -129,7 +203,7 @@ fn put(tx: &Transaction<'_>, pair_id: &str, e: &BaselineEntry) -> Result<()> {
             SIDE_LOCAL,
             e.is_dir,
             to_i64(e.local_size),
-            to_ns(e.local_mtime)?,
+            local_ns(e.local_mtime)?,
             e.local_hash,
             e.local_rel,
             e.export_mime,
@@ -185,4 +259,19 @@ fn empty_entry(key: &str, is_dir: bool) -> BaselineEntry {
 
 fn to_ns(ms: i64) -> Result<i64> {
     ms.checked_mul(NS_PER_MS).ok_or(StoreError::TimeOutOfRange(ms))
+}
+
+/// The time a local row holds: the file's, with one spare nanosecond when the row is written
+/// within [`RACY_MS`] of it ([`Store::baseline_was_racy`]). Every reader divides back to
+/// milliseconds, so only that question sees the mark.
+fn local_ns(mtime: i64) -> Result<i64> {
+    let ns = to_ns(mtime)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    Ok(if ns > 0 && mtime > now - RACY_MS {
+        ns.saturating_add(1)
+    } else {
+        ns
+    })
 }

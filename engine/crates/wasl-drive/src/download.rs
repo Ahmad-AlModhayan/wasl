@@ -152,7 +152,7 @@ impl DriveClient {
             self.timed(self.read_range_once(&tok, &url, offset, &mut *into))
                 .await
         });
-        match first {
+        let read = match first {
             // As in `download_flagged`: the owner's own flagged file is still served.
             Err(e) if e.is_flagged_abusive() => {
                 let url = self.url(
@@ -169,7 +169,9 @@ impl DriveClient {
                 })
             }
             other => other,
-        }
+        }?;
+        self.cfg.download_limiter.acquire(read).await;
+        Ok(read)
     }
 
     async fn read_range_once(&self, token: &str, url: &Url, offset: u64, into: &mut [u8]) -> Result<usize> {
@@ -306,7 +308,7 @@ impl DriveClient {
                     file_name(dest)
                 )));
             }
-            self.cfg.limiter.acquire(chunk.len()).await;
+            self.cfg.download_limiter.acquire(chunk.len()).await;
             file.write_all(&chunk).await.map_err(write_err)?;
             done += chunk.len() as u64;
             if done - last_report >= REPORT_EVERY {

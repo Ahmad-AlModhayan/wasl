@@ -10,9 +10,16 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+mod drive;
+mod offers;
+mod run;
+
+pub use drive::DriveSide;
+pub use run::{DEVICES_OFF, DRIVE_STARTS_NEXT, PairRun};
+
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use wasl_core::Route;
+use wasl_core::{FindBy, Reach, Route};
 use wasl_engine::{Engine, EngineError, Guarded};
 use wasl_proto::words::{self, Lang, Rendered, Values};
 use wasl_store::{Pair, SharedStore, Store, StoreError};
@@ -27,6 +34,10 @@ pub enum Problem {
     /// No folder on this device was chosen (neither a full path nor a folder picked with the
     /// system's folder picker).
     NoFolder,
+    /// The address typed for the pair's devices can't be one.
+    BadAddress { address: String },
+    /// The address typed for the pair's devices is on the internet, which the pair doesn't use.
+    AddressNeedsInternet { pair: String, address: String },
     /// A pair that syncs with Drive needs its account and Drive folder.
     NoDriveFolder,
     /// The folder is in or around one where Wasl keeps its own data (its database, key files,
@@ -38,27 +49,68 @@ pub enum Problem {
     /// The folder is another pair's, or in or around it: two pairs on the same files undo each
     /// other's work. `pair` is the other pair's name.
     Overlaps { folder: String, pair: String },
+    /// An ordered ignore rule can't be read. Left out silently, a `!` rule would no longer keep what
+    /// a later one leaves out.
+    BadRule { rule: String },
     /// The change points the pair at other files while it syncs: the run would write the old
     /// files' state back after the reset. `pair` is the pair's name.
     Syncing { pair: String },
     /// An agent's changes on the pair wait for review: the pair can't be removed or pointed at
     /// other files until they are accepted or reverted.
     AgentChanges,
+    /// The chosen folder can't be made; `why` is the system's reason.
+    CantUseFolder { folder: String, why: String },
+    /// The device doesn't offer the folder (any more).
+    OfferGone,
+    /// The pair named here already syncs the offered folder.
+    OfferSynced { pair: String },
+    /// The pair on the chosen folder is shared under another share: joining the offer would cut
+    /// off the devices that sync it.
+    OfferShared { pair: String },
+    /// The pair on the chosen folder syncs right now.
+    OfferSyncing { pair: String },
+    /// Drive can't be added: the pair syncs with it already.
+    HasDrive { pair: String },
+    /// Drive can't be added while the pair syncs.
+    DriveSyncing { pair: String },
+    /// Drive can't be added while an agent's changes on the pair wait for review.
+    DriveAgentChanges { pair: String },
+    /// Drive can't be added: the chosen account isn't signed in.
+    DriveSignedOut { pair: String },
+    /// Drive can't be added: the account can't open the chosen Drive folder.
+    DriveNoAccess,
+    /// The chosen Drive folder is another pair's, or in or around it. `folder` is its path on Drive,
+    /// `pair` the other pair's name.
+    DriveOverlaps { folder: String, pair: String },
 }
 
 impl Problem {
-    /// The catalogue entry that words it (`pair.*`, `docs/STATUS_WORDS.md`): stable, for scripts
+    /// The catalogue entry that words it (`pair.*` or `refused.*`, `docs/STATUS_WORDS.md`): stable, for scripts
     /// and agents.
     pub fn key(&self) -> &'static str {
         match self {
             Problem::InvalidId => "pair.invalid_id",
             Problem::NoFolder => "pair.no_folder",
             Problem::NoDriveFolder => "pair.no_drive_folder",
+            Problem::BadAddress { .. } => "pair.bad_address",
+            Problem::AddressNeedsInternet { .. } => "pair.address_needs_internet",
             Problem::OwnData { .. } => "pair.own_data",
             Problem::AroundView { .. } => "pair.around_view",
             Problem::Overlaps { .. } => "pair.overlaps",
+            Problem::BadRule { .. } => "pair.bad_rule",
             Problem::Syncing { .. } => "pair.syncing",
             Problem::AgentChanges => "pair.agent_changes",
+            Problem::OfferGone => "refused.offer_gone",
+            Problem::CantUseFolder { .. } => "refused.cant_use_folder",
+            Problem::OfferSynced { .. } => "pair.offer_synced",
+            Problem::OfferShared { .. } => "refused.already_shared",
+            Problem::OfferSyncing { .. } => "pair.offer_syncing",
+            Problem::HasDrive { .. } => "pair.has_drive",
+            Problem::DriveSyncing { .. } => "pair.drive_syncing",
+            Problem::DriveAgentChanges { .. } => "pair.drive_agent_changes",
+            Problem::DriveSignedOut { .. } => "pair.drive_signed_out",
+            Problem::DriveNoAccess => "pair.drive_no_access",
+            Problem::DriveOverlaps { .. } => "pair.drive_overlaps",
         }
     }
 
@@ -66,19 +118,39 @@ impl Problem {
     /// and the pair or view in the way.
     pub fn values(&self) -> Values {
         match self {
-            Problem::InvalidId | Problem::NoFolder | Problem::NoDriveFolder | Problem::AgentChanges => {
-                Values::default()
-            }
+            Problem::InvalidId
+            | Problem::NoFolder
+            | Problem::NoDriveFolder
+            | Problem::AgentChanges
+            | Problem::OfferGone
+            | Problem::DriveNoAccess
+            | Problem::OfferShared { .. } => Values::default(),
+            Problem::BadAddress { address } => Values::default().device(address),
+            Problem::AddressNeedsInternet { pair, address } => Values::default().folder(pair).device(address),
+            Problem::CantUseFolder { folder, .. } => Values::default().folder(folder),
             Problem::OwnData { folder, .. } => Values::default().folder(folder),
             Problem::AroundView { folder, view } => Values::default().folder(folder).other(view),
-            Problem::Overlaps { folder, pair } => Values::default().folder(folder).other(pair),
-            Problem::Syncing { pair } => Values::default().folder(pair),
+            Problem::Overlaps { folder, pair } | Problem::DriveOverlaps { folder, pair } => {
+                Values::default().folder(folder).other(pair)
+            }
+            Problem::BadRule { rule } => Values::default().other(rule),
+            Problem::Syncing { pair }
+            | Problem::OfferSynced { pair }
+            | Problem::OfferSyncing { pair }
+            | Problem::HasDrive { pair }
+            | Problem::DriveSyncing { pair }
+            | Problem::DriveAgentChanges { pair }
+            | Problem::DriveSignedOut { pair } => Values::default().folder(pair),
         }
     }
 
     /// The refusal for a person in `lang`: the key, the sentence, the values and the fix.
     pub fn words(&self, lang: Lang) -> Rendered {
-        words::render(self.key(), &self.values(), lang, None, &[], &mut |_| {})
+        let details = match self {
+            Problem::CantUseFolder { why, .. } => Some(why.as_str()),
+            _ => None,
+        };
+        words::render(self.key(), &self.values(), lang, details, &[], &mut |_| {})
     }
 }
 
@@ -176,10 +248,32 @@ impl Pairs {
     /// a new pair, and the pair's status stays the engine's. Another folder, Drive folder or vault
     /// starts the pair over and holds it for its preview; that is refused while the pair syncs
     /// and while an agent's changes on it wait (`Engine::update_pair`). A pair on a new vault's
-    /// folder is linked first, as when it is created. Returns whether the pair moved.
-    pub async fn update(&self, engine: &Engine, mut pair: Pair) -> Result<bool, PairError> {
+    /// folder is linked first, as when it is created. Moved to another folder on this device it
+    /// leaves the ordered rules of the old one behind, unless the save brings others or the new
+    /// folder's `.stignore` says the same ones; hidden files, which came with those rules, then stay out
+    /// too. Returns whether the pair moved.
+    pub async fn update(&self, engine: &Engine, pair: Pair) -> Result<bool, PairError> {
+        self.save(engine, pair, false).await
+    }
+
+    /// [`Pairs::update`] for an app that names the ordered rules on purpose: they are saved as given,
+    /// also for a pair that moves and when they are the ones it had.
+    pub async fn update_with_rules(&self, engine: &Engine, pair: Pair) -> Result<bool, PairError> {
+        self.save(engine, pair, true).await
+    }
+
+    async fn save(&self, engine: &Engine, mut pair: Pair, brings_rules: bool) -> Result<bool, PairError> {
         self.check(&pair)?;
         let before = self.store.lock().get_pair(&pair.id)?;
+        if !brings_rules
+            && let Some(b) = &before
+            && rules_stay_behind(engine, b, &pair)
+        {
+            pair.ordered_rules = Some(Vec::new());
+            // The takeover that brought the rules turned this on, for that folder. In another one it would
+            // send files like `.env` out unseen. Turned on with this very save, it is the person's choice.
+            pair.sync_hidden &= !b.sync_hidden;
+        }
         let moved = before.as_ref().is_none_or(|b| {
             (&b.account_id, &b.drive_folder_id, &b.drive_id, &b.vault_id)
                 != (
@@ -197,7 +291,7 @@ impl Pairs {
             return Err(Problem::AgentChanges.into());
         }
         if moved {
-            if engine.is_running(&pair.id) {
+            if engine.is_syncing(&pair.id) {
                 return Err(Problem::Syncing { pair: pair.name }.into());
             }
             self.env.link_vault(&mut pair).await.map_err(PairError::Vault)?;
@@ -223,6 +317,20 @@ impl Pairs {
     }
 }
 
+/// Whether the pair moves to another folder on this device with nothing but its old folder's ordered
+/// rules. They were read in that folder, and no app shows them: taken along, they would leave files of
+/// the new one out unseen. An app that saves the whole pair sends the stored rules back with it, so
+/// the same ones count as brought only where the new folder has them. The moved pair waits for its
+/// preview, which shows what syncs now.
+fn rules_stay_behind(engine: &Engine, before: &Pair, after: &Pair) -> bool {
+    let Some(old) = before.ordered_rules.as_ref().filter(|r| !r.is_empty()) else {
+        return false;
+    };
+    comparable(&before.local_root) != comparable(&after.local_root)
+        && after.ordered_rules.as_ref().is_none_or(|r| r == old)
+        && engine.rules_there(after).as_ref() != Some(old)
+}
+
 /// The rules that don't read the store: the ID, the folder, the Drive folder, Wasl's own data.
 fn check_without_store(pair: &Pair, own_dirs: &[PathBuf]) -> Result<(), Problem> {
     if pair.id.is_empty() || pair.id.contains(['/', '\\', ':']) || pair.id == "." || pair.id == ".." {
@@ -231,9 +339,28 @@ fn check_without_store(pair: &Pair, own_dirs: &[PathBuf]) -> Result<(), Problem>
     let Some(root) = comparable(&pair.local_root) else {
         return Err(Problem::NoFolder);
     };
-    let has_drive = !pair.drive_folder_id.as_deref().unwrap_or("").is_empty() && pair.account_id.is_some();
-    if pair.route != Route::Devices && !has_drive {
+    if pair.route != Route::Devices && !has_drive(pair) {
         return Err(Problem::NoDriveFolder);
+    }
+    if let FindBy::Address { address } = &pair.find_by {
+        if pair.find_by.socket_addr(wasl_devices::DEFAULT_PORT).is_none() {
+            return Err(Problem::BadAddress {
+                address: address.clone(),
+            });
+        }
+        if pair.reach == Reach::Lan && wasl_net::nets::may_leave_home(&pair.find_by) {
+            return Err(Problem::AddressNeedsInternet {
+                pair: pair.name.clone(),
+                address: address.clone(),
+            });
+        }
+    }
+    let rules = pair.ordered_rules.iter().flatten();
+    if let Some(rule) = rules
+        .into_iter()
+        .find(|r| wasl_ignore::ordered::check_rule(r).is_err())
+    {
+        return Err(Problem::BadRule { rule: rule.clone() });
     }
     for own in own_dirs {
         for own_form in forms(own) {
@@ -248,6 +375,11 @@ fn check_without_store(pair: &Pair, own_dirs: &[PathBuf]) -> Result<(), Problem>
         }
     }
     Ok(())
+}
+
+/// Whether the pair names the account and folder it needs to sync with Drive.
+fn has_drive(pair: &Pair) -> bool {
+    !pair.drive_folder_id.as_deref().unwrap_or("").is_empty() && pair.account_id.is_some()
 }
 
 /// The rules that read the store: no view and no other pair in or around the folder. Run on the

@@ -3,6 +3,10 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+// First, so that its macros stand in for std's in every module below.
+#[macro_use]
+mod print;
+
 mod agent;
 mod cmd;
 mod oplog;
@@ -13,12 +17,23 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::process::ExitCode;
 use wasl_cli::{i18n, t};
 
+/// The codes of `cmd`, for scripts.
+const EXIT_CODES: &str = "Exit codes:
+  0  done
+  1  something went wrong
+  2  the command was not understood, or asks for something Wasl can't do
+  3  Wasl is not running
+  4  what you named was not found
+  5  a sign-in is needed
+  6  something needs you (wasl problems)";
+
 #[derive(Parser, Debug)]
 #[command(
     name = "wasl",
-    version,
-    about = "Wasl: sync folders on this computer with Google Drive",
+    version = concat!(env!("CARGO_PKG_VERSION"), " (the sync engine; the Wasl apps have a version of their own)"),
+    about = "Wasl: sync folders between your devices and with Google Drive",
     long_about = None,
+    after_help = EXIT_CODES,
 )]
 pub struct Cli {
     /// With an error, also print its Details: the cause, with tokens and account IDs left out.
@@ -36,6 +51,9 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Versions, folder states and the log, to copy into a report. Holds no file names, contents,
+    /// addresses or tokens, and sends nothing.
+    Diagnostics,
     /// Syncs one folder pair now, or all of them.
     ///
     /// Without --wait, returns once the run has started (or as soon as it ended, when that is
@@ -73,7 +91,7 @@ pub enum Cmd {
         /// Only this pair.
         pair: Option<String>,
         /// How many runs to show.
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
         limit: u32,
         /// One run, by its ID or the start of it (4+ characters): how it ended and which files it
         /// left out, and what to do about each.
@@ -82,12 +100,13 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// What needs you: conflicts, failed or stopped pairs, accounts to sign in again.
+    /// What needs you: conflicts, failed or stopped pairs, accounts to sign in again, new devices to
+    /// keep.
     Problems {
         #[arg(long)]
         json: bool,
     },
-    /// The recycle bin: files Wasl deleted or replaced, kept 30 days.
+    /// The recycle bin: files Wasl deleted or replaced, kept 30 days unless changed.
     #[command(subcommand)]
     Bin(BinCmd),
     /// Starts, stops or checks the wasld daemon.
@@ -108,14 +127,14 @@ pub enum Cmd {
     #[command(subcommand)]
     View(ViewCmd),
     /// What AI agents changed in your synced folders: held on this computer until you accept or
-    /// revert it (docs/AGENT_CHANGES.md).
+    /// revert it.
     #[command(subcommand)]
     Agent(AgentCmd),
-    /// The op-log: every actor's changesets, read-only (docs/adr/0002-one-op-log.md). Accepting
-    /// stays in the Wasl window.
+    /// The op-log: every actor's changesets, read-only. Accepting stays in the Wasl window.
     #[command(subcommand)]
     Oplog(OplogCmd),
     /// Files on demand: see `wasl view pin`.
+    #[command(hide = true)]
     Pin {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
         args: Vec<String>,
@@ -139,14 +158,25 @@ pub enum PairCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Pairs a folder on this computer with a Drive folder.
+    /// Adds a folder to sync: with a Drive folder, with your other devices, or both.
+    ///
+    /// Example: wasl pair add ~/Notes --all-devices
     Add {
         /// The folder on this computer.
         local_folder: String,
         /// The Drive folder, e.g. "My Drive/Photos" (a path without "My Drive/" is taken under it).
-        drive_path: String,
-        /// The Google account (email). Needed only when more than one is signed in.
+        /// Leave it out to sync with your devices only, with --with or --all-devices; no account
+        /// is needed then.
+        #[arg(required_unless_present_any = ["with", "all_devices"])]
+        drive_path: Option<String>,
+        /// A device to share the folder with and offer it to (ID or name); repeat for more.
+        #[arg(long = "with", value_name = "DEVICE", conflicts_with = "all_devices")]
+        with: Vec<String>,
+        /// Share with all your devices, now and later, and offer it to them.
         #[arg(long)]
+        all_devices: bool,
+        /// The Google account (email). Needed only when more than one is signed in.
+        #[arg(long, requires = "drive_path")]
         account: Option<String>,
         /// The pair's name. Defaults to the folder's name.
         #[arg(long)]
@@ -155,7 +185,7 @@ pub enum PairCmd {
         #[arg(long, value_enum, default_value_t = Method::TwoWay)]
         method: Method,
         /// Create the Drive folder when it does not exist yet.
-        #[arg(long)]
+        #[arg(long, requires = "drive_path")]
         create_drive_folder: bool,
         /// Leave out what the folder's .gitignore files leave out of git.
         #[arg(long)]
@@ -167,6 +197,21 @@ pub enum PairCmd {
         /// Sync hidden files and folders too (names starting with a dot, such as .github).
         #[arg(long)]
         hidden: bool,
+    },
+    /// Also syncs a folder with Google Drive, when it syncs with your devices only. Your devices go
+    /// on syncing; the Drive side waits until you start it from its preview.
+    ///
+    /// Example: wasl pair add-drive Notes "My Drive/Notes" --create-drive-folder
+    AddDrive {
+        pair: String,
+        /// The Drive folder, e.g. "My Drive/Photos" (a path without "My Drive/" is taken under it).
+        drive_path: String,
+        /// The Google account (email). Needed only when more than one is signed in.
+        #[arg(long)]
+        account: Option<String>,
+        /// Create the Drive folder when it does not exist yet.
+        #[arg(long)]
+        create_drive_folder: bool,
     },
     /// Removes a folder pair. Files on both sides are not touched.
     Remove {
@@ -221,7 +266,7 @@ pub enum OplogCmd {
         #[arg(long)]
         pair: Option<String>,
         /// How many to show, the newest (at most 1000).
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
         limit: u32,
         /// The read format of ADR-0002, with a version field.
         #[arg(long)]
@@ -347,6 +392,21 @@ pub enum DeviceCmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Shows the name this computer goes by on your other devices, or changes it.
+    ///
+    /// Example: wasl device name "Study PC"
+    Name {
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Shows the port other devices reach this computer on, or chooses one ("default" for the
+    /// usual one). A new port is used from Wasl's next start.
+    Port {
+        port: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Connects to one of your devices at an address (host:port), e.g. over Tailscale.
     Connect { address: String },
     /// Adds a new device: shows a code to enter on it (both must be on the same network).
@@ -400,7 +460,7 @@ pub enum DeviceCmd {
         #[arg(long)]
         from: Option<String>,
     },
-    /// Keeps a device another of your devices added: it gets the folders shared with all your
+    /// Keeps a device another of your devices added: it is offered the folders shared with all your
     /// devices here.
     Keep {
         /// The device ID (WASL-…) or name.
@@ -519,8 +579,7 @@ pub enum VaultCmd {
     },
     /// Copies a vault of an older format (v1 or 2.0) into a new vault of the current format
     /// (2.1) in a new or empty Drive folder, with the same passphrase. The old vault and its pairs
-    /// stay as they are; move them over afterwards (docs/ENCRYPTION.md §11.12). Run it again to
-    /// finish an interrupted copy.
+    /// stay as they are; move them over afterwards. Run it again to finish an interrupted copy.
     Upgrade {
         /// The vault's id, id prefix (4+ characters) or name. It must be unlocked here.
         vault: String,
@@ -604,6 +663,9 @@ pub enum BinCmd {
     List {
         /// Only this pair.
         pair: Option<String>,
+        /// Only the newest so many files. All of them when left out.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        limit: Option<u32>,
         #[arg(long)]
         json: bool,
     },

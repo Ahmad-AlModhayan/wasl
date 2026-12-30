@@ -36,6 +36,9 @@ fn ev(at: i64, level: EventLevel, action: &str, key: &str) -> RunEvent {
         message: format!("{action} {key}"),
         detail: None,
         bytes: 0,
+        words: None,
+        from_device: None,
+        moved_from: None,
     }
 }
 
@@ -175,6 +178,8 @@ fn a_resolved_conflict_can_be_undone() {
         message: "m".into(),
         resolved: false,
         resolved_at: None,
+        between_devices: false,
+        other_device: None,
     };
     s.add_conflict(&c).unwrap();
     s.resolve_conflict("c", 5).unwrap();

@@ -8,8 +8,10 @@
 //! operations, which the joiner adopts.
 //!
 //! The joiner's key in the pairing messages must be the key it proved in the TLS handshake, so a
-//! relay in the middle cannot pair its own key. One code, one attempt: the first connection uses
-//! the invitation up, whatever happens next.
+//! relay in the middle cannot pair its own key. One code, one non-removed attempt: the first
+//! non-removed connection uses the invitation up, whatever happens next. A device the group
+//! removed gets at most one separate proof check per invitation (burning the code if its proof
+//! fails, or keeping it open if its proof checks out).
 
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -19,14 +21,18 @@ use std::time::Duration;
 
 use crate::status::{PairingStage, PairingStatus};
 use async_trait::async_trait;
+use futures_util::StreamExt as _;
 use wasl_net::pairing::{Invitation, JoinCode, PairingCode, Session, ShortCode, State};
 use wasl_net::{
     DeviceId, Endpoint, IndexPage, PairReply, PairRound, PeerError, PeerLink, PeerResult, PeerService,
     ShareId, Trust,
 };
 
-use crate::devices::{Devices, clean_name};
-use wasl_proto::{DeviceNeedsUpdate, Lang, UpdateSide};
+use crate::devices::{Devices, clean_name, one_after_another};
+use wasl_core::FindBy;
+use wasl_net::pairing::MAX_ADDRS;
+use wasl_proto::words::{Rendered, Values, render};
+use wasl_proto::{Lang, UpdateSide};
 
 /// How often the joiner asks the inviter for news.
 const POLL: Duration = Duration::from_millis(300);
@@ -37,7 +43,6 @@ const CANDIDATE_WAIT: Duration = Duration::from_secs(15);
 
 /// The catalogue words of a pairing failure, in English: what `PairingStatus::message` carries.
 fn words_en(key: &str) -> String {
-    use wasl_proto::words::{Lang, Values, render};
     render(key, &Values::default(), Lang::En, None, &[], &mut |_| {}).text
 }
 
@@ -47,9 +52,8 @@ enum Stop {
     Cancelled,
     /// Ended with the catalogue entry `key`.
     Failed(&'static str),
-    /// A device answered but one of the two is too old for the other (the same typed refusal a
-    /// connection gets, `device.this_needs_update` or `device.peer_needs_update`).
-    Update(Box<DeviceNeedsUpdate>),
+    /// A device answered but one of the two is too old for the other.
+    Update(UpdateSide),
 }
 
 fn now() -> u64 {
@@ -71,13 +75,42 @@ fn idle() -> PairingStatus {
         confirmed_here: false,
         message: None,
         failure: None,
+        find_by: FindBy::Automatic,
     }
 }
+
+/// Why no pairing code was made: a catalogue entry (`pair.*`) and its values. Its `Display` is the
+/// English.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotInvited {
+    pub key: &'static str,
+    pub values: Box<Values>,
+}
+
+impl NotInvited {
+    fn new(key: &'static str) -> Self {
+        Self {
+            key,
+            values: Box::default(),
+        }
+    }
+
+    pub fn words(&self, lang: Lang) -> Rendered {
+        render(self.key, &self.values, lang, None, &[], &mut |_| {})
+    }
+}
+
+impl std::fmt::Display for NotInvited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.words(Lang::En).text)
+    }
+}
+
+impl std::error::Error for NotInvited {}
 
 /// The one pairing this daemon runs at a time, and what the screens show about it.
 pub struct Pairing {
     devices: Arc<Devices>,
-    device_name: String,
     status: Arc<Mutex<PairingStatus>>,
     /// The inviter's or joiner's session.
     session: Arc<Mutex<Option<Session>>>,
@@ -86,19 +119,18 @@ pub struct Pairing {
     on_change: Arc<dyn Fn() + Send + Sync>,
     /// Counts pairings started and cancelled, so a join task that was cancelled never touches the
     /// pairing that came after it.
-    epoch: AtomicU64,
+    epoch: Arc<AtomicU64>,
 }
 
 impl Pairing {
-    pub fn new(devices: Arc<Devices>, device_name: &str, on_change: Arc<dyn Fn() + Send + Sync>) -> Self {
+    pub fn new(devices: Arc<Devices>, on_change: Arc<dyn Fn() + Send + Sync>) -> Self {
         Self {
             devices,
-            device_name: device_name.to_owned(),
             status: Arc::new(Mutex::new(idle())),
             session: Arc::new(Mutex::new(None)),
             outbox: Arc::new(Mutex::new(Vec::new())),
             on_change,
-            epoch: AtomicU64::new(0),
+            epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -115,57 +147,90 @@ impl Pairing {
         matches!(self.status().stage, PairingStage::Waiting | PairingStage::Confirm)
     }
 
-    /// Opens an invitation: a pairing endpoint on every interface, and the code to show.
-    pub fn invite(&self) -> Result<PairingStatus, String> {
+    /// [`Pairing::invite_by`] with the way left to the devices.
+    pub fn invite(&self) -> Result<PairingStatus, NotInvited> {
+        self.invite_by(&FindBy::Automatic)
+    }
+
+    /// Opens an invitation: a pairing endpoint on every interface, and the code to show. The code
+    /// (not the 8 characters, which carry no address) holds the addresses that fit `find_by`: all
+    /// of this device's by default, at home first and then over Tailscale. Without one that fits
+    /// nothing is opened. Who is answered does not depend on it.
+    pub fn invite_by(&self, find_by: &FindBy) -> Result<PairingStatus, NotInvited> {
         if self.busy() {
-            return Err("A pairing is already open. Finish or cancel it first.".into());
+            return Err(NotInvited::new("pair.already_open"));
         }
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-        let bound = self.devices.local_addr().map_err(|e| e.to_string())?;
-        // Listening everywhere: every LAN address; listening on one address: that one.
-        let addrs = if bound.ip().is_unspecified() {
-            wasl_net::holepunch::local_addrs(bound.port(), wasl_core::Reach::Lan).lan
-        } else {
-            vec![bound]
-        };
-        if addrs.is_empty() {
-            return Err("This computer has no network address other devices could reach.".into());
-        }
-        let mut invitation = Invitation::new(self.devices.id(), addrs, now()).map_err(|e| e.to_string())?;
+        let addrs = self.devices.invite_addrs(find_by, MAX_ADDRS).map_err(|key| {
+            let mut e = NotInvited::new(key);
+            if let FindBy::Address { address } = find_by {
+                *e.values = Values::default().device(address.clone());
+            }
+            e
+        })?;
+        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut invitation =
+            Invitation::new(self.devices.id(), addrs, now()).map_err(|_| NotInvited::new("pair.other"))?;
         // The same invitation also reads as 8 characters a person can type.
         let short = invitation.enable_short_code().to_string();
         let code = invitation.code().to_qr();
         let expires_at = invitation.expires_at();
-        let host: Arc<dyn PeerService> = Arc::new(Host {
-            invitation: Mutex::new(Some(invitation)),
+        let host = Arc::new(Host {
+            state: Mutex::new(HostState {
+                invitation: Some(invitation),
+                peer: None,
+                removed_check: None,
+            }),
+            epoch,
+            current_epoch: self.epoch.clone(),
             session: self.session.clone(),
             outbox: self.outbox.clone(),
             status: self.status.clone(),
             devices: self.devices.clone(),
-            peer: Mutex::new(None),
             on_change: self.on_change.clone(),
         });
         *self.session.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.outbox.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        self.devices.open_pairing(host.clone());
-        // The code stops working at its expiry whatever else happens.
+        let service: Arc<dyn PeerService> = host.clone();
+        self.devices.open_pairing(service.clone());
+        // The code stops working at its expiry whatever else happens. It also ends when the group
+        // removes the device that came for it: its connection is closed then, so no round of its
+        // comes to say so.
         let (devices, status, change) = (self.devices.clone(), self.status.clone(), self.on_change.clone());
         let wait = Duration::from_secs(expires_at.saturating_sub(now()));
         tokio::spawn(async move {
-            tokio::time::sleep(wait).await;
-            if devices.pairing_host_is(&host) {
-                devices.close_pairing();
-                let mut st = status.lock().unwrap_or_else(|p| p.into_inner());
-                if matches!(st.stage, PairingStage::Waiting | PairingStage::Confirm) {
-                    st.stage = PairingStage::Failed;
-                    st.code = None;
-                    st.short_code = None;
-                    st.failure = Some("pair.code_expired".into());
-                    st.message = Some(words_en("pair.code_expired"));
+            let ends = tokio::time::Instant::now() + wait;
+            let key = loop {
+                let left = ends.saturating_duration_since(tokio::time::Instant::now());
+                tokio::time::sleep(left.min(POLL)).await;
+                if !devices.pairing_host_is(&service) {
+                    return;
                 }
-                drop(st);
-                change();
+                let joiner = host
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .peer
+                    .as_ref()
+                    .map(|p| p.0);
+                if joiner.is_some_and(|id| devices.group_removed(&id)) {
+                    break "pair.other";
+                }
+                if tokio::time::Instant::now() >= ends {
+                    break expired_key(true);
+                }
+            };
+            devices.close_pairing();
+            let mut st = status.lock().unwrap_or_else(|p| p.into_inner());
+            if matches!(st.stage, PairingStage::Waiting | PairingStage::Confirm) {
+                st.stage = PairingStage::Failed;
+                st.code = None;
+                st.short_code = None;
+                st.words.clear();
+                st.failure = Some(key.into());
+                st.message = Some(words_en(key));
             }
+            drop(st);
+            change();
         });
         let status = PairingStatus {
             stage: PairingStage::Waiting,
@@ -173,6 +238,7 @@ impl Pairing {
             code: Some(code),
             short_code: Some(short),
             expires_at: Some(expires_at),
+            find_by: find_by.clone(),
             ..idle()
         };
         *self.status.lock().unwrap_or_else(|p| p.into_inner()) = status.clone();
@@ -195,7 +261,7 @@ impl Pairing {
     /// discovery is blocked. They only say where to knock: the code still has to prove itself.
     pub fn join_at(self: &Arc<Self>, code: &str, hints: &[String]) -> Result<(), String> {
         if self.busy() {
-            return Err("A pairing is already open. Finish or cancel it first.".into());
+            return Err("A device is already being added. Finish or cancel that first.".into());
         }
         let hints = hints
             .iter()
@@ -247,9 +313,7 @@ impl Pairing {
             match me.run_join(plan, epoch).await {
                 Ok(()) | Err(Stop::Cancelled) => {}
                 Err(Stop::Failed(key)) if me.current(epoch) => me.fail(key),
-                Err(Stop::Update(n)) if me.current(epoch) => {
-                    me.fail_with(n.behind.key(), n.words.text.clone())
-                }
+                Err(Stop::Update(behind)) if me.current(epoch) => me.fail(update_key(behind)),
                 Err(Stop::Failed(_) | Stop::Update(_)) => {}
             }
         });
@@ -267,6 +331,21 @@ impl Pairing {
         Ok(())
     }
 
+    /// An endpoint that only dials, from the addresses this device listens on: it hears the devices
+    /// it dials and nobody else.
+    fn dialing_endpoint(&self, trust: Trust) -> Result<Endpoint, Stop> {
+        let listen = self.devices.local_addr();
+        let from = SocketAddr::new(listen.map_err(|_| Stop::Failed("pair.other"))?.ip(), 0);
+        Endpoint::bind_admitting(
+            from,
+            self.devices.key(),
+            trust,
+            Arc::new(|_| false),
+            Some(Arc::new(|_| false)),
+        )
+        .map_err(|_| Stop::Failed("pair.other"))
+    }
+
     async fn run_join(&self, plan: Plan, epoch: u64) -> Result<(), Stop> {
         match plan {
             Plan::Qr(code) => {
@@ -274,10 +353,9 @@ impl Pairing {
                 // Only the device the code names may answer.
                 let inviter = code.device_id;
                 let trust: Trust = Arc::new(move |pk| DeviceId::from_public_key(pk) == inviter);
-                let endpoint = Endpoint::bind(SocketAddr::from(([0, 0, 0, 0], 0)), self.devices.key(), trust)
-                    .map_err(|_| Stop::Failed("pair.other"))?;
+                let endpoint = self.dialing_endpoint(trust)?;
                 let result = self
-                    .try_inviter(&endpoint, &code.addrs, Some(inviter), epoch, None)
+                    .try_inviter(&endpoint, &code.addrs, Some(inviter), epoch, None, false)
                     .await;
                 endpoint.close();
                 result.map_err(|e| e.unwrap_or(Stop::Failed("pair.not_found")))
@@ -291,24 +369,21 @@ impl Pairing {
     /// invitation, and nothing the joiner sends before the inviter proves itself depends on the
     /// code.
     async fn run_short(&self, code: ShortCode, hints: Vec<SocketAddr>, epoch: u64) -> Result<(), Stop> {
-        let endpoint = Endpoint::bind(
-            SocketAddr::from(([0, 0, 0, 0], 0)),
-            self.devices.key(),
-            Arc::new(|_| true),
-        )
-        .map_err(|_| Stop::Failed("pair.other"))?;
+        let endpoint = self.dialing_endpoint(Arc::new(|_| true))?;
         let mut browser = self.devices.browse_pairing();
         let mut end = tokio::time::Instant::now() + FIND_WAIT;
-        let mut queue: VecDeque<Vec<SocketAddr>> = hints.into_iter().map(|h| vec![h]).collect();
+        // With each, whether the person here typed it.
+        let mut queue: VecDeque<(Vec<SocketAddr>, bool)> =
+            hints.into_iter().map(|h| (vec![h], true)).collect();
         let mut seen: HashSet<SocketAddr> = HashSet::new();
         let mut answered: Option<&'static str> = None;
         // A device too old for this one (or the other way round): said if nothing else answers.
-        let mut outdated: Option<Box<DeviceNeedsUpdate>> = None;
+        let mut outdated: Option<UpdateSide> = None;
         let result = loop {
             if !self.busy() || !self.current(epoch) {
                 break Err(Stop::Cancelled);
             }
-            let Some(addrs) = queue.pop_front() else {
+            let Some((addrs, typed)) = queue.pop_front() else {
                 let Some(b) = browser.as_mut() else {
                     break Err(none_fit(answered, outdated));
                 };
@@ -316,19 +391,25 @@ impl Pairing {
                     Ok(Some(found)) if found.token != self.devices.token() => {
                         let fresh: Vec<_> = found.addrs.into_iter().filter(|a| seen.insert(*a)).collect();
                         if !fresh.is_empty() {
-                            queue.push_back(fresh);
+                            queue.push_back((fresh, false));
                         }
                         continue;
                     }
                     Ok(Some(_)) => continue,
-                    _ => break Err(none_fit(answered, outdated)),
+                    // Discovery was started again meanwhile: look on with that one. There is none once
+                    // it is over.
+                    Ok(None) => {
+                        browser = self.devices.browse_pairing();
+                        continue;
+                    }
+                    Err(_) => break Err(none_fit(answered, outdated)),
                 }
             };
             if let Err(stop) = self.start_session(&JoinCode::Short(code.clone())) {
                 break Err(stop);
             }
             match self
-                .try_inviter(&endpoint, &addrs, None, epoch, Some(CANDIDATE_WAIT))
+                .try_inviter(&endpoint, &addrs, None, epoch, Some(CANDIDATE_WAIT), typed)
                 .await
             {
                 Ok(()) => break Ok(()),
@@ -355,7 +436,8 @@ impl Pairing {
         result
     }
 
-    /// Reaches the inviter at the first of `addrs` that answers and runs the rounds to the end.
+    /// Reaches the inviter at whichever of `addrs` answers first and runs the rounds to the end.
+    /// `typed`: the person here typed them, so the one that answers is kept.
     /// `Err(None)`: no address answered at all, so nothing was used up anywhere.
     async fn try_inviter(
         &self,
@@ -364,40 +446,32 @@ impl Pairing {
         pinned: Option<DeviceId>,
         epoch: u64,
         budget: Option<Duration>,
+        typed: bool,
     ) -> Result<(), Option<Stop>> {
         let mut link = None;
         let mut update = None;
-        for addr in addrs {
-            match endpoint.connect(*addr, pinned).await {
+        let mut dials = one_after_another(addrs, |addr| endpoint.connect(addr, pinned));
+        while let Some(dialed) = dials.next().await {
+            match dialed {
                 Ok(l) => {
                     link = Some(l);
                     break;
                 }
-                Err(wasl_net::QuicError::NeedsUpdate { behind, peer }) => {
+                Err(wasl_net::QuicError::NeedsUpdate { behind, .. }) => {
                     let behind = match behind {
                         wasl_net::proto::Behind::This => UpdateSide::This,
                         wasl_net::proto::Behind::Peer => UpdateSide::Peer,
                     };
-                    let name = self
-                        .devices
-                        .members()
-                        .into_iter()
-                        .find(|m| m.id == peer)
-                        .map(|m| m.name);
-                    update = Some(Box::new(DeviceNeedsUpdate::new(
-                        behind,
-                        peer.to_string(),
-                        name,
-                        Lang::En,
-                    )));
+                    update = Some(behind);
                 }
                 Err(_) => {}
             }
         }
+        drop(dials);
         let Some(link) = link else {
             return Err(update.map(Stop::Update));
         };
-        let result = self.rounds(&link, epoch, budget).await;
+        let result = self.rounds(&link, pinned, epoch, budget, typed).await;
         link.close();
         result.map_err(Some)
     }
@@ -407,17 +481,22 @@ impl Pairing {
     async fn rounds(
         &self,
         link: &wasl_net::QuicLink,
+        pinned: Option<DeviceId>,
         epoch: u64,
         budget: Option<Duration>,
+        typed: bool,
     ) -> Result<(), Stop> {
         let inviter = link.peer();
         let deadline = now() + wasl_net::pairing::CODE_TTL_SECS;
         let started = tokio::time::Instant::now();
+        let mut code_proved = false;
+        let mut has_outgoing = false;
         loop {
             if !self.current(epoch) {
                 return Err(Stop::Cancelled);
             }
             if let Some(b) = budget
+                && !has_outgoing
                 && started.elapsed() > b
                 && self.status().stage != PairingStage::Confirm
             {
@@ -427,19 +506,29 @@ impl Pairing {
             let reply = match link
                 .pair(PairRound {
                     msgs,
-                    name: Some(self.device_name.clone()),
+                    name: Some(self.devices.name()),
                 })
                 .await
             {
                 Ok(r) => r,
                 Err(e) => {
-                    let key = remote_key(&e);
-                    if key == "pair.device_removed" && self.devices.members().iter().any(|m| m.id == inviter)
-                    {
-                        // A member of this device's own group says its key was removed: the
-                        // next start gives it a new key and a clean group.
-                        let _ = self.devices.note_removed();
-                    } else if key == "pair.device_removed" {
+                    // A device removed while the words show has its connection closed saying so.
+                    let key = if link.closed_as_removed() {
+                        "pair.device_removed"
+                    } else {
+                        remote_key(&e)
+                    };
+                    if key == "pair.device_removed" {
+                        let trusted = code_proved
+                            || pinned == Some(inviter)
+                            || self.devices.members().iter().any(|m| m.id == inviter);
+                        if trusted {
+                            // A device that proved the pairing code, was pinned by a scanned QR
+                            // code, or is a member of this device's own group says its key was
+                            // removed: the next start gives it a new key and a clean group.
+                            let _ = self.devices.note_removed();
+                            return Err(Stop::Failed("pair.device_removed"));
+                        }
                         return Err(Stop::Failed("pair.other"));
                     }
                     return Err(Stop::Failed(key));
@@ -462,9 +551,22 @@ impl Pairing {
                     out.extend(s.handle(m, now()));
                 }
                 out.extend(s.tick(now()));
-                self.outbox.lock().unwrap_or_else(|p| p.into_inner()).extend(out);
-                self.show(s);
-                s.state()
+                if s.words().is_some() {
+                    code_proved = true;
+                }
+                has_outgoing = {
+                    let mut outbox = self.outbox.lock().unwrap_or_else(|p| p.into_inner());
+                    outbox.extend(out);
+                    !outbox.is_empty()
+                };
+                let state = s.state();
+                // Hold off showing the four words until Proof_J has been sent and accepted, so a
+                // removed device never flashes words before pair.device_removed. Also avoid writing
+                // Failed on Aborted here so run_short can still try remaining candidates.
+                if !has_outgoing && !matches!(state, State::Aborted(_)) {
+                    self.show(s);
+                }
+                state
             };
             match state {
                 State::Paired if !reply.ops.is_empty() => {
@@ -476,7 +578,7 @@ impl Pairing {
                     self.devices
                         .join(&reply.ops, &inviter_pk)
                         .map_err(|_| Stop::Failed("pair.other"))?;
-                    let _ = self.devices.connect(link.remote_addr()).await;
+                    let _ = self.devices.dial(link.remote_addr(), typed).await;
                     let name = self
                         .devices
                         .members()
@@ -497,21 +599,23 @@ impl Pairing {
                     if !msgs.is_empty() {
                         let _ = link.pair(PairRound { msgs, name: None }).await;
                     }
-                    return Err(Stop::Failed(abort_key(reason)));
+                    return Err(Stop::Failed(abort_key(reason, false)));
                 }
                 _ => {}
             }
             if now() > deadline {
                 return Err(Stop::Failed("pair.code_expired"));
             }
-            tokio::time::sleep(POLL).await;
+            if !has_outgoing {
+                tokio::time::sleep(POLL).await;
+            }
         }
     }
 
     /// The person here says the words match (`true`) or not.
     pub fn confirm(&self, accept: bool) -> Result<PairingStatus, String> {
         let mut guard = self.session.lock().unwrap_or_else(|p| p.into_inner());
-        let s = guard.as_mut().ok_or("No pairing is waiting for you.")?;
+        let s = guard.as_mut().ok_or("No device is waiting to be added.")?;
         let msgs = if accept { s.confirm(now()) } else { s.reject() };
         self.outbox.lock().unwrap_or_else(|p| p.into_inner()).extend(msgs);
         if accept {
@@ -577,7 +681,7 @@ impl Pairing {
 
 /// Why a typed code found nobody: a device that answered wrongly says why, else one that is too
 /// old or too new, else that nobody was there.
-fn none_fit(answered: Option<&'static str>, outdated: Option<Box<DeviceNeedsUpdate>>) -> Stop {
+fn none_fit(answered: Option<&'static str>, outdated: Option<UpdateSide>) -> Stop {
     match (answered, outdated) {
         (Some(key), _) => Stop::Failed(key),
         (None, Some(n)) => Stop::Update(n),
@@ -623,7 +727,7 @@ fn show(status: &Mutex<PairingStatus>, s: &Session) {
     match s.state() {
         State::AwaitingConfirm { .. } => st.stage = PairingStage::Confirm,
         State::Aborted(reason) => {
-            let key = abort_key(reason);
+            let key = abort_key(reason, st.inviting);
             st.stage = PairingStage::Failed;
             st.message = Some(words_en(key));
             st.failure = Some(key.to_owned());
@@ -632,10 +736,28 @@ fn show(status: &Mutex<PairingStatus>, s: &Session) {
     }
 }
 
-fn abort_key(reason: wasl_net::pairing::AbortReason) -> &'static str {
+/// The entry for a code that ran out: the device that showed it makes the new one.
+fn expired_key(inviting: bool) -> &'static str {
+    if inviting {
+        "pair.your_code_expired"
+    } else {
+        "pair.code_expired"
+    }
+}
+
+/// The entry for a device too old to pair with the other. It names no device: the version is
+/// checked before either has said its name.
+fn update_key(behind: UpdateSide) -> &'static str {
+    match behind {
+        UpdateSide::This => "pair.this_needs_update",
+        UpdateSide::Peer => "pair.other_needs_update",
+    }
+}
+
+fn abort_key(reason: wasl_net::pairing::AbortReason, inviting: bool) -> &'static str {
     use wasl_net::pairing::AbortReason::*;
     match reason {
-        Expired => "pair.code_expired",
+        Expired => expired_key(inviting),
         ProofFailed | WrongDevice => "pair.wrong_code",
         Rejected | PeerAborted => "pair.cancelled",
         Timeout => "pair.timed_out",
@@ -643,16 +765,68 @@ fn abort_key(reason: wasl_net::pairing::AbortReason) -> &'static str {
     }
 }
 
+struct HostState {
+    invitation: Option<Invitation>,
+    /// The joiner this attempt belongs to: the device of the first non-removed connection.
+    peer: Option<(DeviceId, Option<String>)>,
+    /// One-shot proof-check session for a previously removed peer, kept separate from `peer`,
+    /// `session`, and `status`.
+    removed_check: Option<(DeviceId, Session)>,
+}
+
 /// The inviter's side: answers pairing rounds on the pairing endpoint, nothing else.
 struct Host {
-    invitation: Mutex<Option<Invitation>>,
+    state: Mutex<HostState>,
+    epoch: u64,
+    current_epoch: Arc<AtomicU64>,
     session: Arc<Mutex<Option<Session>>>,
     outbox: Arc<Mutex<Vec<wasl_net::pairing::Message>>>,
     status: Arc<Mutex<PairingStatus>>,
     devices: Arc<Devices>,
-    /// The joiner this attempt belongs to: the device of the first connection.
-    peer: Mutex<Option<(DeviceId, Option<String>)>>,
     on_change: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Host {
+    fn active(&self) -> bool {
+        self.current_epoch.load(Ordering::SeqCst) == self.epoch
+    }
+
+    fn burn_removed_check(&self, reason: wasl_net::pairing::AbortReason) {
+        let burned = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.peer.is_some() {
+                false
+            } else {
+                state.removed_check = None;
+                if let Some(inv) = state.invitation.as_mut() {
+                    inv.burn();
+                }
+                if !self.active() {
+                    false
+                } else {
+                    let key = abort_key(reason, true);
+                    let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                    if !self.active() {
+                        false
+                    } else {
+                        if matches!(st.stage, PairingStage::Waiting | PairingStage::Confirm) {
+                            st.stage = PairingStage::Failed;
+                            st.code = None;
+                            st.short_code = None;
+                            st.words.clear();
+                            st.failure = Some(key.to_owned());
+                            st.message = Some(words_en(key));
+                        }
+                        true
+                    }
+                }
+            }
+        };
+        if burned && self.active() {
+            self.devices.close_pairing();
+            (self.on_change)();
+        }
+    }
 }
 
 #[async_trait]
@@ -682,7 +856,14 @@ impl PeerService for Host {
     async fn notify(&self, _: DeviceId, _: ShareId, _: u64) {}
 
     async fn pair(&self, peer: DeviceId, round: PairRound) -> PeerResult<PairReply> {
+        enum Action {
+            RemovedRound1(Session),
+            RemovedRound2(Session),
+            Normal(Option<Session>),
+        }
+
         let refuse = || PeerError::Protocol("this pairing belongs to another device".into());
+        let removed_err = || PeerError::Remote(format!("this {REMOVED} from the group"));
         // The key in the joiner's Hello must be the key it proved to TLS.
         let mut hello = false;
         for m in &round.msgs {
@@ -693,66 +874,192 @@ impl PeerService for Host {
                 hello = true;
             }
         }
-        {
-            let mut p = self.peer.lock().unwrap_or_else(|e| e.into_inner());
-            match p.as_ref() {
+        if !self.active() {
+            return Err(refuse());
+        }
+        let action = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match state.peer.as_ref() {
+                Some((id, _)) if *id != peer => return Err(refuse()),
+                Some(_) => Action::Normal(None),
+                // A device the group removed never pairs on its old key. The first such attempt
+                // runs one proof check in a separate slot so it can learn the code matches before
+                // rotating its key, while keeping the invitation open if it proves the code.
+                None if self.devices.group_removed(&peer) => {
+                    if hello {
+                        let Some(inv) = state.invitation.as_mut() else {
+                            return Err(refuse());
+                        };
+                        match inv.check_removed(self.devices.public_key(), now()) {
+                            Ok(Some(s)) => Action::RemovedRound1(s),
+                            Ok(None) => {
+                                if state.removed_check.as_ref().is_some_and(|(id, _)| *id == peer) {
+                                    state.removed_check = None;
+                                }
+                                return Err(removed_err());
+                            }
+                            Err(e) => {
+                                drop(state);
+                                if self.active() {
+                                    self.devices.close_pairing();
+                                }
+                                return Err(PeerError::Remote(e.to_string()));
+                            }
+                        }
+                    } else if state.removed_check.as_ref().is_some_and(|(id, _)| *id == peer) {
+                        let Some((_, s)) = state.removed_check.take() else {
+                            return Err(refuse());
+                        };
+                        Action::RemovedRound2(s)
+                    } else {
+                        return Err(refuse());
+                    }
+                }
                 // The invitation goes to the first connection that opens with a proper Hello;
                 // anything else is refused without using it up.
                 None if !hello => return Err(refuse()),
-                // A device the group removed never pairs on its old key. Refused here, before the
-                // invitation is started, so the code stays good for the device it was made for;
-                // what the group already knows is all this uses, no new proof.
-                None if self.devices.group_removed(&peer) => {
-                    return Err(PeerError::Remote(format!("this {REMOVED} from the group")));
-                }
                 None => {
-                    // The joiner's name is the one in its first round, kept from then on: it
-                    // cannot change what the person here sees after the words are shown
-                    // (security review 2026-10).
-                    let name = round.name.as_deref().and_then(clean_name);
-                    *p = Some((peer, name.clone()));
-                    let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
-                    st.peer_id = Some(peer.to_string());
-                    st.peer_name = name;
-                }
-                Some((id, _)) if *id != peer => return Err(refuse()),
-                Some(_) => {}
-            }
-        }
-        let (msgs, paired, ended) = {
-            let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-            let s = match guard.as_mut() {
-                Some(s) => s,
-                None => {
-                    let mut inv = self.invitation.lock().unwrap_or_else(|e| e.into_inner());
-                    let started = match inv
+                    if !self.active() {
+                        return Err(refuse());
+                    }
+                    let started = match state
+                        .invitation
                         .as_mut()
                         .ok_or_else(refuse)?
                         .start(self.devices.public_key(), now())
                     {
                         Ok(s) => s,
                         Err(e) => {
-                            drop(inv);
-                            drop(guard);
-                            self.devices.close_pairing();
+                            drop(state);
+                            if self.active() {
+                                self.devices.close_pairing();
+                            }
                             return Err(PeerError::Remote(e.to_string()));
                         }
                     };
-                    guard.insert(started)
+                    state.removed_check = None;
+                    // The joiner's name is the one in its first round, kept from then on: it
+                    // cannot change what the person here sees after the words are shown
+                    // (security review 2026-10).
+                    let name = round.name.as_deref().and_then(clean_name);
+                    state.peer = Some((peer, name.clone()));
+                    let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                    if !self.active() {
+                        return Err(refuse());
+                    }
+                    st.peer_id = Some(peer.to_string());
+                    st.peer_name = name;
+                    Action::Normal(Some(started))
                 }
+            }
+        };
+        let started = match action {
+            Action::RemovedRound1(mut s) => {
+                let mut out = Vec::new();
+                for m in &round.msgs {
+                    out.extend(s.handle(m, now()));
+                }
+                out.extend(s.tick(now()));
+                match s.state() {
+                    State::AwaitingProof => {
+                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.peer.is_none() && state.invitation.as_ref().is_some_and(|i| !i.is_used()) {
+                            state.removed_check = Some((peer, s));
+                            drop(state);
+                            return Ok(PairReply {
+                                msgs: out,
+                                ops: Vec::new(),
+                            });
+                        }
+                        return Err(refuse());
+                    }
+                    State::Aborted(reason) => {
+                        self.burn_removed_check(reason);
+                        return Ok(PairReply {
+                            msgs: out,
+                            ops: Vec::new(),
+                        });
+                    }
+                    _ => {
+                        self.burn_removed_check(wasl_net::pairing::AbortReason::Unexpected);
+                        return Ok(PairReply {
+                            msgs: out,
+                            ops: Vec::new(),
+                        });
+                    }
+                }
+            }
+            Action::RemovedRound2(mut s) => {
+                let mut out = Vec::new();
+                for m in &round.msgs {
+                    out.extend(s.handle(m, now()));
+                }
+                out.extend(s.tick(now()));
+                match s.state() {
+                    State::AwaitingConfirm { .. } => {
+                        // Proof_J checked out: keep the invitation open and refuse so the joiner
+                        // knows it was removed and can restart with a new key.
+                        return Err(removed_err());
+                    }
+                    State::AwaitingProof => {
+                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.peer.is_none() && state.invitation.as_ref().is_some_and(|i| !i.is_used()) {
+                            state.removed_check = Some((peer, s));
+                            drop(state);
+                            return Ok(PairReply {
+                                msgs: out,
+                                ops: Vec::new(),
+                            });
+                        }
+                        return Err(refuse());
+                    }
+                    State::Aborted(reason) => {
+                        self.burn_removed_check(reason);
+                        return Ok(PairReply {
+                            msgs: out,
+                            ops: Vec::new(),
+                        });
+                    }
+                    State::AwaitingHello | State::Paired => {
+                        self.burn_removed_check(wasl_net::pairing::AbortReason::Unexpected);
+                        return Ok(PairReply {
+                            msgs: out,
+                            ops: Vec::new(),
+                        });
+                    }
+                }
+            }
+            Action::Normal(started) => started,
+        };
+        if !self.active() {
+            return Err(refuse());
+        }
+        let (msgs, paired, ended) = {
+            let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.active() {
+                return Err(refuse());
+            }
+            let s = match started {
+                Some(s) => guard.insert(s),
+                None => guard.as_mut().ok_or_else(refuse)?,
             };
             let mut out = std::mem::take(&mut *self.outbox.lock().unwrap_or_else(|e| e.into_inner()));
             for m in &round.msgs {
                 out.extend(s.handle(m, now()));
             }
             out.extend(s.tick(now()));
-            show(&self.status, s);
+            if self.active() {
+                show(&self.status, s);
+            }
             let paired = matches!(s.state(), State::Paired)
                 .then(|| s.paired_peer())
                 .flatten()
                 .filter(|p| p.id == peer);
             (out, paired, matches!(s.state(), State::Aborted(_)))
         };
+        if !self.active() {
+            return Err(refuse());
+        }
         if ended {
             // Over without pairing: nobody else may connect on this code.
             self.devices.close_pairing();
@@ -764,28 +1071,44 @@ impl PeerService for Host {
                 ops: Vec::new(),
             });
         };
+        if !self.active() {
+            return Err(refuse());
+        }
         // Both confirmed: add the joiner (once) and hand over the group.
         let name = self
-            .peer
+            .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .peer
             .as_ref()
             .and_then(|(_, n)| n.clone())
             .unwrap_or_else(|| "New device".into());
-        if !self.devices.members().iter().any(|d| d.id == paired.id) {
-            self.devices
-                .add_member(paired.pk, &name, now())
-                .map_err(PeerError::Remote)?;
+        let added = if self.devices.members().iter().any(|d| d.id == paired.id) {
+            // Added by another device before: the words checked here say it is this person's.
+            self.devices.keep_device(paired.id)
+        } else {
+            self.devices.add_member(paired.pk, &name, now()).map(drop)
+        };
+        if let Err(e) = added {
+            // Removed since this round began: the joiner is told that, not just that it failed.
+            return Err(if self.devices.group_removed(&peer) {
+                removed_err()
+            } else {
+                PeerError::Remote(e)
+            });
         }
-        self.devices.close_pairing();
-        {
+        if self.active() {
+            self.devices.close_pairing();
             let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
-            st.stage = PairingStage::Paired;
-            st.peer_name = Some(name);
-            st.code = None;
-            st.short_code = None;
+            if self.active() {
+                st.stage = PairingStage::Paired;
+                st.peer_name = Some(name);
+                st.code = None;
+                st.short_code = None;
+            }
+            drop(st);
+            (self.on_change)();
         }
-        (self.on_change)();
         Ok(PairReply {
             msgs,
             ops: self.devices.group_ops(),
@@ -805,6 +1128,9 @@ mod tests {
             "pair.bad_code",
             "pair.wrong_code",
             "pair.code_expired",
+            "pair.your_code_expired",
+            "pair.this_needs_update",
+            "pair.other_needs_update",
             "pair.code_used",
             "pair.not_found",
             "pair.device_removed",
@@ -835,9 +1161,10 @@ mod tests {
         );
         assert_eq!("pair.code_used", remote("this pairing belongs to another device"));
         assert_eq!("pair.other", remote("disk on fire"));
-        assert_eq!("pair.wrong_code", abort_key(AbortReason::ProofFailed));
-        assert_eq!("pair.code_expired", abort_key(AbortReason::Expired));
-        assert_eq!("pair.cancelled", abort_key(AbortReason::PeerAborted));
-        assert_eq!("pair.timed_out", abort_key(AbortReason::Timeout));
+        assert_eq!("pair.wrong_code", abort_key(AbortReason::ProofFailed, false));
+        assert_eq!("pair.code_expired", abort_key(AbortReason::Expired, false));
+        assert_eq!("pair.your_code_expired", abort_key(AbortReason::Expired, true));
+        assert_eq!("pair.cancelled", abort_key(AbortReason::PeerAborted, false));
+        assert_eq!("pair.timed_out", abort_key(AbortReason::Timeout, false));
     }
 }

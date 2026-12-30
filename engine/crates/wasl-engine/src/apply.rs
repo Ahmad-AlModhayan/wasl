@@ -19,6 +19,27 @@ pub const BIN_RETENTION_MS: i64 = 30 * 24 * 3600 * 1000;
 /// Overwritten versions kept per file in the local bin (FR-F5).
 pub const MAX_LOCAL_VERSIONS: u32 = 5;
 
+/// A setting that counts something: a whole number above zero. One too large to hold is the largest
+/// there is, so asking to keep more never keeps less. `None` for anything else: the default applies.
+pub(crate) fn count_setting(value: &str) -> Option<u64> {
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Only digits, so the one way to fail is that the number is too large.
+    Some(digits.parse().unwrap_or(u64::MAX)).filter(|n| *n > 0)
+}
+
+/// How many earlier versions of a file the bin keeps on this device: the `local_versions_kept` setting,
+/// or [`MAX_LOCAL_VERSIONS`] when it is unset or not a [`count_setting`].
+pub(crate) fn local_versions_kept(store: &wasl_store::Store) -> wasl_store::Result<u32> {
+    Ok(store
+        .setting("local_versions_kept")?
+        .and_then(|v| count_setting(&v))
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+        .unwrap_or(MAX_LOCAL_VERSIONS))
+}
+
 /// Stops a test run at a named point (see `fault`); expands to nothing in a production build.
 #[cfg(any(test, feature = "test-support"))]
 macro_rules! kill_point {
@@ -44,6 +65,72 @@ struct Scanned {
     is_dir: bool,
     size: u64,
     mtime: i64,
+}
+
+/// The bin's record of a local file of `pair` (id, name) that is at `location` now.
+fn binned(
+    clock: &dyn Clock,
+    pair: (&str, &str),
+    key: &str,
+    rel: &str,
+    reason: &str,
+    location: String,
+    size: u64,
+) -> NewBinEntry {
+    let now = clock.now_ms();
+    NewBinEntry {
+        id: new_id(clock),
+        pair_id: pair.0.to_owned(),
+        side: BinSide::Local,
+        key: key.to_owned(),
+        reason: reason.to_owned(),
+        location,
+        deleted_at: now,
+        expires_at: now + BIN_RETENTION_MS,
+        size,
+        account_id: None,
+        remote_file_id: None,
+        display_name: Some(name_of(rel).to_owned()),
+        pair_name: Some(pair.1.to_owned()),
+    }
+}
+
+/// Removes folder `rel` of `pair` (id, name) when it is empty; every folder a sync or a revert
+/// removes goes through here. A file somebody saved that a stop left in it under a private name
+/// ([`LocalFs::held_files`]) goes to the bin first. `false`: the folder still holds something.
+pub(crate) fn remove_folder(
+    store: &SharedStore,
+    fs: &dyn LocalFs,
+    clock: &dyn Clock,
+    pair: (&str, &str),
+    rel: &str,
+) -> Result<bool> {
+    if rel.is_empty() {
+        return Ok(false); // never the pair root
+    }
+    let held = fs.held_files(rel).map_err(EngineError::from_name_io)?;
+    if !held.is_empty() && fs.list(rel).map_err(EngineError::from_name_io)?.is_empty() {
+        for file in held {
+            let at = format!("{rel}/{}", file.name);
+            // It leaves the folder last: a stop or an error on the way loses nothing and leaves nothing
+            // in the bin that no record knows, but for a second copy.
+            let Some(location) = fs.bin_copy(&at).map_err(EngineError::from_name_io)? else {
+                continue;
+            };
+            // Restored under its private name, it would be hidden again.
+            let seen = at.strip_suffix(wasl_fs::PART_SUFFIX).unwrap_or(&at);
+            let entry = binned(clock, pair, seen, seen, "DELETED", location, file.size);
+            let added = store.lock().add_to_bin(&entry).map_err(EngineError::from);
+            if let Err(e) = added.and_then(|_| Ok(fs.remove_unless_saved(&at, &file)?)) {
+                // A copy that can't go either (a program has the file open) keeps its record.
+                if fs.purge_from_bin(&entry.location).is_ok() {
+                    let _ = store.lock().remove_from_bin(&entry.id);
+                }
+                return Err(e);
+            }
+        }
+    }
+    fs.remove_dir_if_empty(rel).map_err(EngineError::from_name_io)
 }
 
 pub(crate) struct Apply {
@@ -102,18 +189,24 @@ impl Apply {
     /// is nothing to lose); a file where the plan saw none, a folder where it saw a file, or a file
     /// edited since is not.
     pub(crate) async fn as_planned(&self, rel: &str) -> Result<bool> {
-        let Some(expected) = &self.expected else {
-            return Ok(true);
-        };
+        Ok(self.expected.is_none() || self.look(rel).await?.0)
+    }
+
+    /// [`Apply::as_planned`], and what is there now.
+    async fn look(&self, rel: &str) -> Result<(bool, Option<FsEntry>)> {
         let r = rel.to_owned();
         let now = self.fs(move |fs| fs.stat(&r)).await?;
-        Ok(match (expected.get(&name_key(rel)), now) {
+        let Some(expected) = &self.expected else {
+            return Ok((true, now));
+        };
+        let as_planned = match (expected.get(&name_key(rel)), &now) {
             (_, None) => true,
             (None, Some(_)) => false,
             (Some(w), Some(n)) => {
                 w.is_dir == n.is_dir && (w.is_dir || (w.size == n.size && w.mtime == n.mtime_ms))
             }
-        })
+        };
+        Ok((as_planned, now))
     }
 
     /// Creates folder `rel` (and missing parents).
@@ -129,8 +222,13 @@ impl Apply {
         if !self.as_planned(rel).await? {
             return Ok(false);
         }
-        let r = rel.to_owned();
-        let gone = self.fs(move |fs| fs.remove_dir_if_empty(&r)).await?;
+        let (store, fs, clock) = (self.store.clone(), self.local.clone(), self.clock.clone());
+        let (id, name, r) = (self.pair_id.clone(), self.pair_name.clone(), rel.to_owned());
+        let gone = tokio::task::spawn_blocking(move || {
+            remove_folder(&store, fs.as_ref(), clock.as_ref(), (&id, &name), &r)
+        })
+        .await
+        .map_err(|e| EngineError::Other(e.to_string()))??;
         kill_point!(self, AfterRename);
         Ok(gone)
     }
@@ -152,10 +250,21 @@ impl Apply {
     /// Moves a file the plan wants gone to the bin, unless it changed since the plan. `false`: left
     /// alone.
     pub(crate) async fn delete(&self, key: &str, rel: &str, reason: &str) -> Result<bool> {
-        if !self.as_planned(rel).await? {
+        let (as_planned, now) = self.look(rel).await?;
+        if !as_planned {
             return Ok(false);
         }
-        self.bin(key, rel, reason).await?;
+        match now {
+            Some(seen) if !seen.is_dir => {
+                let (r, size) = (rel.to_owned(), seen.size);
+                let Some(location) = self.fs(move |fs| fs.bin_unless_saved(&r, &seen)).await? else {
+                    return Ok(false);
+                };
+                self.index_binned(key, rel, reason, location, size).await?;
+                self.trim_versions(key).await?;
+            }
+            _ => self.bin(key, rel, reason).await?,
+        }
         kill_point!(self, AfterBin);
         Ok(true)
     }
@@ -217,6 +326,13 @@ impl Apply {
 
     /// Moves a local file to the bin and indexes it; trims old versions beyond the cap.
     pub(crate) async fn bin(&self, key: &str, rel: &str, reason: &str) -> Result<()> {
+        self.bin_untrimmed(key, rel, reason).await?;
+        self.trim_versions(key).await
+    }
+
+    /// [`Apply::bin`] without the trim, for a file that is about to be replaced: an install that
+    /// fails must not have cost an earlier version, so [`Apply::install`] trims after the swap.
+    pub(crate) async fn bin_untrimmed(&self, key: &str, rel: &str, reason: &str) -> Result<()> {
         let rel_owned = rel.to_owned();
         let Some(st) = self.fs(move |fs| fs.stat(&rel_owned)).await? else {
             return Ok(());
@@ -228,7 +344,7 @@ impl Apply {
             .map(|_| ())
     }
 
-    /// Adds a bin entry for `location` and trims old versions; returns the entry's id.
+    /// Adds a bin entry for `location`; returns the entry's id.
     async fn index_binned(
         &self,
         key: &str,
@@ -237,27 +353,17 @@ impl Apply {
         location: String,
         size: u64,
     ) -> Result<String> {
-        let now = self.clock.now_ms();
-        let id = new_id(self.clock.as_ref());
-        let entry = NewBinEntry {
-            id: id.clone(),
-            pair_id: self.pair_id.clone(),
-            side: BinSide::Local,
-            key: key.to_owned(),
-            reason: reason.to_owned(),
-            location,
-            deleted_at: now,
-            expires_at: now + BIN_RETENTION_MS,
-            size,
-            account_id: None,
-            remote_file_id: None,
-            display_name: Some(name_of(rel).to_owned()),
-            pair_name: Some(self.pair_name.clone()),
-        };
+        let pair = (self.pair_id.as_str(), self.pair_name.as_str());
+        let entry = binned(self.clock.as_ref(), pair, key, rel, reason, location, size);
+        self.store.lock().add_to_bin(&entry)?;
+        Ok(entry.id)
+    }
+
+    /// Removes the earlier versions of `key` beyond the number kept.
+    async fn trim_versions(&self, key: &str) -> Result<()> {
         let excess = {
             let s = self.store.lock();
-            s.add_to_bin(&entry)?;
-            s.excess_local_versions(&self.pair_id, key, MAX_LOCAL_VERSIONS)?
+            s.excess_local_versions(&self.pair_id, key, local_versions_kept(&s)?)?
         };
         for old in excess {
             let loc = old.entry.location.clone();
@@ -265,11 +371,13 @@ impl Apply {
                 self.store.lock().remove_from_bin(&old.entry.id)?;
             }
         }
-        Ok(id)
+        Ok(())
     }
 
     /// Puts the staged file at `rel`: flushes it, copies the file it replaces to the bin (when
     /// there is one), swaps the new file in with one atomic rename, then indexes the bin copy.
+    /// `None`: left alone, because what is there isn't what the plan saw, up to the swap itself as
+    /// far as the disk can tell ([`LocalFs::install_new`], [`LocalFs::install_over`]).
     pub(crate) async fn install(
         &self,
         staged: PathBuf,
@@ -306,12 +414,15 @@ impl Apply {
         .map_err(|e| EngineError::Other(e.to_string()))??;
         kill_point!(self, AfterFlush);
 
-        if !self.as_planned(rel).await? {
+        let (as_planned, old) = self.look(rel).await?;
+        if !as_planned {
             let _ = std::fs::remove_file(&staged);
             return Ok(None);
         }
-        let old_rel = rel.to_owned();
-        let old = self.fs(move |fs| fs.stat(&old_rel)).await?;
+        let Some(old) = old else {
+            kill_point!(self, AfterBin);
+            return self.install_new(staged, key, rel, mtime).await;
+        };
         let old_rel = rel.to_owned();
         // The copy is indexed right after it is made and before the swap, so a stop at any of the
         // points around the swap leaves no bin file the index does not know (it would never
@@ -320,7 +431,7 @@ impl Apply {
         // retention time clear the extra. If the index write itself fails, the copy is removed.
         let copy = match self.fs_raw(move |fs| fs.bin_copy(&old_rel)).await? {
             Ok(Some(location)) => {
-                let size = old.map_or(0, |o| o.size);
+                let size = old.size;
                 let id = match self.index_binned(key, rel, reason, location.clone(), size).await {
                     Ok(id) => id,
                     Err(e) => {
@@ -329,50 +440,91 @@ impl Apply {
                         return Err(e);
                     }
                 };
-                Some((location, id))
+                (location, id)
             }
-            Ok(None) => None,
+            // Deleted here since the look.
+            Ok(None) => {
+                kill_point!(self, AfterBin);
+                return self.install_new(staged, key, rel, mtime).await;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
                 // This file system (or this kind of item) can't copy to the bin: the old way, the
                 // bin first, then the install.
-                self.bin(key, rel, reason).await?;
-                None
+                self.bin_untrimmed(key, rel, reason).await?;
+                kill_point!(self, AfterBin);
+                return self.install_new(staged, key, rel, mtime).await;
             }
             Err(e) => return Err(EngineError::from_name_io(e)),
         };
         kill_point!(self, AfterBin);
-        let rel_owned = rel.to_owned();
-        let installed = match self.fs(move |fs| fs.install(&staged, &rel_owned, mtime)).await {
-            Ok(i) => i,
-            Err(e) => {
-                // Nothing was replaced: the copy is not a version anyone lost.
-                if let Some((loc, id)) = copy
-                    && self.fs(move |fs| fs.purge_from_bin(&loc)).await.is_ok()
-                {
-                    let _ = self.store.lock().remove_from_bin(&id);
-                }
-                return Err(e);
+        let (location, id) = copy;
+        let (rel_owned, to_swap, kept) = (rel.to_owned(), staged.clone(), location.clone());
+        let swapped = self
+            .fs(move |fs| fs.install_over(&to_swap, &rel_owned, mtime, &old, Some(&kept)))
+            .await;
+        if !matches!(swapped, Ok(Some(_))) {
+            // Nothing was replaced: the copy is not a version anyone lost.
+            if self.fs(move |fs| fs.purge_from_bin(&location)).await.is_ok() {
+                let _ = self.store.lock().remove_from_bin(&id);
             }
+        }
+        let Some(installed) = swapped? else {
+            let _ = std::fs::remove_file(&staged);
+            return Ok(None);
         };
         kill_point!(self, AfterRename);
+        // Only now that the new file is in place: a swap that failed must not have cost an earlier
+        // version. The file is installed, so a version that can't be removed waits for the next one.
+        let _ = self.trim_versions(key).await;
         Ok(Some(installed))
+    }
+
+    /// Puts the staged file where nothing was. `None`: somebody made a file with that name in the
+    /// meantime, and it stays.
+    async fn install_new(
+        &self,
+        staged: PathBuf,
+        key: &str,
+        rel: &str,
+        mtime: Option<i64>,
+    ) -> Result<Option<FsEntry>> {
+        let (r, to_move) = (rel.to_owned(), staged.clone());
+        match self.fs_raw(move |fs| fs.install_new(&to_move, &r, mtime)).await? {
+            Ok(installed) => {
+                kill_point!(self, AfterRename);
+                // The place may be empty because an earlier version just went to the bin.
+                let _ = self.trim_versions(key).await;
+                Ok(Some(installed))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&staged);
+                Ok(None)
+            }
+            Err(e) => Err(EngineError::from_name_io(e)),
+        }
     }
 
     /// Removes the file that was just uploaded in "upload then delete" mode, only while it is still
     /// the version that went up. `false`: left alone.
     pub(crate) async fn remove_uploaded(&self, rel: &str, size: u64, mtime: i64) -> Result<bool> {
         let r = rel.to_owned();
-        let now = self.fs(move |fs| fs.stat(&r)).await?;
-        if now
-            .as_ref()
-            .is_none_or(|n| n.is_dir || n.size != size || n.mtime_ms != mtime)
-        {
+        let seen = FsEntry {
+            name: name_of(rel).to_owned(),
+            is_dir: false,
+            size,
+            mtime_ms: mtime,
+        };
+        if !self.fs(move |fs| fs.remove_unless_saved(&r, &seen)).await? {
             return Ok(false);
         }
-        let r = rel.to_owned();
-        self.fs(move |fs| fs.remove_file(&r)).await?;
         kill_point!(self, AfterBin);
         Ok(true)
+    }
+
+    /// The point between marking an item as gone on Drive and removing it here.
+    pub(crate) fn after_marked(&self) -> Result<()> {
+        kill_point!(self, AfterMarked);
+        Ok(())
     }
 
     /// The last point before a result goes into the baseline.

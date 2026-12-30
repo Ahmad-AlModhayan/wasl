@@ -27,7 +27,7 @@ use std::future::Future;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -502,33 +502,171 @@ impl Drop for Registration {
     }
 }
 
-/// quinn's UDP socket with STUN responses for waiting transactions taken out of the receive path.
+/// Whether packets from an address are let in at all.
+pub type Admit = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
+
+/// How long an address that was let in stays so before it is asked about again.
+const ADMIT_FRESH: Duration = Duration::from_secs(1);
+/// Most such addresses remembered.
+const MAX_ADMITTED: usize = 64;
+
+/// The senders an endpoint listens to.
+#[derive(Default)]
+struct Sources {
+    /// Addresses this device dials or is connected to on its own, with how many connections.
+    dialed: HashMap<SocketAddr, usize>,
+    /// Addresses let in a moment ago.
+    admitted: HashMap<SocketAddr, Instant>,
+}
+
+/// Lets answers from an address this device dials through until dropped.
 #[derive(Debug)]
+pub(crate) struct Dialing {
+    socket: Arc<MuxSocket>,
+    addr: SocketAddr,
+}
+
+impl Drop for Dialing {
+    fn drop(&mut self) {
+        let mut s = self.socket.sources();
+        if let Some(n) = s.dialed.get_mut(&self.addr) {
+            *n -= 1;
+            if *n == 0 {
+                s.dialed.remove(&self.addr);
+            }
+        }
+    }
+}
+
+/// quinn's UDP socket with STUN responses for waiting transactions taken out of the receive path.
+///
+/// [`MuxSocket::release`] lets the real socket go while the endpoint object lives on, so a device
+/// that stops and starts again in one process finds its port free. After it, nothing is received
+/// and what is sent goes nowhere.
+///
+/// Packets from an address `admit` turns down are dropped here, not in QUIC: QUIC answers some
+/// packets before there is a connection to refuse (an unknown version, a stray packet), which is
+/// enough to find the port with.
 pub(crate) struct MuxSocket {
-    inner: Arc<dyn AsyncUdpSocket>,
+    inner: RwLock<Option<Arc<dyn AsyncUdpSocket>>>,
+    addr: SocketAddr,
     mux: Arc<Mux>,
+    admit: Option<Admit>,
+    sources: Mutex<Sources>,
+}
+
+impl fmt::Debug for MuxSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MuxSocket")
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Waits until the real socket is writable. quinn keeps a poller for as long as its connection
+/// takes to drain, seconds for a dial nobody answered, so this one holds the real socket only
+/// while it waits. After [`MuxSocket::release`] it is always writable, as sending does nothing.
+#[derive(Debug)]
+struct MuxPoller {
+    socket: Arc<MuxSocket>,
+    waiting: Option<Pin<Box<dyn UdpPoller>>>,
+}
+
+impl UdpPoller for MuxPoller {
+    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        let Some(inner) = self.socket.inner() else {
+            self.waiting = None;
+            return Poll::Ready(Ok(()));
+        };
+        let poller = self.waiting.get_or_insert_with(|| inner.create_io_poller());
+        let ready = ready!(poller.as_mut().poll_writable(cx));
+        self.waiting = None;
+        Poll::Ready(ready)
+    }
 }
 
 impl MuxSocket {
-    pub(crate) fn new(inner: Arc<dyn AsyncUdpSocket>) -> (Arc<Self>, Arc<Mux>) {
+    pub(crate) fn new(
+        inner: Arc<dyn AsyncUdpSocket>,
+        admit: Option<Admit>,
+    ) -> io::Result<(Arc<Self>, Arc<Mux>)> {
         let mux = Arc::new(Mux::default());
-        (
+        let addr = inner.local_addr()?;
+        Ok((
             Arc::new(Self {
-                inner,
+                inner: RwLock::new(Some(inner)),
+                addr,
                 mux: mux.clone(),
+                admit,
+                sources: Mutex::default(),
             }),
             mux,
-        )
+        ))
+    }
+
+    fn sources(&self) -> std::sync::MutexGuard<'_, Sources> {
+        self.sources.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Lets packets from `addr` in while this device dials it or is connected to it.
+    pub(crate) fn dialing(self: &Arc<Self>, addr: SocketAddr) -> Dialing {
+        let addr = canonical(addr);
+        *self.sources().dialed.entry(addr).or_default() += 1;
+        Dialing {
+            socket: self.clone(),
+            addr,
+        }
+    }
+
+    /// Whether a packet from `from` is let in.
+    fn admits(&self, from: SocketAddr) -> bool {
+        let Some(admit) = &self.admit else { return true };
+        let from = canonical(from);
+        {
+            let s = self.sources();
+            if s.dialed.contains_key(&from)
+                || s.admitted.get(&from).is_some_and(|at| at.elapsed() < ADMIT_FRESH)
+            {
+                return true;
+            }
+        }
+        if !admit(from) {
+            return false;
+        }
+        let mut s = self.sources();
+        if s.admitted.len() >= MAX_ADMITTED {
+            s.admitted.retain(|_, at| at.elapsed() < ADMIT_FRESH);
+            if s.admitted.len() >= MAX_ADMITTED {
+                s.admitted.clear();
+            }
+        }
+        s.admitted.insert(from, Instant::now());
+        true
+    }
+
+    /// The real socket, until [`MuxSocket::release`].
+    pub(crate) fn inner(&self) -> Option<Arc<dyn AsyncUdpSocket>> {
+        self.inner.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub(crate) fn release(&self) {
+        *self.inner.write().unwrap_or_else(|p| p.into_inner()) = None;
     }
 }
 
 impl AsyncUdpSocket for MuxSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        self.inner.clone().create_io_poller()
+        Box::pin(MuxPoller {
+            socket: self,
+            waiting: None,
+        })
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        self.inner.try_send(transmit)
+        match self.inner() {
+            Some(s) => s.try_send(transmit),
+            None => Ok(()),
+        }
     }
 
     fn poll_recv(
@@ -537,14 +675,20 @@ impl AsyncUdpSocket for MuxSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
+        let Some(inner) = self.inner() else {
+            return Poll::Pending;
+        };
         loop {
-            let n = ready!(self.inner.poll_recv(cx, bufs, meta))?;
+            let n = ready!(inner.poll_recv(cx, bufs, meta))?;
             let mut kept = 0;
             for i in 0..n {
                 let m = meta[i];
                 // A buffer holding several coalesced datagrams (GRO) is QUIC's.
                 let single = m.stride == 0 || m.len <= m.stride;
                 if single && m.len <= bufs[i].len() && self.mux.offer(m.addr, &bufs[i][..m.len]) {
+                    continue;
+                }
+                if !self.admits(m.addr) {
                     continue;
                 }
                 if kept != i {
@@ -562,19 +706,19 @@ impl AsyncUdpSocket for MuxSocket {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.local_addr()
+        Ok(self.addr)
     }
 
     fn max_transmit_segments(&self) -> usize {
-        self.inner.max_transmit_segments()
+        self.inner().map_or(1, |s| s.max_transmit_segments())
     }
 
     fn max_receive_segments(&self) -> usize {
-        self.inner.max_receive_segments()
+        self.inner().map_or(1, |s| s.max_receive_segments())
     }
 
     fn may_fragment(&self) -> bool {
-        self.inner.may_fragment()
+        self.inner().is_none_or(|s| s.may_fragment())
     }
 }
 

@@ -1,7 +1,7 @@
 //! Persistence DTOs shared across the store, daemon IPC, FFI, and CLI.
 
 use crate::conditions::Conditions;
-use crate::model::{ConflictPolicy, DocsFormat, Reach, Route, SyncMode};
+use crate::model::{ConflictPolicy, DocsFormat, FindBy, Reach, Route, SyncMode};
 use crate::oplog::rules::OplogStatus;
 use crate::run::{ErrorKind, RunStatus};
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,31 @@ pub struct PairStatus {
     pub approve_once: bool,
     /// A new or re-pointed pair waits for "Start sync" on the preview.
     pub hold_for_preview: bool,
+    /// Only the Drive side waits for that preview: Drive was added to a folder that already synced
+    /// with devices, and it goes on syncing with them. Read together with `hold_for_preview`
+    /// ([`PairStatus::only_drive_waits`], [`PairStatus::waits_for_preview`]). Off from a build that
+    /// doesn't know it, which holds the whole folder.
+    #[serde(default)]
+    #[cfg_attr(feature = "ffi", uniffi(default = false))]
+    pub drive_waits: bool,
+}
+
+impl PairStatus {
+    /// The devices side goes on while the Drive side waits for its first preview.
+    pub fn only_drive_waits(&self) -> bool {
+        self.hold_for_preview && self.drive_waits && !self.approve_once
+    }
+
+    /// The person started the Drive side from its first preview, and it hasn't come to it yet: it
+    /// takes its turn after the devices.
+    pub fn drive_start_waits(&self) -> bool {
+        self.hold_for_preview && self.drive_waits && self.approve_once
+    }
+
+    /// Nothing of the folder moves until the person has seen the first preview and started it.
+    pub fn waits_for_preview(&self) -> bool {
+        self.hold_for_preview && !self.drive_waits && !self.approve_once
+    }
 }
 
 /// A folder pair. Fields mirror 1.1.4's `FolderPairEntity` plus the Wasl 2 route and reach.
@@ -60,6 +85,9 @@ pub struct Pair {
     pub drive_id: Option<String>,
     pub route: Route,
     pub reach: Reach,
+    /// How the devices that share the folder find each other. Absent from an older app: automatic.
+    #[serde(default)]
+    pub find_by: FindBy,
     pub method: SyncMode,
     pub conflict_policy: ConflictPolicy,
     pub enabled: bool,
@@ -87,6 +115,15 @@ pub struct Pair {
     pub created_at: i64,
     pub updated_at: i64,
     pub status: PairStatus,
+    /// Ignore rules in order: the first that matches a path decides, and `!` keeps it (the syntax
+    /// is `wasl_ignore::ordered`'s). They come from Syncthing's `.stignore` when a folder is taken
+    /// over. `None` in a save leaves the stored ones as they are, so an app that doesn't know them
+    /// can't drop them; an empty list clears them. A pair moved to another folder on this device
+    /// loses them, unless the save brings others or that folder's `.stignore` says the same;
+    /// `sync_hidden`, which came with them, goes off then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub ordered_rules: Option<Vec<String>>,
 }
 
 impl Pair {
@@ -103,6 +140,7 @@ impl Pair {
             drive_id: None,
             route: Route::Drive,
             reach: Reach::Lan,
+            find_by: FindBy::Automatic,
             method: SyncMode::TwoWay,
             conflict_policy: ConflictPolicy::KeepBoth,
             enabled: true,
@@ -127,6 +165,7 @@ impl Pair {
             created_at: 0,
             updated_at: 0,
             status: PairStatus::default(),
+            ordered_rules: None,
         }
     }
 }
@@ -178,7 +217,10 @@ pub struct NewBinEntry {
     pub pair_id: String,
     pub side: BinSide,
     pub key: String,
-    /// `DELETED`, `OVERWRITTEN`, `CONFLICT` or `RESTORED_VERSION`, as in 1.1.4.
+    /// `DELETED`, `OVERWRITTEN`, `CONFLICT`, `RESTORED_VERSION` or
+    /// [`AGENT_REVERT`](crate::engine::AGENT_REVERT). `OVERWRITTEN` is an ordinary earlier version,
+    /// the only kind the limit on earlier versions removes; `CONFLICT` is an edit made here that
+    /// was never synced.
     pub reason: String,
     /// Local side: the location token from `LocalFs::move_to_bin`. Drive side: empty.
     pub location: String,
@@ -214,6 +256,33 @@ pub struct RunStats {
     pub errors: u32,
     pub bytes_up: u64,
     pub bytes_down: u64,
+    /// Files and folders in this device's folder the ignore rules left out, a folder once: the
+    /// run never enters it. None of these are in `skipped`.
+    #[cfg_attr(feature = "ffi", uniffi(default = 0))]
+    pub ignored: u32,
+    /// Files renamed or moved here because Drive or another device renamed them: once each.
+    #[cfg_attr(feature = "ffi", uniffi(default = 0))]
+    pub renamed: u32,
+    /// Folders made: on this device or on Drive by a Drive run, here because another device has
+    /// them by a devices run.
+    #[cfg_attr(feature = "ffi", uniffi(default = 0))]
+    pub folders: u32,
+    /// What changed on this device that the other devices are to get: files and folders added,
+    /// edited, deleted or moved here (a move once), and files sent back after another device
+    /// deleted them. A folder that is also on Drive counts only the files sent back: the rest is
+    /// its Drive run's to report. The first look at a folder counts nothing.
+    #[cfg_attr(feature = "ffi", uniffi(default = 0))]
+    pub changed_here: u32,
+    /// Files and folders another device has that a devices run left for a later one: that device had
+    /// not finished with them, or this one was using them. More than one run reads at a time counts as
+    /// one. Names that clash are not in it: they wait for a person. 0 for a Drive run, also of a folder
+    /// that syncs with devices too, and from an older version.
+    #[cfg_attr(feature = "ffi", uniffi(default = 0))]
+    pub waiting: u32,
+    /// Files a devices run added, changed, moved or removed beyond the ones its log lists
+    /// ([`RunEvent`]). One that changed again in a later round of the run may count twice here.
+    #[cfg_attr(feature = "ffi", uniffi(default = 0))]
+    pub files_unlisted: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -232,6 +301,12 @@ pub struct RunRecord {
     pub error_kind: Option<crate::run::ErrorKind>,
     pub started_at: i64,
     pub ended_at: Option<i64>,
+    /// What a partial or failed run says, from the catalogue, with its fix and Details; `message` is
+    /// the older English. Worked out when the run is read, never stored. None for a run that went
+    /// well, and from an older service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub words: Option<crate::words::Rendered>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -259,15 +334,42 @@ pub struct RunEvent {
     pub at: i64,
     pub level: EventLevel,
     /// `UPLOAD`, `DOWNLOAD`, `EXPORT`, `DELETE_LOCAL`, `DELETE_REMOTE`, `CONFLICT`, `MKDIR`, `SKIP`,
-    /// `ERROR`, `BLOCKED`, `INFO`, as in 1.1.4.
+    /// `ERROR`, `BLOCKED`, `INFO`, as in 1.1.4; `KEPT_BOTH` for a file changed on two devices; and
+    /// `ADDED`, `CHANGED`, `MOVED` or `REMOVED` for each other file a devices run found changed here
+    /// or brought here. Folders have no line of their own.
     pub action: String,
     pub key: Option<String>,
     pub message: String,
     pub detail: Option<String>,
     pub bytes: u64,
+    /// Why, as the catalogue's entry (`reason.*`), for an item left out for a reason Wasl knows; `message`
+    /// is the older English. Worked out when the event is read, never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub words: Option<crate::words::Rendered>,
+    /// The name, as it was then, of the device a devices run got this change from. None for a change
+    /// made on this device, for every other kind of line, and from an older version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub from_device: Option<String>,
+    /// Where a `MOVED` file was before; `key` is where it is now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub moved_from: Option<String>,
 }
 
-/// A file changed on both sides (SRS FR-F4).
+impl RunEvent {
+    /// This event with its words, in English.
+    pub fn worded(mut self) -> RunEvent {
+        self.words = matches!(self.action.as_str(), "SKIP" | "CHANGED_SINCE_PLANNED")
+            .then(|| crate::plan_words::PlanReason::of_text(&self.message))
+            .flatten()
+            .map(|r| r.words(crate::words::Lang::En));
+        self
+    }
+}
+
+/// A file changed on both sides, here and on Drive or on another device (SRS FR-F4).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct ConflictRecord {
@@ -282,6 +384,15 @@ pub struct ConflictRecord {
     pub message: String,
     pub resolved: bool,
     pub resolved_at: Option<i64>,
+    /// The other side is another of the person's devices, not Drive.
+    #[serde(default)]
+    #[cfg_attr(feature = "ffi", uniffi(default = false))]
+    pub between_devices: bool,
+    /// The name of the device the other version came from. `None` when several others have the folder:
+    /// which of them changed the file isn't known then. Only with `between_devices`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub other_device: Option<String>,
 }
 
 /// Where a changeset is in its life.

@@ -200,6 +200,10 @@ messages! {
     FilesOf => "{0}/{1} files", "{0}/{1} ملف";
     Checked => "{0} files checked", "فُحص {0} ملف";
     Changes => "{0} up, {1} down, {2} deleted", "رفع {0}، تنزيل {1}، حذف {2}";
+    ChangesRenamed => "{0} renamed", "أعيدت تسمية {0}";
+    ChangesFolders => "{0} new folder(s)", "مجلدات جديدة {0}";
+    ChangesHere => "{0} changed here", "تغيّر هنا {0}";
+    ChangesWaiting => "{0} left for the next sync", "بقي للمزامنة التالية {0}";
 
     StateOn => "On", "يعمل";
     StateOff => "Off", "معطّل";
@@ -207,10 +211,11 @@ messages! {
     StateApprove => "Needs your approval", "ينتظر موافقتك";
     StateConflicts => "{0} conflicts", "تعارضات: {0}";
     StateWaitingPreview => "Waiting for preview", "بانتظار المعاينة";
+    StateDriveWaitingPreview => "Drive waiting for preview", "Drive بانتظار المعاينة";
     StateFailed => "Failed: {0}", "فشلت: {0}";
     StateNeverSynced => "Not synced yet", "لم تتم المزامنة بعد";
 
-    StatusHeader => "Wasl (wasld {0}): {1}", "وصل (wasld {0}): {1}";
+    StatusHeader => "Wasl (sync engine {0}): {1}", "وصل (محرك المزامنة {0}): {1}";
     AccountNeedsSignIn => "Account {0} must sign in again: wasl account add",
         "الحساب {0} يحتاج إلى تسجيل الدخول مجددًا: wasl account add";
     NoPairs => "No folder pairs yet. Add one with: wasl pair add <folder> <Drive path>",
@@ -219,6 +224,10 @@ messages! {
 
     ColId => "ID", "المعرّف";
     ColName => "NAME", "الاسم";
+    ColKind => "KIND", "النوع";
+    KindDesktop => "desktop", "حاسوب مكتبي";
+    KindLaptop => "laptop", "حاسوب محمول";
+    KindPhone => "phone", "هاتف";
     ColFolders => "FOLDERS", "المجلدان";
     ColState => "STATE", "الحالة";
     ColLastSync => "LAST SYNC", "آخر مزامنة";
@@ -264,6 +273,22 @@ messages! {
     ChooseAccount => "More than one account is signed in; choose one with --account:\n{0}",
         "أكثر من حساب مسجّل؛ اختر واحدًا بالخيار --account:\n{0}";
     PairAdded => "Added {0}: {1} ({2}).", "أُضيف الربط {0}: {1} ({2}).";
+    YourDevices => "your devices", "أجهزتك";
+    PairForAll => "{0} is shared with all your devices and offered to: {1}. They accept it there (wasl device offers).",
+        "يُزامَن {0} مع كل أجهزتك ويُعرض على: {1}. يُقبل هناك (wasl device offers).";
+    SyncthingCarried => "Syncthing kept this folder. Skip rules brought over: {0}. Hidden files sync too, as they did.", "كان Syncthing يزامن هذا المجلد. قواعد التجاهل المنقولة: {0}. والملفات المخفية تُزامَن أيضًا كما كانت.";
+    SyncthingNotCarried => "These lines of its rules are not carried over as written:", "هذه الأسطر من قواعده لم تُنقل كما هي:";
+    SyncthingLine => "  {0} line {1}: {2} - {3}", "  {0} السطر {1}: {2} - {3}";
+    SyncthingFile => "  {0}: {1}", "  {0}: {1}";
+    SyncthingTakenBack => "{0} was not added, because its skip rules could not be saved. Try again.", "لم يُضف الربط {0}، لأن قواعد التجاهل لم تُحفظ. حاول مجددًا.";
+    SyncthingKeptOwn => "{0} was on this computer already and keeps its own skip rules: those in its .stignore were not brought over.", "كان الربط {0} موجودًا على هذا الحاسوب ويحتفظ بقواعد التجاهل الخاصة به: قواعد ملف .stignore لم تُنقل.";
+    SyncthingNotSaved => "{0} was added, but the skip rules were not saved. Before its first sync, remove it and try again: wasl pair remove \"{0}\"", "أُضيف الربط {0}، لكن قواعد التجاهل لم تُحفظ. قبل مزامنته الأولى أزِله ثم أعد المحاولة: wasl pair remove \"{0}\"";
+    PairStays => "{0} was added, but sharing it did not finish. Remove it with: wasl pair remove \"{0}\"",
+        "أُضيف {0} لكن مشاركته لم تكتمل. أزِله بالأمر: wasl pair remove \"{0}\"";
+    PickOtherDevice => "A folder is always on this computer: name another device.",
+        "المجلد موجود على هذا الحاسوب أصلًا: سمِّ جهازًا آخر.";
+    DriveAdded => "\"{0}\" goes on syncing with your devices, and will also sync with {1} on Google Drive",
+        "يستمر \"{0}\" في المزامنة مع أجهزتك، وسيتزامن أيضًا مع {1} على Google Drive";
     PairAddedNext => "It waits for you: see what the first sync will do, then start it: wasl pair preview \"{0}\" --start",
         "ينتظرك: اطّلع على ما ستفعله المزامنة الأولى ثم ابدأها: wasl pair preview \"{0}\" --start";
     StartWithPreview => "A new pair starts after its preview: wasl pair preview \"{0}\" --start",
@@ -282,6 +307,9 @@ messages! {
     SumDownloads => "Download from Drive", "تنزيل من Drive";
     SumDeleteLocal => "Delete on this computer", "حذف من هذا الحاسوب";
     SumDeleteRemote => "Delete on Drive", "حذف من Drive";
+    SumSendDevices => "Send to your other devices", "إرسال إلى أجهزتك الأخرى";
+    SumFromDevices => "Download from your other devices", "تنزيل من أجهزتك الأخرى";
+    SumDeleteThere => "Delete on your other devices", "حذف من أجهزتك الأخرى";
     SumMovedOffHere => "Then to this computer's bin", "ثم إلى سلة هذا الحاسوب";
     SumMovedOffDrive => "Then to Drive's bin", "ثم إلى سلة Drive";
     SumConflicts => "Conflicts", "تعارضات";
@@ -301,6 +329,9 @@ messages! {
     ActMkdirLocal => "new folder here", "مجلد جديد هنا";
     ActMkdirRemote => "new folder on Drive", "مجلد جديد في Drive";
     ActSkip => "skip", "تخطٍّ";
+    ActSend => "send", "إرسال";
+    ActDeleteThere => "delete there", "حذف من هناك";
+    ActMkdirThere => "new folder there", "مجلد جديد هناك";
 
     IgnoreNeedsExplain => "Use: wasl ignore --explain <pair> <path>",
         "الاستخدام: wasl ignore --explain <الربط> <المسار>";
@@ -411,6 +442,7 @@ messages! {
     ColEntity => "ENTITY", "الكيان";
 
     BinEmptyAlready => "The recycle bin is empty.", "سلة المحذوفات فارغة.";
+    BinMore => "Showing the newest {0} of {1}; use --limit for more.", "تُعرض أحدث {0} من {1}؛ استخدم --limit للمزيد.";
     ThisDevice => "This computer", "هذا الحاسوب";
     Restored => "Restored {0}.", "استُعيد {0}.";
     RestoreFailed => "Could not restore {0}: {1}", "تعذّرت استعادة {0}: {1}";
@@ -435,14 +467,22 @@ messages! {
         "لا يعمل wasld عند تسجيل دخولك. فعّل ذلك بالأمر: wasl service install";
 
     DevicesOff => "Device sync is off on this computer.", "المزامنة بين الأجهزة متوقفة على هذا الحاسوب.";
-    Connected => "connected", "متصل";
-    NotConnected => "not connected", "غير متصل";
+    Connected => "Connected", "متصل";
+    NotConnected => "Not connected", "غير متصل";
     PathLan => "same network", "الشبكة نفسها";
+    PathPrivate => "over Tailscale", "عبر Tailscale";
     PathDirect => "over the internet", "عبر الإنترنت";
     PathPunched => "over the internet, through both routers", "عبر الإنترنت، من خلال الموجّهين";
+    BadPort => "Not a port: {0}. Give a number from 1024 to 65535, or \"default\".", "ليس منفذًا: {0}. اكتب رقمًا من 1024 إلى 65535، أو \"default\".";
+    PortNextStart => "Wasl uses port {0} from its next start.", "يستخدم وصل المنفذ {0} من بدايته التالية.";
+    DeviceNamed => "This computer is named {0}.", "اسم هذا الحاسوب {0}.";
     ListeningOn => "Other devices reach this computer on port {0}.", "تصل الأجهزة الأخرى إلى هذا الحاسوب على المنفذ {0}.";
     OnlyThisDevice => "No other device yet. Add one with: wasl device add",
         "لا يوجد جهاز آخر بعد. أضف جهازًا بالأمر: wasl device add";
+    NoDeviceKept => "No other device is kept on this computer yet. Waiting: {0}. Keep one with: wasl device keep <device>",
+        "لم يُعتمد أي جهاز آخر على هذا الحاسوب بعد. في انتظار الاعتماد: {0}. اعتمد جهازًا بالأمر: wasl device keep <الجهاز>";
+    PairNotForNew => "Not offered to devices this computer hasn't kept yet: {0}. Keep one with: wasl device keep <device>",
+        "لم يُعرض على أجهزة لم يعتمدها هذا الحاسوب بعد: {0}. اعتمد جهازًا بالأمر: wasl device keep <الجهاز>";
     PairShowCode => "On the new device, open Wasl and type this code (or run: wasl device join <code>):",
         "على الجهاز الجديد، افتح وصل واكتب هذا الرمز (أو نفّذ: wasl device join <الرمز>):";
     PairShowQr => "Or scan this code as a QR:", "أو امسح هذا الرمز على هيئة QR:";
@@ -454,12 +494,13 @@ messages! {
     PairNotAdded => "Nothing was added. Make a new code to try again.",
         "لم يُضف شيء. أنشئ رمزًا جديدًا للمحاولة مرة أخرى.";
     PairWaitingOther => "Waiting for the other device to confirm…", "بانتظار تأكيد الجهاز الآخر…";
-    PairDone => "Paired with {0}. Share a folder with it: wasl pair share <pair>",
-        "تم الإقران مع {0}. شارك مجلدًا معه: wasl pair share <الربط>";
+    PairDone => "Added {0} to your devices. Share a folder with it: wasl pair share <pair>",
+        "أُضيف {0} إلى أجهزتك. شارك مجلدًا معه: wasl pair share <الربط>";
+    AmbiguousDevice => "More than one device is named {0}; use its id:\n{1}", "أكثر من جهاز باسم {0}؛ استخدم المعرّف:\n{1}";
     NoSuchDevice => "No device {0} in your group. See: wasl device list",
         "لا يوجد جهاز {0} في مجموعتك. راجع: wasl device list";
-    RemoveDeviceWhat => "Remove {0} ({1}) from your devices? It will never sync with them again; pairing it again gives it a new identity.",
-        "إزالة {0} ({1}) من أجهزتك؟ لن يزامن معها مرة أخرى؛ وإقرانه من جديد يمنحه هوية جديدة.";
+    RemoveDeviceWhat => "Remove {0} ({1}) from your devices? It will never sync with them again; adding it again gives it a new identity.",
+        "إزالة {0} ({1}) من أجهزتك؟ لن يزامن معها مرة أخرى؛ وإضافته من جديد تمنحه هوية جديدة.";
     DeviceRemoved => "Removed {0} from your devices.", "أُزيل {0} من أجهزتك.";
     DeviceConnected => "Connected to {0} at {1}.", "تم الاتصال بـ {0} على {1}.";
     PairShared => "{0} now syncs with your devices too.", "يُزامَن {0} مع أجهزتك أيضًا.";
@@ -468,7 +509,9 @@ messages! {
     PairJoinedShare => "{0} syncs with the same folder on your other devices.",
         "يُزامَن {0} مع المجلد نفسه على أجهزتك الأخرى.";
     PairUnshared => "{0} no longer syncs with your devices.", "لم يعد {0} يُزامَن مع أجهزتك.";
-    DeviceNew => "new: not kept here yet", "جديد: لم يُعتمد هنا بعد";
+    DeviceNew => "New: not kept here yet", "جديد: لم يُعتمد هنا بعد";
+    DeviceWaiting => "{0} is one of your devices, and this computer hasn't kept it yet. Until you keep it, it gets no folder from this computer. Keep it: wasl device keep <device>. If it isn't yours, remove it: wasl device remove <device>",
+        "{0} من أجهزتك ولم يعتمده هذا الحاسوب بعد. لن يصله أي مجلد من هذا الحاسوب حتى تعتمده. اعتمده: wasl device keep <الجهاز>. وإن لم يكن لك فأزله: wasl device remove <الجهاز>";
     DeviceArrived => "{0} added {1} to your devices. Until you keep it, it gets no folder from this computer. Keep it: wasl device keep <device>. If it isn't yours, remove it: wasl device remove <device>",
         "أضاف {0} الجهاز {1} إلى أجهزتك. لن يصله أي مجلد من هذا الحاسوب حتى تعتمده. اعتمده: wasl device keep <الجهاز>. وإن لم يكن لك فأزله: wasl device remove <الجهاز>";
     DeviceKept => "{0} now gets the folders you share with all your devices.",
@@ -595,7 +638,7 @@ messages! {
     VaultUpgrading => "Copying {0} into a new vault. Every file passes through this computer, so this takes a while; if it stops, run the same command again.", "يُنسخ {0} إلى خزنة جديدة. يمر كل ملف بهذا الحاسوب فيستغرق ذلك وقتًا؛ إن توقف فشغّل الأمر نفسه مرة أخرى.";
     VaultUpgraded => "Copied {0} into {1}: {2} files ({3}); {4} were already there.", "نُسخت {0} إلى {1}: {2} ملف ({3})؛ {4} كانت موجودة من قبل.";
     VaultNotCopied => "Not copied: {0}", "لم يُنسخ: {0}";
-    VaultUpgradeNext => "The old vault and its pairs are unchanged. Next: add a pair or view on the new vault's folder, check it, then remove the old pair (docs/ENCRYPTION.md §11.12).", "لم تتغير الخزنة القديمة ولا روابطها. التالي: أضف ربطًا أو عرضًا على مجلد الخزنة الجديدة، وتحقق منه، ثم احذف الربط القديم (docs/ENCRYPTION.md §11.12).";
+    VaultUpgradeNext => "The old vault and its pairs are unchanged. Next: add a pair or view on the new vault's folder, check it, then remove the old pair.", "لم تتغير الخزنة القديمة ولا روابطها. التالي: أضف ربطًا أو عرضًا على مجلد الخزنة الجديدة، وتحقق منه، ثم احذف الربط القديم.";
 }
 
 #[cfg(test)]
@@ -640,6 +683,15 @@ mod tests {
                 !ar.contains("جوجل") && !ar.contains("درايف"),
                 "{m:?}: Drive stays untranslated"
             );
+        }
+    }
+
+    #[test]
+    fn no_message_names_a_file_of_the_source() {
+        for m in M::ALL {
+            for lang in [Lang::En, Lang::Ar] {
+                assert!(!m.text(lang).contains("docs/"), "{m:?}");
+            }
         }
     }
 

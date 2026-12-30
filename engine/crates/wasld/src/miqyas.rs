@@ -42,9 +42,14 @@ pub fn home(flag: Option<String>) -> Result<Paths, String> {
     Ok(Paths::at(home))
 }
 
-/// One folder is the other or holds it, compared as the system resolves them.
+/// One folder is the other or holds it, compared as the system resolves them. Of a folder that isn't
+/// there yet, the part that is there is resolved: else nothing new in a folder would count as in it.
 fn near(a: &Path, b: &Path) -> bool {
-    let resolve = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let resolve = |p: &Path| {
+        p.ancestors()
+            .find_map(|up| Some(std::fs::canonicalize(up).ok()?.join(p.strip_prefix(up).ok()?)))
+            .unwrap_or_else(|| p.to_path_buf())
+    };
     let (a, b) = (resolve(a), resolve(b));
     a.starts_with(&b) || b.starts_with(&a)
 }
@@ -82,11 +87,14 @@ pub fn config(paths: &Paths) -> Result<DaemonConfig, String> {
         devices: Some(wasl_devices::DeviceConfig {
             listen,
             discover: false,
+            ..Default::default()
         }),
         // macOS: the File Provider socket sits in Wasl.app's group container, shared with the
         // real install; a test daemon must not take it.
         view_backend: Some(Arc::new(crate::views::Unsupported)),
         view_refresh: crate::views::REFRESH_EVERY,
+        // Never the person's own folders from a test build.
+        user_folders: Some(Vec::new()),
     })
 }
 

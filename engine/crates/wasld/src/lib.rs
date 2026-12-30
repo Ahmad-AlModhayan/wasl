@@ -7,28 +7,51 @@
 pub mod daemon;
 pub mod disk;
 pub mod env;
+mod history;
 mod journal;
+pub mod kind;
 #[cfg(feature = "miqyas")]
 pub mod miqyas;
 pub mod oauth;
 pub mod provider;
+mod reasons;
 pub mod schedule;
 pub mod status;
+mod suggest;
 pub mod tokens;
 pub mod vault;
 pub mod vaults;
 pub mod views;
 
+/// Where the daemon's log is kept, under its data folder.
+pub const LOG_DIR: &str = "logs";
+
 use daemon::{Daemon, DaemonConfig, Ipc};
 use std::sync::Arc;
-use wasl_ipc::{Paths, Server};
+use wasl_ipc::{Handler, Paths, Server};
+
+/// The local socket of `paths`, which only the current user can open (and SYSTEM, on Windows).
+fn bind<H: Handler>(paths: &Paths, handler: H) -> std::io::Result<Server<H>> {
+    let (handler, version) = (Arc::new(handler), env!("CARGO_PKG_VERSION"));
+    #[cfg(windows)]
+    {
+        Server::bind_with(paths, handler, version, wasl_vfs_windows::pipe::create)
+    }
+    #[cfg(not(windows))]
+    {
+        Server::bind(paths, handler, version)
+    }
+}
 
 /// Opens the engine, binds the socket and serves until a client asks it to stop.
 pub async fn serve(paths: &Paths, cfg: DaemonConfig, timing: schedule::Timing) -> Result<(), String> {
     let daemon = Daemon::open(cfg)?;
     daemon.keep_out_of_pairs(paths.runtime.clone());
-    let server = Server::bind(paths, Arc::new(Ipc(daemon.clone())), env!("CARGO_PKG_VERSION"))
-        .map_err(|e| format!("Cannot open the local socket: {e}"))?;
+    let server = bind(paths, Ipc(daemon.clone())).map_err(|e| {
+        // Why goes to stderr only: it can name a path.
+        daemon.note("error.socket");
+        format!("Cannot open the local socket: {e}")
+    })?;
     daemon.attach_events(server.events());
     let statusing = tokio::spawn(status::run(daemon.clone(), server.events()));
     let serving = tokio::spawn(server.serve());
@@ -37,17 +60,15 @@ pub async fn serve(paths: &Paths, cfg: DaemonConfig, timing: schedule::Timing) -
     let viewing = tokio::spawn(views::run(daemon.views.clone(), timing.tick));
     // Agent undo: journals changes in watched folders while a session is open (#57).
     let journaling = tokio::spawn(journal::run(daemon.clone(), timing.tick));
+    // Runs older than the history keeps.
+    let forgetting = tokio::spawn(history::run(daemon.clone()));
     // macOS: the File Provider extension's own socket, in the app group's container, answering
     // its requests only (docs/ON_DEMAND.md §2.6). Without it the extension can show nothing.
     let providing = daemon.views.provider().and_then(|host| {
         // Content left by an earlier run (a crash before the system took it) goes first.
         host.forget_all_content();
         let at = host.paths();
-        match Server::bind(
-            &at,
-            Arc::new(provider::ProviderIpc(host)),
-            env!("CARGO_PKG_VERSION"),
-        ) {
+        match bind(&at, provider::ProviderIpc(host)) {
             Ok(s) => Some(tokio::spawn(s.serve())),
             Err(e) => {
                 eprintln!(
@@ -99,6 +120,7 @@ pub async fn serve(paths: &Paths, cfg: DaemonConfig, timing: schedule::Timing) -
     statusing.abort();
     viewing.abort();
     journaling.abort();
+    forgetting.abort();
     // Views disconnect; their folders stay set up for the next start.
     daemon.views.close_all().await;
     serving.abort();
@@ -113,7 +135,10 @@ pub async fn serve(paths: &Paths, cfg: DaemonConfig, timing: schedule::Timing) -
     }
     if let Some(d) = &daemon.devices {
         d.close();
+        // The other devices see this one go now, and not when their connections idle out.
+        d.endpoint().said_goodbye().await;
     }
+    daemon.note("stop");
     Ok(())
 }
 

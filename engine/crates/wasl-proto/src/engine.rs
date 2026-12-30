@@ -52,6 +52,14 @@ pub struct RunOutcome {
     pub blocker: Option<Blocker>,
 }
 
+impl RunOutcome {
+    /// The same outcome with its summary's catalogue entries in `lang`.
+    pub fn in_lang(mut self, lang: crate::words::Lang) -> RunOutcome {
+        self.summary = self.summary.map(|s| s.in_lang(lang));
+        self
+    }
+}
+
 /// A dry run: the plan and notes the user sees before anything happens (FR-F1).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
@@ -66,7 +74,32 @@ pub struct Preview {
     /// Sizes of the files the plan deletes or skips (their actions carry none): the device's size
     /// for device-side items, Drive's for Drive-side ones.
     pub sizes: HashMap<String, u64>,
+    /// [`Preview::notes`] as catalogue entries, one for each, in the same order. Empty from an older
+    /// daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ffi", uniffi(default = []))]
+    pub note_words: Vec<crate::words::Rendered>,
+    /// The words of every reason the plan's actions give ([`crate::Action`]'s `why`), each once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ffi", uniffi(default = []))]
+    pub reason_words: Vec<crate::plan_words::ReasonWords>,
 }
+
+impl Preview {
+    /// The same preview with every catalogue entry in `lang`; the older English stays as it is.
+    pub fn in_lang(mut self, lang: crate::words::Lang) -> Preview {
+        self.plan.summary = self.plan.summary.in_lang(lang);
+        self.note_words = self.note_words.iter().map(|w| w.in_lang(lang)).collect();
+        for r in &mut self.reason_words {
+            r.words = r.words.in_lang(lang);
+        }
+        self
+    }
+}
+
+/// The outcome message of an automatic run that the pair's conditions hold; [`RunOutcome::blocker`]
+/// says which one.
+pub const CONDITIONS_MESSAGE: &str = "Waiting for the pair's conditions";
 
 pub const HOLD_MESSAGE: &str = "Waiting for your preview";
 /// A run asked for while the pair is already running is skipped with this message.
@@ -77,6 +110,15 @@ pub const STOPPED: &str = "Stopped. Files synced so far stay synced.";
 pub const STALLED: &str = "Stopped after 15 minutes without progress. Trying again shortly.";
 /// A run the process or its caller stopped before it finished.
 pub const INTERRUPTED: &str = "Stopped before it finished. The next sync carries on.";
+
+/// A run that found no device to sync with: none connected that has this folder (#148).
+pub const NO_PEER: &str =
+    "No device that syncs this folder is connected. Add a device, or offer this folder to one.";
+/// [`NO_PEER`] on a device that another one of its group says was removed.
+pub const DEVICE_REMOVED: &str =
+    "This device was removed from your devices. Restart Wasl on it, then add it again.";
+/// [`DEVICE_REMOVED`] once Wasl was restarted there.
+pub const DEVICE_REMOVED_ADD: &str = "This device was removed from your devices. Add it again.";
 
 /// Where a run is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -122,6 +164,11 @@ pub struct PendingDeletion {
     pub bytes: u64,
     /// True when the deletion would happen on Drive (the file is gone from the device).
     pub on_drive: bool,
+    /// True when the deletion would happen on the person's other devices (the file is gone from this
+    /// one). With neither, it would happen on this device.
+    #[serde(default)]
+    #[cfg_attr(feature = "ffi", uniffi(default = false))]
+    pub on_other_devices: bool,
 }
 
 /// Everything a stopped plan would delete ("Review deletions").
@@ -134,6 +181,14 @@ pub struct DeletionReview {
     pub files_on_drive: u32,
     pub files_on_device: u32,
     pub bytes: u64,
+    /// Files gone from this device that would be deleted on the person's other devices.
+    #[serde(default)]
+    #[cfg_attr(feature = "ffi", uniffi(default = 0))]
+    pub files_on_other_devices: u32,
+    /// Which stop this shows: sent back with the answer, it is for this stop only. `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub stop_id: Option<String>,
 }
 
 /// One side of a conflict as the compare screen shows it.
@@ -152,7 +207,8 @@ pub struct ConflictDetails {
     pub folder: String,
     /// This device's edit, kept under the conflict name.
     pub device: Option<ConflictSide>,
-    /// Drive's edit, now at the original name.
+    /// The other side's edit, now at the original name: Drive's, or another device's for a conflict
+    /// with [`ConflictRecord::between_devices`].
     pub drive: Option<ConflictSide>,
 }
 
@@ -160,7 +216,9 @@ pub struct ConflictDetails {
 #[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
 pub enum ConflictChoice {
     KeepBoth,
+    /// This device's version: the copy.
     KeepDevice,
+    /// The other side's version: Drive's, or the other device's.
     KeepDrive,
 }
 
@@ -283,4 +341,14 @@ pub struct JournalReport {
     /// What it missed while Wasl couldn't watch or rescan a watched folder.
     #[serde(default)]
     pub gaps: Vec<WatchGap>,
+}
+
+/// The speed limits on this device's transfers, to Drive and other devices together, in bytes of
+/// file content a second; 0 for none. Compression on the way does not count: a transfer that
+/// compresses uses less of the network than the limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct SpeedLimits {
+    pub up: u64,
+    pub down: u64,
 }

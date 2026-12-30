@@ -14,6 +14,8 @@
 //! [`MAX_KEY_BYTES`]. Hashes, chunk bytes and chunk lists travel as CBOR byte strings; chunk lists
 //! use their compact wire form from `wasl-chunk`.
 
+use std::net::SocketAddr;
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -21,8 +23,9 @@ use wasl_chunk::{ChunkList, Hash};
 
 use crate::group::{GroupOp, MAX_OPS, OpId};
 use crate::peer::{
-    IndexPage, MAX_CHUNK_BYTES, MAX_GROUP_HEADS, MAX_OFFER_NAME_BYTES, MAX_OFFERS, MAX_PAGE_ENTRIES,
-    MAX_PAIR_MESSAGES, MAX_PAIR_NAME_BYTES, Offer, PairReply, PairRound, PeerError, ShareId,
+    About, IndexPage, MAX_CHUNK_BYTES, MAX_GROUP_HEADS, MAX_KIND_BYTES, MAX_OFFER_NAME_BYTES, MAX_OFFERS,
+    MAX_PAGE_ENTRIES, MAX_PAIR_MESSAGES, MAX_PAIR_NAME_BYTES, Offer, PairReply, PairRound, PeerError,
+    ShareId,
 };
 
 /// The newest protocol version this build speaks.
@@ -186,6 +189,22 @@ pub enum Request {
     /// that predates offers cannot decode this and answers with a protocol error, which the asker
     /// reads as no offers.
     Offers,
+    /// The name the asker goes by now, answered with the answering device's
+    /// ([`Response::Name`]): the group keeps the name a device was added under. A device that
+    /// predates this cannot decode it and answers with a protocol error.
+    Name(String),
+    /// The asker's own home-network and Tailscale addresses, for the answering device to find it
+    /// at (at most [`MAX_ADDRESSES`]). They are the asker's alone: the message names no device. A
+    /// device that predates this answers with a protocol error.
+    Addresses(Vec<SocketAddr>),
+    /// What the answering device is ([`About`]). A device that predates it answers with a protocol
+    /// error, as for [`Request::Offers`].
+    About,
+    /// Whether the answering device keeps this pair from the asker only because its person chose
+    /// another way for the devices to find each other than the one this request came. Asked when
+    /// [`Request::Shared`] leaves the pair out. A device that predates it answers with a protocol
+    /// error, as for [`Request::Offers`].
+    OtherWay(ShareId),
 }
 
 /// The answer to a [`Request`].
@@ -208,7 +227,15 @@ pub enum Response {
     /// The answer to [`Request::Offers`]: at most [`MAX_OFFERS`], names of at most
     /// [`MAX_OFFER_NAME_BYTES`].
     Offers(Vec<Offer>),
+    /// The answer to [`Request::Name`], at most [`MAX_PAIR_NAME_BYTES`].
+    Name(String),
     Error(PeerError),
+    /// The answer to [`Request::Addresses`]: the answering device's own, under the same limit.
+    Addresses(Vec<SocketAddr>),
+    /// The answer to [`Request::About`].
+    About(About),
+    /// The answer to [`Request::OtherWay`].
+    OtherWay(bool),
 }
 
 impl Request {
@@ -226,6 +253,12 @@ impl Request {
             }
             Request::Group { heads } if heads.len() > MAX_GROUP_HEADS => {
                 Err(ProtoError::Limit(format!("{} group heads", heads.len())))
+            }
+            Request::Name(name) if name.len() > MAX_PAIR_NAME_BYTES => {
+                Err(ProtoError::Limit("device name too long".into()))
+            }
+            Request::Addresses(list) if list.len() > MAX_ADDRESSES => {
+                Err(ProtoError::Limit(format!("{} addresses", list.len())))
             }
             _ => Ok(()),
         }
@@ -253,11 +286,20 @@ impl Response {
             Response::Group(ops) if ops.len() > MAX_OPS => {
                 Err(ProtoError::Limit(format!("{} group operations", ops.len())))
             }
+            Response::Name(name) if name.len() > MAX_PAIR_NAME_BYTES => {
+                Err(ProtoError::Limit("device name too long".into()))
+            }
+            Response::About(about) if about.kind.as_ref().is_some_and(|k| k.len() > MAX_KIND_BYTES) => {
+                Err(ProtoError::Limit("device kind too long".into()))
+            }
             Response::Offers(offers) if offers.len() > MAX_OFFERS => {
                 Err(ProtoError::Limit(format!("{} offers", offers.len())))
             }
             Response::Offers(offers) if offers.iter().any(|o| o.name.len() > MAX_OFFER_NAME_BYTES) => {
                 Err(ProtoError::Limit("offer name too long".into()))
+            }
+            Response::Addresses(list) if list.len() > MAX_ADDRESSES => {
+                Err(ProtoError::Limit(format!("{} addresses", list.len())))
             }
             Response::Chunk(bytes) if bytes.len() > MAX_CHUNK_BYTES => {
                 Err(ProtoError::Limit(format!("chunk of {} bytes", bytes.len())))
@@ -283,6 +325,9 @@ impl Response {
 fn is_zero(v: &u8) -> bool {
     *v == 0
 }
+
+/// Most addresses a device sends for itself.
+pub const MAX_ADDRESSES: usize = 8;
 
 /// Longest error text a peer may send.
 pub const MAX_ERROR_BYTES: usize = 1024;
@@ -558,7 +603,10 @@ mod tests {
                 .prop_map(|(entries, next_since, more)| Response::Page(IndexPage {
                     entries,
                     next_since,
-                    more
+                    more,
+                    waits_for_preview: false,
+                    waits_for_conditions: false,
+                    asked: Vec::new(),
                 })),
             chunk_list().prop_map(Response::ChunkList),
             proptest::collection::vec(any::<u8>(), 0..2000).prop_map(Response::Chunk),
@@ -575,6 +623,38 @@ mod tests {
         let len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
         assert_eq!(len, frame.len() - 4);
         &frame[4..]
+    }
+
+    /// That a folder waits, for its preview or its conditions, is an optional field: a device from before
+    /// it neither says it nor trips on it.
+    #[test]
+    fn that_a_folder_waits_is_optional_on_a_page() {
+        #[derive(Serialize, Deserialize)]
+        struct Before {
+            entries: Vec<(String, Version)>,
+            next_since: u64,
+            more: bool,
+        }
+        let before = encode(&Before {
+            entries: Vec::new(),
+            next_since: 7,
+            more: false,
+        });
+        let mut page: IndexPage = decode(body(&before)).unwrap();
+        assert!(!page.waits_for_preview, "not said");
+        assert_eq!(before, encode(&page), "a page that doesn't wait reads as it did");
+        page.waits_for_preview = true;
+        let read: Before = decode(body(&encode(&page))).unwrap();
+        assert_eq!(7, read.next_since);
+        assert!(
+            decode::<IndexPage>(body(&encode(&page)))
+                .unwrap()
+                .waits_for_preview
+        );
+        (page.waits_for_preview, page.waits_for_conditions) = (false, true);
+        let read: Before = decode(body(&encode(&page))).unwrap();
+        assert_eq!(7, read.next_since);
+        assert_eq!(page, decode(body(&encode(&page))).unwrap());
     }
 
     proptest! {
@@ -634,6 +714,32 @@ mod tests {
     }
 
     #[test]
+    fn whether_a_pair_goes_another_way_round_trips() {
+        let asked = Request::OtherWay(ShareId([7; 16]));
+        assert_eq!(asked, decode_request(body(&encode(&asked))).unwrap());
+        let told = Response::OtherWay(true);
+        assert_eq!(told, decode_response(body(&encode(&told))).unwrap());
+    }
+
+    #[test]
+    fn what_a_device_is_round_trips_and_is_bounded() {
+        assert_eq!(
+            decode_request(body(&encode(&Request::About))).unwrap(),
+            Request::About
+        );
+        let about = |kind: &str| {
+            Response::About(About {
+                kind: Some(kind.into()),
+            })
+        };
+        assert_eq!(
+            decode_response(body(&encode(&about("phone")))).unwrap(),
+            about("phone")
+        );
+        assert!(decode_response(body(&encode(&about(&"k".repeat(MAX_KIND_BYTES + 1))))).is_err());
+    }
+
+    #[test]
     fn offers_round_trip_and_are_bounded() {
         assert_eq!(
             decode_request(body(&encode(&Request::Offers))).unwrap(),
@@ -644,6 +750,7 @@ mod tests {
             name: name.into(),
             files: 1_240,
             bytes: 2_100_000_000,
+            with_drive: i == 1,
         };
         let answer = Response::Offers(vec![offer(1, "Projects"), offer(2, "صور العائلة")]);
         assert_eq!(decode_response(body(&encode(&answer))).unwrap(), answer);
@@ -664,6 +771,39 @@ mod tests {
             decode_response(body(&encode(&long_name))),
             Err(ProtoError::Limit(_))
         ));
+    }
+
+    /// Versions before `with_drive` send offers without it and are sent offers with it.
+    #[test]
+    fn an_offer_is_read_with_and_without_what_it_says_about_drive() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Before {
+            share: ShareId,
+            name: String,
+            files: u64,
+            bytes: u64,
+        }
+        fn read<T: serde::de::DeserializeOwned>(sent: &impl Serialize) -> T {
+            let mut bytes = Vec::new();
+            ciborium::into_writer(sent, &mut bytes).unwrap();
+            ciborium::from_reader(bytes.as_slice()).unwrap()
+        }
+        let before = || Before {
+            share: ShareId([1; 16]),
+            name: "Projects".into(),
+            files: 2,
+            bytes: 15,
+        };
+        let now = |with_drive| Offer {
+            share: ShareId([1; 16]),
+            name: "Projects".into(),
+            files: 2,
+            bytes: 15,
+            with_drive,
+        };
+        assert_eq!(now(false), read::<Offer>(&before()));
+        assert_eq!(before(), read::<Before>(&now(true)));
+        assert_eq!(now(true), read::<Offer>(&now(true)));
     }
 
     #[test]
@@ -715,6 +855,9 @@ mod tests {
             entries: vec![("a".into(), v); MAX_PAGE_ENTRIES + 1],
             next_since: 0,
             more: false,
+            waits_for_preview: false,
+            waits_for_conditions: false,
+            asked: Vec::new(),
         });
         assert!(matches!(
             decode_response(body(&encode(&big_page))),

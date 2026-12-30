@@ -45,7 +45,7 @@
 //!   manifest's Drive id (as listed), [`FileRef::version`] its MD5 (`on_demand::view_tree`); a
 //!   read fetches and decrypts only the chunks covering the range.
 
-use crate::remote::{ItemUpdate, Listing, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec};
+use crate::remote::{ItemUpdate, Listing, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec, Whereabouts};
 use crate::vault_remote::{
     DIFFERENT_VAULT, DOCS_UNSUPPORTED, ManifestStatus, NEEDS_EMPTY_FOLDER, crypto_error, hex, io_error,
 };
@@ -390,6 +390,7 @@ impl VaultV2Remote {
                     parent_id,
                     existing_id,
                     mtime_ms,
+                    size: None,
                     session_key: None,
                 },
                 properties,
@@ -1352,6 +1353,15 @@ impl Remote for VaultV2Remote {
         })
     }
 
+    /// Items keep their Drive ids in a vault.
+    async fn real_id(&self, folder_id: &str) -> Result<String> {
+        self.inner.real_id(folder_id).await
+    }
+
+    async fn whereabouts(&self, id: &str) -> Result<Whereabouts> {
+        self.inner.whereabouts(id).await
+    }
+
     async fn create_folder(&self, parent_id: &str, name: &str) -> Result<RemoteInfo> {
         let parent_dir = self.dir_of(parent_id)?;
         let enc = v2names::encrypt_name(&self.keys, &parent_dir, name).map_err(crypto_error)?;
@@ -1592,6 +1602,7 @@ pub async fn ensure_manifest_v2(
                             parent_id: folder_id,
                             existing_id: None,
                             mtime_ms: now_ms(),
+                            size: None,
                             session_key: None,
                         },
                         &|_| {},
@@ -1707,6 +1718,7 @@ pub async fn copy_vault(
                     parent_id: &parent,
                     existing_id: existing.map(|t| t.id.as_str()),
                     mtime_ms: e.mtime,
+                    size: None,
                     session_key: None,
                 },
                 &|_| {},

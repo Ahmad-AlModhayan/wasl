@@ -36,6 +36,7 @@ rcgen.workspace = true
 ciborium.workspace = true
 mdns-sd.workspace = true
 if-addrs.workspace = true
+socket2.workspace = true
 futures-util.workspace = true
 zstd.workspace = true
 

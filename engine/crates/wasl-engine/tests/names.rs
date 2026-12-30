@@ -5,8 +5,14 @@ mod common;
 use common::*;
 use wasl_core::RunStatus;
 
-const FOLDED: Option<Folding> = Some(Folding { android: false });
-const PHONE: Option<Folding> = Some(Folding { android: true });
+const FOLDED: Option<Folding> = Some(Folding {
+    android: false,
+    cannot_tell: false,
+});
+const PHONE: Option<Folding> = Some(Folding {
+    android: true,
+    cannot_tell: false,
+});
 
 fn bin_is_empty(w: &World) -> bool {
     std::fs::read_dir(&w.env.bin).map_or(true, |mut d| d.next().is_none())
@@ -140,21 +146,21 @@ async fn case_only_rename_on_a_device_reaches_the_phone_as_one_file() {
 }
 
 // NFC: U+0623 (alef with hamza above); NFD: U+0627 U+0654. Latin: é as U+00E9 and as e + U+0301.
-const AHMAD_NFC: &str = "\u{0623}\u{062D}\u{0645}\u{062F}.txt";
-const AHMAD_NFD: &str = "\u{0627}\u{0654}\u{062D}\u{0645}\u{062F}.txt";
+const NEWS_NFC: &str = "\u{0623}\u{062E}\u{0628}\u{0627}\u{0631}.txt";
+const NEWS_NFD: &str = "\u{0627}\u{0654}\u{062E}\u{0628}\u{0627}\u{0631}.txt";
 const CAFE_NFC: &str = "caf\u{00E9}.txt";
 const CAFE_NFD: &str = "cafe\u{0301}.txt";
 
 async fn nfd_here_nfc_on_drive(w: World) {
-    w.put_drive(AHMAD_NFC, "same");
-    w.write(AHMAD_NFD, "same");
+    w.put_drive(NEWS_NFC, "same");
+    w.write(NEWS_NFD, "same");
     w.put_drive(CAFE_NFC, "café");
     w.write(CAFE_NFD, "café");
     for _ in 0..2 {
         let o = w.sync_from_preview().await;
         assert_eq!(RunStatus::Success, o.status, "{:?}", o.message);
     }
-    assert_eq!(map(&[(AHMAD_NFC, "same"), (CAFE_NFC, "café")]), w.drive_files());
+    assert_eq!(map(&[(NEWS_NFC, "same"), (CAFE_NFC, "café")]), w.drive_files());
     assert_eq!(2, w.local_files().len(), "{:?}", w.local_files());
 }
 
@@ -216,6 +222,31 @@ async fn respelled_folder_takes_new_files(w: World) {
     assert_eq!(4, w.local_files().len(), "{:?}", w.local_files());
     let notes = w.engine.preview(&w.pair_id).await.unwrap().notes;
     assert!(!notes.iter().any(|n| n.contains("same name twice")), "{notes:?}");
+}
+
+/// The old folder may hold a file somebody saved, left under a private name by a stop: that one goes
+/// to the bin.
+#[tokio::test]
+async fn a_respelled_folder_does_not_take_a_saved_file_along() {
+    let w = World::new();
+    // Windows keeps these two apart too.
+    let (old, new) = ("Caf\u{e9}", "Cafe\u{301}");
+    w.put_drive(&format!("{old}/a.txt"), "a");
+    w.put_drive("other.txt", "o");
+    w.sync_from_preview().await;
+    w.write(&format!("{old}/1766000000000_4321_7.wasl-part"), "saved");
+    assert!(w.drive.move_path(&format!("Sync/{old}"), &format!("Sync/{new}")));
+    w.sync().await;
+    let bin = w.engine.store().lock().bin_entries(Some(&w.pair_id)).unwrap();
+    let binned = bin
+        .iter()
+        .any(|b| b.entry.key == format!("{old}/1766000000000_4321_7"));
+    // Where both spellings are one folder it stays, and the file in it too.
+    let there = w
+        .read(&format!("{new}/1766000000000_4321_7.wasl-part"))
+        .as_deref()
+        == Some("saved");
+    assert!(binned != there, "in the bin: {binned}, in the folder: {there}");
 }
 
 #[tokio::test]
@@ -560,4 +591,342 @@ async fn a_name_the_disk_refuses_is_reported_with_its_code() {
             .is_some_and(|t| t.contains("Rename")),
         "{items:?}"
     );
+}
+
+/// A Google Doc whose name this disk maps onto a synced real file's name: the export goes beside it,
+/// and the real file never reads as deleted here.
+#[tokio::test]
+async fn a_google_doc_mapped_onto_a_synced_files_name_never_deletes_it_on_drive() {
+    let w = windows_world();
+    let real = "Plan\u{ff1a} A.docx";
+    w.put_drive(real, "real");
+    w.put_drive("other.txt", "o");
+    assert_eq!(RunStatus::Success, w.sync_from_preview().await.status);
+    w.drive
+        .put_google_doc("Sync/Plan: A.docx", wasl_core::docs::GOOGLE_DOC);
+    for run in 1..=3 {
+        let r = w.sync().await;
+        assert_eq!(RunStatus::Success, r.status, "{run}: {:?}", r.message);
+        assert_eq!(Some("real".to_owned()), w.read(real), "{run}");
+        assert_eq!(
+            Some("real"),
+            w.drive_files().get(real).map(String::as_str),
+            "{run}"
+        );
+    }
+}
+
+/// The preview's entry about names Drive holds twice, if there is one.
+fn twice(p: &wasl_engine::Preview) -> Option<&wasl_proto::Rendered> {
+    p.note_words
+        .iter()
+        .find(|w| w.key.starts_with("note.same_name_on_drive"))
+}
+
+/// The details of the run's line about names Drive holds twice.
+fn twice_in_log(w: &World, run_id: &str) -> Option<String> {
+    let events = w.engine.store().lock().run_events(run_id).unwrap();
+    events
+        .into_iter()
+        .find(|e| {
+            e.message
+                .contains("another item in the same Drive folder has the same name")
+        })
+        .map(|e| e.detail.expect("the line names them all"))
+}
+
+fn put_twice(w: &World, rel: &str) -> String {
+    w.put_drive(rel, "listed");
+    w.drive.put_duplicate(&format!("Sync/{rel}"), b"left out")
+}
+
+#[tokio::test]
+async fn a_name_drive_holds_twice_is_not_reported_where_a_rule_leaves_it_out() {
+    let w = World::new();
+    w.write(".waslignore", "skipped/\n*.tmp\n");
+    put_twice(&w, "skipped/deep/a.txt");
+    put_twice(&w, "Docs/b.tmp");
+    put_twice(&w, ".git/index");
+    let p = w.engine.preview(&w.pair_id).await.unwrap();
+    assert_eq!(None, twice(&p), "all of them are left out");
+    assert!(
+        !p.notes.iter().any(|n| n.contains("the same name")),
+        "{:?}",
+        p.notes
+    );
+
+    put_twice(&w, "Docs/c.txt");
+    let p = w.engine.preview(&w.pair_id).await.unwrap();
+    let note = twice(&p).expect("one is not left out");
+    assert_eq!(Some(1), note.values.count);
+    assert_eq!(Some("Docs/c.txt"), note.values.file.as_deref());
+    assert_eq!(Some("Docs/c.txt"), note.details.as_deref());
+    let r = w.sync().await;
+    assert_eq!(Some("Docs/c.txt".to_owned()), twice_in_log(&w, &r.run_id));
+
+    // Three of one name: two are left out, under one name.
+    w.drive.put_duplicate("Sync/Docs/c.txt", b"a third");
+    let p = w.engine.preview(&w.pair_id).await.unwrap();
+    let note = twice(&p).expect("two are not left out");
+    assert_eq!(Some(2), note.values.count);
+    assert_eq!(Some("Docs/c.txt"), note.values.file.as_deref());
+    assert_eq!(Some("Docs/c.txt"), note.details.as_deref());
+}
+
+#[tokio::test]
+async fn names_drive_holds_twice_are_all_named_with_a_persons_own_files_first() {
+    let w = World::with(|p| p.sync_hidden = true, None);
+    for rel in [
+        ".git/refs/head",
+        "code/.idea/z.xml",
+        "Zoo.txt",
+        "apple.txt",
+        "b/Notes.txt",
+        "b/c.txt",
+        "b/.env",
+    ] {
+        put_twice(&w, rel);
+    }
+    let p = w.engine.preview(&w.pair_id).await.unwrap();
+    let note = twice(&p).expect("the note");
+    assert_eq!(
+        "note.same_name_on_drive", note.key,
+        "most are a person's own files"
+    );
+    assert_eq!(Some(7), note.values.count);
+    assert_eq!(
+        Some("apple.txt, b/.env, b/c.txt, b/Notes.txt, Zoo.txt"),
+        note.values.file.as_deref()
+    );
+    let all = "apple.txt\nb/.env\nb/c.txt\nb/Notes.txt\nZoo.txt\n.git/refs/head\ncode/.idea/z.xml";
+    assert_eq!(Some(all), note.details.as_deref());
+    let r = w.sync().await;
+    assert_eq!(Some(all.to_owned()), twice_in_log(&w, &r.run_id));
+}
+
+#[tokio::test]
+async fn names_held_twice_mostly_inside_a_dot_folder_say_a_rule_can_leave_it_out() {
+    let w = World::with(|p| p.sync_hidden = true, None);
+    for rel in [
+        "code/.git/HEAD",
+        "code/.git/index",
+        ".obsidian/app.json",
+        "Plan.txt",
+    ] {
+        put_twice(&w, rel);
+    }
+    put_twice(&w, "a.txt");
+    put_twice(&w, "b.txt");
+    let p = w.engine.preview(&w.pair_id).await.unwrap();
+    assert_eq!(
+        "note.same_name_on_drive",
+        twice(&p).unwrap().key,
+        "half is not most"
+    );
+    for rel in ["Sync/a.txt", "Sync/b.txt"] {
+        assert!(w.drive.trash_path(rel) && w.drive.trash_path(rel), "both of them");
+    }
+    let p = w.engine.preview(&w.pair_id).await.unwrap();
+    let note = twice(&p).expect("the note");
+    assert_eq!("note.same_name_on_drive_dot", note.key);
+    assert_eq!(
+        Some(".git"),
+        note.values.other.as_deref(),
+        "the one with the most"
+    );
+    assert!(note.text.contains("skip rule"), "{}", note.text);
+    assert!(note.values.file.as_deref().unwrap().starts_with("Plan.txt, "));
+    assert!(p.notes.iter().any(|n| n.contains("skip rule")), "{:?}", p.notes);
+}
+
+/// Not being named changes nothing in the plan: neither of the two is deleted or written over, here or
+/// on Drive, also where the folder that holds a synced file is the one Drive doesn't list.
+#[tokio::test]
+async fn a_name_held_twice_that_a_rule_leaves_out_is_never_deleted_or_overwritten() {
+    let w = World::new();
+    w.write("skipped/a.txt", "synced");
+    w.write("skipped/deep/b.txt", "synced too");
+    w.write("keep.txt", "k");
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    w.write(".waslignore", "skipped/\n");
+    let ids: Vec<String> = ["Sync/skipped/a.txt", "Sync/skipped/deep/b.txt"]
+        .iter()
+        .map(|p| w.drive.id_of(p).unwrap())
+        .chain([w.drive.put_duplicate("Sync/skipped/a.txt", b"another")])
+        .collect();
+    // The synced file is in the folder that isn't listed: that one is back from the bin, beside a newer one.
+    let folder = w.drive.id_of("Sync/skipped/deep").unwrap();
+    assert!(w.drive.trash_path("Sync/skipped/deep"));
+    w.put_drive("skipped/deep/c.txt", "newer");
+    assert!(w.drive.restore(&folder, false));
+    assert_eq!(RunStatus::Success, w.sync().await.status, "sends the rule file");
+    let (here, sent) = (w.local_files(), w.drive.bytes_uploaded());
+    for run in 1..=3 {
+        let p = w.engine.preview(&w.pair_id).await.unwrap();
+        assert_eq!(None, twice(&p), "{run}");
+        assert!(p.plan.actions.is_empty(), "{run}: {:?}", p.plan.actions);
+        let r = w.sync().await;
+        assert_eq!(RunStatus::Success, r.status, "{run}: {:?}", r.message);
+        assert_eq!(None, twice_in_log(&w, &r.run_id), "{run}");
+        assert_eq!(here, w.local_files(), "{run}");
+        assert_eq!(Some("synced".to_owned()), w.read("skipped/a.txt"), "{run}");
+        assert_eq!(
+            Some("synced too".to_owned()),
+            w.read("skipped/deep/b.txt"),
+            "{run}"
+        );
+        assert_eq!(sent, w.drive.bytes_uploaded(), "{run}: nothing written over");
+        for id in ids.iter().chain([&folder]) {
+            assert!(w.drive.exists(id) && !w.drive.is_trashed(id), "{run}: {id}");
+        }
+    }
+}
+
+/// The two notes beside it name all of theirs in the same way.
+#[tokio::test]
+async fn files_that_wait_and_files_named_like_a_google_file_are_all_named() {
+    let w = World::with(|p| p.sync_hidden = true, None);
+    let (moved, titled) = (
+        [".app/m.txt", "a.txt", "Z.txt"],
+        [".app/P.docx", "b.docx", "Y.docx"],
+    );
+    for rel in moved {
+        w.put_drive(rel, &format!("content of {rel}"));
+    }
+    assert_eq!(RunStatus::Success, w.sync().await.status);
+    // Moved on Drive into `docs`, which clashes with `Docs`.
+    w.put_drive("Docs/one.txt", "1");
+    w.put_drive("docs/two.txt", "2");
+    for rel in moved {
+        let name = rel.rsplit('/').next().unwrap();
+        assert!(
+            w.drive
+                .move_path(&format!("Sync/{rel}"), &format!("Sync/docs/{name}"))
+        );
+    }
+    for rel in titled {
+        w.write(rel, "mine");
+        w.drive
+            .put_google_doc(&format!("Sync/{rel}"), wasl_core::docs::GOOGLE_DOC);
+    }
+    let p = w.engine.preview(&w.pair_id).await.unwrap();
+    let details = |key: &str| {
+        let note = p.note_words.iter().find(|n| n.key == key);
+        note.and_then(|n| n.details.clone())
+            .unwrap_or_else(|| panic!("{key}: {:?}", p.note_words))
+    };
+    assert_eq!("a.txt\nZ.txt\n.app/m.txt", details("note.moved_into_waiting"));
+    assert_eq!("b.docx\nY.docx\n.app/P.docx", details("note.same_as_google_file"));
+}
+
+/// Another device puts the file at `from` here on Drive as `to`, with the size and the time it has here.
+async fn sent_by_another_device(w: &World, from: &str, to: &str) {
+    use wasl_engine::Remote as _;
+    let (src, m) = (w.path(from), std::fs::metadata(w.path(from)).unwrap());
+    let time = filetime::FileTime::from_last_modification_time(&m);
+    let (dir, name) = to.rsplit_once('/').unwrap_or(("", to));
+    let parent = w.drive.mkdirs(format!("Sync/{dir}").trim_end_matches('/'));
+    let spec = wasl_engine::UploadSpec {
+        src: &src,
+        name,
+        parent_id: &parent,
+        existing_id: None,
+        mtime_ms: time.unix_seconds() * 1000 + i64::from(time.nanoseconds() / 1_000_000),
+        size: Some(m.len()),
+        session_key: None,
+    };
+    w.drive.upload(spec, &|_| ()).await.unwrap();
+}
+
+/// Drive drops one file and gets another whose name lands on the same local name. The new one comes
+/// down over the old one, and the end of the old one never takes it along, here or on Drive.
+#[tokio::test]
+async fn a_file_that_lands_on_a_dropped_ones_local_name_is_never_deleted_with_it() {
+    let rules = wasl_core::names::NameRules::drive(true);
+    let here = wasl_core::names::to_local_name_with("aux.txt", rules);
+    assert_ne!("aux.txt", here);
+    for (old, new) in [("aux.txt", here.as_str()), (here.as_str(), "aux.txt")] {
+        for dir in ["", "Dir/"] {
+            for same in [true, false] {
+                for edited in [true, false] {
+                    let at = format!("{dir}{old} to {dir}{new}, same: {same}, edited: {edited}");
+                    let w = windows_world();
+                    w.put_drive("keep.txt", "k");
+                    w.put_drive(&format!("{dir}{old}"), "content");
+                    assert_eq!(RunStatus::Success, w.sync().await.status, "{at}");
+                    let local = format!("{dir}{here}");
+                    if same {
+                        sent_by_another_device(&w, &local, &format!("{dir}{new}")).await;
+                    } else {
+                        w.put_drive(&format!("{dir}{new}"), "another");
+                    }
+                    if edited {
+                        w.clock.advance(10_000);
+                        w.write(&local, "edited here");
+                    }
+                    assert!(w.drive.trash_path(&format!("Sync/{dir}{old}")));
+                    let text = if same { "content" } else { "another" };
+                    for run in 0..3 {
+                        let r = w.sync().await;
+                        assert_eq!(RunStatus::Success, r.status, "{at}, {run}: {:?}", r.message);
+                        let drive = w.drive_files();
+                        assert_eq!(
+                            Some(text),
+                            drive.get(&format!("{dir}{new}")).map(String::as_str),
+                            "{at}"
+                        );
+                        let now = w.read(&local);
+                        if edited {
+                            assert_eq!(Some("edited here"), now.as_deref(), "{at}, {run}");
+                            assert!(
+                                drive.values().any(|c| c == "edited here"),
+                                "{at}, {run}: {drive:?}"
+                            );
+                        } else {
+                            assert_eq!(Some(text), now.as_deref(), "{at}, {run}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Two devices on disks that fold names: a file restored on one under a Google Doc's export name, in
+/// another case or Unicode form than the other device's export has, stays on both.
+#[tokio::test]
+async fn an_export_never_takes_a_file_along_that_only_spells_its_name_another_way() {
+    for (doc, real) in [
+        ("Meeting", "meeting.docx"),
+        ("meeting", "Meeting.docx"),
+        ("caf\u{00E9}", "cafe\u{0301}.docx"),
+        ("cafe\u{0301}", "caf\u{00E9}.docx"),
+    ] {
+        for folding in [None, PHONE] {
+            let w = World::new();
+            *w.env.folding.lock().unwrap() = folding;
+            w.put_drive("keep.txt", "k");
+            let id = w
+                .drive
+                .put_google_doc(&format!("Sync/{doc}"), wasl_core::docs::GOOGLE_DOC);
+            assert_eq!(RunStatus::Success, w.sync().await.status);
+            wasl_engine::Remote::delete_permanently(&*w.drive, &id)
+                .await
+                .unwrap();
+            let export = w.read(&format!("{doc}.docx")).unwrap();
+            sent_by_another_device(&w, &format!("{doc}.docx"), real).await;
+            for run in 0..3 {
+                let r = w.sync().await;
+                assert_eq!(RunStatus::Success, r.status, "{doc:?}, {run}: {:?}", r.message);
+                assert_eq!(
+                    map(&[("keep.txt", "k"), (real, &export)]),
+                    w.drive_files(),
+                    "{doc:?}, {run}"
+                );
+                let here: Vec<String> = w.local_files().into_values().collect();
+                assert!(here.contains(&export), "{doc:?}, {run}: {here:?}");
+                assert_eq!(2, here.len(), "{doc:?}, {run}: {:?}", w.local_files());
+            }
+        }
+    }
 }

@@ -41,7 +41,7 @@ impl Engine {
                 .map(|(_, cause)| *cause);
             let facts = Facts {
                 pair,
-                running: self.is_running(&pair.id),
+                running: self.is_syncing(&pair.id),
                 open_conflicts,
                 signed_out: sign_in_cause.is_some(),
                 sign_in_cause,

@@ -69,6 +69,20 @@ pub struct IndexPage {
     pub next_since: u64,
     /// More entries follow.
     pub more: bool,
+    /// The answering device's folder waits for its first preview, so it gives no file list. False is
+    /// "not said": a device from before this field neither sends nor reads it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_for_preview: bool,
+    /// The answering device's folder waits for its own conditions (only on Wi-Fi, while charging), so it
+    /// gives nothing of it now. A device from before this field neither sends nor reads it: to that one
+    /// the page has no news, and it is told when there is some.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_for_conditions: bool,
+    /// The positions in `entries` of the deletions a person agreed to when Wasl stopped to ask,
+    /// on the answering device or on one it got them from. The device that reads them doesn't ask
+    /// about these again. A device from before this field neither sends nor reads it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<u32>,
 }
 
 /// Most group heads one device sends when asking for the operations it lacks (security review
@@ -102,8 +116,19 @@ pub const MAX_OFFERS: usize = 64;
 /// Longest folder name in an offer, in bytes.
 pub const MAX_OFFER_NAME_BYTES: usize = 128;
 
+/// What a device tells the others of its group about itself. Read with defaults, so it can grow.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct About {
+    /// `desktop`, `laptop` or `phone`; text, so a later kind doesn't fail an earlier reader. At
+    /// most [`MAX_KIND_BYTES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+pub const MAX_KIND_BYTES: usize = 32;
+
 /// A pair a device offers another (Introductions, 2026-10): one it would serve to that device,
-/// because the device is on the pair's list. Data to show, never a command: accepting it is the
+/// which is on the pair's list, or known there while the pair is for all devices. Data to show, never a command: accepting it is the
 /// person's choice on the receiving device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
@@ -113,6 +138,10 @@ pub struct Offer {
     /// Files and bytes in the sender's index of the pair (informational).
     pub files: u64,
     pub bytes: u64,
+    /// Whether the sender also syncs the pair with Google Drive. An earlier version doesn't say,
+    /// which reads as no.
+    #[serde(default)]
+    pub with_drive: bool,
 }
 
 /// `name` cut to at most [`MAX_OFFER_NAME_BYTES`], on a character boundary.
@@ -197,12 +226,47 @@ pub trait PeerService: Send + Sync {
         Vec::new()
     }
 
+    /// Hears the name `peer` goes by and answers with this device's.
+    async fn name(&self, _peer: DeviceId, _theirs: String) -> PeerResult<String> {
+        Err(PeerError::Protocol("this device doesn't exchange names".into()))
+    }
+
+    /// `peer` can be reached at `theirs`. Answers with this device's own addresses; only a member
+    /// is listened to or answered.
+    async fn addresses(&self, _peer: DeviceId, _theirs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        Vec::new()
+    }
+
+    /// What this device is. Only a member is told.
+    async fn about(&self, _peer: DeviceId) -> About {
+        About::default()
+    }
+
     /// The service to answer one request that came from `remote`, when it depends on where the
     /// request came from (`None`: this one). A pair kept to the LAN is refused to a connection
     /// from beyond it this way (security review 2026-10, FR-N11).
     fn for_remote(&self, _remote: SocketAddr) -> Option<Arc<dyn PeerService>> {
         None
     }
+
+    /// Whether `pair` is kept from `peer` only because of the way this request came
+    /// ([`crate::proto::Request::OtherWay`]).
+    async fn other_way(&self, _peer: DeviceId, _pair: ShareId) -> bool {
+        false
+    }
+
+    /// Ends once `pair` may no longer go to `peer` the way this request came, because its person
+    /// chose another one meanwhile: what is still on its way out is cut then.
+    async fn way_left(&self, _peer: DeviceId, _pair: ShareId) {
+        std::future::pending().await
+    }
+
+    /// `peer`, whose key was checked, made a connection of its own from `remote`, where it was
+    /// answered. It may be no member: while a code is open anyone gets this far.
+    fn connected(&self, _peer: DeviceId, _remote: SocketAddr) {}
+
+    /// A connection `peer` made itself, and asked something over, has ended.
+    fn disconnected(&self, _peer: DeviceId) {}
 }
 
 /// How a device asks one connected peer. Implemented by the transport.
@@ -224,6 +288,16 @@ pub trait PeerLink: Send + Sync {
     /// The pairs the peer offers this device. A device too old to know the request reads as
     /// offering nothing.
     async fn offers(&self) -> PeerResult<Vec<Offer>>;
+    /// Tells the peer where this device can be reached and asks the same of it. A device from
+    /// before this answers with a protocol error.
+    async fn addresses(&self, ours: Vec<SocketAddr>) -> PeerResult<Vec<SocketAddr>>;
+    /// What the peer says it is. A device from before this request answers with a protocol error.
+    async fn about(&self) -> PeerResult<About>;
+    /// Whether the peer keeps `pair` from this device only because of the way this link goes. A
+    /// device from before this request answers with a protocol error.
+    async fn other_way(&self, _pair: ShareId) -> PeerResult<bool> {
+        Ok(false)
+    }
 }
 
 /// A link that calls the other device's service directly, as `me`.
@@ -302,6 +376,18 @@ impl PeerLink for LocalLink {
             return Err(PeerError::Protocol("offers break the limits".into()));
         }
         Ok(offers)
+    }
+
+    async fn addresses(&self, ours: Vec<SocketAddr>) -> PeerResult<Vec<SocketAddr>> {
+        Ok(self.service.addresses(self.me, ours).await)
+    }
+
+    async fn other_way(&self, pair: ShareId) -> PeerResult<bool> {
+        Ok(self.service.other_way(self.me, pair).await)
+    }
+
+    async fn about(&self) -> PeerResult<About> {
+        Ok(self.service.about(self.me).await)
     }
 }
 

@@ -98,6 +98,7 @@ async fn upload(remote: &dyn Remote, src: &Path, name: &str, parent: &str) {
                 parent_id: parent,
                 existing_id: None,
                 mtime_ms: 1_760_000_000_000,
+                size: None,
                 session_key: None,
             },
             &|_| {},
@@ -753,6 +754,13 @@ async fn a_plain_pair_whose_folder_becomes_a_vault_stops_before_uploading_anythi
         "{:?}",
         out.message
     );
+    assert_eq!(
+        "vault.plain_folder",
+        wasl_proto::words::classify(
+            out.error_kind.expect("a kind"),
+            out.message.as_deref().unwrap_or("")
+        )
+    );
     assert_eq!(before, s.drive.bytes_uploaded(), "nothing went up unencrypted");
     assert!(
         !std::fs::read_dir(&root)
@@ -769,6 +777,13 @@ async fn a_plain_pair_whose_folder_becomes_a_vault_stops_before_uploading_anythi
             out.message.as_deref().unwrap_or("").contains("damaged or too"),
             "{name}: {:?}",
             out.message
+        );
+        assert_eq!(
+            "vault.plain_folder_damaged",
+            wasl_proto::words::classify(
+                out.error_kind.expect("a kind"),
+                out.message.as_deref().unwrap_or("")
+            )
         );
         assert_eq!(before, s.drive.bytes_uploaded(), "{name}: nothing went up");
     }
@@ -838,6 +853,10 @@ async fn a_vault_in_a_subfolder_of_a_plain_pair_stops_it_until_the_subfolder_is_
     assert_ne!(RunStatus::Success, out.status);
     let msg = out.message.unwrap_or_default();
     assert!(msg.contains("Secret") && msg.contains("Exclude"), "{msg}");
+    assert_eq!(
+        "vault.plain_folder_inside",
+        wasl_proto::words::classify(out.error_kind.expect("a kind"), &msg)
+    );
     assert_eq!(before, s.drive.bytes_uploaded(), "nothing went up unencrypted");
 
     // Excluded from the pair, the vault folder is left alone and the rest syncs.
@@ -962,6 +981,151 @@ async fn showing_whether_a_vault_is_unlocked_does_not_read_its_keys_each_time() 
         assert!(restarted.list().unwrap()[0].unlocked);
     }
     assert_eq!(before + 1, gets());
+}
+
+/// A keychain that can't be read while `failing` is set.
+#[derive(Default)]
+struct FailingSecrets {
+    inner: MemorySecrets,
+    failing: std::sync::atomic::AtomicBool,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl Secrets for FailingSecrets {
+    fn get(&self, account: &str) -> Option<String> {
+        self.read(account).ok().flatten()
+    }
+    fn read(&self, account: &str) -> Result<Option<String>, String> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("the service did not answer".into());
+        }
+        self.inner.read(account)
+    }
+    fn set(&self, account: &str, secret: &str) -> Result<(), String> {
+        self.inner.set(account, secret)
+    }
+    fn remove(&self, account: &str) {
+        self.inner.remove(account)
+    }
+}
+
+/// A keychain that fails for a moment leaves no vault looking locked afterwards (#168).
+#[tokio::test]
+async fn a_failed_read_of_the_keychain_is_not_remembered_as_locked() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let s = setup();
+    let keychain = Arc::new(FailingSecrets::default());
+    let made =
+        Vaults::new(s.store.clone(), keychain.clone(), s.dir.path().join("t2")).with_kdf(KdfParams::MIN);
+    let info = made
+        .create(s.drive.as_ref(), s.folder("Kept"), "Kept", Passphrase::new(PASS))
+        .await
+        .unwrap();
+    let restarted = Vaults::new(s.store.clone(), keychain.clone(), s.dir.path().join("t3"));
+    keychain.failing.store(true, SeqCst);
+    let _ = restarted.list().unwrap();
+    assert!(
+        !matches!(
+            restarted.keys(&info.id),
+            Ok(_) | Err(wasld::vaults::NoKeys::Locked)
+        ),
+        "a failed read is not a locked vault"
+    );
+    keychain.failing.store(false, SeqCst);
+    assert!(restarted.keys(&info.id).is_ok());
+    assert!(restarted.list().unwrap()[0].unlocked);
+}
+
+/// A vault made with a keychain that can be told to fail, and its id.
+async fn vault_in_a_failing_keychain(s: &Setup) -> (Arc<FailingSecrets>, VaultInfo) {
+    let keychain = Arc::new(FailingSecrets::default());
+    let made =
+        Vaults::new(s.store.clone(), keychain.clone(), s.dir.path().join("t2")).with_kdf(KdfParams::MIN);
+    let info = made
+        .create(s.drive.as_ref(), s.folder("Kept"), "Kept", Passphrase::new(PASS))
+        .await
+        .unwrap();
+    (keychain, info)
+}
+
+/// On macOS a read of an entry can ask the person, again after each refusal, so showing a vault's
+/// state leaves the keychain alone for a while after a failed read.
+#[tokio::test]
+async fn showing_a_vaults_state_waits_after_a_failed_keychain_read() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let s = setup();
+    let (keychain, info) = vault_in_a_failing_keychain(&s).await;
+    let restarted =
+        Vaults::new(s.store.clone(), keychain.clone(), s.dir.path().join("t3")).with_kdf(KdfParams::MIN);
+    let reads = || keychain.reads.load(SeqCst);
+    keychain.failing.store(true, SeqCst);
+    let before = reads();
+    for _ in 0..3 {
+        assert!(!restarted.list().unwrap()[0].unlocked);
+        assert!(!restarted.info(&info.id).unwrap().unlocked);
+    }
+    assert_eq!(before + 1, reads());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(59)).await;
+    restarted.list().unwrap();
+    assert_eq!(before + 1, reads());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    restarted.list().unwrap();
+    assert_eq!(before + 2, reads(), "a minute later it is asked again");
+    tokio::time::resume();
+    // What needs the key reads at once, and a failure there starts the wait too.
+    assert!(restarted.keys(&info.id).is_err());
+    assert_eq!(before + 3, reads());
+    restarted.list().unwrap();
+    assert_eq!(before + 3, reads());
+    // Unlocking is heard at once.
+    keychain.failing.store(false, SeqCst);
+    let unlocked = restarted.unlock(&info.id, Passphrase::new(PASS)).await.unwrap();
+    assert!(unlocked.unlocked);
+    assert!(restarted.list().unwrap()[0].unlocked);
+}
+
+/// The keychain keeps a vault's keys, not a sign-in, so its failure is worded for the vault.
+#[tokio::test]
+async fn a_keychain_that_cannot_give_a_vaults_keys_is_worded_for_the_vault() {
+    use wasl_proto::words;
+    let s = setup();
+    let (keychain, info) = vault_in_a_failing_keychain(&s).await;
+    let restarted = Vaults::new(s.store.clone(), keychain.clone(), s.dir.path().join("t3"));
+    keychain.failing.store(true, std::sync::atomic::Ordering::SeqCst);
+    let said = words::english("vault.keys_unreadable", &Default::default());
+    assert!(!said.contains("signed in"), "{said}");
+
+    let mut pair = Pair::new("p", "Private", s.dir.path().to_str().unwrap());
+    pair.account_id = Some(ME.into());
+    pair.vault_id = Some(info.id.clone());
+    let e = restarted.pair_remote(s.drive.clone(), &pair).err().unwrap();
+    assert!(e.kind().transient(), "{e:?}");
+    assert_eq!(said, e.user_message());
+    assert_eq!(
+        "vault.keys_unreadable",
+        words::classify(e.kind(), &e.user_message())
+    );
+
+    let view = wasl_proto::View {
+        id: "v".into(),
+        name: "Private".into(),
+        account_id: ME.into(),
+        drive_folder_id: "folder".into(),
+        drive_id: None,
+        remote_path: "My Drive/Kept".into(),
+        local_path: s.dir.path().join("view").to_str().unwrap().into(),
+        vault_id: Some(info.id.clone()),
+        cache_limit: 1,
+        enabled: true,
+        created_at: 0,
+        last_refresh_at: None,
+        last_error: None,
+    };
+    let refused = restarted.view_remote(s.drive.clone(), &view).err().unwrap();
+    assert_eq!(ErrorKind::Network, refused.kind);
+    assert_eq!("vault.keys_unreadable", refused.entry.unwrap().key);
 }
 
 #[tokio::test]
@@ -1096,4 +1260,23 @@ async fn a_v1_vault_is_upgraded_into_a_new_folder_and_the_old_one_is_left_alone(
         .await
         .unwrap_err();
     assert_eq!(ErrorKind::Invalid, e.kind);
+}
+
+/// A keychain that can't be read is not a locked vault: an upgrade says what happened (#194).
+#[tokio::test]
+async fn an_upgrade_says_that_the_keychain_could_not_be_read() {
+    let s = setup();
+    let (keychain, info) = vault_in_a_failing_keychain(&s).await;
+    let vaults = Vaults::new(s.store.clone(), keychain.clone(), s.dir.path().join("t3"));
+    keychain.failing.store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = vaults
+        .upgrade(s.drive.clone(), &info.id, s.folder("New"), Passphrase::new(PASS))
+        .await
+        .unwrap_err();
+    assert_eq!("vault.keys_unreadable", refused.entry.unwrap().key);
+    // A run stored before the sentence changed still reads as this.
+    let before = "The system's keychain couldn't be read just now, so this vault's keys can't be used. \
+                  Wasl tries again later.";
+    let read_as = wasl_proto::words::classify(wasl_proto::ErrorKind::Network, before);
+    assert_eq!("vault.keys_unreadable", read_as);
 }

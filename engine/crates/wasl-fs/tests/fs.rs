@@ -302,6 +302,61 @@ fn remove_dir_only_when_empty_and_never_the_root() {
     assert!(root.is_dir());
 }
 
+/// A stop can leave a file somebody saved under a private name. The folder doesn't go with it in it.
+#[test]
+fn a_folder_with_a_saved_file_under_a_private_name_stays() {
+    let (d, fs) = setup();
+    let root = d.path().join("pair");
+    let held = "1766000000000_4321_7.wasl-part";
+    write(&root, &format!("d/{held}"), "saved");
+    // Wasl's own: staged files, and a stopped transfer's folder, whatever its name.
+    for own in [
+        "d/x.txt.wasl-part",
+        "d/1_2.wasl-part",
+        "d/1_2_x.wasl-part",
+        "d/1__3.wasl-part",
+        "d/1_2_3.wasl-part.1.wasl-part/00",
+    ] {
+        write(&root, own, "part");
+    }
+    let names = |dir: &str| -> Vec<String> {
+        let found = fs.held_files(dir).unwrap();
+        found.into_iter().map(|e| e.name).collect()
+    };
+    assert_eq!(vec![held], names("d"));
+    assert!(names("gone").is_empty());
+    assert!(!fs.remove_dir_if_empty("d").unwrap());
+    assert_eq!("saved", read(&fs, &format!("d/{held}")));
+    fs.move_to_bin(&format!("d/{held}")).unwrap();
+    // A folder somebody put in the file's place can be taken aside too.
+    write(&root, "d/1_2_4.wasl-part/theirs.txt", "theirs");
+    assert!(names("d").is_empty());
+    assert!(!fs.remove_dir_if_empty("d").unwrap());
+    assert_eq!("theirs", read(&fs, "d/1_2_4.wasl-part/theirs.txt"));
+    fs::remove_dir_all(root.join("d/1_2_4.wasl-part")).unwrap();
+    assert!(fs.remove_dir_if_empty("d").unwrap());
+}
+
+/// The folder was moved away: a file that is put back, or arrives, doesn't make it again with nothing
+/// else in it. The next look would take the rest for deleted.
+#[test]
+fn a_folder_that_is_gone_is_not_made_again_by_what_comes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, bin) = (dir.path().join("root"), dir.path().join("bin"));
+    fs::create_dir_all(&root).unwrap();
+    let fs = StdFs::new(&root, &bin);
+    write(&root, "d/a.txt", "a");
+    let binned = fs.move_to_bin("d/a.txt").unwrap();
+    fs::rename(&root, dir.path().join("moved")).unwrap();
+    let staged = dir.path().join("staged");
+    fs::write(&staged, "b").unwrap();
+    assert!(fs.restore_from_bin(&binned, "d/a.txt").is_err());
+    assert!(fs.install(&staged, "d/b.txt", None).is_err());
+    assert!(fs.install_new(&staged, "b.txt", None).is_err());
+    assert!(fs.mkdir("d").is_err());
+    assert!(!root.exists());
+}
+
 // ---------------------------------------------------------------- hashing
 
 #[test]
@@ -371,6 +426,9 @@ impl LocalFs for Counting<'_> {
     }
     fn remove_dir_if_empty(&self, rel: &str) -> std::io::Result<bool> {
         self.inner.remove_dir_if_empty(rel)
+    }
+    fn held_files(&self, rel: &str) -> std::io::Result<Vec<FsEntry>> {
+        self.inner.held_files(rel)
     }
     fn rename(&self, a: &str, b: &str) -> std::io::Result<()> {
         self.inner.rename(a, b)
@@ -614,5 +672,60 @@ fn every_name_the_mapper_makes_for_windows_passes_the_windows_check() {
     ] {
         let local = to_local_name_with(n, NameRules::drive(true));
         assert!(wasl_fs::check_rel_on(&local, true).is_ok(), "{n:?} -> {local:?}");
+    }
+}
+
+/// Windows answers "not found" for a path below a file, Linux and macOS "not a directory".
+#[test]
+fn nothing_is_below_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = StdFs::new(dir.path().join("root"), dir.path().join("bin"));
+    std::fs::create_dir_all(dir.path().join("root")).unwrap();
+    std::fs::write(dir.path().join("root/d"), b"a file").unwrap();
+    assert!(fs.stat("d/x.txt").unwrap().is_none());
+    assert!(fs.stat("d/e/x.txt").unwrap().is_none());
+    assert!(fs.staging_path("d/x.txt").is_ok());
+    assert!(!fs.remove_dir_if_empty("d/e").unwrap());
+    assert!(fs.bin_copy("d/x.txt").unwrap().is_none());
+}
+
+/// #174: Wasl's own names for a file stay within the 255 bytes a disk takes, are told apart by the whole
+/// name, and are never listed. A name that fits is as it always was.
+#[test]
+fn staging_and_bin_names_of_the_longest_names_fit_and_differ() {
+    let (d, fs) = setup();
+    let root = d.path().join("pair");
+    let staged = |name: &str| {
+        let p = fs.staging_path(name).unwrap();
+        assert_eq!(Some(root.as_path()), p.parent());
+        p.file_name().unwrap().to_str().unwrap().to_owned()
+    };
+    for fits in ["a.txt".to_owned(), "a".repeat(245)] {
+        assert_eq!(format!("{fits}.wasl-part"), staged(&fits));
+    }
+    let long = [
+        "a".repeat(246),
+        "a".repeat(255),
+        format!("{}b", "a".repeat(254)),
+        "\u{645}".repeat(127),
+        format!("a{}", "\u{645}".repeat(127)),
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for name in &long {
+        let part = staged(name);
+        assert!(part.len() <= 255 && part.ends_with(".wasl-part"), "{part}");
+        assert_eq!(part, staged(name));
+        write(&root, name, "old");
+        fs::write(root.join(&part), "new").unwrap();
+        assert_eq!(1, fs.list("").unwrap().len(), "{part}");
+        let copy = fs.bin_copy(name).unwrap().unwrap();
+        fs.install(&root.join(&part), name, None).unwrap();
+        assert_eq!("new", read(&fs, name));
+        let moved = fs.move_to_bin(name).unwrap();
+        assert!(copy.len() <= 255 && moved.len() <= 255 && copy != moved);
+        fs.restore_from_bin(&copy, name).unwrap();
+        assert_eq!("old", read(&fs, name));
+        fs::remove_file(root.join(name)).unwrap();
+        assert!(seen.insert(part));
     }
 }

@@ -65,6 +65,7 @@ impl Fixture {
                     parent_id: parent,
                     existing_id: None,
                     mtime_ms: 1_000,
+                    size: None,
                     session_key: None,
                 },
                 &|_| {},
@@ -322,6 +323,7 @@ async fn a_file_from_another_vault_fails_with_integrity() {
                 parent_id: &f.folder,
                 existing_id: None,
                 mtime_ms: 1,
+                size: None,
                 session_key: None,
             },
             &|_| {},
@@ -443,6 +445,7 @@ async fn an_interrupted_resumable_upload_reuses_its_ciphertext() {
         parent_id: &f.folder,
         existing_id: None,
         mtime_ms: 1,
+        size: None,
         session_key: Some("p1|big.bin|md5"),
     };
     f.drive
@@ -475,6 +478,7 @@ async fn an_interrupted_resumable_upload_reuses_its_ciphertext() {
                 parent_id: &f.folder,
                 existing_id: None,
                 mtime_ms: 1,
+                size: None,
                 session_key: Some("p1|other.bin|md5"),
             },
             &|_| {},
@@ -697,6 +701,7 @@ async fn engine_syncs_through_the_vault_drive_holds_only_ciphertext() {
                 parent_id: &folder,
                 existing_id: None,
                 mtime_ms: 2_000_000_000_000,
+                size: None,
                 session_key: None,
             },
             &|_| {},
@@ -719,6 +724,7 @@ async fn engine_syncs_through_the_vault_drive_holds_only_ciphertext() {
                 parent_id: &folder,
                 existing_id: Some(&a_id),
                 mtime_ms: 2_000_000_000_000,
+                size: None,
                 session_key: None,
             },
             &|_| {},
@@ -793,6 +799,7 @@ async fn tampered_drive_file_fails_that_file_only() {
                     parent_id: &folder,
                     existing_id: None,
                     mtime_ms: 1,
+                    size: None,
                     session_key: None,
                 },
                 &|_| {},
@@ -867,4 +874,85 @@ async fn the_engine_checks_the_folders_manifest_before_every_run() {
     assert_eq!(RunStatus::Failed, r.status);
     assert!(r.message.unwrap().contains(DIFFERENT_VAULT));
     assert_eq!(1, w2.drive.files().len(), "nothing was uploaded");
+}
+
+/// A vault can't compare the file here with Drive's by content. An edit that an earlier version
+/// recorded as what was synced is still known for one, and Wasl's own copies are still trimmed.
+#[tokio::test]
+async fn an_edit_in_a_download_only_vault_pair_is_not_pushed_out_of_the_bin() {
+    for recorded in [false, true] {
+        let (w, k, _tmp) = vault_world();
+        w.set_pair(|p| p.method = wasl_core::SyncMode::DownloadOnly);
+        let folder = w.pair().drive_folder_id.unwrap();
+        w.engine
+            .store()
+            .lock()
+            .set_setting("local_versions_kept", "1")
+            .unwrap();
+        let elsewhere = VaultRemote::new(w.drive.clone(), k.clone(), w.dir.path().join("t2"));
+        let src = w.dir.path().join("elsewhere.txt");
+        let mut id: Option<String> = None;
+        for v in 0..=3 {
+            std::fs::write(&src, format!("v{v}")).unwrap();
+            let put = elsewhere
+                .upload(
+                    UploadSpec {
+                        src: &src,
+                        name: "a.txt",
+                        parent_id: &folder,
+                        existing_id: id.as_deref(),
+                        mtime_ms: 2_000_000_000_000 + v * 60_000,
+                        size: None,
+                        session_key: None,
+                    },
+                    &|_| {},
+                )
+                .await
+                .unwrap();
+            id = Some(put.id);
+            let run = w.sync().await;
+            assert_eq!(RunStatus::Success, run.status, "{:?}", run.message);
+            assert_eq!(Some(format!("v{v}")), w.read("a.txt"));
+            if v > 0 {
+                continue;
+            }
+            w.write("a.txt", "only on this device");
+            assert_eq!(RunStatus::Success, w.sync().await.status);
+            if recorded {
+                let st = std::fs::metadata(w.path("a.txt")).unwrap();
+                let time = st.modified().unwrap().duration_since(std::time::UNIX_EPOCH);
+                let store = w.engine.store();
+                let mut s = store.lock();
+                let mut row = s.baseline_entry(&w.pair_id, "a.txt").unwrap().unwrap();
+                row.local_size = st.len();
+                row.local_mtime = time.unwrap().as_millis() as i64;
+                row.local_hash = Some(wasl_fs::hash_reader(&b"only on this device"[..]).unwrap().md5);
+                s.put_baseline(&w.pair_id, &row).unwrap();
+            }
+        }
+        let mut bin: Vec<String> = std::fs::read_dir(&w.env.bin)
+            .unwrap()
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect();
+        bin.sort();
+        assert_eq!(vec!["only on this device", "v2"], bin, "recorded: {recorded}");
+    }
+}
+
+/// #174: next to a destination with the longest name, the encrypted copy still has a name that fits.
+#[tokio::test]
+async fn a_file_with_the_longest_name_is_downloaded_and_leaves_no_encrypted_copy() {
+    let f = Fixture::new();
+    f.upload(&f.folder, "a.txt", b"text").await;
+    let entry = f.entry("a.txt").await;
+    let out = f.dir.path().join("out");
+    let fs = wasl_fs::StdFs::new(out.clone(), f.dir.path().join("bin"));
+    std::fs::create_dir_all(&out).unwrap();
+    for len in [241, 245, 255] {
+        let dest = wasl_fs::LocalFs::staging_path(&fs, &"a".repeat(len)).unwrap();
+        f.vault.download(&entry, &dest, &|_| {}).await.unwrap();
+        assert_eq!(b"text".to_vec(), std::fs::read(&dest).unwrap(), "{len}");
+        std::fs::remove_file(&dest).unwrap();
+        assert_eq!(0, std::fs::read_dir(&out).unwrap().count(), "{len}");
+    }
 }

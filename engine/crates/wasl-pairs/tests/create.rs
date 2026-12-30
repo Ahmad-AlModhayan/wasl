@@ -281,3 +281,34 @@ async fn a_create_cant_overlap_a_pair_that_was_made_between_the_check_and_the_sa
         .collect();
     assert_eq!(vec!["rival".to_owned()], saved, "only the first pair was saved");
 }
+
+#[tokio::test]
+async fn a_typed_address_is_one_a_device_can_be_at_and_within_what_the_pair_may_use() {
+    use wasl_core::{FindBy, Reach};
+    let w = world();
+    let typed = |address: &str| {
+        let mut p = Pair::new("d", "Music", &w.path("d"));
+        p.route = Route::Devices;
+        p.find_by = FindBy::Address {
+            address: address.into(),
+        };
+        p
+    };
+    let bad = rule(w.pairs.create(typed("my desk")).await);
+    assert_eq!("pair.bad_address", bad.key());
+    assert_eq!(Some("my desk"), bad.values().device.as_deref());
+    // An address on the internet is no way around a pair kept to the home network.
+    let far = rule(w.pairs.create(typed("203.0.113.5:4242")).await);
+    assert_eq!("pair.address_needs_internet", far.key());
+    // The words name only what an app has: no app lets a folder sync over the internet.
+    assert_eq!(
+        "203.0.113.5:4242 is outside your home network and Tailscale. Type an address on your home network or its Tailscale address.",
+        far.to_string()
+    );
+    let mut internet = typed("203.0.113.5:4242");
+    internet.reach = Reach::LanAndInternet;
+    assert!(w.pairs.check(&internet).is_ok());
+    for near in ["192.168.1.5", "100.64.0.7:4242", "[fd7a:115c:a1e0::7]:4242"] {
+        assert!(w.pairs.check(&typed(near)).is_ok(), "{near}");
+    }
+}

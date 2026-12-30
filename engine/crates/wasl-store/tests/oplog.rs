@@ -250,14 +250,18 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
                         ('19a-1', 'docs/b.md', 'docs/b.md', 'added', 0, 3, 2, 'none', 'skipped_changed');
              INSERT INTO device_notes (device_id, known) VALUES ('WASL-0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV', 1);
              INSERT INTO received_offers (share, from_device, name, files, bytes, first_seen, state)
-                 VALUES ('ab', 'WASL-0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV', 'Photos', 2, 10, 7, 'new');",
+                 VALUES ('ab', 'WASL-0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV', 'Photos', 2, 10, 7, 'new');
+             INSERT INTO trash (id, pair_id, side, key, reason, location, version_no, deleted_at, expires_at, size,
+                                account_id, remote_file_id, display_name, pair_name)
+                 VALUES ('b1', 'p', 'local', 'docs/a.md', 'OVERWRITTEN', '1_0_a.md', 3, 4, 5, 6, NULL, NULL, 'a.md', 'Notes'),
+                        ('b2', 'p', 'drive', 'docs/b.md', 'DELETED', '', 1, 7, 8, 9, 'me', 'r2', 'b.md', 'Notes');",
         )
         .unwrap();
         (dump(&conn), changeset_rows(&conn))
     };
     let (before, changesets_before) = before;
     let s = Store::open(&path).unwrap();
-    assert_eq!(14, s.schema_version().unwrap());
+    assert_eq!(22, s.schema_version().unwrap());
     assert_eq!(changesets_before, changeset_rows(s.connection()));
     let mut after = dump(s.connection());
     let changesets = after.remove("oplog_changesets").unwrap();
@@ -279,13 +283,71 @@ fn a_v10_database_migrates_to_v11_with_its_data_unchanged() {
     }
     // Schema v13 adds when each device was last seen: empty after an upgrade.
     assert!(after.remove("device_seen").unwrap().1.is_empty());
-    // agent_changesets gained a column; its rows are compared above.
+    // Schema v18 adds the news that has not got through to a device yet.
+    assert!(after.remove("device_news").unwrap().1.is_empty());
     let mut before = before;
+    // Schema v19 adds the other folders of a Drive item to drive_nodes, so the table's SQL differs.
+    assert_eq!(
+        before.remove("drive_nodes").unwrap().1,
+        after.remove("drive_nodes").unwrap().1
+    );
+    // Schema v20 adds the columns of a conflict between devices: what was there is one with Drive.
+    let (was, is) = (
+        before.remove("conflicts").unwrap(),
+        after.remove("conflicts").unwrap(),
+    );
+    let with_drive = |r: &String| {
+        format!(
+            "{}, Integer(0), Null, Integer(0), Null]",
+            r.strip_suffix(']').unwrap()
+        )
+    };
+    assert_eq!(was.1.iter().map(with_drive).collect::<Vec<_>>(), is.1);
+    // agent_changesets gained a column; its rows are compared above.
     before.remove("agent_changesets");
     after.remove("agent_changesets");
     // Schema v14 adds runs.error_kind (NULL for runs stored before it), so the table's SQL differs.
     before.remove("runs");
     after.remove("runs");
+    // Schema v15 adds device_notes.kind: the note is kept, and its device hasn't said.
+    before.remove("device_notes");
+    after.remove("device_notes");
+    assert_eq!(1, s.device_notes().unwrap().len());
+    assert!(s.device_kinds().unwrap().is_empty());
+    // Schema v20 adds device_index.asked, blocked_plans.stop_id, device_holds and device_held, all empty for a folder from before.
+    for name in [
+        "device_index",
+        "device_index_asked",
+        "device_holds",
+        "device_held",
+        "blocked_plans",
+    ] {
+        let (was, is) = (before.remove(name), after.remove(name));
+        assert_eq!(
+            was.map_or(0, |t| t.1.len()),
+            is.map_or(0, |t| t.1.len()),
+            "{name}"
+        );
+    }
+    // Schema v22 adds run_events.from_device and moved_from, NULL for every line from before.
+    let (was, is) = (
+        before.remove("run_events").unwrap().1,
+        after.remove("run_events").unwrap().1,
+    );
+    let with_files = |r: &String| format!("{}, Null, Null]", r.strip_suffix(']').unwrap());
+    assert_eq!(was.iter().map(with_files).collect::<Vec<_>>(), is);
+    // Schema v21 keeps the bin when its folder is removed: the same rows in a table without the reference.
+    let kept = after.remove("trash").unwrap().1;
+    assert_eq!(2, kept.len());
+    assert_eq!(before.remove("trash").unwrap().1, kept);
+    assert!(after.remove("removed_pairs").unwrap().1.is_empty());
+    // Schema v16 adds pairs.ordered_rules (NULL for every pair stored before it), and v17
+    // adds pairs.find_by: automatic for every pair from before it, the rest as it was.
+    let (_, old_pairs) = before.remove("pairs").unwrap();
+    let (_, new_pairs) = after.remove("pairs").unwrap();
+    let with_choice = |r: &String| format!("{}, Null, Text(\"automatic\")]", r.strip_suffix(']').unwrap());
+    assert!(!old_pairs.is_empty());
+    assert_eq!(old_pairs.iter().map(with_choice).collect::<Vec<_>>(), new_pairs);
     assert_eq!(before, after);
     assert!(changesets.1.is_empty() && ops.1.is_empty());
 }
@@ -350,9 +412,9 @@ fn anything_else_is_refused_as_an_actor() {
         long.as_str(),
         "claude-code",
         "Agent:claude-code",
-        "user:ahmad",
+        "user:sara",
         "person:",
-        "person:ahmad",
+        "person:sara",
         "person:wasl-0123-4567-89ab-cdef-ghjk-mnpq-rstv",
         "person:WASL-0123-4567-89AB-CDEF-GHJK-MNPQ-RSTI",
         "person:WASL-0123-4567-89AB-CDEF-GHJK-MNPQ",

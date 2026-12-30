@@ -28,12 +28,39 @@ struct Fake {
     removed_views: Mutex<Vec<(String, bool)>>,
     /// Vault requests as (op, vault id or folder, passphrase).
     vault_calls: Mutex<Vec<(String, String, String)>>,
+    /// When set, every other run that succeeds says this about itself, as a run between devices
+    /// does.
+    success_note: Mutex<Option<String>>,
+    /// When set, this computer is the only device.
+    alone: std::sync::atomic::AtomicBool,
+    /// When set, sharing with devices is refused.
+    share_refused: std::sync::atomic::AtomicBool,
+    /// The folder offered also syncs with Drive on the device that offers it.
+    offer_with_drive: std::sync::atomic::AtomicBool,
+    /// When set, removing a pair is refused.
+    delete_refused: std::sync::atomic::AtomicBool,
+    /// When set, a pairing stays waiting for the other device (else the words are shown).
+    pairing_waits: std::sync::atomic::AtomicBool,
+    /// How often the pairing's status was read, and how often it was cancelled.
+    pairing_reads: std::sync::atomic::AtomicUsize,
+    pairing_cancels: std::sync::atomic::AtomicUsize,
+    /// When set, the request that opens a pairing answers late, and none is open until then.
+    pairing_starts_late: std::sync::atomic::AtomicBool,
+    /// How often a pairing was asked for, and whether the late one has opened.
+    pairing_asked: std::sync::atomic::AtomicUsize,
+    pairing_opened: std::sync::atomic::AtomicBool,
     /// Introductions requests, as text (docs/INTRODUCTIONS.md).
     introductions: Mutex<Vec<String>>,
     /// Op-log requests, as JSON.
     oplog_asked: Mutex<Vec<serde_json::Value>>,
     /// When set, the device list can't be read.
     devices_fail: std::sync::atomic::AtomicBool,
+    /// Every device is kept here (else `WASL-CCCC` waits).
+    all_kept: std::sync::atomic::AtomicBool,
+    /// No other device is kept here yet (`WASL-BBBB` waits too).
+    none_kept: std::sync::atomic::AtomicBool,
+    /// The device waiting started the group, so no device added it.
+    waiting_started_the_group: std::sync::atomic::AtomicBool,
     /// When set, both Status and Accounts report no signed-in accounts.
     accounts_empty: std::sync::atomic::AtomicBool,
     /// When set, Photos' last run ended like this (status, kind, message): `wasl status` shows it and
@@ -50,16 +77,53 @@ struct Fake {
     /// When set, the account's sign-in is in trouble: the daemon's raw cause and, when it knows it,
     /// the typed cause.
     account_trouble: Mutex<Option<(String, Option<wasl_proto::SignInCause>)>>,
+    /// The entries `Request::BinEntries` returns.
+    bin: Mutex<Vec<wasl_proto::BinEntry>>,
     /// The runs `Request::Runs` returns.
     run_history: Mutex<Vec<wasl_proto::RunRecord>>,
     /// When set, creating a pair is refused by this pair rule, as the daemon words it.
     pair_refusal: Mutex<Option<wasl_proto::Rendered>>,
+    /// The pair made by accepting an offer, until it is deleted.
+    accepted: Mutex<Option<Pair>>,
+    /// A note the preview carries besides its own.
+    preview_note: Mutex<Option<wasl_proto::plan_words::Note>>,
+    /// Every change asked of a pair, as (id, the changed fields).
+    patched: Mutex<Vec<(String, serde_json::Value)>>,
+    /// When set, a change to a pair is refused.
+    patch_refused: std::sync::atomic::AtomicBool,
     /// The events every run in the history has in its log: `Request::RunItems` words them as the
     /// daemon does (the run's folder is Work).
     run_log: Mutex<Vec<wasl_proto::RunEvent>>,
 }
 
 impl Fake {
+    /// The one pairing, open.
+    fn pairing(&self) -> wasl_proto::PairingStatus {
+        let waits = self.pairing_waits.load(std::sync::atomic::Ordering::SeqCst);
+        let late = self.pairing_starts_late.load(std::sync::atomic::Ordering::SeqCst)
+            && !self.pairing_opened.load(std::sync::atomic::Ordering::SeqCst);
+        wasl_proto::PairingStatus {
+            stage: if late {
+                wasl_proto::PairingStage::Idle
+            } else if waits {
+                wasl_proto::PairingStage::Waiting
+            } else {
+                wasl_proto::PairingStage::Confirm
+            },
+            inviting: true,
+            code: Some("WASL:CODE".into()),
+            short_code: Some("AAAA-BBBB".into()),
+            expires_at: None,
+            words: ["one", "two", "three", "four"].map(String::from).to_vec(),
+            peer_name: None,
+            peer_id: None,
+            confirmed_here: false,
+            message: None,
+            failure: None,
+            find_by: wasl_proto::FindBy::Automatic,
+        }
+    }
+
     /// The signed-in account as the daemon reports it now.
     fn account(&self) -> Account {
         let mut a = account();
@@ -112,6 +176,7 @@ fn canned_status(id: &str, name: &str, lang: wasl_proto::Lang) -> wasl_proto::Fo
         } else {
             "folder.synced"
         }),
+        short: None,
         needs_you: if first {
             vec![say("folder.first_preview")]
         } else {
@@ -121,6 +186,8 @@ fn canned_status(id: &str, name: &str, lang: wasl_proto::Lang) -> wasl_proto::Fo
         last_synced_at: None,
         last_runs: Vec::new(),
         peers: Vec::new(),
+        find_by: Default::default(),
+        route_note: None,
     }
 }
 
@@ -301,10 +368,24 @@ impl Handler for Fake {
                         .map(|pair| {
                             let status = with_status.then(|| {
                                 let mut s = canned_status(&pair.id, &pair.name, words_lang);
+                                let said = pair.status.last_error.as_deref();
+                                if let Some(names) = said.and_then(wasl_proto::words::names_clash) {
+                                    let v = wasl_proto::Values::default().folder(&pair.name).file(names);
+                                    let key = "folder.names_clash";
+                                    s.needs_you = vec![wasl_proto::words::render(
+                                        key,
+                                        &v,
+                                        words_lang,
+                                        None,
+                                        &[],
+                                        &mut |_| {},
+                                    )];
+                                }
                                 // As the daemon does for a passing failure it is retrying.
                                 if pair.status.last_status == Some(RunStatus::Failed)
                                     && pair.status.last_error_kind.is_some_and(|k| k.transient())
                                 {
+                                    s.needs_you.clear();
                                     s.retry = Some(wasl_proto::RetryInfo {
                                         attempt: 1,
                                         max_tries: wasl_proto::retry::MAX_TRIES,
@@ -343,7 +424,39 @@ impl Handler for Fake {
                     }),
                 })
             }
-            Request::Pairs => ok(pairs()),
+            Request::Pairs => {
+                let mut all = pairs();
+                // A pair made here for the devices alone is listed with the others.
+                let made = self.created.lock().unwrap().clone();
+                all.extend(made.filter(|p| p.route == wasl_proto::Route::Devices));
+                all.extend(self.accepted.lock().unwrap().clone());
+                ok(all)
+            }
+            Request::DeletePair { .. } if self.delete_refused.load(std::sync::atomic::Ordering::SeqCst) => {
+                Err(RemoteError::new(ErrorKind::Other, "disk is full"))
+            }
+            Request::AddDrive {
+                id,
+                account,
+                remote_path,
+                create,
+                lang,
+                ..
+            } => {
+                let asked = format!("add drive {id} {account} {remote_path} {create} {lang:?}");
+                self.introductions.lock().unwrap().push(asked);
+                ok(pair(&id, "Photos"))
+            }
+            Request::DeletePair { id, .. } => {
+                self.introductions.lock().unwrap().push(format!("delete {id}"));
+                self.accepted.lock().unwrap().take_if(|p| p.id == id);
+                ok(())
+            }
+            Request::BinEntries { pair_id } => {
+                let mut bin = self.bin.lock().unwrap().clone();
+                bin.retain(|b| pair_id.as_ref().is_none_or(|id| *id == b.entry.pair_id));
+                ok(bin)
+            }
             Request::Accounts => {
                 if self.accounts_empty.load(std::sync::atomic::Ordering::SeqCst) {
                     ok(Vec::<Account>::new())
@@ -351,7 +464,7 @@ impl Handler for Fake {
                     ok(vec![self.account()])
                 }
             }
-            Request::Runs { pair_id, limit } => ok(self
+            Request::Runs { pair_id, limit, .. } => ok(self
                 .run_history
                 .lock()
                 .unwrap()
@@ -366,7 +479,9 @@ impl Handler for Fake {
                         kind: ErrorKind::NotFound,
                         message: format!("run {run_id}"),
                         needs_update: None,
+                        was_reset: None,
                         pair_rule: None,
+                        entry: None,
                     });
                 }
                 ok(wasl_proto::run_items(
@@ -377,6 +492,14 @@ impl Handler for Fake {
                     &["acc1"],
                 ))
             }
+            Request::Preview { .. } => {
+                let mut preview = device_preview();
+                if let Some(note) = self.preview_note.lock().unwrap().clone() {
+                    preview.notes.push(note.text);
+                    preview.note_words.push(note.words);
+                }
+                ok(preview)
+            }
             Request::Devices if self.request_error.lock().unwrap().is_some() => Err(RemoteError {
                 kind: self.request_error.lock().unwrap().unwrap(),
                 message: self
@@ -386,18 +509,30 @@ impl Handler for Fake {
                     .clone()
                     .unwrap_or_else(|| "boom".into()),
                 needs_update: None,
+                was_reset: None,
                 pair_rule: None,
+                entry: None,
             }),
             Request::Devices if self.devices_fail.load(std::sync::atomic::Ordering::SeqCst) => {
                 Err(RemoteError {
                     kind: ErrorKind::Other,
                     message: "the device list can't be read".into(),
                     needs_update: None,
+                    was_reset: None,
                     pair_rule: None,
+                    entry: None,
+                })
+            }
+            Request::Devices if self.alone.load(std::sync::atomic::Ordering::SeqCst) => {
+                ok(wasl_ipc::DevicesInfo {
+                    enabled: true,
+                    listen: None,
+                    devices: Vec::new(),
                 })
             }
             Request::Devices => ok(wasl_ipc::DevicesInfo {
                 enabled: true,
+                // every address: what a daemon reports; nothing listens there.
                 listen: Some("0.0.0.0:51820".into()),
                 devices: vec![
                     wasl_ipc::DeviceInfo {
@@ -409,6 +544,7 @@ impl Handler for Fake {
                         added_at: 1,
                         added_by: None,
                         known: true,
+                        kind: Some(wasl_ipc::DeviceKind::Laptop),
                     },
                     wasl_ipc::DeviceInfo {
                         id: "WASL-BBBB".into(),
@@ -418,7 +554,8 @@ impl Handler for Fake {
                         path: Some(wasl_ipc::LinkPath::Lan),
                         added_at: 2,
                         added_by: Some("WASL-AAAA".into()),
-                        known: true,
+                        known: !self.none_kept.load(std::sync::atomic::Ordering::SeqCst),
+                        kind: Some(wasl_ipc::DeviceKind::Phone),
                     },
                     wasl_ipc::DeviceInfo {
                         id: "WASL-CCCC".into(),
@@ -427,8 +564,12 @@ impl Handler for Fake {
                         connected: false,
                         path: None,
                         added_at: 3,
-                        added_by: Some("WASL-BBBB".into()),
-                        known: false,
+                        added_by: (!self
+                            .waiting_started_the_group
+                            .load(std::sync::atomic::Ordering::SeqCst))
+                        .then(|| "WASL-BBBB".into()),
+                        known: self.all_kept.load(std::sync::atomic::Ordering::SeqCst),
+                        kind: None,
                     },
                 ],
             }),
@@ -441,6 +582,7 @@ impl Handler for Fake {
                 bytes: 2_100_000_000,
                 first_seen: 1,
                 status: wasl_ipc::OfferStatus::New,
+                with_drive: self.offer_with_drive.load(std::sync::atomic::Ordering::SeqCst),
             }]),
             Request::KeepDevice { id } => {
                 self.introductions.lock().unwrap().push(format!("keep {id}"));
@@ -464,24 +606,45 @@ impl Handler for Fake {
                     .lock()
                     .unwrap()
                     .push(format!("accept {share} {from} {name:?}"));
+                // As the daemon does: a folder that has a pair joins the offer with that pair.
+                let mut accepted = self.accepted.lock().unwrap();
+                if let Some(p) = accepted.as_ref().filter(|p| p.local_root == local_root) {
+                    return ok(p.clone());
+                }
                 let mut p = pair("new-pair", "Projects");
                 p.local_root = local_root;
+                p.route = wasl_proto::Route::Devices;
+                *accepted = Some(p.clone());
                 ok(p)
             }
             Request::SharePair { id, .. } => {
                 self.introductions.lock().unwrap().push(format!("share {id}"));
                 ok("00112233445566778899aabbccddeeff")
             }
-            Request::ShareWith { id, all, devices } => {
+            Request::SharePairWith { .. } if self.share_refused.load(std::sync::atomic::Ordering::SeqCst) => {
+                Err(RemoteError::new(ErrorKind::Invalid, "not a device of yours"))
+            }
+            Request::SharePairWith {
+                id,
+                share,
+                all,
+                devices,
+            } => {
+                let code = share.map(|c| format!(" {c}")).unwrap_or_default();
                 self.introductions
                     .lock()
                     .unwrap()
-                    .push(format!("with {id} {all} {}", devices.join(",")));
-                ok(())
+                    .push(format!("share {id}{code} {all} {}", devices.join(",")));
+                ok("00112233445566778899aabbccddeeff")
             }
             Request::OpenConflicts { .. } => ok(Vec::<wasl_proto::ConflictRecord>::new()),
             Request::AgentChangesets { .. } => ok(Vec::<wasl_proto::Changeset>::new()),
             Request::Setting { .. } => ok(None::<String>),
+            Request::DeviceName => ok(wasl_proto::devices::DeviceName {
+                name: "Laptop".into(),
+                chosen: false,
+            }),
+            Request::SetDeviceName { name } => ok(wasl_proto::devices::DeviceName { name, chosen: true }),
             Request::Vaults => ok(vec![vault_info(false)]),
             Request::UnlockVault { id, passphrase } => {
                 let p = passphrase.expose().to_owned();
@@ -496,7 +659,9 @@ impl Handler for Fake {
                         kind: ErrorKind::Invalid,
                         message: "Wrong passphrase for this vault.".into(),
                         needs_update: None,
+                        was_reset: None,
                         pair_rule: None,
+                        entry: None,
                     })
                 }
             }
@@ -544,11 +709,49 @@ impl Handler for Fake {
                     kind: ErrorKind::Invalid,
                     message: words.text.clone(),
                     needs_update: None,
+                    was_reset: None,
                     pair_rule: Some(Box::new(words)),
+                    entry: None,
                 })
             }
             Request::CreatePair { pair, .. } => {
                 *self.created.lock().unwrap() = Some(pair);
+                ok(())
+            }
+            Request::SyncthingFolder { folder, .. } => {
+                use wasl_proto::syncthing::{SyncthingFolder, SyncthingRuleProblem, SyncthingRuleReason};
+                assert!(
+                    Path::new(&folder).join(".stignore").is_file(),
+                    "asked of {folder}"
+                );
+                ok(SyncthingFolder {
+                    is_syncthing: true,
+                    rules: vec!["!/Podcasts/keep.mp3".into(), "/Podcasts".into()],
+                    problems: vec![SyncthingRuleProblem {
+                        file: ".stignore".into(),
+                        line: 2,
+                        text: "(?d)/Podcasts".into(),
+                        reason: SyncthingRuleReason::KeepsIgnored,
+                        carried: true,
+                        words: wasl_proto::words::render(
+                            "syncthing.keeps_ignored",
+                            &wasl_proto::words::Values::default(),
+                            wasl_proto::Lang::En,
+                            None,
+                            &[],
+                            &mut |_| {},
+                        ),
+                    }],
+                })
+            }
+            Request::PatchPair { .. } if self.patch_refused.load(std::sync::atomic::Ordering::SeqCst) => {
+                Err(RemoteError::new(ErrorKind::Other, "disk is full"))
+            }
+            Request::PatchPair { id, changes, .. } => {
+                if let Some(p) = self.accepted.lock().unwrap().as_mut().filter(|p| p.id == id) {
+                    p.ordered_rules = serde_json::from_value(changes["ordered_rules"].clone()).ok();
+                }
+                self.patched.lock().unwrap().push((id, changes));
                 ok(())
             }
             Request::SetPaused { id, paused, .. } => {
@@ -561,6 +764,10 @@ impl Handler for Fake {
                 let mut o = outcome(status, Some(&message));
                 o.error_kind = Some(kind);
                 ok(o)
+            }
+            Request::Sync { .. } if self.success_note.lock().unwrap().is_some() => {
+                let note = self.success_note.lock().unwrap().clone();
+                ok(outcome(RunStatus::Success, note.as_deref()))
             }
             Request::Sync { id, .. } => {
                 if let Some(tx) = self.events.get() {
@@ -586,6 +793,7 @@ impl Handler for Fake {
                         kind: Some(wasl_ipc::LocalChangeKind::OnlyHere),
                     }],
                     last_error_kind: None,
+                    last_error_words: None,
                 }],
             }),
             Request::AddView { view: new } => {
@@ -609,7 +817,9 @@ impl Handler for Fake {
                     kind: ErrorKind::NotFound,
                     message: format!("{path} isn't in a view. See: wasl view list"),
                     needs_update: None,
+                    was_reset: None,
                     pair_rule: None,
+                    entry: None,
                 })
             }
             Request::PinPath { path } => {
@@ -658,14 +868,26 @@ impl Handler for Fake {
                         kind: ErrorKind::NotFound,
                         message: format!("changeset {id}"),
                         needs_update: None,
+                        was_reset: None,
                         pair_rule: None,
+                        entry: None,
                     });
                 }
                 ok(oplog_page(true))
             }
+            Request::ConnectDevice { address } if address.starts_with("reset") => Err(RemoteError {
+                was_reset: Some(Box::new(wasl_proto::DeviceWasReset::new(
+                    wasl_proto::ResetSide::Peer,
+                    "WASL-OLD",
+                    "هاتفي",
+                    wasl_proto::Lang::En,
+                ))),
+                ..RemoteError::new(ErrorKind::Network, "Couldn't reach a device of your group: boom")
+            }),
             // wasl#36: a device that needs an update, typed beside the generic network failure
             // an older client reads.
             Request::ConnectDevice { address } => Err(RemoteError {
+                was_reset: None,
                 kind: ErrorKind::Network,
                 message: format!("Couldn't reach a device of your group at {address}: boom"),
                 needs_update: Some(Box::new(wasl_proto::DeviceNeedsUpdate::new(
@@ -679,12 +901,35 @@ impl Handler for Fake {
                     wasl_proto::Lang::En,
                 ))),
                 pair_rule: None,
+                entry: None,
             }),
+            Request::InviteDevice { .. } => {
+                use std::sync::atomic::Ordering::SeqCst;
+                self.pairing_asked.fetch_add(1, SeqCst);
+                if self.pairing_starts_late.load(SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    self.pairing_opened.store(true, SeqCst);
+                }
+                ok(self.pairing())
+            }
+            Request::JoinDevice { .. } => ok(()),
+            Request::PairingStatus => {
+                self.pairing_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ok(self.pairing())
+            }
+            Request::CancelPairing => {
+                self.pairing_cancels
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ok(())
+            }
             _ => Err(RemoteError {
                 kind: ErrorKind::Unsupported,
                 message: "not in this test".into(),
                 needs_update: None,
+                was_reset: None,
                 pair_rule: None,
+                entry: None,
             }),
         }
     }
@@ -746,7 +991,11 @@ async fn wasl_with_input(home: &Path, lang: &str, args: &[&str], input: Option<&
             .unwrap();
         if let Some(text) = input {
             use std::io::Write as _;
-            child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+            // A command that ends without reading it breaks the pipe: its exit code says how it
+            // went.
+            if let Err(e) = child.stdin.take().unwrap().write_all(text.as_bytes()) {
+                assert_eq!(std::io::ErrorKind::BrokenPipe, e.kind(), "{e}");
+            }
         }
         let out = child.wait_with_output().unwrap();
         Run {
@@ -764,7 +1013,11 @@ async fn status_shows_the_daemon_and_each_pair() {
     let d = start();
     let r = wasl(d.dir.path(), "en", &["status"]).await;
     assert_eq!(0, r.code, "{}", r.stderr);
-    assert!(r.stdout.contains("Wasl (wasld test): Synced"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("Wasl (sync engine test): Synced"),
+        "{}",
+        r.stdout
+    );
     let photos = r.stdout.lines().find(|l| l.starts_with("Photos")).unwrap();
     assert!(photos.contains("/home/me/Photos ↔ My Drive/Photos"), "{photos}");
     assert!(photos.contains("Synced"), "{photos}");
@@ -793,7 +1046,11 @@ async fn status_draws_what_the_daemon_decided_in_the_clis_language() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let r = wasl(d.dir.path(), "en", &["status"]).await;
     assert_eq!(0, r.code, "{}", r.stderr);
-    assert!(r.stdout.contains("Wasl (wasld test): Needs you"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("Wasl (sync engine test): Needs you"),
+        "{}",
+        r.stdout
+    );
     let photos = r.stdout.lines().find(|l| l.starts_with("Photos")).unwrap();
     assert!(
         photos.contains("Look over what Wasl will do in Photos"),
@@ -817,6 +1074,28 @@ async fn status_draws_what_the_daemon_decided_in_the_clis_language() {
     );
     assert!(r.stdout.contains("يحتاج إليك"), "{}", r.stdout);
     assert!(r.stdout.contains("آخر ظهور قبل 3 أيام"), "{}", r.stdout);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drive_is_added_to_a_folder_by_name() {
+    let d = start();
+    let args = [
+        "pair",
+        "add-drive",
+        "Photos",
+        "/New/Photos",
+        "--create-drive-folder",
+    ];
+    let r = wasl(d.dir.path(), "ar", &args).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    let asked = d.fake.introductions.lock().unwrap().join("\n");
+    assert!(asked.contains("My Drive/New/Photos true Some(Ar)"), "{asked}");
+    assert!(r.stdout.contains("My Drive/New/Photos"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("--start"),
+        "how to start the Drive side: {}",
+        r.stdout
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1283,6 +1562,7 @@ async fn the_accounts_and_folders_the_daemon_reports_are_hidden_from_a_cause() {
 #[tokio::test(flavor = "multi_thread")]
 async fn problems_leaves_out_a_failure_the_engine_is_retrying() {
     let d = start();
+    d.fake.all_kept.store(true, std::sync::atomic::Ordering::SeqCst);
     d.fake
         .with_status
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1308,6 +1588,43 @@ async fn problems_leaves_out_a_failure_the_engine_is_retrying() {
         Some((RunStatus::Failed, wasl_proto::ErrorKind::NotFound, "gone".into()));
     let r = wasl(d.dir.path(), "en", &["problems", "--json"]).await;
     assert_eq!(vec!["failed"; 2], failed_pairs(&r.stdout), "{}", r.stdout);
+}
+
+/// Two names that clash ask for a new name: the sync's own line and `problems` say which.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_that_clash_are_a_problem_that_names_them() {
+    let d = start();
+    d.fake.all_kept.store(true, std::sync::atomic::Ordering::SeqCst);
+    d.fake
+        .with_status
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let clash = wasl_proto::words::names_clash_message(&["Song.mp3".into(), "song.mp3".into()]);
+    *d.fake.photos_run.lock().unwrap() = Some((
+        RunStatus::Partial,
+        wasl_proto::ErrorKind::Other,
+        format!("0 change(s) here, 5 received from 1 device(s). {clash}"),
+    ));
+    let r = wasl(d.dir.path(), "en", &["sync", "photos"]).await;
+    assert!(r.stdout.contains("Song.mp3, song.mp3"), "{}", r.stdout);
+    assert!(!r.stdout.contains("try again"), "{}", r.stdout);
+    for (lang, says) in [("en", "clash"), ("ar", "متعارضة")] {
+        let r = wasl(d.dir.path(), lang, &["problems"]).await;
+        assert!(r.stdout.contains(says), "{lang}: {}", r.stdout);
+        assert_eq!(6, r.code, "{}{}", r.stdout, r.stderr);
+        assert!(r.stdout.contains("Song.mp3, song.mp3"), "{}", r.stdout);
+    }
+    let r = wasl(d.dir.path(), "en", &["problems", "--json"]).await;
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!("needs_you", v["pairs"][0]["problem"]);
+    assert_eq!("folder.names_clash", v["pairs"][0]["words"]["key"]);
+
+    // Beside a question about deletions: both are listed.
+    *d.fake.photos_run.lock().unwrap() = Some((RunStatus::Blocked, wasl_proto::ErrorKind::Other, clash));
+    let r = wasl(d.dir.path(), "en", &["problems", "--json"]).await;
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    let listed = |i: usize| v["pairs"][i]["problem"].as_str().unwrap_or_default().to_owned();
+    assert_eq!(["blocked", "needs_you"], [listed(0), listed(1)], "{}", r.stdout);
+    assert_eq!("folder.names_clash", v["pairs"][1]["words"]["key"]);
 }
 
 /// A run's cause stays out of the line but shows behind `--details`, redacted; a partial run says how
@@ -1398,6 +1715,7 @@ fn run_record(id: &str, pair: &str, status: RunStatus, message: &str) -> wasl_pr
         error_kind: None,
         started_at: 1_760_000_000_000,
         ended_at: Some(1_760_000_060_000),
+        words: None,
     }
 }
 
@@ -1467,7 +1785,9 @@ async fn no_command_shows_the_daemons_raw_text_in_either_language() {
         ] {
             let r = wasl(d.dir.path(), lang, args).await;
             let what = format!("`wasl {}` in {lang}", args.join(" "));
-            assert_eq!(0, r.code, "{what}: {}", r.stderr);
+            // A folder in trouble is something for the person to do, in JSON too.
+            let code = if args[0] == "problems" { 6 } else { 0 };
+            assert_eq!(code, r.code, "{what}: {}", r.stderr);
             assert_clean(&what, &format!("{}{}", r.stdout, r.stderr), false);
             let v: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
             assert!(!v.to_string().contains("\"details\""), "{what}: {v}");
@@ -1559,6 +1879,9 @@ fn a_log_with_files_left_out() -> Vec<wasl_proto::RunEvent> {
         message: message.into(),
         detail: None,
         bytes: 0,
+        words: None,
+        from_device: None,
+        moved_from: None,
     };
     vec![
         event("UPLOAD", Some("kept.txt"), "uploaded"),
@@ -1765,6 +2088,109 @@ async fn problems_names_the_failed_folder_with_a_fix_and_an_unreadable_sign_in()
     assert!(r.stdout.contains("Photos"), "{}", r.stdout);
 }
 
+/// The service keeps a pairing open until it is answered or cancelled, and a second one can't
+/// start meanwhile (#191).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pairing_left_without_an_answer_is_cancelled() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for args in [&["device", "add"][..], &["device", "join", "AAAA-BBBB"]] {
+        let d = start();
+        let r = wasl(d.dir.path(), "en", args).await;
+        assert_eq!(2, r.code, "{args:?}: {}", r.stderr);
+        assert!(r.stderr.contains("add --yes to confirm"), "{}", r.stderr);
+        assert_eq!(1, d.fake.pairing_cancels.load(SeqCst), "{args:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_while_a_pairing_waits_cancels_it() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let d = start();
+    d.fake.pairing_waits.store(true, SeqCst);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wasl"))
+        .args(["device", "add"])
+        .env("WASL_HOME", d.dir.path())
+        .env("WASL_LANG", "en")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Read twice: the command is past its start and waiting.
+    for _ in 0..200 {
+        if d.fake.pairing_reads.load(SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let sent = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = tokio::task::spawn_blocking(move || child.wait().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(Some(130), status.code(), "{status:?}");
+    assert_eq!(1, d.fake.pairing_cancels.load(SeqCst));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_before_the_code_is_shown_cancels_the_pairing() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let d = start();
+    d.fake.pairing_waits.store(true, SeqCst);
+    d.fake.pairing_starts_late.store(true, SeqCst);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wasl"))
+        .args(["device", "add"])
+        .env("WASL_HOME", d.dir.path())
+        .env("WASL_LANG", "en")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if d.fake.pairing_asked.load(SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let sent = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = tokio::task::spawn_blocking(move || child.wait().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(Some(130), status.code(), "{status:?}");
+    assert_eq!(1, d.fake.pairing_cancels.load(SeqCst));
+}
+
+/// Waiting for the first preview is no failure (#192).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_waiting_for_its_first_preview_is_not_called_a_failure() {
+    let d = start();
+    *d.fake.photos_run.lock().unwrap() = Some((
+        RunStatus::Skipped,
+        wasl_proto::ErrorKind::Other,
+        wasl_proto::HOLD_MESSAGE.into(),
+    ));
+    for (lang, said) in [
+        ("en", "Look over what Wasl will do in Photos, then start syncing."),
+        ("ar", "ثم ابدأ المزامنة."),
+    ] {
+        let r = wasl(d.dir.path(), lang, &["sync", "photos"]).await;
+        assert!(r.stdout.contains(said), "{lang}: {}", r.stdout);
+        assert!(r.stdout.contains("--start"), "{}", r.stdout);
+        assert!(!r.stdout.contains("went wrong"), "{}", r.stdout);
+        assert!(!r.stderr.contains("catalogue"), "{}", r.stderr);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_daemon_it_says_how_to_start_one() {
     let empty = tempfile::tempdir().unwrap();
@@ -1799,7 +2225,7 @@ async fn arabic_output() {
     let r = wasl(d.dir.path(), "ar", &["status"]).await;
     assert_eq!(0, r.code, "{}", r.stderr);
     assert!(
-        r.stdout.contains("وصل (wasld test): تمت المزامنة"),
+        r.stdout.contains("وصل (محرك المزامنة test): تمت المزامنة"),
         "{}",
         r.stdout
     );
@@ -1944,14 +2370,24 @@ async fn devices_are_listed_in_both_languages() {
         r.stdout
     );
     assert!(
-        r.stdout.contains("هاتفي") && r.stdout.contains("connected (same network)"),
+        r.stdout.contains("هاتفي") && r.stdout.contains("Connected (same network)"),
         "{}",
         r.stdout
     );
     assert!(r.stdout.contains("port 51820"), "{}", r.stdout);
+    for (name, kind) in [
+        ("Laptop", " laptop "),
+        ("هاتفي", " phone "),
+        ("Work laptop", " - "),
+    ] {
+        let row = r.stdout.lines().find(|l| l.contains(name) && l.contains("WASL-"));
+        assert!(row.is_some_and(|l| l.contains(kind)), "{name}: {}", r.stdout);
+    }
+    let r = wasl(d.dir.path(), "en", &["device", "list", "--json"]).await;
+    assert!(r.stdout.contains(r#""kind": "phone""#), "{}", r.stdout);
     let r = wasl(d.dir.path(), "ar", &["device", "list"]).await;
     assert!(
-        r.stdout.contains("هذا الحاسوب") && r.stdout.contains("متصل"),
+        r.stdout.contains("هذا الحاسوب") && r.stdout.contains("متصل") && r.stdout.contains("هاتف "),
         "{}",
         r.stdout
     );
@@ -1960,11 +2396,25 @@ async fn devices_are_listed_in_both_languages() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn this_computers_name_is_shown_and_changed() {
+    let d = start();
+    let r = wasl(d.dir.path(), "en", &["device", "name"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert!(r.stdout.contains("is named Laptop."), "{}", r.stdout);
+    let r = wasl(d.dir.path(), "ar", &["device", "name", "مكتب"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert!(r.stdout.contains("اسم هذا الحاسوب مكتب"), "{}", r.stdout);
+    let r = wasl(d.dir.path(), "en", &["device", "name", "Study PC", "--json"]).await;
+    let named: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!("Study PC", named["name"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_new_device_is_shown_with_who_added_it_and_can_be_kept() {
     let d = start();
     let r = wasl(d.dir.path(), "en", &["device", "list"]).await;
     assert_eq!(0, r.code, "{}", r.stderr);
-    assert!(r.stdout.contains("new: not kept here yet"), "{}", r.stdout);
+    assert!(r.stdout.contains("New: not kept here yet"), "{}", r.stdout);
     assert!(
         r.stdout.contains("هاتفي added Work laptop to your devices"),
         "{}",
@@ -2010,6 +2460,119 @@ async fn offers_are_listed_accepted_and_declined() {
     );
 }
 
+/// A folder Syncthing kept: its skip rules come with it, hidden files sync as they did, and a line
+/// that isn't carried over as written is named (#217).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_syncthing_kept_brings_its_skip_rules() {
+    let d = start();
+    let local = tempfile::tempdir().unwrap();
+    let folder = local.path().join("Music");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join(".stignore"), "!/Podcasts/keep.mp3\n(?d)/Podcasts\n").unwrap();
+    let r = wasl(
+        d.dir.path(),
+        "en",
+        &["pair", "add", folder.to_str().unwrap(), "Music"],
+    )
+    .await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    let p = d.fake.created.lock().unwrap().clone().unwrap();
+    let rules = vec!["!/Podcasts/keep.mp3".to_owned(), "/Podcasts".to_owned()];
+    assert_eq!(Some(rules.clone()), p.ordered_rules);
+    assert!(p.sync_hidden);
+    for said in ["2", "Syncthing", ".stignore line 2: (?d)/Podcasts"] {
+        assert!(r.stdout.contains(said), "{said}: {}", r.stdout);
+    }
+
+    let accept = ["device", "accept", "0011", folder.to_str().unwrap()];
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert_eq!(
+        vec![(
+            "new-pair".to_owned(),
+            serde_json::json!({ "ordered_rules": rules, "sync_hidden": true })
+        )],
+        *d.fake.patched.lock().unwrap()
+    );
+    assert!(r.stdout.contains(".stignore line 2"), "{}", r.stdout);
+}
+
+/// Rules that can't be saved leave no pair behind, so that the command can simply be run again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accept_whose_skip_rules_are_not_saved_is_taken_back() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let d = start();
+    let folder = d.dir.path().join("Music");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join(".stignore"), "(?d)/Podcasts\n").unwrap();
+    let accept = ["device", "accept", "0011", folder.to_str().unwrap()];
+    d.fake.patch_refused.store(true, SeqCst);
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert_ne!(0, r.code);
+    assert!(r.stderr.contains("was not added"), "{}", r.stderr);
+    assert!(!r.stderr.contains("pair remove"), "{}", r.stderr);
+    assert!(d.fake.accepted.lock().unwrap().is_none(), "the pair is gone");
+
+    // Run again, once saving works.
+    d.fake.patch_refused.store(false, SeqCst);
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert_eq!(1, d.fake.patched.lock().unwrap().len());
+
+    // A pair that can't be deleted either is named, with how to remove it.
+    d.fake.accepted.lock().unwrap().take();
+    d.fake.patch_refused.store(true, SeqCst);
+    d.fake.delete_refused.store(true, SeqCst);
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert_ne!(0, r.code);
+    assert!(r.stderr.contains("wasl pair remove \"Projects\""), "{}", r.stderr);
+}
+
+/// A folder that has a pair already keeps that pair's rules, and says so when its `.stignore` has
+/// others.
+#[tokio::test(flavor = "multi_thread")]
+async fn accepting_onto_a_pair_without_the_rules_says_so() {
+    let d = start();
+    let folder = d.dir.path().join("Music");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join(".stignore"), "(?d)/Podcasts\n").unwrap();
+    let mut here = pair("here", "Music");
+    here.local_root = folder.display().to_string();
+    *d.fake.accepted.lock().unwrap() = Some(here.clone());
+    let accept = ["device", "accept", "0011", folder.to_str().unwrap()];
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    let lines = r.stdout.lines().filter(|l| l.contains(".stignore")).count();
+    assert_eq!(1, lines, "{}", r.stdout);
+    assert!(d.fake.patched.lock().unwrap().is_empty());
+
+    // With those rules already, there is nothing to say.
+    here.ordered_rules = Some(vec!["!/Podcasts/keep.mp3".into(), "/Podcasts".into()]);
+    *d.fake.accepted.lock().unwrap() = Some(here);
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert!(!r.stdout.contains(".stignore"), "{}", r.stdout);
+}
+
+/// A folder that also syncs with Drive on the other device says so once it is taken here, where it
+/// syncs with devices only.
+#[tokio::test(flavor = "multi_thread")]
+async fn accepting_a_folder_says_who_keeps_its_drive_copy() {
+    let d = start();
+    let folder = d.dir.path().join("Projects here");
+    let accept = ["device", "accept", "0011", folder.to_str().unwrap()];
+    let line = "Syncs with your devices; Drive copy is kept by هاتفي";
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert!(!r.stdout.contains("Drive"), "{}", r.stdout);
+    d.fake
+        .offer_with_drive
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = wasl(d.dir.path(), "en", &accept).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert!(r.stdout.contains(line), "{}", r.stdout);
+    let r = wasl(d.dir.path(), "en", &["device", "offers", "--json"]).await;
+    assert!(r.stdout.contains("\"with_drive\": true"), "{}", r.stdout);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pair_is_shared_with_chosen_devices() {
     let d = start();
@@ -2029,12 +2592,24 @@ async fn a_pair_is_shared_with_chosen_devices() {
     .await;
     assert_eq!(4, r.code, "an unknown device shares nothing");
     let calls = d.fake.introductions.lock().unwrap().clone();
-    assert_eq!(2, calls.len(), "{calls:?}");
-    assert!(calls[0].starts_with("share "));
-    assert!(calls[1].ends_with(" false WASL-BBBB"), "{calls:?}");
+    assert_eq!(1, calls.len(), "one step: {calls:?}");
+    assert!(calls[0].ends_with(" false WASL-BBBB"), "{calls:?}");
     // Without --with: as before, a share code.
     let r = wasl(d.dir.path(), "en", &["pair", "share", "Photos"]).await;
     assert!(r.stdout.contains("--code 00112233"), "{}", r.stdout);
+    let last = || d.fake.introductions.lock().unwrap().last().unwrap().clone();
+    assert_eq!(2, last().split(' ').count(), "no devices with it: {}", last());
+    assert_eq!(2, d.fake.introductions.lock().unwrap().len(), "one call");
+    // Another device's code and a device, in one step too.
+    let code = "ffeeddccbbaa99887766554433221100";
+    let args = ["pair", "share", "Photos", "--code", code, "--with", "هاتفي"];
+    let r = wasl(d.dir.path(), "en", &args).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert!(
+        last().ends_with(&format!(" {code} false WASL-BBBB")),
+        "{}",
+        last()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2579,10 +3154,10 @@ async fn status_and_account_list_json_match_when_empty() {
 async fn a_daemon_that_needs_a_newer_wasl_says_so_and_exits_with_the_general_code() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Arc::new(Fake::default());
-    // A daemon from a later release: it speaks only versions 2 and 3.
+    // A daemon from a later release: it speaks only versions 3 and 4.
     let server = Server::bind(&Paths::at(dir.path()), fake, "test")
         .unwrap()
-        .with_protocol_range(wasl_ipc::VersionRange { min: 2, max: 3 });
+        .with_protocol_range(wasl_ipc::VersionRange { min: 3, max: 4 });
     tokio::spawn(server.serve());
     let r = wasl(dir.path(), "en", &["status"]).await;
     assert_eq!(1, r.code, "{}", r.stderr);
@@ -2617,7 +3192,7 @@ async fn a_wasl_that_is_newer_than_the_daemon_says_the_daemon_needs_updating() {
 /// wasl#36: a device that needs an update is worded by the CLI itself, in its language, naming the
 /// device and the side that must update, with no cause shown unless asked for.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_device_that_needs_an_update_is_worded_in_both_languages() {
+async fn a_device_that_needs_an_update_or_was_reset_is_worded_in_both_languages() {
     let d = start();
     for (lang, address, want) in [
         (
@@ -2640,10 +3215,817 @@ async fn a_device_that_needs_an_update_is_worded_in_both_languages() {
             "ahead:1",
             "يحتاج هاتفي إلى تحديث للمزامنة مع هذا الجهاز. حدّث وصل على هاتفي.",
         ),
+        ("en", "reset:1", "Error: هاتفي was reset. Add it again."),
+        ("ar", "reset:1", "أُعيد ضبط هاتفي. أضِفه من جديد."),
     ] {
         let r = wasl(d.dir.path(), lang, &["device", "connect", address]).await;
         assert_ne!(0, r.code);
         assert!(r.stderr.contains(want), "{lang} {address}: {}", r.stderr);
         assert!(!r.stderr.contains("Details:"), "{}", r.stderr);
     }
+}
+
+/// What the daemon says a first sync between devices would do.
+fn device_preview() -> wasl_proto::Preview {
+    use wasl_proto::{Action, LocalEntry, PlanReason, RemoteEntry};
+    let local = |rel: &str| LocalEntry {
+        rel: rel.into(),
+        is_dir: false,
+        size: 10,
+        mtime: 0,
+    };
+    let why = |r: PlanReason| (r.text().to_owned(), Some(r));
+    let (up, del, skip) = (
+        why(PlanReason::NewHere),
+        why(PlanReason::DeletedHere),
+        why(PlanReason::SameNameTwoSpellings),
+    );
+    let actions = vec![
+        Action::Upload {
+            key: "mine.jpg".into(),
+            local: local("mine.jpg"),
+            existing_remote_id: None,
+            parent_key: String::new(),
+            name: "mine.jpg".into(),
+            reason: up.0,
+            why: up.1,
+        },
+        Action::Download {
+            key: "theirs.jpg".into(),
+            remote: RemoteEntry {
+                key: "theirs.jpg".into(),
+                id: String::new(),
+                name: "theirs.jpg".into(),
+                is_dir: false,
+                size: Some(20),
+                md5: None,
+                mtime: 0,
+                version: None,
+                google_mime: None,
+                parent_id: None,
+            },
+            local_rel: "theirs.jpg".into(),
+            overwrites: false,
+            reason: "new on the other device".into(),
+            why: Some(PlanReason::NewThere),
+        },
+        Action::DeleteRemote {
+            key: "gone.jpg".into(),
+            remote_id: String::new(),
+            is_dir: false,
+            reason: del.0,
+            why: del.1,
+        },
+        Action::Skip {
+            key: "Twice.jpg".into(),
+            reason: skip.0,
+            why: skip.1,
+            warn: true,
+        },
+    ];
+    wasl_proto::Preview {
+        plan: wasl_proto::SyncPlan {
+            actions,
+            summary: PlanSummary {
+                uploads: 1,
+                upload_bytes: 10,
+                downloads: 1,
+                download_bytes: 20,
+                delete_remote: 1,
+                skips: 1,
+                // The daemon gives a warning among the notes too.
+                warnings: vec!["held back".into()],
+                ..PlanSummary::default()
+            },
+            blocked: false,
+        },
+        notes: vec!["held back".into()],
+        infos: Vec::new(),
+        sizes: Default::default(),
+        note_words: Vec::new(),
+        reason_words: Vec::new(),
+    }
+}
+
+/// A folder to add, in its own temporary folder.
+fn camera() -> (tempfile::TempDir, String) {
+    let local = tempfile::tempdir().unwrap();
+    let folder = local.path().join("Camera");
+    std::fs::create_dir(&folder).unwrap();
+    let folder = folder.display().to_string();
+    (local, folder)
+}
+
+/// What happens on another device is never said to happen on Drive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_between_devices_names_the_other_devices_not_drive() {
+    let d = start();
+    d.fake
+        .accounts_empty
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_local, folder) = camera();
+    let r = wasl(
+        d.dir.path(),
+        "en",
+        &["pair", "add", &folder, "--with", "Work laptop"],
+    )
+    .await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    for (lang, sent, gone, skipped, drive) in [
+        (
+            "en",
+            "Send to your other devices",
+            "delete there",
+            "The same name is spelled in two ways",
+            "Drive",
+        ),
+        (
+            "ar",
+            "إرسال إلى أجهزتك الأخرى",
+            "حذف من هناك",
+            "الاسم نفسه مكتوب بطريقتين",
+            "Drive",
+        ),
+    ] {
+        let r = wasl(d.dir.path(), lang, &["pair", "preview", "Camera"]).await;
+        assert_eq!(0, r.code, "{}", r.stderr);
+        for want in [sent, gone, skipped, "mine.jpg", "theirs.jpg", "gone.jpg"] {
+            assert!(r.stdout.contains(want), "{lang} {want}: {}", r.stdout);
+        }
+        assert!(!r.stdout.contains(drive), "{lang}: {}", r.stdout);
+        assert_eq!(1, r.stdout.matches("held back").count(), "{}", r.stdout);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pair_add_without_drive_shares_the_folder_with_the_devices_named() {
+    let d = start();
+    // No account at all: none is needed.
+    d.fake
+        .accounts_empty
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_local, folder) = camera();
+    let r = wasl(
+        d.dir.path(),
+        "en",
+        &[
+            "pair",
+            "add",
+            &folder,
+            "--with",
+            "Work laptop",
+            "--with",
+            "WASL-BBBB",
+        ],
+    )
+    .await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    let p = d.fake.created.lock().unwrap().clone().unwrap();
+    assert_eq!("Camera", p.name);
+    assert_eq!(wasl_proto::Route::Devices, p.route);
+    assert_eq!(None, p.account_id);
+    assert_eq!(None, p.drive_folder_id);
+    assert_eq!("", p.remote_path);
+    assert!(d.fake.resolved.lock().unwrap().is_empty());
+    assert_eq!(
+        vec![format!("share {} false WASL-CCCC,WASL-BBBB", p.id)],
+        *d.fake.introductions.lock().unwrap()
+    );
+    assert!(r.stdout.contains("your devices"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("offered to: Work laptop, هاتفي"),
+        "{}",
+        r.stdout
+    );
+    assert!(r.stdout.contains("wasl pair preview"), "{}", r.stdout);
+    // It reads the same where folders are listed.
+    let r = wasl(d.dir.path(), "en", &["pair", "list"]).await;
+    let row = r.stdout.lines().find(|l| l.contains("Camera")).unwrap();
+    assert!(row.contains(" - "), "{row}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pair_add_shares_with_all_devices_and_with_a_drive_folder_too() {
+    let d = start();
+    let (_local, folder) = camera();
+    let r = wasl(d.dir.path(), "en", &["pair", "add", &folder, "--all-devices"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    let p = d.fake.created.lock().unwrap().clone().unwrap();
+    assert_eq!(wasl_proto::Route::Devices, p.route);
+    assert!(
+        r.stdout.contains("all your devices and offered to: هاتفي."),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(
+        format!("share {} true WASL-BBBB", p.id),
+        d.fake.introductions.lock().unwrap()[0]
+    );
+    let r = wasl(d.dir.path(), "ar", &["pair", "add", &folder, "--all-devices"]).await;
+    assert!(r.stdout.contains("كل أجهزتك"), "{}", r.stdout);
+
+    // Both: a Drive folder, and the devices named. The daemon turns the route into both.
+    d.fake.introductions.lock().unwrap().clear();
+    let r = wasl(
+        d.dir.path(),
+        "en",
+        &["pair", "add", &folder, "Backups/Camera", "--with", "هاتفي"],
+    )
+    .await;
+    assert_eq!(0, r.code, "{}{}", r.stdout, r.stderr);
+    let p = d.fake.created.lock().unwrap().clone().unwrap();
+    assert_eq!("My Drive/Backups/Camera", p.remote_path);
+    assert_eq!(Some("acc1".into()), p.account_id);
+    assert_eq!(1, d.fake.introductions.lock().unwrap().len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pair_add_that_cannot_share_leaves_no_folder_behind() {
+    let d = start();
+    let (_local, folder) = camera();
+    // A device nobody has: nothing is made.
+    let r = wasl(d.dir.path(), "en", &["pair", "add", &folder, "--with", "nobody"]).await;
+    assert_eq!(4, r.code, "{}{}", r.stdout, r.stderr);
+    assert!(d.fake.created.lock().unwrap().is_none());
+    assert!(d.fake.introductions.lock().unwrap().is_empty());
+
+    d.fake
+        .share_refused
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = wasl(d.dir.path(), "en", &["pair", "add", &folder, "--all-devices"]).await;
+    assert_eq!(2, r.code, "{}{}", r.stdout, r.stderr);
+    assert!(!r.stdout.contains("Added"), "{}", r.stdout);
+    let p = d.fake.created.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        format!("delete {}", p.id),
+        *d.fake.introductions.lock().unwrap().last().unwrap()
+    );
+
+    // And when it cannot be taken back either, that is said too.
+    d.fake
+        .delete_refused
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = wasl(d.dir.path(), "en", &["pair", "add", &folder, "--all-devices"]).await;
+    assert_eq!(2, r.code, "{}{}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("wasl pair remove \"Camera\""), "{}", r.stderr);
+    // What was and was not shared by then is not guessed at.
+    assert!(!r.stderr.contains("no device"), "{}", r.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pair_add_refuses_this_computer_and_an_empty_group_before_anything_is_made() {
+    let d = start();
+    let (_local, folder) = camera();
+    let args = [
+        "pair",
+        "add",
+        &folder,
+        "Backups/Camera",
+        "--create-drive-folder",
+        "--with",
+        "WASL-AAAA",
+    ];
+    let r = wasl(d.dir.path(), "en", &args).await;
+    assert_eq!(2, r.code, "{}{}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("another device"), "{}", r.stderr);
+    d.fake.alone.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = wasl(d.dir.path(), "en", &["pair", "add", &folder, "--all-devices"]).await;
+    assert_eq!(4, r.code, "{}{}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("wasl device add"), "{}", r.stderr);
+    assert!(d.fake.created.lock().unwrap().is_none());
+    assert!(
+        d.fake.resolved.lock().unwrap().is_empty(),
+        "no Drive folder either"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pair_add_needs_somewhere_to_sync_to() {
+    let d = start();
+    let (_local, folder) = camera();
+    for args in [
+        &["pair", "add", &folder][..],
+        &[
+            "pair",
+            "add",
+            &folder,
+            "--all-devices",
+            "--account",
+            "me@example.com",
+        ],
+        &["pair", "add", &folder, "--all-devices", "--create-drive-folder"],
+        &["pair", "add", &folder, "--all-devices", "--with", "WASL-BBBB"],
+    ] {
+        let r = wasl(d.dir.path(), "en", args).await;
+        assert_eq!(2, r.code, "{args:?}: {}{}", r.stdout, r.stderr);
+    }
+    assert!(d.fake.created.lock().unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_successful_runs_note_is_not_read_as_an_error() {
+    let d = start();
+    *d.fake.success_note.lock().unwrap() = Some("1 change(s) here, 0 received from 1 device(s)".into());
+    let r = wasl(d.dir.path(), "en", &["sync", "Work"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert!(r.stdout.contains("Work: synced"), "{}", r.stdout);
+    assert_eq!("", r.stderr);
+    // Asked for, it is still there to read.
+    let r = wasl(d.dir.path(), "en", &["--details", "sync", "Work"]).await;
+    assert!(r.stderr.contains("received from 1 device"), "{}", r.stderr);
+    assert!(!r.stderr.contains("catalogue"), "{}", r.stderr);
+}
+
+/// `wasl` with one of its streams read by no one, as after `wasl ... | head -1` has had enough: the
+/// exit code and what it wrote to the other stream.
+async fn wasl_unread(home: &Path, args: &[&str], closed: Closed) -> (i32, String) {
+    let home: PathBuf = home.to_owned();
+    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_wasl"))
+            .args(&args)
+            .env("WASL_HOME", &home)
+            .env("WASL_LANG", "en")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Closed before the command has reached the daemon, so before it has anything to say.
+        match closed {
+            Closed::Output => drop(child.stdout.take()),
+            Closed::Errors => drop(child.stderr.take()),
+        }
+        let out = child.wait_with_output().unwrap();
+        let read = match closed {
+            Closed::Output => out.stderr,
+            Closed::Errors => out.stdout,
+        };
+        (out.status.code().unwrap_or(-1), String::from_utf8(read).unwrap())
+    })
+    .await
+    .unwrap()
+}
+
+#[derive(Clone, Copy)]
+enum Closed {
+    Output,
+    Errors,
+}
+
+fn bin_entry(id: &str, key: &str) -> wasl_proto::BinEntry {
+    wasl_proto::BinEntry {
+        entry: wasl_proto::NewBinEntry {
+            id: id.into(),
+            pair_id: WORK.into(),
+            side: wasl_proto::BinSide::Local,
+            key: key.into(),
+            reason: "DELETED".into(),
+            location: String::new(),
+            deleted_at: 1_790_000_000_000,
+            expires_at: 1_792_000_000_000,
+            size: 10,
+            account_id: None,
+            remote_file_id: None,
+            display_name: None,
+            pair_name: Some("Work".into()),
+        },
+        version_no: 1,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_pipe_ends_quietly_and_keeps_the_exit_code() {
+    let d = a_daemon_in_trouble();
+    *d.fake.bin.lock().unwrap() = (0..500).map(|i| bin_entry(&format!("b{i}"), "a.txt")).collect();
+    for args in [
+        &["bin", "list"][..],
+        &["bin", "list", "--json"],
+        &["status"],
+        &["pair", "list"],
+    ] {
+        let (code, stderr) = wasl_unread(d.dir.path(), args, Closed::Output).await;
+        assert_eq!(0, code, "{args:?}: {stderr}");
+        assert_eq!("", stderr, "{args:?}");
+    }
+    // The answer is in the exit code, whether or not anyone read the words.
+    let (code, stderr) = wasl_unread(d.dir.path(), &["problems"], Closed::Output).await;
+    assert_eq!(6, code, "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    let (code, _) = wasl_unread(d.dir.path(), &["pause", "nothing-like-this"], Closed::Errors).await;
+    assert_eq!(4, code);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn problems_exits_6_when_something_needs_you() {
+    let d = start();
+    d.fake.all_kept.store(true, std::sync::atomic::Ordering::SeqCst);
+    for args in [&["problems"][..], &["problems", "--json"]] {
+        let r = wasl(d.dir.path(), "en", args).await;
+        assert_eq!(0, r.code, "{args:?}: {}{}", r.stdout, r.stderr);
+    }
+    *d.fake.photos_run.lock().unwrap() =
+        Some((RunStatus::Failed, wasl_proto::ErrorKind::NotFound, "gone".into()));
+    for args in [&["problems"][..], &["problems", "--json"]] {
+        let r = wasl(d.dir.path(), "en", args).await;
+        assert_eq!(6, r.code, "{args:?}: {}{}", r.stdout, r.stderr);
+        assert!(r.stdout.contains("Photos"), "{}", r.stdout);
+        assert_eq!("", r.stderr, "{args:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn help_lists_the_exit_codes_and_names_no_file_of_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = wasl(dir.path(), "en", &["--help"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    for line in [
+        "Exit codes:",
+        "3  Wasl is not running",
+        "6  something needs you (wasl problems)",
+    ] {
+        assert!(r.stdout.contains(line), "{line}: {}", r.stdout);
+    }
+    assert!(!r.stdout.contains("docs/"), "{}", r.stdout);
+    assert!(
+        !r.stdout.lines().any(|l| l.trim_start().starts_with("pin ")),
+        "{}",
+        r.stdout
+    );
+    for args in [
+        &["agent", "--help"][..],
+        &["oplog", "--help"],
+        &["vault", "upgrade", "--help"],
+    ] {
+        let r = wasl(dir.path(), "en", args).await;
+        assert!(!r.stdout.contains("docs/"), "{args:?}: {}", r.stdout);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_of_no_runs_is_refused_rather_than_called_empty() {
+    let d = start();
+    let r = wasl(d.dir.path(), "en", &["history", "--limit", "0"]).await;
+    assert_eq!(2, r.code, "{}{}", r.stdout, r.stderr);
+    assert!(!r.stdout.contains("No sync runs yet"), "{}", r.stdout);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bin_list_can_be_cut_short_and_a_long_path_widens_no_other_row() {
+    let d = start();
+    let long = format!("{}end.txt", "folder/".repeat(30));
+    *d.fake.bin.lock().unwrap() = vec![
+        bin_entry("new", "short.txt"),
+        bin_entry("mid", &long),
+        bin_entry("old", "older.txt"),
+    ];
+    let r = wasl(d.dir.path(), "en", &["bin", "list"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    // The long path is printed whole, and the other rows are not padded to its length.
+    assert!(r.stdout.contains(&long), "{}", r.stdout);
+    let short_row = r.stdout.lines().find(|l| l.contains("short.txt")).unwrap();
+    assert!(short_row.len() < 150, "{}: {short_row}", short_row.len());
+
+    let r = wasl(d.dir.path(), "en", &["bin", "list", "--limit", "2"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert!(r.stdout.contains("short.txt"), "{}", r.stdout);
+    assert!(!r.stdout.contains("older.txt"), "{}", r.stdout);
+    assert!(r.stderr.contains("Showing the newest 2 of 3"), "{}", r.stderr);
+    let r = wasl(d.dir.path(), "ar", &["bin", "list", "--limit", "2"]).await;
+    assert!(r.stderr.contains("تُعرض أحدث 2 من 3"), "{}", r.stderr);
+    let r = wasl(d.dir.path(), "en", &["bin", "list", "--limit", "1", "--json"]).await;
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(1, v.as_array().unwrap().len(), "{v}");
+    let r = wasl(d.dir.path(), "en", &["bin", "list", "--limit", "0"]).await;
+    assert_eq!(2, r.code, "{}", r.stdout);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn problems_lists_a_new_device_waiting_to_be_kept() {
+    let d = start();
+    let r = wasl(d.dir.path(), "en", &["problems"]).await;
+    assert_eq!(6, r.code, "{}{}", r.stdout, r.stderr);
+    assert!(
+        r.stdout.contains("هاتفي added Work laptop to your devices.")
+            && r.stdout.contains("wasl device keep"),
+        "{}",
+        r.stdout
+    );
+    assert!(!r.stdout.contains("Nothing needs"), "{}", r.stdout);
+    let r = wasl(d.dir.path(), "en", &["problems", "--json"]).await;
+    assert_eq!(6, r.code, "{}", r.stderr);
+    let found: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(1, found["new_devices"].as_array().unwrap().len(), "{found}");
+    assert_eq!("WASL-CCCC", found["new_devices"][0]["id"]);
+
+    // The device that started the group was added by none: nobody is said to have added it.
+    d.fake
+        .waiting_started_the_group
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for args in [&["problems"][..], &["device", "list"]] {
+        let r = wasl(d.dir.path(), "en", args).await;
+        assert!(
+            r.stdout.contains("Work laptop is one of your devices") && !r.stdout.contains("? added"),
+            "{args:?}: {}",
+            r.stdout
+        );
+    }
+
+    d.fake.all_kept.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = wasl(d.dir.path(), "en", &["problems", "--json"]).await;
+    assert_eq!(0, r.code, "{}{}", r.stdout, r.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn all_devices_points_to_keeping_a_device_not_yet_kept_here() {
+    let d = start();
+    let (_local, folder) = camera();
+    let r = wasl(d.dir.path(), "en", &["pair", "add", &folder, "--all-devices"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert!(
+        r.stdout.contains("Work laptop") && r.stdout.contains("wasl device keep"),
+        "{}",
+        r.stdout
+    );
+    d.fake.all_kept.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = wasl(d.dir.path(), "en", &["pair", "add", &folder, "--all-devices"]).await;
+    assert!(!r.stdout.contains("wasl device keep"), "{}", r.stdout);
+
+    d.fake.all_kept.store(false, std::sync::atomic::Ordering::SeqCst);
+    d.fake.none_kept.store(true, std::sync::atomic::Ordering::SeqCst);
+    *d.fake.created.lock().unwrap() = None;
+    let r = wasl(d.dir.path(), "en", &["pair", "add", &folder, "--all-devices"]).await;
+    assert_eq!(4, r.code, "{}{}", r.stdout, r.stderr);
+    assert!(
+        r.stderr.contains("هاتفي, Work laptop") && r.stderr.contains("wasl device keep"),
+        "{}",
+        r.stderr
+    );
+    assert!(!r.stderr.contains("wasl device add"), "{}", r.stderr);
+    assert!(d.fake.created.lock().unwrap().is_none(), "nothing is made");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oplog_list_refuses_a_limit_of_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = wasl(dir.path(), "en", &["oplog", "list", "--limit", "0"]).await;
+    assert_eq!(2, r.code, "{}{}", r.stdout, r.stderr);
+    assert!(r.stderr.contains("--limit"), "{}", r.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn help_says_folders_sync_between_devices_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = wasl(dir.path(), "en", &["--help"]).await;
+    assert!(
+        r.stdout
+            .contains("sync folders between your devices and with Google Drive"),
+        "{}",
+        r.stdout
+    );
+}
+
+/// The desktop app 1.0.0 brought a `wasl` that said 0.5.0, and nothing said that it is another number.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_says_it_is_the_engines() {
+    let d = start();
+    for (lang, args, says) in [
+        ("en", "--version", "the sync engine"),
+        ("en", "status", "Wasl (sync engine test)"),
+        ("ar", "status", "محرك المزامنة test"),
+    ] {
+        let r = wasl(d.dir.path(), lang, &[args]).await;
+        assert!(r.stdout.contains(says), "{lang} {args}: {}", r.stdout);
+    }
+    let r = wasl(d.dir.path(), "en", &["--version"]).await;
+    let start = format!("wasl {} ", env!("CARGO_PKG_VERSION"));
+    assert!(r.stdout.starts_with(&start), "{}", r.stdout);
+}
+
+/// `wasl status` said that a new folder waits to be started, and `wasl problems`: "No problems."
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_waits_for_its_start_is_among_the_problems() {
+    let d = start();
+    d.fake.all_kept.store(true, std::sync::atomic::Ordering::SeqCst);
+    d.fake
+        .with_status
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for (lang, says) in [
+        ("en", "Look over what Wasl will do in Photos"),
+        ("ar", "راجع ما سيفعله وصل في Photos"),
+    ] {
+        for command in ["status", "problems"] {
+            let r = wasl(d.dir.path(), lang, &[command]).await;
+            assert!(r.stdout.contains(says), "{lang} {command}: {}", r.stdout);
+        }
+        assert_eq!(6, wasl(d.dir.path(), lang, &["problems"]).await.code);
+    }
+    let r = wasl(d.dir.path(), "en", &["problems", "--json"]).await;
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(1, v["pairs"].as_array().unwrap().len(), "{v}");
+    assert_eq!("needs_you", v["pairs"][0]["problem"]);
+    assert_eq!("folder.first_preview", v["pairs"][0]["words"]["key"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_counts_renames_new_folders_and_changes_made_here() {
+    let d = start();
+    let mut run = run_record("r1", PHOTOS, RunStatus::Success, "done");
+    (run.stats.renamed, run.stats.folders, run.stats.changed_here) = (2, 1, 3);
+    run.stats.waiting = 4;
+    *d.fake.run_history.lock().unwrap() = vec![run];
+    for (lang, words) in [
+        (
+            "en",
+            [
+                "2 renamed",
+                "1 new folder(s)",
+                "3 changed here",
+                "4 left for the next sync",
+            ],
+        ),
+        (
+            "ar",
+            [
+                "أعيدت تسمية 2",
+                "مجلدات جديدة 1",
+                "تغيّر هنا 3",
+                "بقي للمزامنة التالية 4",
+            ],
+        ),
+    ] {
+        let r = wasl(d.dir.path(), lang, &["history"]).await;
+        for w in words {
+            assert!(r.stdout.contains(w), "{lang}: {w} in {}", r.stdout);
+        }
+    }
+    let r = wasl(d.dir.path(), "en", &["history", "--json"]).await;
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    assert!(
+        r.stdout.contains("\"waiting\":4") || r.stdout.contains("\"waiting\": 4"),
+        "{v}"
+    );
+}
+
+/// A folder removed from Wasl still has its files in the bin, and the list is narrowed to it by the
+/// name or the id it had (#207).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bin_is_filtered_by_a_removed_folder() {
+    let d = start();
+    let gone = |id: &str, pair: &str, name: &str| {
+        let mut b = bin_entry(id, &format!("{id}.txt"));
+        b.entry.pair_id = pair.into();
+        b.entry.pair_name = Some(name.into());
+        b
+    };
+    *d.fake.bin.lock().unwrap() = vec![
+        gone("one", "eeee9999-old-papers", "Old papers"),
+        gone("two", "ffff8888-old-music", "Scans"),
+        gone("three", "abab7777-old-scans", "Scans"),
+    ];
+    for reference in ["old PAPERS", "eeee9999-old-papers", "eeee"] {
+        let r = wasl(d.dir.path(), "en", &["bin", "list", reference, "--json"]).await;
+        assert_eq!(0, r.code, "{reference}: {}", r.stderr);
+        let listed: Vec<wasl_proto::BinEntry> = serde_json::from_str(&r.stdout).unwrap();
+        let ids: Vec<&str> = listed.iter().map(|b| b.entry.id.as_str()).collect();
+        assert_eq!(vec!["one"], ids, "{reference}");
+    }
+    // Two removed folders had this name: their ids tell them apart.
+    let r = wasl(d.dir.path(), "en", &["bin", "list", "Scans"]).await;
+    assert_eq!(2, r.code, "{}", r.stderr);
+    assert!(r.stderr.contains("abab7777-old-scans"), "{}", r.stderr);
+    let r = wasl(d.dir.path(), "en", &["bin", "list", "nothing"]).await;
+    assert_eq!(4, r.code, "{}", r.stderr);
+}
+
+/// A run that was skipped because no device was connected says so in the list, not only in JSON
+/// (#194).
+#[tokio::test(flavor = "multi_thread")]
+async fn history_says_why_a_run_did_not_start() {
+    let d = start();
+    *d.fake.run_history.lock().unwrap() = vec![wasl_proto::RunRecord {
+        id: "s1".into(),
+        pair_id: WORK.into(),
+        trigger: "manual".into(),
+        status: RunStatus::Skipped,
+        stats: Default::default(),
+        message: Some(wasl_proto::NO_PEER.into()),
+        words: None,
+        error_kind: None,
+        started_at: 1_790_000_000_000,
+        ended_at: Some(1_790_000_000_001),
+    }];
+    let r = wasl(d.dir.path(), "en", &["history"]).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    let says = "None of the devices Work syncs with is connected now.";
+    assert!(r.stdout.contains(says), "{}", r.stdout);
+}
+
+/// A service too old to share a folder with devices is found out before anything is made: no empty
+/// Drive folder stays behind (#171).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_service_is_asked_before_the_drive_folder_is_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let server = Server::bind(&Paths::at(dir.path()), fake.clone(), "test")
+        .unwrap()
+        .with_protocol_range(wasl_ipc::VersionRange { min: 1, max: 1 });
+    tokio::spawn(server.serve());
+    let folder = dir.path().join("Camera");
+    std::fs::create_dir(&folder).unwrap();
+    let args = [
+        "pair",
+        "add",
+        folder.to_str().unwrap(),
+        "Backups/Camera",
+        "--with",
+        "هاتفي",
+    ];
+    let args = [&args[..], &["--create-drive-folder"]].concat();
+    let r = wasl(dir.path(), "en", &args).await;
+    assert_ne!(0, r.code, "{}", r.stdout);
+    assert!(r.stderr.contains("Update Wasl"), "{}", r.stderr);
+    assert!(
+        fake.resolved.lock().unwrap().is_empty(),
+        "no Drive folder was made"
+    );
+    assert!(fake.created.lock().unwrap().is_none());
+}
+
+/// The names behind a note about two Drive items with one name, as the apps show them in its details
+/// (#171).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_previews_note_names_every_item_behind_details() {
+    let d = start();
+    let names: Vec<String> = (1..=7).map(|n| format!("Trip/photo {n}.jpg")).collect();
+    let note = wasl_proto::plan_words::Note::about("note.same_name_on_drive", &names, "twins");
+    *d.fake.preview_note.lock().unwrap() = Some(note.naming_all(&names));
+    let args = ["pair", "preview", "Photos"];
+    let r = wasl(d.dir.path(), "en", &args).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    assert!(!r.stdout.contains("photo 7.jpg"), "{}", r.stdout);
+    let r = wasl(d.dir.path(), "en", &[&["--details"], &args[..]].concat()).await;
+    assert_eq!(0, r.code, "{}", r.stderr);
+    for name in &names {
+        let listed = r.stdout.lines().any(|l| l.trim() == name);
+        assert!(listed, "{name}: {}", r.stdout);
+    }
+}
+
+/// A service that stops answering but keeps its pipe: what `daemon` commands see of a hung one.
+struct Hangs;
+
+#[async_trait::async_trait]
+impl Handler for Hangs {
+    async fn handle(&self, request: Request) -> Result<serde_json::Value, RemoteError> {
+        if let Request::Shutdown = request {
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                // The service's one thread: nothing more is answered.
+                std::thread::sleep(Duration::from_secs(60));
+            });
+        }
+        ok(())
+    }
+}
+
+/// [`Hangs`] on a thread of its own, hung from the start when `at_once`.
+fn hung_service(home: &Path, at_once: bool) {
+    let paths = Paths::at(home);
+    let (bound, ready) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = Server::bind(&paths, Arc::new(Hangs), "test").unwrap();
+            bound.send(()).unwrap();
+            if at_once {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            let _ = server.serve().await;
+        });
+    });
+    ready.recv().unwrap();
+}
+
+/// A service that did not stop, and holds its pipe in silence, is not reported as stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_service_is_not_reported_as_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    hung_service(dir.path(), false);
+    let r = wasl(dir.path(), "en", &["daemon", "stop"]).await;
+    assert_ne!(0, r.code, "{}", r.stdout);
+}
+
+/// Nor is a second one started beside it: the connection's failure is said.
+#[tokio::test(flavor = "multi_thread")]
+async fn start_does_not_start_a_second_service_beside_a_hung_one() {
+    let dir = tempfile::tempdir().unwrap();
+    hung_service(dir.path(), true);
+    let r = wasl(dir.path(), "en", &["daemon", "start"]).await;
+    assert_ne!(0, r.code, "{}", r.stdout);
+    assert!(r.stderr.contains("Lost the connection to Wasl"), "{}", r.stderr);
 }

@@ -27,7 +27,8 @@ pub struct PairEvent {
 }
 
 const EVENT_COLUMNS: &str =
-    "e.run_id, r.pair_id, e.seq, e.at, e.level, e.action, e.key, e.message, e.detail, e.bytes";
+    "e.run_id, r.pair_id, e.seq, e.at, e.level, e.action, e.key, e.message, e.detail, e.bytes,
+     e.from_device, e.moved_from";
 
 fn pair_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<PairEvent> {
     let level: String = r.get(4)?;
@@ -47,7 +48,11 @@ fn pair_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<PairEvent> {
             message: r.get(7)?,
             detail: r.get(8)?,
             bytes: to_u64(r.get(9)?),
-        },
+            words: None,
+            from_device: r.get(10)?,
+            moved_from: r.get(11)?,
+        }
+        .worded(),
     })
 }
 
@@ -82,22 +87,24 @@ impl Store {
         Ok(to_u64(n))
     }
 
-    /// Whether a baseline row other than `key`'s has the local name `local_rel`, compared by
-    /// [`name_key`] (ADR-0004), as on a case-insensitive device folder. SQLite can't fold Unicode
-    /// case, so the names are compared here; an export only asks when it moves to another name.
-    pub fn local_rel_held_by_other(&self, pair_id: &str, local_rel: &str, key: &str) -> Result<bool> {
+    /// The local names in baseline rows other than `key`'s that are `local_rel` by [`name_key`]
+    /// (ADR-0004), as they are spelled there: one file on a folder that folds case, maybe several on
+    /// one that doesn't. SQLite can't fold Unicode case, so the names are compared here; an export
+    /// only asks when it moves to another name.
+    pub fn local_rels_of_others(&self, pair_id: &str, local_rel: &str, key: &str) -> Result<Vec<String>> {
         let wanted = name_key(local_rel);
         let mut stmt = self.conn.prepare_cached(
             "SELECT local_name FROM file_state WHERE pair_id = ?1 AND side = 'local' AND key <> ?2",
         )?;
         let mut rows = stmt.query(params![pair_id, key])?;
+        let mut found = Vec::new();
         while let Some(row) = rows.next()? {
             let name: String = row.get(0)?;
             if name == local_rel || name_key(&name) == wanted {
-                return Ok(true);
+                found.push(name);
             }
         }
-        Ok(false)
+        Ok(found)
     }
 
     /// The baseline row whose local name is `local_rel` (local names can differ from keys).
@@ -198,24 +205,11 @@ impl Store {
 
     fn open_or_resolved_conflicts(&self) -> Result<Vec<ConflictRecord>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, pair_id, key, detected_at, policy, local_copy_rel, remote_file_id, message, resolved, resolved_at
+            "SELECT id, pair_id, key, detected_at, policy, local_copy_rel, remote_file_id, message, resolved, resolved_at,
+                    between_devices, other_device
              FROM conflicts ORDER BY detected_at DESC, id",
         )?;
-        let rows = stmt.query_map([], |r| {
-            let policy: String = r.get(4)?;
-            Ok(ConflictRecord {
-                id: r.get(0)?,
-                pair_id: r.get(1)?,
-                key: r.get(2)?,
-                detected_at: r.get(3)?,
-                policy: crate::parse_policy(&policy).unwrap_or(wasl_core::ConflictPolicy::KeepBoth),
-                local_copy_rel: r.get(5)?,
-                remote_file_id: r.get(6)?,
-                message: r.get(7)?,
-                resolved: r.get(8)?,
-                resolved_at: r.get(9)?,
-            })
-        })?;
+        let rows = stmt.query_map([], crate::history::conflict_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }

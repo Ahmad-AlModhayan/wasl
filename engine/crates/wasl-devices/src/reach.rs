@@ -249,7 +249,7 @@ pub async fn run(
         {
             for (_, link) in answered {
                 if let Ok((link, candidate)) = link {
-                    devices.adopt_link(link, path_of(candidate.via));
+                    devices.adopt_link(link, path_of(&devices, &candidate)).await;
                 }
             }
         }
@@ -272,20 +272,38 @@ pub async fn run(
                 )
                 .await
                 {
-                    devices.adopt_link(link, path_of(candidate.via));
+                    devices.adopt_link(link, path_of(&devices, &candidate)).await;
                 }
             }
         }
     }
 }
 
-fn path_of(via: holepunch::Via) -> crate::status::LinkPath {
+fn path_of(devices: &Devices, candidate: &holepunch::Candidate) -> crate::status::LinkPath {
     use crate::status::LinkPath;
-    match via {
-        holepunch::Via::Lan => LinkPath::Lan,
+    match candidate.via {
+        holepunch::Via::Lan => devices.path_to(candidate.addr),
         holepunch::Via::Ipv6 | holepunch::Via::Mapped => LinkPath::Direct,
         holepunch::Via::Punch => LinkPath::Punched,
     }
+}
+
+/// Whether an enabled pair shared with devices has reach "LAN and internet" and may find its devices
+/// there ([`wasl_core::FindBy`]), a paused one only with `paused`. A store that cannot say counts as no.
+pub(crate) fn uses_internet(s: &wasl_store::Store, paused: bool) -> bool {
+    ask_internet(s, paused).unwrap_or(false)
+}
+
+/// [`uses_internet`], or `None` when the store cannot say.
+pub(crate) fn ask_internet(s: &wasl_store::Store, paused: bool) -> Option<bool> {
+    for p in s.list_pairs().ok()? {
+        let may = p.enabled && (paused || !p.paused) && p.route != wasl_core::Route::Drive;
+        let far = p.reach == Reach::LanAndInternet && wasl_net::nets::may_leave_home(&p.find_by);
+        if may && far && s.share_id(&p.id).ok()?.is_some() {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// Decides each round whether this device should use the internet, and through which account.
@@ -311,14 +329,7 @@ impl ReachPolicy {
     pub fn current(&self) -> Option<Arc<dyn Rendezvous>> {
         let (wants, account) = {
             let s = self.store.lock();
-            let wants = s.list_pairs().ok()?.iter().any(|p| {
-                p.enabled
-                    && !p.paused
-                    && p.route != wasl_core::Route::Drive
-                    && p.reach == Reach::LanAndInternet
-                    && s.share_id(&p.id).ok().flatten().is_some()
-            });
-            (wants, Self::account(&s))
+            (uses_internet(&s, false), Self::account(&s))
         };
         self.store_for(account.filter(|_| wants)?)
     }
@@ -335,7 +346,9 @@ impl ReachPolicy {
             let wants = s.list_pairs().ok()?.iter().any(|p| {
                 p.enabled
                     && (p.route == wasl_core::Route::DriveAndDevices
-                        || (p.route == wasl_core::Route::Devices && p.reach == Reach::LanAndInternet))
+                        || (p.route == wasl_core::Route::Devices
+                            && p.reach == Reach::LanAndInternet
+                            && wasl_net::nets::may_leave_home(&p.find_by)))
             });
             (wants, Self::account(&s))
         };
@@ -418,6 +431,19 @@ mod tests {
             )
             .unwrap();
         assert!(p.current().is_some());
+        // A pair whose devices are to find each other nearer by doesn't need it.
+        for (by, uses) in [
+            ("home_network", false),
+            ("tailscale", false),
+            ("192.168.1.5:4242", false),
+            ("100.64.0.7:4242", false),
+            ("203.0.113.5:4242", true),
+            ("automatic", true),
+        ] {
+            pair.find_by = by.to_owned().into();
+            store.lock().update_pair(&pair).unwrap();
+            assert_eq!(uses, p.current().is_some(), "{by}");
+        }
         store.lock().remove_share_id("p").unwrap();
         assert!(p.current().is_none(), "unshared pairs do not count");
     }

@@ -19,11 +19,27 @@ pub struct FsEntry {
 pub struct ReadablePath {
     pub path: PathBuf,
     pub guard: Option<Box<dyn Send>>,
+    /// `path` is a copy made for this reader, deleted with `guard`: it stays as it is while the
+    /// file goes on changing, and making another one costs the whole file again.
+    pub copied: bool,
 }
 
 impl ReadablePath {
     pub fn plain(path: PathBuf) -> ReadablePath {
-        ReadablePath { path, guard: None }
+        ReadablePath {
+            path,
+            guard: None,
+            copied: false,
+        }
+    }
+
+    /// A copy made for this reader; dropping `guard` deletes it.
+    pub fn copy(path: PathBuf, guard: Box<dyn Send>) -> ReadablePath {
+        ReadablePath {
+            path,
+            guard: Some(guard),
+            copied: true,
+        }
     }
 }
 
@@ -32,6 +48,13 @@ impl ReadablePath {
 pub trait LocalFs: Send + Sync {
     /// The children of folder `dir`.
     fn list(&self, dir: &str) -> io::Result<Vec<FsEntry>>;
+
+    /// [`LocalFs::list`] that also puts what it leaves out as Wasl's own working files
+    /// ([`crate::PART_SUFFIX`]) into `parts`, in the same look. A folder whose files are put together
+    /// elsewhere has none.
+    fn list_with_parts(&self, dir: &str, _parts: &mut Vec<FsEntry>) -> io::Result<Vec<FsEntry>> {
+        self.list(dir)
+    }
 
     /// The entry at `rel`, or `None` when nothing is there.
     fn stat(&self, rel: &str) -> io::Result<Option<FsEntry>>;
@@ -42,13 +65,52 @@ pub trait LocalFs: Send + Sync {
     fn readable_path(&self, rel: &str) -> io::Result<ReadablePath>;
 
     /// Where a download for `rel` is written before [`LocalFs::install`] puts it in place. On a
-    /// plain file system this sits next to the target, so installing is an atomic rename.
+    /// plain file system this sits next to the target, so installing is an atomic rename. The same
+    /// name every time, within what a disk takes ([`crate::own_name`]).
     fn staging_path(&self, rel: &str) -> io::Result<PathBuf>;
 
     /// Puts the staged file at `rel` (replacing a file already there in one atomic step), after
     /// flushing the staged file to disk. Sets the modification time when given. Returns the
     /// installed entry.
     fn install(&self, staged: &Path, rel: &str, mtime_ms: Option<i64>) -> io::Result<FsEntry>;
+
+    /// [`LocalFs::install`] where nothing was found: never over a file somebody made in the
+    /// meantime. An error of kind `AlreadyExists` means the name is taken and nothing has changed.
+    /// The entry returned is the installed file's, not that of a file saved over it since.
+    ///
+    /// This default looks right before it installs, and a file made between the two is still
+    /// replaced. A file system that can do both in one step overrides it.
+    fn install_new(&self, staged: &Path, rel: &str, mtime_ms: Option<i64>) -> io::Result<FsEntry> {
+        if self.stat(rel)?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{rel} exists"),
+            ));
+        }
+        self.install(staged, rel, mtime_ms)
+    }
+
+    /// [`LocalFs::install`] over the file the caller saw as `seen`, whose bin copy
+    /// ([`LocalFs::bin_copy`]) is at `copy`. `None`: somebody saved it since, their file is at
+    /// `rel`, and nothing was installed.
+    ///
+    /// This default looks right before it installs, and a file saved between the two is still
+    /// replaced.
+    fn install_over(
+        &self,
+        staged: &Path,
+        rel: &str,
+        mtime_ms: Option<i64>,
+        seen: &FsEntry,
+        _copy: Option<&str>,
+    ) -> io::Result<Option<FsEntry>> {
+        match self.stat(rel)? {
+            Some(now) if (now.is_dir, now.size, now.mtime_ms) == (seen.is_dir, seen.size, seen.mtime_ms) => {
+                self.install(staged, rel, mtime_ms).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
 
     /// Creates folder `rel` and any missing parents.
     fn mkdir(&self, rel: &str) -> io::Result<()>;
@@ -58,7 +120,16 @@ pub trait LocalFs: Send + Sync {
     fn remove_file(&self, rel: &str) -> io::Result<()>;
 
     /// Removes folder `rel` if it is empty (ignoring leftover part files). Returns whether it did.
+    /// One of the [`LocalFs::held_files`] in it keeps it.
     fn remove_dir_if_empty(&self, rel: &str) -> io::Result<bool>;
+
+    /// The files directly in folder `rel` that have a private name and may be somebody's: putting a
+    /// file in place takes what was there aside for a moment, and a stop in that moment leaves it so.
+    /// They go to the bin before the folder can be removed. A file system that never takes a file
+    /// aside has none.
+    fn held_files(&self, _rel: &str) -> io::Result<Vec<FsEntry>> {
+        Ok(Vec::new())
+    }
 
     /// Renames `from` to `to` (used for conflict copies; both in the same folder).
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
@@ -89,6 +160,32 @@ pub trait LocalFs: Send + Sync {
 
     /// Moves the file at `rel` to the recycle bin. Returns an opaque location for restoring it.
     fn move_to_bin(&self, rel: &str) -> io::Result<String>;
+
+    /// [`LocalFs::move_to_bin`] for the file the caller saw as `seen`. `None`: somebody saved it
+    /// since, and it stays.
+    ///
+    /// This default looks right before it moves the file. One saved between the two is in the bin.
+    fn bin_unless_saved(&self, rel: &str, seen: &FsEntry) -> io::Result<Option<String>> {
+        match self.stat(rel)? {
+            Some(now) if (now.is_dir, now.size, now.mtime_ms) == (seen.is_dir, seen.size, seen.mtime_ms) => {
+                self.move_to_bin(rel).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// [`LocalFs::remove_file`] for the file the caller saw as `seen`. `false`: somebody saved it
+    /// since, and it stays.
+    ///
+    /// This default looks right before it removes the file. One saved between the two is lost.
+    fn remove_unless_saved(&self, rel: &str, seen: &FsEntry) -> io::Result<bool> {
+        match self.stat(rel)? {
+            Some(now) if (now.is_dir, now.size, now.mtime_ms) == (seen.is_dir, seen.size, seen.mtime_ms) => {
+                self.remove_file(rel).map(|()| true)
+            }
+            _ => Ok(false),
+        }
+    }
 
     /// Puts a binned file back at `rel` (which must not exist).
     fn restore_from_bin(&self, location: &str, rel: &str) -> io::Result<()>;

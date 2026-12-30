@@ -13,11 +13,12 @@ mod saf;
 mod status;
 mod vaults;
 
-pub use devices::{ConnectError, DeviceEvents, DeviceKeyStore, DevicesInit, WaslDevices};
+pub use devices::{ConnectError, DeviceEvents, DeviceKeyStore, DevicesInit, InviteError, WaslDevices};
 pub use on_demand::{
     CacheUsage, DEFAULT_CACHE_LIMIT, OnDemandFile, OnDemandOrigin, OnDemandReader, OnDemandRemotes,
     VaultItem, VaultLocks,
 };
+pub use run_items::words_in;
 pub use saf::{SafBridge, SafEntry};
 pub use status::StatusSink;
 pub use vaults::{NewVault, vault_v2_create, vault_v2_unlock, vault_version};
@@ -36,6 +37,9 @@ use wasl_engine::{
     SystemClock, Trigger, VersionRef,
 };
 use wasl_fs::{LocalFs, StdFs};
+use wasl_proto::devices::{DeviceName, typed_name};
+use wasl_proto::engine::SpeedLimits;
+use wasl_proto::syncthing::SyncthingFolder;
 use wasl_store::{
     BinEntry, BinSide, ConflictRecord, NewBinEntry, Pair, PairEvent, PairTotals, RunEvent, RunRecord,
     SharedStore, StorageMode, Store,
@@ -67,6 +71,44 @@ pub enum WaslError {
     /// `create_pair_typed`, `update_pair_typed` or `delete_pair_typed` ([`PairRuleError`]).
     #[error("{detail}")]
     PairRule { detail: String },
+}
+
+/// Why [`WaslEngine::set_device_name`] didn't take the name.
+// A uniffi error enum can't box a record, and the refusal is returned once per tap.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum DeviceNameError {
+    /// Nothing in the name, or too much of it: the catalogue's entry, in the language asked for.
+    #[error("{}", words.text)]
+    Refused { words: wasl_proto::Rendered },
+    /// Anything else, in English.
+    #[error("{detail}")]
+    Failed { detail: String },
+}
+
+impl From<WaslError> for DeviceNameError {
+    fn from(e: WaslError) -> Self {
+        DeviceNameError::Failed {
+            detail: e.to_string(),
+        }
+    }
+}
+
+/// Why [`WaslEngine::preview_typed`] gave no preview.
+// A uniffi error enum can't box a record, and the refusal is returned once per tap.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum PreviewError {
+    /// The catalogue's entry in the language asked for. A `wait.*` key is something to wait for
+    /// (look again later); a `refused.*` key stays until the person changes something.
+    #[error("{}", words.text)]
+    Refused { words: wasl_proto::Rendered },
+    /// [`WaslEngine::cancel_preview`] stopped it.
+    #[error("cancelled")]
+    Cancelled,
+    /// Anything else, in English.
+    #[error("{detail}")]
+    Failed { detail: String },
 }
 
 /// Why [`WaslEngine::create_pair_typed`], [`WaslEngine::update_pair_typed`] or
@@ -180,6 +222,9 @@ pub struct BlockedPlan {
     pub reason: String,
     pub summary: Option<PlanSummary>,
     pub created_at: i64,
+    /// Which stop it is: sent back with the answer, it is for this stop only. `None` for one from before.
+    #[uniffi(default = None)]
+    pub stop_id: Option<String>,
 }
 
 struct TokenBridge(Arc<dyn TokenSource>);
@@ -268,6 +313,10 @@ impl OnDemandRemotes for AppRemotes {
 }
 
 impl Environment for Env {
+    fn bin_root(&self) -> Option<PathBuf> {
+        Some(PathBuf::from(&self.init.bin_dir))
+    }
+
     fn local_fs(&self, pair: &Pair) -> wasl_engine::Result<Arc<dyn LocalFs>> {
         let bin = PathBuf::from(&self.init.bin_dir).join(&pair.id);
         match pair.storage_mode {
@@ -403,14 +452,31 @@ impl WaslEngine {
         platform: Arc<dyn Platform>,
         progress: Option<Arc<dyn ProgressSink>>,
     ) -> Result<Arc<WaslEngine>, WaslError> {
-        let store = SharedStore::new(Store::open(&init.db_path)?);
+        // Beside the database, in the app's private folder; before the database is opened, so a
+        // start that fails leaves a line.
+        let log = std::path::Path::new(&init.db_path)
+            .parent()
+            .map(|dir| wasl_store::Log::in_dir(dir.join("logs")));
+        if let Some(log) = &log {
+            static PANICS: std::sync::Once = std::sync::Once::new();
+            PANICS.call_once(|| log.record_panics());
+            log.started("phone");
+        }
+        let store = SharedStore::new(Store::open(&init.db_path).inspect_err(|_| {
+            if let Some(log) = &log {
+                log.event("error.open_database", &[]);
+            }
+        })?);
+        if let Some(log) = log {
+            store.lock().set_log(log);
+        }
         let bin_dir = PathBuf::from(&init.bin_dir);
         let defaults = DriveEndpoints::default();
         let endpoints = DriveEndpoints {
             base: init.drive_base_url.clone().unwrap_or(defaults.base),
             upload: init.drive_upload_url.clone().unwrap_or(defaults.upload),
         };
-        let client = Arc::new(if init.drive_base_url.is_some() {
+        let client = if init.drive_base_url.is_some() {
             DriveClient::with_http(
                 DriveClient::http_client_builder().build().map_err(other)?,
                 Arc::new(TokenBridge(tokens)),
@@ -421,7 +487,12 @@ impl WaslEngine {
             )
         } else {
             DriveClient::new(Arc::new(TokenBridge(tokens))).map_err(other)?
-        });
+        };
+        let limits = {
+            let s = store.lock();
+            (s.upload_limiter(), s.download_limiter())
+        };
+        let client = Arc::new(client.with_limiters(limits.0, limits.1));
         let cache = Arc::new(DriveNodeCache::new(client.clone(), Arc::new(store.clone())));
         let env = Arc::new(Env {
             store: store.clone(),
@@ -529,29 +600,32 @@ impl WaslEngine {
             s.put_baselines(&pair_id, &baseline)?;
             counts.baseline = u32::try_from(baseline.len()).unwrap_or(u32::MAX);
         }
-        for r in runs.iter().filter(|r| r.run.pair_id == pair_id) {
-            if s.run(&r.run.id)?.is_some() {
-                continue;
+        s.unlogged(|s| -> Result<(), WaslError> {
+            for r in runs.iter().filter(|r| r.run.pair_id == pair_id) {
+                if s.run(&r.run.id)?.is_some() {
+                    continue;
+                }
+                let run = &r.run;
+                s.start_run(&run.id, &pair_id, &run.trigger, run.started_at)?;
+                // A run Drive Sync never finished ended when the app stopped; it cannot resume here.
+                let status = if run.status == RunStatus::Running {
+                    RunStatus::Failed
+                } else {
+                    run.status
+                };
+                s.finish_run_with_kind(
+                    &run.id,
+                    status,
+                    &run.stats,
+                    run.message.as_deref(),
+                    run.error_kind,
+                    run.ended_at.unwrap_or(run.started_at),
+                )?;
+                s.append_events(&run.id, &r.events)?;
+                counts.runs += 1;
             }
-            let run = &r.run;
-            s.start_run(&run.id, &pair_id, &run.trigger, run.started_at)?;
-            // A run Drive Sync never finished ended when the app stopped; it cannot resume here.
-            let status = if run.status == RunStatus::Running {
-                RunStatus::Failed
-            } else {
-                run.status
-            };
-            s.finish_run_with_kind(
-                &run.id,
-                status,
-                &run.stats,
-                run.message.as_deref(),
-                run.error_kind,
-                run.ended_at.unwrap_or(run.started_at),
-            )?;
-            s.append_events(&run.id, &r.events)?;
-            counts.runs += 1;
-        }
+            Ok(())
+        })?;
         for c in conflicts.iter().filter(|c| c.pair_id == pair_id && !c.resolved) {
             if s.conflict(&c.id)?.is_none() {
                 s.add_conflict(c)?;
@@ -598,11 +672,8 @@ impl WaslEngine {
                 .chars()
                 .filter(|c| !matches!(c, '/' | '\\' | '\0'))
                 .collect();
-            let location = format!(
-                "{}_import_{}",
-                entry.deleted_at,
-                if name.is_empty() { "file" } else { &name }
-            );
+            let name = if name.is_empty() { "file" } else { &name };
+            let location = wasl_fs::own_name(&format!("{}_import_{name}", entry.deleted_at), "");
             let dir = self.bin_dir.join(&pair.id);
             std::fs::create_dir_all(&dir).map_err(io)?;
             let target = dir.join(&location);
@@ -628,6 +699,11 @@ impl WaslEngine {
 
     pub fn pairs(&self) -> Result<Vec<Pair>, WaslError> {
         Ok(self.engine.store().lock().list_pairs()?)
+    }
+
+    /// Removed pairs that may still have files in the bin: where those came from and go back to.
+    pub fn removed_pairs(&self) -> Result<Vec<Pair>, WaslError> {
+        Ok(self.engine.store().lock().removed_pairs()?)
     }
 
     pub fn pair(&self, id: String) -> Result<Option<Pair>, WaslError> {
@@ -665,7 +741,7 @@ impl WaslEngine {
         let saved = right_away(self.pairs.update(&self.engine, pair))?
             .map(|_| ())
             .map_err(pair_err);
-        self.touched();
+        self.folder_saved();
         saved
     }
 
@@ -686,7 +762,7 @@ impl WaslEngine {
             .map_err(failed)?
             .map(|_| ())
             .map_err(|e| pair_rule_err(e, lang));
-        self.touched();
+        self.folder_saved();
         saved
     }
 
@@ -734,11 +810,94 @@ impl WaslEngine {
 
     // ---------------------------------------------------------------- running
 
-    /// The dry run (FR-F1). Dropping the call (leaving the preview screen) stops its work.
+    /// Whether a folder is one Syncthing kept in step, and what its rules become in a pair, with
+    /// the reasons for what isn't carried over in `lang`. `root` is a path (`Files`) or a tree URI
+    /// (`Saf`). Changes nothing.
+    pub fn syncthing_folder(
+        &self,
+        root: String,
+        storage_mode: StorageMode,
+        lang: wasl_proto::Lang,
+    ) -> Result<SyncthingFolder, WaslError> {
+        let mut folder = Pair::new("syncthing", "", &root);
+        folder.storage_mode = storage_mode;
+        let fs = self.env.local_fs(&folder)?;
+        Ok(wasl_engine::syncthing_folder(fs.as_ref(), lang)?)
+    }
+
+    /// The dry run (FR-F1): against Drive, or against the connected devices for a pair that syncs
+    /// only with them. Dropping the call (leaving the preview screen) stops its work.
     pub async fn preview(&self, id: String) -> Result<Preview, WaslError> {
-        let preview = self.engine.preview(&id).await;
+        let devices = self.devices();
+        let preview = self.pairs.preview(&self.engine, devices.as_deref(), &id).await;
         self.touched();
         Ok(preview?)
+    }
+
+    /// Adds Google Drive to a pair that syncs with devices only: `drive` names the account and a
+    /// folder on its Drive that exists (one the app has just made, for a new one). The pair's share,
+    /// devices, options and what it knows of the other devices' files stay, and it goes on syncing
+    /// with them; the Drive side waits for the usual first preview ([`PairStatus::drive_waits`]),
+    /// which `run_pair` with [`Trigger::Preview`] starts. Returns the pair as saved. A refusal
+    /// changes nothing and is worded as in [`WaslEngine::create_pair_typed`].
+    // A uniffi error enum can't box a record, and the refusal is returned once per tap.
+    #[allow(clippy::result_large_err)]
+    pub async fn add_drive(
+        &self,
+        id: String,
+        drive: DriveSide,
+        lang: wasl_proto::Lang,
+    ) -> Result<Pair, PairRuleError> {
+        let added = self
+            .pairs
+            .add_drive(&self.engine, &id, drive.into())
+            .await
+            .map_err(|e| pair_rule_err(e, lang));
+        self.touched();
+        added
+    }
+
+    /// Whether Drive can be added to the pair now, whatever folder is chosen: asked before making a
+    /// new Drive folder for it, so a refusal leaves none behind.
+    #[allow(clippy::result_large_err)]
+    pub fn can_add_drive(&self, id: String, lang: wasl_proto::Lang) -> Result<(), PairRuleError> {
+        self.pairs
+            .can_add_drive(&self.engine, &id)
+            .map(|_| ())
+            .map_err(|e| pair_rule_err(e, lang))
+    }
+
+    /// As [`WaslEngine::can_add_drive`], for a new Drive folder to be made in the folder `parent`
+    /// names: also refused when that is another pair's Drive folder or inside one. Asks Drive where
+    /// the folders are; makes and saves nothing.
+    #[allow(clippy::result_large_err)]
+    pub async fn can_add_drive_in(
+        &self,
+        id: String,
+        parent: DriveSide,
+        lang: wasl_proto::Lang,
+    ) -> Result<(), PairRuleError> {
+        self.pairs
+            .can_add_drive_in(&self.engine, &id, &parent.into())
+            .await
+            .map_err(|e| pair_rule_err(e, lang))
+    }
+
+    /// [`WaslEngine::preview`] in `lang`, saying why there is no preview as a catalogue entry.
+    #[allow(clippy::result_large_err)]
+    pub async fn preview_typed(&self, id: String, lang: wasl_proto::Lang) -> Result<Preview, PreviewError> {
+        let devices = self.devices();
+        let preview = self.pairs.preview(&self.engine, devices.as_deref(), &id).await;
+        self.touched();
+        preview.map(|p| p.in_lang(lang)).map_err(|e| match e {
+            EngineError::Said { key, values } => PreviewError::Refused {
+                words: wasl_proto::words::render(key, &values, lang, None, &[], &mut |_| {}),
+            },
+            EngineError::Cancelled => PreviewError::Cancelled,
+            e => PreviewError::Failed {
+                detail: e.to_string(),
+            },
+        })
     }
 
     /// Live progress of a pair's preview: its step and the files checked so far. Not a run, so
@@ -756,6 +915,22 @@ impl WaslEngine {
         let outcome = self.engine.sync(&id, trigger).await;
         self.touched();
         outcome
+    }
+
+    /// Runs the pair once across its route, as the desktop does (`wasl_pairs::Pairs::run`): through
+    /// Drive, with the devices this phone is connected to while a `WaslDevices` is open, or both,
+    /// as one result. Replaces `sync`, then `WaslDevices::sync_pair`, then merging the two.
+    pub async fn run_pair(&self, id: String, trigger: Trigger) -> PairRun {
+        let devices = self.devices();
+        if trigger == Trigger::Preview && self.pairs.start_waits(&self.engine, &id) {
+            self.touched();
+        }
+        let run = self
+            .pairs
+            .run(&self.engine, devices.as_deref(), &id, trigger)
+            .await;
+        self.touched();
+        run.into()
     }
 
     /// Runs every enabled pair in turn; returns each outcome.
@@ -788,41 +963,54 @@ impl WaslEngine {
     }
 
     pub fn is_running(&self, id: String) -> bool {
-        self.engine.is_running(&id)
+        self.engine.is_syncing(&id)
     }
 
     pub fn progress(&self, id: String) -> Option<Progress> {
         self.engine.progress(&id)
     }
 
-    /// The user approved a stopped plan, or started from the preview.
-    pub fn approve_once(&self, id: String) -> Result<(), WaslError> {
-        let set = self.engine.approve_once(&id);
+    /// The user approved a stopped plan, or started from the preview. `stop_id`: which stop they saw. If it
+    /// is another one by now, nothing is approved and the error is `refused.stop_changed`.
+    #[uniffi::method(default(stop_id = None))]
+    pub fn approve_once(&self, id: String, stop_id: Option<String>) -> Result<(), WaslError> {
+        let set = self.engine.approve_stop(&id, stop_id.as_deref());
         self.touched();
         Ok(set?)
     }
 
     pub fn blocked_plan(&self, id: String) -> Result<Option<BlockedPlan>, WaslError> {
-        Ok(self
-            .engine
-            .store()
-            .lock()
-            .blocked_plan(&id)?
+        let s = self.engine.store().lock();
+        let stop_id = s.shown_id(&id)?;
+        Ok(s.blocked_plan(&id)?
             .map(|(reason, json, created_at)| BlockedPlan {
                 reason,
                 summary: serde_json::from_str(&json).ok(),
                 created_at,
+                stop_id,
             }))
     }
 
     // ---------------------------------------------------------------- history, bin, conflicts
 
+    /// The latest runs, newest first. A partial or failed one says how it ended in
+    /// [`RunRecord::words`], in English; `words_in` gives them in another language.
     pub fn runs(&self, pair_id: Option<String>, limit: u32) -> Result<Vec<RunRecord>, WaslError> {
-        Ok(self.engine.store().lock().runs(pair_id.as_deref(), limit)?)
+        Ok(self
+            .engine
+            .run_history(pair_id.as_deref(), limit, false, wasl_proto::Lang::En)?)
     }
 
+    /// [`WaslEngine::runs`] without the checks that changed nothing; the limit counts the rest.
+    pub fn notable_runs(&self, pair_id: Option<String>, limit: u32) -> Result<Vec<RunRecord>, WaslError> {
+        Ok(self
+            .engine
+            .run_history(pair_id.as_deref(), limit, true, wasl_proto::Lang::En)?)
+    }
+
+    /// A run's log; the lines Wasl has words for carry them as [`WaslEngine::runs`] does.
     pub fn run_events(&self, run_id: String) -> Result<Vec<RunEvent>, WaslError> {
-        Ok(self.engine.store().lock().run_events(&run_id)?)
+        Ok(self.engine.run_log(&run_id, wasl_proto::Lang::En)?)
     }
 
     /// Deletes history older than `before` (epoch ms; FR-B6 keeps 90 days).
@@ -842,12 +1030,28 @@ impl WaslEngine {
 
     /// Everything a stopped plan would delete ("Review deletions").
     pub async fn deletion_review(&self, pair_id: String) -> Result<DeletionReview, WaslError> {
-        Ok(self.engine.deletion_review(&pair_id).await?)
+        let devices = self.devices();
+        let review = self
+            .pairs
+            .deletion_review(&self.engine, devices.as_deref(), &pair_id);
+        Ok(review.await?)
     }
 
-    /// Copies everything a stopped plan would delete back to the side that lost it.
-    pub async fn restore_deletions(&self, pair_id: String) -> Result<u32, WaslError> {
-        let restored = self.engine.restore_deletions(&pair_id).await;
+    /// Brings everything a stopped plan would delete back to the side that lost it: files are copied, and
+    /// Google files come out of Drive's bin. The copy of a Google file that can't come back is an ordinary
+    /// file from then on and syncs like one; the restore's run names it. Returns how many files are back.
+    /// `stop_id` as for [`WaslEngine::approve_once`].
+    #[uniffi::method(default(stop_id = None))]
+    pub async fn restore_deletions(
+        &self,
+        pair_id: String,
+        stop_id: Option<String>,
+    ) -> Result<u32, WaslError> {
+        let devices = self.devices();
+        let restored = self
+            .pairs
+            .restore_deletions(&self.engine, devices.as_deref(), &pair_id, stop_id.as_deref())
+            .await;
         self.touched();
         Ok(restored?)
     }
@@ -930,6 +1134,17 @@ impl WaslEngine {
         Ok(self.engine.empty_bin().await?)
     }
 
+    /// Irreversible. [`WaslEngine::empty_bin`] only while the bin holds the items `shown` (by id)
+    /// and no other: how many were deleted, or none, with nothing deleted, when it changed since.
+    pub async fn empty_bin_shown(&self, shown: Vec<String>) -> Result<Option<u32>, WaslError> {
+        let expected = u32::try_from(shown.len()).unwrap_or(u32::MAX);
+        Ok(self
+            .engine
+            .empty_bin_expecting(expected, Some(&shown))
+            .await?
+            .ok())
+    }
+
     pub async fn restore_from_bin(&self, entry_id: String) -> Result<(), WaslError> {
         Ok(self.engine.restore_from_bin(&entry_id).await?)
     }
@@ -975,7 +1190,7 @@ impl WaslEngine {
 
     /// Forgets a stopped plan (the user dealt with it another way).
     pub fn clear_blocked_plan(&self, id: String) -> Result<(), WaslError> {
-        self.set_pair_flags(id.clone(), None, Some(false), None)?;
+        self.set_pair_flags(id.clone(), Some(false), Some(false), None)?;
         let gone = self.engine.store().lock().delete_blocked_plan(&id);
         self.touched();
         Ok(gone?)
@@ -992,7 +1207,7 @@ impl WaslEngine {
     }
 
     pub fn run(&self, run_id: String) -> Result<Option<RunRecord>, WaslError> {
-        Ok(self.engine.store().lock().run(&run_id)?)
+        Ok(self.engine.run_record(&run_id, wasl_proto::Lang::En)?)
     }
 
     pub fn bin_entry(&self, id: String) -> Result<Option<BinEntry>, WaslError> {
@@ -1004,7 +1219,17 @@ impl WaslEngine {
     }
 
     pub fn baseline_file_count(&self, pair_id: String) -> Result<u64, WaslError> {
-        Ok(self.engine.store().lock().baseline_file_count(&pair_id)?)
+        let s = self.engine.store().lock();
+        // A folder that syncs only with devices has no Drive baseline: its files are in the index.
+        Ok(match s.baseline_file_count(&pair_id)? {
+            0 => s.index_totals(&pair_id)?.map_or(0, |(files, _)| files),
+            files => files,
+        })
+    }
+
+    /// The bytes of the folder's files as last synced, with Drive or with devices; `None` before that.
+    pub fn folder_bytes(&self, pair_id: String) -> Result<Option<u64>, WaslError> {
+        Ok(self.engine.store().lock().folder_bytes(&pair_id)?)
     }
 
     pub fn baseline_entry(&self, pair_id: String, key: String) -> Result<Option<BaselineEntry>, WaslError> {
@@ -1075,7 +1300,98 @@ impl WaslEngine {
     }
 
     pub fn set_setting(&self, key: String, value: String) -> Result<(), WaslError> {
+        // The device name keeps its own rules, whichever way it is set.
+        if key == wasl_devices::NAME_SETTING {
+            let named = self.set_device_name(value, wasl_proto::Lang::En);
+            return named.map(drop).map_err(|e| WaslError::Other {
+                detail: e.to_string(),
+            });
+        }
         Ok(self.engine.store().lock().set_setting(&key, &value)?)
+    }
+
+    /// The speed limits, in bytes a second; 0 for none.
+    pub fn speed_limits(&self) -> SpeedLimits {
+        self.engine.store().lock().speed_limits()
+    }
+
+    /// Sets both, for transfers already running too, and answers what now holds: a limit below the
+    /// lowest there is is raised to it.
+    pub fn set_speed_limits(&self, limits: SpeedLimits) -> Result<SpeedLimits, WaslError> {
+        let store = self.engine.store().lock();
+        store.set_speed_limits(limits)?;
+        Ok(store.speed_limits())
+    }
+
+    // ---------------------------------------------------------------- this phone's name
+
+    /// The name this phone goes by, with device sync on or off.
+    pub fn device_name(&self) -> Result<DeviceName, WaslError> {
+        let chosen = self
+            .engine
+            .store()
+            .lock()
+            .setting(wasl_devices::NAME_SETTING)?
+            .is_some();
+        let name = self.engine.device_name()?;
+        Ok(DeviceName { name, chosen })
+    }
+
+    /// Chooses that name; devices already paired learn it. A name with nothing in it, or too
+    /// long, is refused in `lang` ([`DeviceNameError::Refused`]).
+    // A uniffi error enum can't box a record, and the refusal is returned once per tap.
+    #[allow(clippy::result_large_err)]
+    pub fn set_device_name(
+        &self,
+        name: String,
+        lang: wasl_proto::Lang,
+    ) -> Result<DeviceName, DeviceNameError> {
+        let name = typed_name(&name).map_err(|refused| {
+            let words =
+                wasl_proto::words::render(refused.key(), &Default::default(), lang, None, &[], &mut |_| {});
+            DeviceNameError::Refused { words }
+        })?;
+        self.engine
+            .store()
+            .lock()
+            .set_setting(wasl_devices::NAME_SETTING, &name)
+            .map_err(WaslError::from)?;
+        if let Some(devices) = self.devices() {
+            devices.name_changed();
+        }
+        Ok(self.device_name()?)
+    }
+}
+
+/// How a pair's run ended across its route ([`WaslEngine::run_pair`]).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PairRun {
+    /// The one result the person sees: Drive's for a pair that syncs with both, partial when Drive
+    /// succeeded and the devices part didn't, with both messages in English.
+    pub outcome: RunOutcome,
+    /// What each part said, apart, so the app can word them in the person's language.
+    pub drive_message: Option<String>,
+    pub devices_message: Option<String>,
+    /// How the Drive part ended; `None` when this run had none.
+    #[uniffi(default = None)]
+    pub drive: Option<RunOutcome>,
+    /// How the devices part ended, whatever the Drive part did; `None` when this run had none.
+    #[uniffi(default = None)]
+    pub devices: Option<RunOutcome>,
+    /// The pair syncs only with devices and this phone takes no part in device sync now: it waits.
+    pub waits_for_devices: bool,
+}
+
+impl From<wasl_pairs::PairRun> for PairRun {
+    fn from(r: wasl_pairs::PairRun) -> PairRun {
+        PairRun {
+            outcome: r.outcome,
+            drive_message: r.drive_message,
+            devices_message: r.devices_message,
+            drive: r.drive,
+            devices: r.devices,
+            waits_for_devices: r.waits_for_devices,
+        }
     }
 }
 
@@ -1089,7 +1405,13 @@ pub fn outcome_is_quiet(outcome: &RunOutcome) -> bool {
 /// (`wasl_devices::NO_PEER`), so the app can word it in the person's language.
 #[uniffi::export]
 pub fn outcome_has_no_peer(outcome: &RunOutcome) -> bool {
-    outcome.status == RunStatus::Skipped && outcome.message.as_deref() == Some(wasl_devices::NO_PEER)
+    // Nor will one be there for a device that was removed: its folders' statuses say that.
+    let nobody = [
+        wasl_devices::NO_PEER,
+        wasl_proto::DEVICE_REMOVED,
+        wasl_proto::DEVICE_REMOVED_ADD,
+    ];
+    outcome.status == RunStatus::Skipped && outcome.message.as_deref().is_some_and(|m| nobody.contains(&m))
 }
 
 /// The phone's side of the pair rules: where it keeps its own data. Vaults are linked by the app
@@ -1101,6 +1423,31 @@ struct PhonePairs {
 impl wasl_pairs::PairsEnv for PhonePairs {
     fn own_dirs(&self) -> Vec<PathBuf> {
         self.own.clone()
+    }
+}
+
+/// The Drive side to give a pair ([`WaslEngine::add_drive`]).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DriveSide {
+    pub account_id: String,
+    pub folder_id: String,
+    /// The shared drive the folder is in, if any.
+    pub drive_id: Option<String>,
+    /// The folder's path on Drive, e.g. `My Drive/Photos`.
+    pub remote_path: String,
+    /// The vault the folder is, when it is one, as in a new pair.
+    pub vault_id: Option<String>,
+}
+
+impl From<DriveSide> for wasl_pairs::DriveSide {
+    fn from(d: DriveSide) -> Self {
+        wasl_pairs::DriveSide {
+            account_id: d.account_id,
+            folder_id: d.folder_id,
+            drive_id: d.drive_id,
+            remote_path: d.remote_path,
+            vault_id: d.vault_id,
+        }
     }
 }
 

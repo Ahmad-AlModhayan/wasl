@@ -9,7 +9,7 @@ use wasl_core::planner::SIZE_LIMIT_SKIP;
 use wasl_core::{Action, RunStatus, SyncMode};
 use wasl_engine::{
     GOOGLE_ANY_SIZE, INTERNAL_SOURCE, Preview, SIZE_LIMIT_LOCAL_ONLY, export_beside_note, export_here_note,
-    google_skipped_note, local_only_note,
+    google_skipped_note, local_only_note, same_title_note,
 };
 
 fn uploads(p: &Preview, key: &str) -> bool {
@@ -165,7 +165,7 @@ async fn a_never_synced_copy_over_the_size_limit_is_skipped_and_a_doc_on_drive_i
     let note = format!(
         "{} {}",
         export_beside_note(&["Notes"]),
-        export_here_note(&["Notes.docx"], true)
+        same_title_note("Notes.docx")
     );
     let expected = (true, Some(SIZE_LIMIT_SKIP), Some(note.as_str()));
     let v = w.engine.explain_ignore(PAIR, "Notes.docx", false).await.unwrap();
@@ -233,7 +233,7 @@ async fn a_doc_only_on_drive_gets_the_size_note_for_both_regular_and_google_file
     // Explain can't tell a doc from a regular file on Drive, so its note covers both, and names
     // the doc that would be exported to a name an export writes.
     let size = format!("{SIZE_LIMIT_LOCAL_ONLY} {GOOGLE_ANY_SIZE}");
-    let export = format!("{size} {}", export_here_note(&["Notes", "Notes.docx"], false));
+    let export = format!("{size} {}", export_here_note(&["Notes", "Notes.docx"]));
     for (path, note) in [("Notes", &size), ("Notes.docx", &export)] {
         let v = w.engine.explain_ignore(PAIR, path, false).await.unwrap();
         assert_eq!(
@@ -259,7 +259,7 @@ async fn a_never_synced_copy_under_an_ignored_export_name_is_ignored_and_a_doc_o
 
     // `*.docx` ignores the local name, and a doc titled `Notes.docx` too; the planner checks a
     // doc `Notes` by its key, which the rule keeps, so only that one is noted.
-    let note = export_here_note(&["Notes"], true);
+    let note = export_beside_note(&["Notes"]);
     let expected = (true, Some("*.docx"), Some(".waslignore:1"), Some(note.as_str()));
     let v = w.engine.explain_ignore(PAIR, "Notes.docx", false).await.unwrap();
     let got = (
@@ -283,7 +283,7 @@ async fn a_never_synced_copy_under_an_ignored_export_name_is_ignored_and_a_doc_o
     assert_eq!(expected, got);
     let preview = w.engine.preview(PAIR).await.unwrap();
     assert!(
-        exports_to(&preview, "Notes", "Notes.docx"),
+        exports_to(&preview, "Notes", "Notes (Google Doc).docx"),
         "{:?}",
         preview.plan.actions
     );
@@ -314,11 +314,11 @@ async fn a_never_synced_png_a_rule_ignores_is_ignored_and_a_drawing_on_drive_is_
     w.write(".waslignore", "*.png\n");
     w.write("logo.png", "pixels");
 
-    // The planner drops `logo.png`; a Google drawing `logo`, whose key `*.png` keeps, would be
-    // exported over it.
-    let note = export_here_note(&["logo"], true);
+    // The planner drops `logo.png`; a Google drawing `logo`, whose key `*.png` keeps, is exported
+    // beside it.
+    let note = export_beside_note(&["logo"]);
     assert_eq!(
-        "If a Google file `logo` is on Drive, it is exported here and this file goes to the recycle bin.",
+        "If a Google file `logo` is on Drive, it is exported beside this file under a name of its own, and this file stays.",
         note
     );
     let expected = (true, Some("*.png"), Some(".waslignore:1"), Some(note.as_str()));
@@ -344,7 +344,7 @@ async fn a_never_synced_png_a_rule_ignores_is_ignored_and_a_drawing_on_drive_is_
     assert_eq!(expected, got);
     let preview = w.engine.preview(PAIR).await.unwrap();
     assert!(
-        exports_to(&preview, "logo", "logo.png"),
+        exports_to(&preview, "logo", "logo (Google Drawing).png"),
         "{:?}",
         preview.plan.actions
     );
@@ -355,13 +355,13 @@ async fn a_never_synced_copy_under_an_export_name_syncs_and_a_doc_on_drive_is_no
     let note = format!(
         "{} {}",
         export_beside_note(&["Notes"]),
-        export_here_note(&["Notes.docx"], true)
+        same_title_note("Notes.docx")
     );
     assert_eq!(
-        "If a Google file `Notes` is on Drive, it is exported beside this file under a name of its own, and this file stays. If a Google file `Notes.docx` is on Drive, it is exported here and this file goes to the recycle bin.",
+        "If a Google file `Notes` is on Drive, it is exported beside this file under a name of its own, and this file stays. If a Google file `Notes.docx` is on Drive, this file stays here and isn't synced while both have that name.",
         note
     );
-    // A doc titled `Notes` or `Notes.docx` (an existing extension is not doubled) lands here.
+    // Whichever title the doc has, the file here stays.
     for title in [None, Some("Notes"), Some("Notes.docx")] {
         let w = World::new();
         w.write("Notes.docx", "a local copy");
@@ -378,11 +378,13 @@ async fn a_never_synced_copy_under_an_export_name_syncs_and_a_doc_on_drive_is_no
         let planned = match title {
             None => uploads(&preview, "Notes.docx"),
             // A doc `Notes` goes beside the real file, which still uploads (#139); a doc
-            // `Notes.docx` shares its key and lands on it.
+            // `Notes.docx` does too, and the real file waits.
             Some("Notes") => {
                 exports_to(&preview, "Notes", "Notes (Google Doc).docx") && uploads(&preview, "Notes.docx")
             }
-            Some(title) => exports_to(&preview, title, "Notes.docx"),
+            Some(title) => {
+                exports_to(&preview, title, "Notes (Google Doc).docx") && !uploads(&preview, "Notes.docx")
+            }
         };
         assert!(planned, "{title:?}: {:?}", preview.plan.actions);
     }
@@ -398,7 +400,7 @@ async fn with_pdf_exports_a_never_synced_pdf_is_noted_as_an_export_name() {
     let note = format!(
         "{} {}",
         export_beside_note(&["Notes"]),
-        export_here_note(&["Notes.pdf"], true)
+        same_title_note("Notes.pdf")
     );
     assert_eq!((false, Some(note.as_str())), (v.ignored, v.note.as_deref()));
     let preview = w.engine.preview(PAIR).await.unwrap();
@@ -424,7 +426,11 @@ async fn a_doc_only_on_drive_is_noted_as_skipped(w: World) {
     // and the note names the Google file's title, not the copy's name.
     w.write("Report.docx", "a local copy");
     let v = w.engine.explain_ignore(PAIR, "Report.docx", false).await.unwrap();
-    let note = google_skipped_note(&["Report", "Report.docx"]);
+    let note = format!(
+        "{} {}",
+        google_skipped_note(&["Report", "Report.docx"]),
+        same_title_note("Report.docx")
+    );
     assert_eq!(
         (false, None, Some(note.as_str())),
         (v.ignored, v.pattern.as_deref(), v.note.as_deref())

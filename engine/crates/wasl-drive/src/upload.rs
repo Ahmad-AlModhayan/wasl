@@ -7,7 +7,7 @@ use std::path::Path;
 use bytes::Bytes;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use reqwest::{Body, Method, StatusCode, Url};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
 use tokio::sync::mpsc;
 
 use crate::client::{DriveClient, JSON_UTF8, with_retry};
@@ -40,6 +40,9 @@ pub struct UploadRequest<'a> {
     pub existing_file_id: Option<&'a str>,
     /// Epoch milliseconds to set as Drive's `modifiedTime`.
     pub modified_time_ms: Option<i64>,
+    /// How many bytes there were when the file was read last. Where the disk lists another size, the file
+    /// is counted: Android may go on listing one it has just written as empty (#214).
+    pub size: Option<u64>,
     pub mime_type: &'a str,
     /// Persistence for resumable sessions, so an interrupted big upload continues.
     pub session: Option<SessionRef<'a>>,
@@ -55,9 +58,36 @@ impl<'a> UploadRequest<'a> {
             parent_id: None,
             existing_file_id: None,
             modified_time_ms: None,
+            size: None,
             mime_type: "application/octet-stream",
             session: None,
             app_properties: None,
+        }
+    }
+}
+
+/// How many bytes the file at `src` has ([`UploadRequest::size`]).
+async fn file_length(src: &Path, known: Option<u64>) -> std::io::Result<u64> {
+    let file = tokio::fs::File::open(src).await?;
+    let listed = file.metadata().await?.len();
+    length_of(file, listed, known).await
+}
+
+/// `listed`, unless whoever read the file knows better: then what there is to read.
+async fn length_of(
+    mut file: impl AsyncRead + Unpin,
+    listed: u64,
+    known: Option<u64>,
+) -> std::io::Result<u64> {
+    if known.is_none_or(|k| k == listed) {
+        return Ok(listed);
+    }
+    let mut buf = vec![0u8; SLICE];
+    let mut length = 0;
+    loop {
+        match file.read(&mut buf).await? {
+            0 => return Ok(length),
+            n => length += n as u64,
         }
     }
 }
@@ -86,10 +116,9 @@ impl DriveClient {
         req: UploadRequest<'_>,
         mut on_progress: impl FnMut(u64, u64) + Send,
     ) -> Result<DriveFile> {
-        let size = tokio::fs::metadata(req.src)
+        let size = file_length(req.src, req.size)
             .await
-            .map_err(|e| DriveError::Io(format!("cannot read {}: {e}", file_name(req.src))))?
-            .len();
+            .map_err(|e| DriveError::Io(format!("cannot read {}: {e}", file_name(req.src))))?;
         let modified_time = req.modified_time_ms.map(to_rfc3339);
         let meta = match req.existing_file_id {
             None => serde_json::to_string(&NewFileMetadata {
@@ -109,7 +138,7 @@ impl DriveClient {
         .map_err(|e| DriveError::Unknown(format!("cannot encode metadata: {e}")))?;
 
         if size <= Self::MULTIPART_LIMIT {
-            self.upload_multipart(account, &req, &meta, &mut on_progress)
+            self.upload_multipart(account, &req, &meta, size, &mut on_progress)
                 .await
         } else {
             self.upload_resumable(account, &req, &meta, size, &mut on_progress)
@@ -147,17 +176,25 @@ impl DriveClient {
         account: &str,
         req: &UploadRequest<'_>,
         meta: &str,
+        size: u64,
         on_progress: &mut UploadProgress<'_>,
     ) -> Result<DriveFile> {
         let url = self.upload_url(req.existing_file_id, "multipart")?;
         with_retry!(self, account, 6, |tok| {
+            self.pace(size).await;
             self.multipart_once(&tok, &url, req, meta, &mut *on_progress)
                 .await
         })
     }
 
-    /// Streams `multipart/related` (metadata part, then media part) from the file, throttled and
-    /// with progress, while the request is in flight.
+    /// Waits until `bytes` of an upload fit the limit. Done before the request that carries them:
+    /// one that is slow to send would hit the HTTP client's read timeout.
+    async fn pace(&self, bytes: u64) {
+        self.cfg.upload_limiter.acquire(bytes as usize).await;
+    }
+
+    /// Streams `multipart/related` (metadata part, then media part) from the file, with progress,
+    /// while the request is in flight.
     async fn multipart_once(
         &self,
         token: &str,
@@ -167,8 +204,8 @@ impl DriveClient {
         on_progress: &mut UploadProgress<'_>,
     ) -> Result<DriveFile> {
         let read_err = |e: std::io::Error| DriveError::Io(format!("cannot read {}: {e}", file_name(req.src)));
+        let size = file_length(req.src, req.size).await.map_err(read_err)?;
         let mut file = tokio::fs::File::open(req.src).await.map_err(read_err)?;
-        let size = file.metadata().await.map_err(read_err)?.len();
 
         let boundary = boundary();
         let head = format!(
@@ -213,7 +250,6 @@ impl DriveClient {
                         return Err(err);
                     }
                 };
-                self.cfg.limiter.acquire(n).await;
                 if tx.send(Ok(Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
                     return Ok(());
                 }
@@ -297,14 +333,9 @@ impl DriveClient {
             file.read_exact(&mut buf).await.map_err(read_err)?;
             let end = offset + len as u64 - 1;
             let body = Bytes::from(buf);
-            let mut throttled = 0;
-            while throttled < len {
-                let slice = SLICE.min(len - throttled);
-                self.cfg.limiter.acquire(slice).await;
-                throttled += slice;
-            }
             let chunk_start = offset;
             let result = with_retry!(self, account, 8, |tok| {
+                self.pace(len as u64).await;
                 self.put_chunk(
                     &tok,
                     &session_url,
@@ -472,7 +503,17 @@ fn boundary() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_range_end;
+    use super::{length_of, parse_range_end};
+
+    /// Android may go on listing a file it has just written as empty, though all of it is there (#214).
+    #[tokio::test]
+    async fn a_file_is_counted_where_the_disk_lists_another_size_than_was_read() {
+        let length = |listed, known| length_of(&[7u8; 33][..], listed, known);
+        assert_eq!(33, length(0, Some(33)).await.unwrap(), "listed wrongly");
+        assert_eq!(33, length(50, Some(20)).await.unwrap(), "saved again since");
+        assert_eq!(40, length(40, Some(40)).await.unwrap(), "both agree: not read");
+        assert_eq!(40, length(40, None).await.unwrap(), "nobody read it before");
+    }
 
     struct NoTokens;
 

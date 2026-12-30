@@ -56,6 +56,10 @@ impl DesktopEnv {
 }
 
 impl Environment for DesktopEnv {
+    fn bin_root(&self) -> Option<PathBuf> {
+        Some(self.bin_dir.clone())
+    }
+
     fn local_fs(&self, pair: &Pair) -> wasl_engine::Result<Arc<dyn LocalFs>> {
         match pair.storage_mode {
             // Bin next to the data folder: same volume for most pairs, so binning is a rename.

@@ -46,6 +46,13 @@ pub enum DriveError {
     /// server error; the account stays signed in.
     #[error("Google's sign-in service had a problem on its side")]
     SignInUnavailable,
+    /// The system's keychain, where the sign-in is saved, failed this time. Retried like a dropped
+    /// connection; the account stays signed in.
+    #[error("The system's keychain couldn't be read: {0}")]
+    KeychainUnavailable(String),
+    /// The keychain failed this time to give a vault's keys. Retried like a dropped connection.
+    #[error("The system's keychain couldn't be read: {0}")]
+    VaultKeysUnavailable(String),
     /// Anything else, e.g. a response body that is not the JSON Drive documents.
     #[error("{0}")]
     Unknown(String),
@@ -158,7 +165,11 @@ impl DriveError {
     /// Whether a retry later, without user action, could succeed.
     pub fn is_transient(&self) -> bool {
         match self {
-            DriveError::Network(_) | DriveError::RateLimited { .. } | DriveError::SignInUnavailable => true,
+            DriveError::Network(_)
+            | DriveError::RateLimited { .. }
+            | DriveError::SignInUnavailable
+            | DriveError::KeychainUnavailable(_)
+            | DriveError::VaultKeysUnavailable(_) => true,
             // 408: the server gave up waiting for the request; sending it again is the fix.
             DriveError::Http { code, .. } => *code >= 500 || *code == 408,
             _ => false,
@@ -222,6 +233,13 @@ impl DriveError {
             DriveError::SignInUnavailable => {
                 "Google's sign-in service had a problem on its side. The account stays signed in;                  the next sync tries again."
                     .into()
+            }
+            DriveError::KeychainUnavailable(_) => {
+                "The system's keychain couldn't be read just now. The account stays signed in; the next sync tries again."
+                    .into()
+            }
+            DriveError::VaultKeysUnavailable(_) => {
+                wasl_proto::words::english("vault.keys_unreadable", &Default::default())
             }
             DriveError::Io(m) => format!("Local storage error: {m}"),
             DriveError::Integrity(m) => format!("Transferred data did not verify: {m}"),

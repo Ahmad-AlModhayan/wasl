@@ -3,8 +3,9 @@
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use wasl_core::conditions::DeviceState;
+use wasl_core::conditions::{Blocker, DeviceState};
 use wasl_core::{Route, RunStatus};
+use wasl_engine::Trigger;
 use wasl_mobile::{
     DeviceEvents, DeviceKeyStore, DevicesInit, EngineInit, Platform, SafBridge, TokenSource, WaslDevices,
     WaslEngine, WaslError,
@@ -19,10 +20,19 @@ impl TokenSource for Tokens {
     fn invalidate(&self, _account: String) {}
 }
 
-struct Device;
+/// A phone on Wi-Fi, or on mobile data.
+#[derive(Default)]
+struct Device {
+    mobile_data: std::sync::atomic::AtomicBool,
+}
 impl Platform for Device {
     fn device_state(&self) -> DeviceState {
-        DeviceState::unrestricted()
+        let mobile = self.mobile_data.load(std::sync::atomic::Ordering::SeqCst);
+        DeviceState {
+            wifi: !mobile,
+            metered: mobile,
+            ..DeviceState::unrestricted()
+        }
     }
     fn saf(&self) -> Option<Arc<dyn SafBridge>> {
         None
@@ -57,6 +67,7 @@ struct Phone {
     devices: Arc<WaslDevices>,
     engine: Arc<WaslEngine>,
     keys: Arc<Keys>,
+    platform: Arc<Device>,
     root: std::path::PathBuf,
     events: Arc<Events>,
     _dir: tempfile::TempDir,
@@ -66,6 +77,7 @@ async fn phone(name: &str) -> Phone {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("Shared");
     std::fs::create_dir_all(&root).unwrap();
+    let platform = Arc::new(Device::default());
     let engine = WaslEngine::new(
         EngineInit {
             db_path: dir.path().join("wasl.db").to_string_lossy().into_owned(),
@@ -76,7 +88,7 @@ async fn phone(name: &str) -> Phone {
             drive_upload_url: Some("http://127.0.0.1:9/upload/drive/v3".into()),
         },
         Arc::new(Tokens),
-        Arc::new(Device),
+        platform.clone(),
         None,
     )
     .unwrap();
@@ -107,6 +119,7 @@ async fn phone(name: &str) -> Phone {
         devices,
         engine,
         keys,
+        platform,
         root,
         events,
         _dir: dir,
@@ -164,6 +177,14 @@ async fn two_phones_pair_share_and_sync_through_the_binding() {
             .iter()
             .any(|d| d.connected && d.path.is_some())
     );
+    for _ in 0..100 {
+        if a.devices.info().devices.iter().all(|d| d.kind.is_some()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let kinds: Vec<_> = a.devices.info().devices.iter().map(|d| d.kind).collect();
+    assert_eq!(vec![Some(wasl_proto::DeviceKind::Phone); 2], kinds);
 
     std::fs::write(a.root.join("photo.jpg"), b"pixels").unwrap();
     let r = a.devices.sync_pair("p".into()).await.unwrap();
@@ -175,11 +196,41 @@ async fn two_phones_pair_share_and_sync_through_the_binding() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(vec!["p".to_string()], *b.events.0.lock().unwrap(), "B was told");
+    // On mobile data only the person's own Sync now goes on; the folder keeps to Wi-Fi by default.
+    b.platform
+        .mobile_data
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let held = b
+        .devices
+        .sync_pair_as("p".into(), Trigger::Instant)
+        .await
+        .unwrap();
+    assert_eq!(RunStatus::Skipped, held.status, "{held:?}");
+    assert_eq!(Some(Blocker::WaitingForWifi), held.blocker);
+    b.engine.set_paused("p".into(), true, None).unwrap();
+    let paused = b
+        .devices
+        .sync_pair_as("p".into(), Trigger::Instant)
+        .await
+        .unwrap();
+    assert_eq!(None, paused.blocker, "paused by the person: {paused:?}");
+    assert_eq!(RunStatus::Skipped, paused.status);
+    b.engine.set_paused("p".into(), false, None).unwrap();
+    let run = b.engine.run_pair("p".into(), Trigger::Instant).await;
+    assert_eq!(Some(Blocker::WaitingForWifi), run.devices.unwrap().blocker);
+    assert!(!b.root.join("photo.jpg").exists());
+    let status = b.engine.folder_statuses(wasl_proto::Lang::En).unwrap().remove(0);
+    assert_eq!(wasl_proto::FolderState::Waiting, status.state, "{status:?}");
+    assert_eq!(Some(Blocker::WaitingForWifi), status.blocker);
     b.devices.sync_pair("p".into()).await.unwrap();
     assert_eq!(
         b"pixels".to_vec(),
         std::fs::read(b.root.join("photo.jpg")).unwrap()
     );
+    // A folder with no Drive says how much is in it too.
+    assert_eq!(1, b.engine.baseline_file_count("p".into()).unwrap());
+    assert_eq!(Some(6), b.engine.folder_bytes("p".into()).unwrap());
+    assert!(!b.engine.is_running("p".into()) && b.engine.progress("p".into()).is_none());
 
     a.devices.shutdown();
     b.devices.shutdown();
@@ -203,6 +254,38 @@ async fn paired() -> (Phone, Phone) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::result_large_err)]
+async fn a_renamed_phone_is_renamed_on_the_other_one() {
+    let (a, b) = paired().await;
+    let id = a
+        .devices
+        .info()
+        .devices
+        .into_iter()
+        .find(|d| d.this_device)
+        .unwrap()
+        .id;
+    // The app calls from its own threads, outside any runtime.
+    let engine = a.engine.clone();
+    std::thread::spawn(move || engine.set_device_name("هاتف العمل".into(), wasl_proto::Lang::En))
+        .join()
+        .unwrap()
+        .unwrap();
+    for _ in 0..200 {
+        if b.devices
+            .info()
+            .devices
+            .iter()
+            .any(|d| d.id == id && d.name == "هاتف العمل")
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the other phone never heard the new name");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_folder_is_offered_and_accepted_through_the_binding() {
     // docs/INTRODUCTIONS.md §3.3, the way the app does it.
     let (a, b) = paired().await;
@@ -219,11 +302,14 @@ async fn a_folder_is_offered_and_accepted_through_the_binding() {
         .unwrap()
         .id;
     std::fs::write(a.root.join("photo.jpg"), b"pixels").unwrap();
-    let share = a.devices.share_pair("p".into(), None).unwrap();
+    let with_b = || {
+        a.devices
+            .share_pair_with("p".into(), None, false, vec![b_id.clone()])
+            .unwrap()
+    };
+    let share = with_b();
     a.devices.sync_pair("p".into()).await.unwrap(); // indexes it
-    a.devices
-        .share_with("p".into(), false, vec![b_id.clone()])
-        .unwrap();
+    assert_eq!(share, with_b(), "shared already: it keeps its code");
     let sharing = a.devices.sharing("p".into()).unwrap().unwrap();
     assert_eq!((false, vec![b_id]), (sharing.all_devices, sharing.devices));
 
@@ -250,7 +336,7 @@ async fn a_folder_is_offered_and_accepted_through_the_binding() {
 
     let here = b.root.parent().unwrap().join("From Pixel");
     std::fs::create_dir_all(&here).unwrap();
-    // The phone's way: its pairs always have a Drive folder (no devices-only pairs there yet).
+    // An older app's way: it makes the pair, then accepts the offer for it.
     let mut pair = Pair::new("accepted", &o.name, here.to_str().unwrap());
     pair.route = Route::Drive;
     pair.drive_folder_id = Some("drive-folder".into());
@@ -303,6 +389,78 @@ async fn a_folder_is_offered_and_accepted_through_the_binding() {
         "a Drive-and-devices pair's approval is left for its Drive run"
     );
 
+    a.devices.shutdown();
+    b.devices.shutdown();
+}
+
+/// The phone accepts with the desktop's one call, needing no Google account, and a refusal is typed
+/// in the person's language.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::result_large_err)] // the binding's own error
+async fn a_phone_with_no_account_accepts_an_offer_with_one_call() {
+    use wasl_mobile::PairRuleError;
+    use wasl_proto::Lang;
+    let (a, b) = paired().await;
+    let b_id = b.devices.info().devices.into_iter().find(|d| d.this_device);
+    std::fs::write(a.root.join("photo.jpg"), b"pixels").unwrap();
+    let share = a.devices.share_pair("p".into(), None).unwrap();
+    a.devices.sync_pair("p".into()).await.unwrap(); // indexes it
+    a.devices
+        .share_with("p".into(), false, vec![b_id.unwrap().id])
+        .unwrap();
+    for _ in 0..200 {
+        if !b.devices.offers().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let from = b.devices.offers().remove(0).from_device;
+    let accept = |id: &str, root: &std::path::Path| {
+        b.devices.accept_offer_as(
+            share.clone(),
+            from.clone(),
+            Pair::new(id, "", root.to_str().unwrap()),
+            Lang::Ar,
+        )
+    };
+    let refusal = |r: Result<Pair, PairRuleError>| match r {
+        Err(PairRuleError::Refused { words }) => words,
+        other => panic!("expected a typed refusal: {other:?}"),
+    };
+    let overlaps = refusal(accept("inside", &b.root.join("inside")));
+    assert_eq!("pair.overlaps", overlaps.key);
+
+    let here = b.root.parent().unwrap().join("From Pixel");
+    let made = accept("accepted", &here).unwrap();
+    assert_eq!(
+        ("Shared", Route::Devices, None, true),
+        (
+            made.name.as_str(),
+            made.route,
+            made.account_id.clone(),
+            made.status.hold_for_preview
+        )
+    );
+    assert_eq!(Some(made), b.engine.pair("accepted".into()).unwrap());
+    let sharing = b.devices.sharing("accepted".into()).unwrap().unwrap();
+    assert_eq!(
+        (false, vec![from.clone()]),
+        (sharing.all_devices, sharing.devices)
+    );
+    let again = refusal(accept("again", &b.root.parent().unwrap().join("Again")));
+    assert_eq!("pair.offer_synced", again.key);
+    assert!(again.text.contains("Shared"), "{}", again.text);
+
+    // Nothing before the preview; everything once it is started.
+    let held = b.devices.sync_pair("accepted".into()).await.unwrap();
+    assert_eq!(RunStatus::Skipped, held.status, "{:?}", held.message);
+    assert!(!here.join("photo.jpg").exists());
+    b.engine
+        .set_pair_flags("accepted".into(), Some(true), None, None)
+        .unwrap();
+    let r = b.devices.sync_pair("accepted".into()).await.unwrap();
+    assert_eq!(RunStatus::Success, r.status, "{:?}", r.message);
+    assert_eq!(b"pixels".to_vec(), std::fs::read(here.join("photo.jpg")).unwrap());
     a.devices.shutdown();
     b.devices.shutdown();
 }
@@ -531,5 +689,74 @@ async fn a_device_needing_an_update_comes_back_typed_through_the_binding() {
             .await,
         Err(ConnectError::Failed { .. })
     ));
+
+    // The Galaxy where it was last reached, and then another key there: it was reset. The old
+    // entry is named, and once it is removed the same refusal is a plain one again.
+    let galaxy = serve(VersionRange::CURRENT);
+    let at = galaxy.local_addr().unwrap();
+    assert_eq!(
+        b_id,
+        a.devices.connect_typed(at.to_string(), Lang::En).await.unwrap()
+    );
+    galaxy.close();
+    let galaxy_away = || {
+        let info = a.devices.info();
+        info.devices.iter().any(|d| d.id == b_id && !d.connected)
+    };
+    let reset = loop {
+        let key = wasl_net::DeviceKey::from_seed(&[98; 32]);
+        match wasl_net::Endpoint::bind(at, &key, Arc::new(|_: &[u8; 32]| true)) {
+            Ok(ep) if galaxy_away() => break ep,
+            _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        }
+    };
+    reset.serve(Arc::new(Nothing));
+    let Err(ConnectError::WasReset { reset: r }) = a.devices.connect_typed(at.to_string(), Lang::Ar).await
+    else {
+        panic!("a typed reason");
+    };
+    assert_eq!((b_id.as_str(), "Galaxy"), (r.device.as_str(), r.name.as_str()));
+    assert_eq!("أُعيد ضبط Galaxy. أضِفه من جديد.", r.words.text);
+    a.devices.remove_device(r.device).unwrap();
+    assert!(matches!(
+        a.devices.connect_typed(at.to_string(), Lang::En).await,
+        Err(ConnectError::Failed { .. })
+    ));
     a.devices.shutdown();
+}
+
+#[allow(clippy::result_large_err)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_for_one_way_is_refused_with_words_when_that_way_is_not_there() {
+    let a = phone("Pixel").await;
+    let ask = |by: &str, lang| {
+        let (d, by) = (a.devices.clone(), by.to_owned());
+        std::thread::spawn(move || d.invite_by(by.into(), lang))
+            .join()
+            .unwrap()
+    };
+    let wasl_mobile::InviteError::Refused { words } = ask("my desk", wasl_proto::Lang::Ar).unwrap_err();
+    assert_eq!("pair.bad_address", words.key);
+    assert!(words.text.contains("ليس"), "{}", words.text);
+    let made = ask("127.0.0.1", wasl_proto::Lang::En).unwrap();
+    assert_eq!("127.0.0.1", made.find_by.as_str());
+    assert!(made.code.is_some());
+}
+
+/// Two calls at once on a folder that isn't shared yet: both return the code it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_calls_at_once_give_the_code_the_folder_has() {
+    let a = phone("Phone").await;
+    for _ in 0..50 {
+        let calls: Vec<_> = (0..2)
+            .map(|_| {
+                let d = a.devices.clone();
+                std::thread::spawn(move || d.share_pair_with("p".into(), None, false, vec![]).unwrap())
+            })
+            .collect();
+        let codes: Vec<String> = calls.into_iter().map(|c| c.join().unwrap()).collect();
+        let now = a.devices.share_pair("p".into(), None).unwrap();
+        assert_eq!(vec![now.clone(), now], codes);
+        a.devices.unshare_pair("p".into()).unwrap();
+    }
 }

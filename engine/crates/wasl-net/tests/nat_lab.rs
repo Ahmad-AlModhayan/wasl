@@ -294,6 +294,7 @@ async fn device(dials: bool, dir: &Path) {
     let name = if dials { "a" } else { "b" };
     let pks = [a.public(), b.public()];
     let trust: Trust = Arc::new(move |pk| pks.contains(pk));
+    // every address: inside the lab's own network, on Linux.
     let ep = Endpoint::bind("0.0.0.0:0".parse().unwrap(), me, trust.clone()).unwrap();
     ep.serve(Arc::new(Echo));
     let stun_server: SocketAddr = STUN_ADDR.parse().unwrap();

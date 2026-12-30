@@ -12,7 +12,7 @@
 //!
 //! [`ensure_manifest`] checks or creates `vault.json` before an encrypted pair's first sync.
 
-use crate::remote::{Listing, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec};
+use crate::remote::{Listing, ProgressFn, Remote, RemoteInfo, Revision, UploadSpec, Whereabouts};
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -305,6 +305,7 @@ impl Remote for VaultRemote {
                     parent_id: spec.parent_id,
                     existing_id: spec.existing_id,
                     mtime_ms: spec.mtime_ms,
+                    size: None,
                     session_key: inner_session.as_deref(),
                 },
                 progress,
@@ -327,6 +328,15 @@ impl Remote for VaultRemote {
                 Err(e)
             }
         }
+    }
+
+    /// Items keep their Drive ids in a vault.
+    async fn real_id(&self, folder_id: &str) -> Result<String> {
+        self.inner.real_id(folder_id).await
+    }
+
+    async fn whereabouts(&self, id: &str) -> Result<Whereabouts> {
+        self.inner.whereabouts(id).await
     }
 
     async fn create_folder(&self, parent_id: &str, name: &str) -> Result<RemoteInfo> {
@@ -496,7 +506,7 @@ fn encrypt_into_place(cipher: &VaultCipher, src: &Path, dst: &Path) -> Result<[u
 fn cipher_temp(dest: &Path) -> PathBuf {
     let name = dest.file_name().unwrap_or_default().to_string_lossy();
     let stem = name.strip_suffix(wasl_fs::PART_SUFFIX).unwrap_or(&name);
-    dest.with_file_name(format!("{stem}.dsv{}", wasl_fs::PART_SUFFIX))
+    dest.with_file_name(wasl_fs::own_name(stem, wasl_fs::CIPHER_PART_SUFFIX))
 }
 
 fn split_key(key: &str) -> (&str, &str) {

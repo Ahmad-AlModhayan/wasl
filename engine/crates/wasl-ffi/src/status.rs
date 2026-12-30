@@ -166,21 +166,41 @@ fn available(_path: &Path) -> Option<u64> {
     None
 }
 
+#[uniffi::export]
+impl WaslEngine {
+    /// What "Copy diagnostics" copies: versions, each folder's state and the log, with no names,
+    /// contents, addresses or tokens. Nothing is sent anywhere.
+    pub fn diagnostics(&self) -> Result<String, WaslError> {
+        Ok(self.engine.diagnostics()?)
+    }
+}
+
 impl WaslEngine {
     /// Every folder's status in `lang`, decided by the engine, with the devices each is shared with
     /// when this phone takes part in its device group.
     pub(crate) fn statuses(&self, lang: Lang) -> Result<Vec<FolderStatus>, WaslError> {
         let list = self.engine.folder_statuses(lang, &free_bytes, &mut |_| {})?;
-        let devices = self
-            .devices
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .and_then(Weak::upgrade);
-        Ok(match devices {
+        Ok(match self.devices() {
             Some(d) => d.with_peers(list, lang),
             None => list,
         })
+    }
+
+    /// A folder's options were saved: a way of finding devices it now asks for is looked for at once.
+    pub(crate) fn folder_saved(&self) {
+        if let Some(d) = self.devices() {
+            d.folder_saved();
+        }
+        self.touched();
+    }
+
+    /// This phone in the group, while it takes part.
+    pub(crate) fn devices(&self) -> Option<Arc<Devices>> {
+        self.devices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
     }
 
     pub(crate) fn set_devices(&self, devices: Option<Arc<Devices>>) {

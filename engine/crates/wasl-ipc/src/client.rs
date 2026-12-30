@@ -2,12 +2,13 @@
 
 use crate::auth::{self, ClientProof, DaemonProof, Hello, Opening, Token, Welcome};
 use crate::paths::Paths;
-use crate::proto::VersionRange;
+use crate::proto::PairOutcome;
 use crate::proto::{
-    AcceptConfirmation, Account, Behind, DaemonStatus, DevicesInfo, DriveFolder, ErrorKind, Event, Frame,
-    IgnoreExplanation, NewVault, NewView, OfferInfo, PairSharing, PairingStatus, Passphrase, RemoteError,
-    Request, VaultFolder, VaultInfo, VaultUpgrade, View, ViewsInfo,
+    AcceptConfirmation, Account, Behind, DaemonStatus, DevicePort, DevicesInfo, DriveFolder, ErrorKind,
+    Event, Frame, IgnoreExplanation, NewVault, NewView, OfferInfo, PairSharing, PairingStatus, Passphrase,
+    RemoteError, Request, SuggestedFolder, VaultFolder, VaultInfo, VaultUpgrade, View, ViewsInfo,
 };
+use crate::proto::{DAEMON_BEHIND, VersionRange};
 use crate::transport::{self, LineWriter};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
@@ -15,10 +16,14 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Mutex, mpsc, oneshot};
+use wasl_proto::devices::DeviceName;
+use wasl_proto::engine::SpeedLimits;
+use wasl_proto::syncthing::SyncthingFolder;
 use wasl_proto::{
     BinEntry, Changeset, ChangesetDetails, ConflictChoice, ConflictDetails, ConflictRecord, ConflictUndo,
-    DeletionReview, FileVersions, JournalReport, Lang, OplogFilter, OplogPage, Pair, Preview, RestoreResult,
-    RevertReport, RunEvent, RunItem, RunOutcome, RunRecord, Trigger, VersionRef, Watch,
+    DeletionReview, FileVersions, FindBy, JournalReport, Lang, OplogFilter, OplogPage, Pair, Preview,
+    Progress, RestoreResult, RevertReport, RunEvent, RunItem, RunOutcome, RunRecord, Trigger, VersionRef,
+    Watch,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -49,7 +54,24 @@ impl ClientError {
     }
 }
 
+/// A failure before the service has proven anything: a connection it closed, however the system
+/// says so, is one with nobody there yet.
+fn before_proof(e: io::Error) -> ClientError {
+    use io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    match e.kind() {
+        BrokenPipe | ConnectionReset | UnexpectedEof => ClientError::NotRunning,
+        _ => ClientError::Io(e),
+    }
+}
+
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, RemoteError>>>>>;
+
+/// How often [`Client::connect`] asks a service that closes before answering, and how long apart.
+const CONNECT_TRIES: u32 = 10;
+const CONNECT_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
+/// How long one try waits for the pipe and the handshake. The service gives its side 5 seconds,
+/// so only a holder that stays silent takes this long.
+const HANDSHAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// One authenticated connection. Calls may run concurrently; events go to the receiver from
 /// [`Client::subscribe`].
@@ -61,9 +83,17 @@ pub struct Client {
     pub daemon_version: String,
     /// The protocol version this connection speaks: the highest the client and the daemon share.
     pub protocol: u32,
+    /// The language requests ask their answers' words in.
+    lang: Option<Lang>,
 }
 
 impl Client {
+    /// Asks every later request's words (a failure's entry, a held plan's reason) in `lang`.
+    pub fn with_lang(mut self, lang: Lang) -> Client {
+        self.lang = Some(lang);
+        self
+    }
+
     pub async fn connect(paths: &Paths) -> Result<Client, ClientError> {
         Client::connect_with_range(paths, VersionRange::CURRENT).await
     }
@@ -72,14 +102,41 @@ impl Client {
     /// client from another release.
     #[doc(hidden)]
     pub async fn connect_with_range(paths: &Paths, range: VersionRange) -> Result<Client, ClientError> {
-        let token = Token::read(&paths.token()).map_err(|_| ClientError::NotRunning)?;
-        let stream = transport::connect(paths)
-            .await
-            .map_err(|_| ClientError::NotRunning)?;
-        Client::handshake(stream, &token, range).await
+        // A service that is starting can close a connection before it has said anything. That
+        // proves nothing either way, so ask again for a moment. A wrong proof is refused at once.
+        let mut tries = 0;
+        loop {
+            let token = Token::read(&paths.token()).map_err(|_| ClientError::NotRunning)?;
+            tries += 1;
+            let answer = tokio::time::timeout(HANDSHAKE_WAIT, async {
+                let stream = transport::connect(paths).await.ok()?;
+                Some(Client::handshake(stream, &token, range).await)
+            })
+            .await;
+            let done = match answer {
+                Ok(Some(done)) => done,
+                // No pipe at all: nobody is there, and asking again would only take time.
+                Ok(None) => return Err(ClientError::NotRunning),
+                Err(_) => Err(ClientError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "wasld did not answer",
+                ))),
+            };
+            let again = match done {
+                Err(ClientError::NotRunning) => true,
+                // A starting service holds the pipe before it writes its token: with another one
+                // on disk now, what was read was the last start's.
+                Err(ClientError::Untrusted) => Token::read(&paths.token()).is_ok_and(|now| now != token),
+                _ => false,
+            };
+            if !again || tries >= CONNECT_TRIES {
+                return done;
+            }
+            tokio::time::sleep(CONNECT_PAUSE).await;
+        }
     }
 
-    async fn handshake(
+    pub(crate) async fn handshake(
         stream: transport::BoxStream,
         token: &Token,
         ours: VersionRange,
@@ -88,8 +145,11 @@ impl Client {
         let mine = auth::nonce()?;
         writer
             .write(&Opening::Hello(Hello::offering(ours, mine.clone())))
-            .await?;
-        let theirs: DaemonProof = reader.read().await?.ok_or(ClientError::Untrusted)?;
+            .await
+            .map_err(before_proof)?;
+        // Closed with no proof given: nobody to trust or mistrust yet, and nothing more is sent.
+        let proof = reader.read().await.map_err(before_proof)?;
+        let theirs: DaemonProof = proof.ok_or(ClientError::NotRunning)?;
         if !token.verify(auth::DAEMON_ROLE, &mine, &theirs.proof) {
             return Err(ClientError::Untrusted);
         }
@@ -138,11 +198,16 @@ impl Client {
             events: Mutex::new(Some(rx)),
             daemon_version: welcome.version,
             protocol,
+            lang: None,
         })
     }
 
-    /// Any request, with its result decoded as `T`.
+    /// Any request, with its result decoded as `T`. One the daemon is too old for is not sent
+    /// ([`Request::since`]): [`ClientError::NeedsUpdate`].
     pub async fn call<T: DeserializeOwned>(&self, request: Request) -> Result<T, ClientError> {
+        if self.protocol < request.since() {
+            return Err(ClientError::NeedsUpdate { behind: Behind::Peer });
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
@@ -152,11 +217,18 @@ impl Client {
             .write(&Frame::Request {
                 id,
                 request: Box::new(request),
+                lang: self.lang,
             })
             .await?;
         let value = rx
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "wasld closed the connection"))??;
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "wasld closed the connection"))?
+            .map_err(|e| match &e.entry {
+                Some(entry) if entry.key == DAEMON_BEHIND => {
+                    ClientError::NeedsUpdate { behind: Behind::Peer }
+                }
+                _ => ClientError::Remote(e),
+            })?;
         serde_json::from_value(value)
             .map_err(|e| ClientError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))
     }
@@ -214,12 +286,60 @@ impl Client {
         .await
     }
     pub async fn update_pair(&self, pair: Pair) -> Result<(), ClientError> {
-        self.call(Request::UpdatePair { pair, lang: None }).await
+        self.call(Request::UpdatePair {
+            pair: pair.into(),
+            lang: None,
+        })
+        .await
+    }
+    /// Saves only the fields of the pair that `changes` names ([`Request::PatchPair`]).
+    pub async fn patch_pair(&self, id: &str, changes: serde_json::Value) -> Result<(), ClientError> {
+        self.call(Request::PatchPair {
+            id: id.into(),
+            changes,
+            lang: None,
+        })
+        .await
+    }
+    /// [`Client::patch_pair`] with a refusal by a pair rule worded in `lang`.
+    pub async fn patch_pair_in(
+        &self,
+        id: &str,
+        changes: serde_json::Value,
+        lang: Lang,
+    ) -> Result<(), ClientError> {
+        self.call(Request::PatchPair {
+            id: id.into(),
+            changes,
+            lang: Some(lang),
+        })
+        .await
     }
     /// [`Client::update_pair`] with a refusal by a pair rule worded in `lang`.
     pub async fn update_pair_in(&self, pair: Pair, lang: Lang) -> Result<(), ClientError> {
         self.call(Request::UpdatePair {
-            pair,
+            pair: pair.into(),
+            lang: Some(lang),
+        })
+        .await
+    }
+    /// Adds Google Drive, the folder at `path`, to a pair that syncs with devices only
+    /// ([`Request::AddDrive`]). An older daemon can't be asked: [`ClientError::NeedsUpdate`].
+    pub async fn add_drive(
+        &self,
+        id: &str,
+        account: &str,
+        path: &str,
+        create: bool,
+        lang: Lang,
+    ) -> Result<Pair, ClientError> {
+        self.call(Request::AddDrive {
+            id: id.into(),
+            account: account.into(),
+            folder_id: None,
+            drive_id: None,
+            remote_path: path.into(),
+            create,
             lang: Some(lang),
         })
         .await
@@ -255,7 +375,26 @@ impl Client {
     pub async fn preview(&self, id: &str) -> Result<Preview, ClientError> {
         self.call(Request::Preview { id: id.into() }).await
     }
+    /// The progress of the preview [`Client::preview`] is making, on this connection or another;
+    /// None when none is being made. Of two made at once of one pair, only the newer is reported and
+    /// stopped. An older daemon can't be asked: [`ClientError::NeedsUpdate`].
+    pub async fn preview_progress(&self, id: &str) -> Result<Option<Progress>, ClientError> {
+        self.call(Request::PreviewProgress { id: id.into() }).await
+    }
+    /// Stops the pair's preview; [`Client::preview`] then fails as cancelled. An older daemon can't
+    /// be asked: [`ClientError::NeedsUpdate`].
+    pub async fn cancel_preview(&self, id: &str) -> Result<(), ClientError> {
+        self.call(Request::CancelPreview { id: id.into() }).await
+    }
     pub async fn sync(&self, id: &str, trigger: Trigger) -> Result<RunOutcome, ClientError> {
+        self.call(Request::Sync {
+            id: id.into(),
+            trigger,
+        })
+        .await
+    }
+    /// [`Client::sync`], with how the Drive part and the devices part ended beside the one result.
+    pub async fn sync_parts(&self, id: &str, trigger: Trigger) -> Result<PairOutcome, ClientError> {
         self.call(Request::Sync {
             id: id.into(),
             trigger,
@@ -269,12 +408,38 @@ impl Client {
         self.call(Request::Cancel { id: id.into() }).await
     }
     pub async fn approve_once(&self, id: &str) -> Result<(), ClientError> {
-        self.call(Request::ApproveOnce { id: id.into() }).await
+        self.call(Request::ApproveOnce {
+            id: id.into(),
+            stop_id: None,
+        })
+        .await
+    }
+    /// [`Client::approve_once`] for the stop the person saw, and no other.
+    pub async fn approve_stop(&self, id: &str, stop_id: &str) -> Result<(), ClientError> {
+        self.call(Request::ApproveOnce {
+            id: id.into(),
+            stop_id: Some(stop_id.into()),
+        })
+        .await
     }
     pub async fn runs(&self, pair_id: Option<&str>, limit: u32) -> Result<Vec<RunRecord>, ClientError> {
         self.call(Request::Runs {
             pair_id: pair_id.map(Into::into),
             limit,
+            notable: false,
+        })
+        .await
+    }
+    /// [`Client::runs`] without the checks that changed nothing.
+    pub async fn notable_runs(
+        &self,
+        pair_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<RunRecord>, ClientError> {
+        self.call(Request::Runs {
+            pair_id: pair_id.map(Into::into),
+            limit,
+            notable: true,
         })
         .await
     }
@@ -324,6 +489,15 @@ impl Client {
     pub async fn restore_deletions(&self, pair_id: &str) -> Result<u32, ClientError> {
         self.call(Request::RestoreDeletions {
             pair_id: pair_id.into(),
+            stop_id: None,
+        })
+        .await
+    }
+    /// [`Client::restore_deletions`] for the stop the person saw, and no other.
+    pub async fn restore_stop(&self, pair_id: &str, stop_id: &str) -> Result<u32, ClientError> {
+        self.call(Request::RestoreDeletions {
+            pair_id: pair_id.into(),
+            stop_id: Some(stop_id.into()),
         })
         .await
     }
@@ -479,6 +653,27 @@ impl Client {
     pub async fn empty_bin(&self) -> Result<u32, ClientError> {
         self.call(Request::EmptyBin).await
     }
+    /// [`Client::empty_bin`] only while the bin holds the items `shown` (by id) and no other.
+    pub async fn empty_bin_shown(&self, shown: Vec<String>) -> Result<u32, ClientError> {
+        let expected = u32::try_from(shown.len()).unwrap_or(u32::MAX);
+        self.call(Request::EmptyBinExpecting {
+            expected,
+            shown: Some(shown),
+        })
+        .await
+    }
+    /// [`Client::empty_bin`] only while the bin holds `expected` items
+    /// ([`Request::EmptyBinExpecting`]).
+    pub async fn empty_bin_expecting(&self, expected: u32) -> Result<u32, ClientError> {
+        self.call(Request::EmptyBinExpecting {
+            expected,
+            shown: None,
+        })
+        .await
+    }
+    pub async fn suggested_folders(&self) -> Result<Vec<SuggestedFolder>, ClientError> {
+        self.call(Request::SuggestedFolders).await
+    }
     pub async fn ignore_explain(&self, pair_id: &str, path: &str) -> Result<IgnoreExplanation, ClientError> {
         self.call(Request::IgnoreExplain {
             pair_id: pair_id.into(),
@@ -486,11 +681,50 @@ impl Client {
         })
         .await
     }
+    /// Whether `folder` is one Syncthing kept in step, and what its rules become in a pair.
+    pub async fn syncthing_folder(&self, folder: &str, lang: Lang) -> Result<SyncthingFolder, ClientError> {
+        self.call(Request::SyncthingFolder {
+            folder: folder.into(),
+            lang: Some(lang),
+        })
+        .await
+    }
     pub async fn devices(&self) -> Result<DevicesInfo, ClientError> {
         self.call(Request::Devices).await
     }
+    /// The name this computer goes by, with device sync on or off.
+    /// An older daemon can't be asked: [`ClientError::NeedsUpdate`].
+    pub async fn speed_limits(&self) -> Result<SpeedLimits, ClientError> {
+        self.call(Request::SpeedLimits).await
+    }
+
+    /// Sets both limits and answers what now holds. An older daemon can't be asked:
+    /// [`ClientError::NeedsUpdate`].
+    pub async fn set_speed_limits(&self, limits: SpeedLimits) -> Result<SpeedLimits, ClientError> {
+        self.call(Request::SetSpeedLimits { limits }).await
+    }
+
+    pub async fn device_name(&self) -> Result<DeviceName, ClientError> {
+        self.call(Request::DeviceName).await
+    }
+    /// Chooses that name; devices already paired learn it.
+    pub async fn set_device_name(&self, name: &str) -> Result<DeviceName, ClientError> {
+        self.call(Request::SetDeviceName { name: name.into() }).await
+    }
+    /// The port this computer listens on for its other devices.
+    pub async fn device_port(&self, lang: Lang) -> Result<DevicePort, ClientError> {
+        self.call(Request::DevicePort { lang }).await
+    }
+    /// Chooses that port from the daemon's next start (`None`: the usual one).
+    pub async fn set_device_port(&self, port: Option<u16>, lang: Lang) -> Result<DevicePort, ClientError> {
+        self.call(Request::SetDevicePort { port, lang }).await
+    }
     pub async fn remove_device(&self, id: &str) -> Result<(), ClientError> {
         self.call(Request::RemoveDevice { id: id.into() }).await
+    }
+    /// Looks for the devices that are not connected now, as when an app is opened.
+    pub async fn look_for_devices(&self) -> Result<(), ClientError> {
+        self.call(Request::LookForDevices).await
     }
     /// Returns the ID of the device reached.
     pub async fn connect_device(&self, address: &str) -> Result<String, ClientError> {
@@ -519,6 +753,23 @@ impl Client {
     pub async fn share_with(&self, id: &str, all: bool, devices: Vec<String>) -> Result<(), ClientError> {
         self.call(Request::ShareWith {
             id: id.into(),
+            all,
+            devices,
+        })
+        .await
+    }
+    /// Shares a pair and says with whom, in one step. Returns the share code. An older daemon can't
+    /// be asked: [`ClientError::NeedsUpdate`].
+    pub async fn share_pair_with(
+        &self,
+        id: &str,
+        share: Option<&str>,
+        all: bool,
+        devices: Vec<String>,
+    ) -> Result<String, ClientError> {
+        self.call(Request::SharePairWith {
+            id: id.into(),
+            share: share.map(Into::into),
             all,
             devices,
         })
@@ -573,7 +824,11 @@ impl Client {
         self.call(Request::KeepDevice { id: id.into() }).await
     }
     pub async fn invite_device(&self) -> Result<PairingStatus, ClientError> {
-        self.call(Request::InviteDevice).await
+        self.invite_device_by(FindBy::Automatic).await
+    }
+    /// [`Client::invite_device`] with a code that leads to this computer one chosen way.
+    pub async fn invite_device_by(&self, find_by: FindBy) -> Result<PairingStatus, ClientError> {
+        self.call(Request::InviteDevice { find_by }).await
     }
     pub async fn join_device(&self, code: &str) -> Result<(), ClientError> {
         self.join_device_at(code, &[]).await
@@ -697,6 +952,10 @@ impl Client {
     }
     pub async fn lock_vault(&self, id: &str) -> Result<(), ClientError> {
         self.call(Request::LockVault { id: id.into() }).await
+    }
+    /// What "Copy diagnostics" copies ([`Request::Diagnostics`]).
+    pub async fn diagnostics(&self) -> Result<String, ClientError> {
+        self.call(Request::Diagnostics).await
     }
     pub async fn setting(&self, key: &str) -> Result<Option<String>, ClientError> {
         self.call(Request::Setting { key: key.into() }).await

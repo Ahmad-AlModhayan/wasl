@@ -21,12 +21,7 @@ pub use server::{Handler, Server};
 
 /// Serialises a handler's result.
 pub fn ok<T: serde::Serialize>(value: T) -> Result<serde_json::Value, RemoteError> {
-    serde_json::to_value(value).map_err(|e| RemoteError {
-        kind: ErrorKind::Other,
-        message: e.to_string(),
-        needs_update: None,
-        pair_rule: None,
-    })
+    serde_json::to_value(value).map_err(|e| RemoteError::new(ErrorKind::Other, e.to_string()))
 }
 
 /// [`ok`], or an error with `too_big(bytes)` as its message when the answer would pass `max` bytes
@@ -40,12 +35,7 @@ pub fn ok_within<T: serde::Serialize>(
     let v = ok(value)?;
     let bytes = serde_json::to_vec(&v).map_or(usize::MAX, |b| b.len());
     if bytes > max {
-        return Err(RemoteError {
-            kind: ErrorKind::Other,
-            message: too_big(bytes),
-            needs_update: None,
-            pair_rule: None,
-        });
+        return Err(RemoteError::new(ErrorKind::Other, too_big(bytes)));
     }
     Ok(v)
 }

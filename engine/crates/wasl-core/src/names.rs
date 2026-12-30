@@ -165,6 +165,17 @@ fn cut_to(name: &str, limit: usize) -> String {
     base + &ext_part
 }
 
+/// Whether the local path `rel` can be what [`to_local_name_with`] made of another name: it has one of
+/// the look-alikes put there, or may have been cut. The other way round nothing can be told: a person
+/// can type a look-alike too.
+pub fn may_stand_for_another(rel: &str) -> bool {
+    let put_there = |c: char| {
+        matches!(c, '␀' | '␣' | '＿' | '．' | '～') || "\"*:<>?\\|/".chars().any(|r| full_width(r) == Some(c))
+    };
+    // A cut leaves the name a few bytes under the limit at most.
+    rel.chars().any(put_there) || rel.split('/').any(|part| part.len() > MAX_NAME_BYTES - 16)
+}
+
 /// What a name still is once mapped, when the disk will refuse it anyway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameRefusal {
@@ -293,5 +304,27 @@ fn conflict_name_with(name: &str, device: &str, stamp: &str) -> String {
     };
     // device and stamp come from settings and the clock, not from a checked file name
     let (device, stamp) = (map_chars(device), map_chars(stamp));
-    format!("{base} (conflicted copy from {device}, {stamp}){ext}")
+    with_added(base, &format!(" (conflicted copy from {device}, {stamp})"), ext)
+}
+
+/// `stem`, `added` and `ext` as one name a disk takes. An extension that leaves no room is none:
+/// the whole name is cut. Only then, so that a name that fits is the same on every version.
+pub fn added_name(stem: &str, added: &str, ext: &str) -> String {
+    let file = with_added(stem, added, ext);
+    if file.len() <= MAX_NAME_BYTES {
+        return file;
+    }
+    with_added(&format!("{stem}{ext}"), added, "")
+}
+
+/// `base`, `added` and `ext` as one name within [`MAX_NAME_BYTES`]: only `base` is cut, between
+/// characters, so what tells the copy apart and its extension stay whole.
+pub(crate) fn with_added(base: &str, added: &str, ext: &str) -> String {
+    let mut end = base
+        .len()
+        .min(MAX_NAME_BYTES.saturating_sub(added.len() + ext.len()));
+    while !base.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{added}{ext}", &base[..end])
 }

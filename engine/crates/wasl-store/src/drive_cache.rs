@@ -18,7 +18,7 @@ fn db_err(e: crate::StoreError) -> DriveError {
 const NODE_COLUMNS: &str =
     "account_id, id, name, mime_type, parent_id, drive_id, size, md5, modified_time, version,
     trashed, is_folder, is_shortcut, shortcut_target_id, shortcut_target_mime, shared, permission_count,
-    app_properties_json";
+    app_properties_json, other_parents_json";
 
 fn node_from_row(r: &Row<'_>) -> rusqlite::Result<DriveNode> {
     Ok(DriveNode {
@@ -45,6 +45,10 @@ fn node_from_row(r: &Row<'_>) -> rusqlite::Result<DriveNode> {
         app_properties: r
             .get::<_, Option<String>>(17)?
             .and_then(|j| serde_json::from_str(&j).ok()),
+        other_parents: r
+            .get::<_, Option<String>>(18)?
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -194,7 +198,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(&format!(
-                "INSERT OR REPLACE INTO drive_nodes ({NODE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
+                "INSERT OR REPLACE INTO drive_nodes ({NODE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)"
             ))?;
             for n in nodes {
                 stmt.execute(params![
@@ -218,6 +222,8 @@ impl Store {
                     n.app_properties
                         .as_ref()
                         .map(|p| serde_json::to_string(p).expect("strings are JSON")),
+                    (!n.other_parents.is_empty())
+                        .then(|| serde_json::to_string(&n.other_parents).expect("strings are JSON")),
                 ])?;
             }
         }

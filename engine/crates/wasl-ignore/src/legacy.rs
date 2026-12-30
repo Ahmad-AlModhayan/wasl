@@ -8,6 +8,7 @@
 //! A pattern without a leading `/` is implicitly prefixed with `**/` so it matches at any depth; a
 //! leading `/` anchors it to the pair root. A trailing `/` matches directories only.
 
+use crate::ordered::OrderedRules;
 use regex::Regex;
 use std::fmt;
 use std::sync::LazyLock;
@@ -174,6 +175,7 @@ pub struct PathFilter {
     /// Lower-cased for matching, and as the user wrote it.
     excluded_dirs: Vec<(String, String)>,
     sync_hidden: bool,
+    ordered: OrderedRules,
 }
 
 impl PathFilter {
@@ -200,7 +202,15 @@ impl PathFilter {
                 .map(|d| (d.to_lowercase(), d.to_owned()))
                 .collect(),
             sync_hidden,
+            ordered: OrderedRules::default(),
         }
+    }
+
+    /// Adds the pair's ordered rules ([`crate::ordered`]). Like the other patterns they only leave
+    /// paths out: a `!` among them keeps a path from the ordered rules after it, not from the rest.
+    pub fn with_ordered(mut self, rules: OrderedRules) -> PathFilter {
+        self.ordered = rules;
+        self
     }
 
     /// `true` keeps the entry. For a directory, `false` prunes its whole subtree.
@@ -219,6 +229,9 @@ impl PathFilter {
         if INTERNAL_SUFFIXES.iter().any(|s| name.ends_with(s)) {
             return Some(PairRule::Internal);
         }
+        if crate::syncthing::is_own_path(rel) {
+            return Some(PairRule::Syncthing);
+        }
         if !self.sync_hidden && rel.split('/').any(|part| part.starts_with('.')) {
             return Some(PairRule::Hidden);
         }
@@ -230,6 +243,9 @@ impl PathFilter {
                     .is_some_and(|rest| rest.starts_with('/'))
         }) {
             return Some(PairRule::ExcludedSubfolder(d.clone()));
+        }
+        if let Some(rule) = self.ordered.rejects(rel, is_dir) {
+            return Some(PairRule::Ordered(rule.to_owned()));
         }
         if let Some(g) = self.excludes.iter().find(|g| g.matches(rel, is_dir)) {
             return Some(PairRule::Exclude(g.pattern().to_owned()));
@@ -246,12 +262,16 @@ impl PathFilter {
 pub enum PairRule {
     /// Wasl's own partial and temporary files.
     Internal,
+    /// Syncthing's own files: its folder mark, rules, old versions and unfinished downloads.
+    Syncthing,
     /// The pair skips hidden files and folders (names starting with a dot).
     Hidden,
     /// A subfolder left out of the pair (selective sync), as the pair names it.
     ExcludedSubfolder(String),
     /// One of the pair's exclude patterns, as written.
     Exclude(String),
+    /// One of the pair's ordered rules, as written.
+    Ordered(String),
     /// The pair has include patterns and none matches this file.
     NotIncluded,
 }
@@ -260,6 +280,8 @@ impl std::fmt::Display for PairRule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PairRule::Internal => f.write_str("Wasl's own partial and temporary files are skipped"),
+            PairRule::Syncthing => f.write_str("Syncthing's own files are skipped"),
+            PairRule::Ordered(r) => write!(f, "the rule {r}"),
             PairRule::Hidden => f.write_str("hidden files and folders are skipped"),
             PairRule::ExcludedSubfolder(d) => write!(f, "the subfolder {d} is left out"),
             PairRule::Exclude(p) => write!(f, "the exclude pattern {p}"),

@@ -3,6 +3,7 @@
 
 use crate::i18n;
 use std::collections::HashSet;
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use wasl_proto::words::{self, Lang, Rendered, Values};
@@ -76,7 +77,8 @@ pub fn say(key: &str, values: &Values, raw: Option<&str>) -> Rendered {
             .unwrap_or_else(|p| p.into_inner())
             .insert(line.clone());
         if fresh {
-            eprintln!("{line}");
+            // Not `eprintln!`, which ends the program when nobody reads standard error.
+            let _ = writeln!(std::io::stderr(), "{line}");
         }
     })
 }
@@ -100,16 +102,26 @@ pub fn run_cause(
 ) -> Rendered {
     let values = Values::default().folder(folder);
     if status_partial {
+        if let Some(names) = words::names_clash(raw) {
+            return say("folder.names_clash", &values.file(names), Some(raw));
+        }
+        if let Some(n) = words::files_open_count(raw) {
+            return say("run.file_open", &values.count(n), Some(raw));
+        }
         return match words::partial_count(raw) {
             Some(n) => say("run.partial", &values.count(n), Some(raw)),
             None => say("run.partial_some", &values, Some(raw)),
         };
     }
-    let key = match kind {
+    let key = words::not_started_key(raw).unwrap_or(match kind {
         Some(kind) => words::classify(kind, raw),
         None => words::FALLBACK,
-    };
-    say(key, &values, Some(raw))
+    });
+    say(
+        key,
+        &wasl_proto::plan_words::failure_values(&values, Some(raw)),
+        Some(raw),
+    )
 }
 
 /// The words of an entry that takes no values (a status label).

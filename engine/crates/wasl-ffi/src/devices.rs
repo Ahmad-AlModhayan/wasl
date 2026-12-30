@@ -12,13 +12,15 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use wasl_devices::{
-    DeviceConfig, Devices, DevicesInfo, OfferInfo, PairSharing, Pairing, PairingStatus, ReachPolicy,
+    DEFAULT_PORT, DeviceConfig, DevicePort, Devices, DevicesInfo, OfferInfo, PairSharing, Pairing,
+    PairingStatus, ReachPolicy,
 };
 use wasl_engine::RunOutcome;
 use wasl_net::{IdentityError, KeyStore};
+use wasl_store::Pair;
 use zeroize::Zeroizing;
 
-use crate::{WaslEngine, WaslError, other};
+use crate::{PairRuleError, WaslEngine, WaslError, failed, other, pair_err, pair_rule_err, right_away};
 
 /// Why [`WaslDevices::connect_typed`] didn't connect.
 // A uniffi error enum can't box a record, and the refusal is returned once per tap.
@@ -29,9 +31,24 @@ pub enum ConnectError {
     /// say which, in the language asked for, with a stable key and the device in the values.
     #[error("{}", update.words.text)]
     NeedsUpdate { update: wasl_proto::DeviceNeedsUpdate },
+    /// The device's key was refused, and one of the two was reset since they were paired. For the
+    /// other device, `reset.device` is the old entry: offer to remove it
+    /// ([`WaslDevices::remove_device`]) and to pair again, and ask first.
+    #[error("{}", reset.words.text)]
+    WasReset { reset: wasl_proto::DeviceWasReset },
     /// Anything else (not found, not reachable, not one of the group's devices), in English.
     #[error("{detail}")]
     Failed { detail: String },
+}
+
+/// Why [`WaslDevices::invite_by`] made no code.
+// A uniffi error enum can't box a record, and the refusal is returned once per tap.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum InviteError {
+    /// The catalogue's entry (`pair.*`), in the language asked for.
+    #[error("{}", words.text)]
+    Refused { words: wasl_proto::Rendered },
 }
 
 /// Where the phone keeps its device key's 32-byte seed: wrapped by an Android Keystore key, so it
@@ -75,7 +92,7 @@ impl KeyStore for KeyStoreBridge {
 pub trait DeviceEvents: Send + Sync {
     /// Pairing or the device list changed: read [`WaslDevices::pairing_status`] / `info` again.
     fn changed(&self);
-    /// A device says `pair_id` changed there: sync it.
+    /// A device says `pair_id` changed there: sync it, as [`wasl_engine::Trigger::Instant`].
     fn pair_changed(&self, pair_id: String);
 }
 
@@ -85,9 +102,10 @@ pub struct DevicesInit {
     /// The app's private files folder (the group file lives here).
     pub data_dir: String,
     pub device_name: String,
-    /// The UDP port to listen on; 0 picks one.
+    /// The UDP port to listen on. 0: the usual one (`WaslDevices.port`), or with `bind_address` a
+    /// free one. A port saved with `WaslDevices.set_port` goes first.
     pub port: u16,
-    /// The address to listen on; `None` is every interface (tests use 127.0.0.1).
+    /// The address to listen on; `None` is every interface, IPv4 and IPv6 (tests use 127.0.0.1).
     pub bind_address: Option<String>,
     /// Announce and look for devices on the LAN (needs a multicast lock held by the app).
     pub discover: bool,
@@ -124,21 +142,38 @@ impl WaslDevices {
         let cfg = DeviceConfig {
             listen: match &init.bind_address {
                 Some(ip) => SocketAddr::new(ip.parse().map_err(other)?, init.port),
-                None => SocketAddr::from(([0, 0, 0, 0], init.port)),
+                // every address: the app's default. Tests set `bind_address`.
+                None => wasl_net::every_address(if init.port == 0 { DEFAULT_PORT } else { init.port }),
             },
             discover: init.discover,
+            nets: wasl_net::Nets::system(),
+            kind: wasl_proto::DeviceKind::Phone,
         };
-        let (devices, mut notified) = Devices::open(
-            std::path::Path::new(&init.data_dir),
-            &KeyStoreBridge(key_store),
-            engine.engine.store().clone(),
-            open,
-            &init.device_name,
-            &cfg,
-        )
+        // On a thread of its own: it may wait a moment for the port, and an app may open its
+        // devices from its main thread.
+        let store = engine.engine.store().clone();
+        let device_name = init.device_name.clone();
+        let data_dir = init.data_dir.clone();
+        let (devices, mut notified) = tokio::task::spawn_blocking(move || {
+            Devices::open(
+                std::path::Path::new(&data_dir),
+                &KeyStoreBridge(key_store),
+                store,
+                open,
+                &device_name,
+                &cfg,
+            )
+        })
+        .await
+        .map_err(other)?
         .map_err(other)?;
         // The phone's Drive call and device call take one lock per pair (wasl#20).
-        devices.set_pair_locks(engine.engine.pair_locks());
+        devices.work_with(&engine.engine);
+        let env = engine.env.clone();
+        devices.set_device_state(move || {
+            use wasl_engine::Environment as _;
+            env.device_state()
+        });
         // Arrivals and offers change on their own (docs/INTRODUCTIONS.md).
         // A device coming or going moves the statuses of the folders shared with it (issue #32).
         engine.set_devices(Some(devices.clone()));
@@ -150,11 +185,7 @@ impl WaslDevices {
             }
         }));
         let ev = events.clone();
-        let pairing = Arc::new(Pairing::new(
-            devices.clone(),
-            &init.device_name,
-            Arc::new(move || ev.changed()),
-        ));
+        let pairing = Arc::new(Pairing::new(devices.clone(), Arc::new(move || ev.changed())));
         let mut tasks = Vec::new();
         let ev = events.clone();
         tasks.push(tokio::spawn(async move {
@@ -212,10 +243,39 @@ impl WaslDevices {
         }
     }
 
+    /// The port this phone listens on, for the advanced settings.
+    pub fn port(&self, lang: wasl_proto::Lang) -> DevicePort {
+        let _rt = self.rt.enter();
+        self.devices.port(lang)
+    }
+
+    /// Saves the port to listen on (`None`: the usual one). It takes effect the next time the
+    /// phone's devices are opened.
+    pub fn set_port(&self, port: Option<u16>) -> Result<(), WaslError> {
+        let _rt = self.rt.enter();
+        self.devices.set_port(port).map_err(other)
+    }
+
     /// Opens a pairing code (shown as a QR) for a new device.
     pub fn invite(&self) -> Result<PairingStatus, WaslError> {
         let _rt = self.rt.enter();
-        self.pairing.invite().map_err(other)
+        self.pairing.invite().map_err(|e| other(e.to_string()))
+    }
+
+    /// [`WaslDevices::invite`] with a code that leads to this phone one chosen way. A way that
+    /// isn't there now (Tailscale is off, the address can't be one) is refused with the
+    /// catalogue's words in `lang`, before a code is made.
+    // A uniffi error enum can't box a record, and the refusal is returned once per tap.
+    #[allow(clippy::result_large_err)]
+    pub fn invite_by(
+        &self,
+        find_by: wasl_core::FindBy,
+        lang: wasl_proto::Lang,
+    ) -> Result<PairingStatus, InviteError> {
+        let _rt = self.rt.enter();
+        self.pairing
+            .invite_by(&find_by)
+            .map_err(|e| InviteError::Refused { words: e.words(lang) })
     }
 
     /// Joins the device whose code was scanned, or whose 8 characters were typed (any case, dash
@@ -256,6 +316,13 @@ impl WaslDevices {
         self.devices.set_budget(metered, on_battery);
     }
 
+    /// Looks for the devices that are not connected now. Call when the person opens the app: a
+    /// device that stays away is otherwise looked for less and less often.
+    pub fn look_for_devices(&self) {
+        let _rt = self.rt.enter();
+        self.devices.look_for_devices();
+    }
+
     /// Removes another device from the group.
     pub fn remove_device(&self, id: String) -> Result<(), WaslError> {
         let _rt = self.rt.enter();
@@ -274,20 +341,19 @@ impl WaslDevices {
             .await
             .map_err(other)?
             .collect();
-        let mut last = format!("Can't find {address}");
-        for a in addrs {
-            match self.devices.connect(a).await {
-                Ok(id) => return Ok(id.to_string()),
-                Err(e) => last = e.to_string(),
-            }
-        }
-        Err(WaslError::Network { detail: last })
+        let detail = match self.devices.connect_any(&addrs).await {
+            Some(Ok(id)) => return Ok(id.to_string()),
+            Some(Err(e)) => e.to_string(),
+            None => format!("Can't find {address}"),
+        };
+        Err(WaslError::Network { detail })
     }
 
     /// [`WaslDevices::connect`] with its reasons typed: a device that can't be connected because
     /// one of the two needs an update (the two share no protocol version) is
     /// [`ConnectError::NeedsUpdate`], with the device's ID and name, which side is behind, and
-    /// the words for a person in `lang` (the same words as the desktop's). Any other failure is
+    /// the words for a person in `lang` (the same words as the desktop's). One refused because it
+    /// or this device was reset is [`ConnectError::WasReset`]. Any other failure is
     /// [`ConnectError::Failed`]. Added beside `connect` so existing app code keeps working.
     // A uniffi error enum can't box a record, and the reason is returned once per tap.
     #[allow(clippy::result_large_err)]
@@ -302,24 +368,32 @@ impl WaslDevices {
                 detail: e.to_string(),
             })?
             .collect();
-        let mut last = format!("Can't find {address}");
-        let mut needs_update = None;
-        for a in addrs {
-            match self.devices.connect(a).await {
-                Ok(id) => return Ok(id.to_string()),
-                // A device that is there but too old says more than a later address that wasn't
-                // reachable.
-                Err(wasl_devices::ConnectError::NeedsUpdate(n)) => needs_update = Some(n),
-                Err(e) if needs_update.is_none() => last = e.to_string(),
-                Err(_) => {}
-            }
-        }
-        Err(match needs_update {
-            Some(n) => ConnectError::NeedsUpdate {
+        match self.devices.connect_any(&addrs).await {
+            Some(Ok(id)) => Ok(id.to_string()),
+            Some(Err(wasl_devices::ConnectError::NeedsUpdate(n))) => Err(ConnectError::NeedsUpdate {
                 update: n.in_lang(lang),
-            },
-            None => ConnectError::Failed { detail: last },
-        })
+            }),
+            Some(Err(wasl_devices::ConnectError::WasReset(r))) => Err(ConnectError::WasReset {
+                reset: r.in_lang(lang),
+            }),
+            Some(Err(wasl_devices::ConnectError::Removed(_))) => Err(ConnectError::Failed {
+                detail: wasl_proto::words::render(
+                    "pair.device_removed",
+                    &wasl_proto::words::Values::default(),
+                    lang,
+                    None,
+                    &[],
+                    &mut |_| {},
+                )
+                .text,
+            }),
+            Some(Err(e)) => Err(ConnectError::Failed {
+                detail: e.to_string(),
+            }),
+            None => Err(ConnectError::Failed {
+                detail: format!("Can't find {address}"),
+            }),
+        }
     }
 
     /// Shares a pair with the group under a new code, or under `code` from another device;
@@ -328,22 +402,7 @@ impl WaslDevices {
         let _rt = self.rt.enter();
         let store = self.engine.engine.store().clone();
         let s = store.lock();
-        let pair = s.get_pair(&pair_id)?.ok_or_else(|| WaslError::NotFound {
-            detail: format!("No pair {pair_id}"),
-        })?;
-        let existing = s.share_id(&pair_id)?;
-        let share = match (code, existing) {
-            (Some(c), _) => wasl_net::ShareId::from_hex(c.trim()).ok_or_else(|| other("Not a share code"))?,
-            (None, Some(old)) => {
-                wasl_net::ShareId::from_hex(&old).ok_or_else(|| other("This pair's share code is damaged"))?
-            }
-            (None, None) => wasl_net::ShareId::random(),
-        };
-        if let Some(other_pair) = s.pair_for_share(&share.to_hex())?
-            && other_pair != pair_id
-        {
-            return Err(other("Another pair on this phone already uses that share code."));
-        }
+        let (share, pair) = share_to_use(&s, &pair_id, code)?;
         s.set_share_id(&pair_id, &share.to_hex())?;
         if pair.route == wasl_core::Route::Drive {
             let route = if pair.drive_folder_id.is_some() {
@@ -408,6 +467,32 @@ impl WaslDevices {
             .map_err(other)
     }
 
+    /// Shares a pair and says with whom, like `share_pair` and then `share_with` but in one step:
+    /// a device that isn't chosen never sees it, and the connected devices are told at once.
+    /// `code` is as for `share_pair`; without it a pair shared already keeps its code and only its
+    /// devices change. With `all_devices` false and no
+    /// `devices` it is shared, with no device yet. Returns the code.
+    pub fn share_pair_with(
+        &self,
+        pair_id: String,
+        code: Option<String>,
+        all_devices: bool,
+        devices: Vec<String>,
+    ) -> Result<String, WaslError> {
+        let _rt = self.rt.enter();
+        let ids = devices
+            .iter()
+            .map(|d| wasl_net::DeviceId::parse(d).map_err(other))
+            .collect::<Result<Vec<_>, _>>()?;
+        let given = code.is_some();
+        let (share, _) = share_to_use(&self.engine.engine.store().lock(), &pair_id, code)?;
+        let share = self
+            .devices
+            .share_pair_with(&pair_id, given.then_some(share), all_devices, &ids)
+            .map_err(other)?;
+        Ok(share.to_hex())
+    }
+
     /// The folders the group's devices offer this phone (§3.3), each sender apart.
     pub fn offers(&self) -> Vec<OfferInfo> {
         let _rt = self.rt.enter();
@@ -421,39 +506,74 @@ impl WaslDevices {
         self.devices.decline_offer(&share, from).map_err(other)
     }
 
-    /// Accepts `from`'s offer of `share` for the pair `pair_id`, which the app has just made the
-    /// way it adds any pair (held for its first-sync preview), in place of `share_pair`: the pair
-    /// is shared under the offered share with the offering device only, never with "all my
-    /// devices" (docs/INTRODUCTIONS.md §3.3), and the offer is marked accepted. A Drive pair also
-    /// syncs with devices from then on, as `share_pair` makes it: the phone has no devices-only
-    /// pairs yet, so its pairs always have a Drive folder (E2E 2026-10, G4).
-    pub fn accept_offer(&self, pair_id: String, share: String, from: String) -> Result<(), WaslError> {
+    /// Accepts `from`'s offer of `share` on the folder `wanted` names, the same call and the same
+    /// rules as the desktop (`wasl_pairs::Pairs::accept_offer`). A pair already on that folder
+    /// joins the offer, keeping its own options; otherwise `wanted` is recorded as a new pair that
+    /// syncs with devices, and with Drive too when it names an account and a Drive folder. An empty
+    /// name takes the offered one, and a folder given by its path is made if missing. The pair is
+    /// shared with the offering device only and held for its preview. Returns the pair as recorded.
+    /// A refusal is typed and worded in `lang`.
+    // A uniffi error enum can't box a record, and the refusal is returned once per tap.
+    #[allow(clippy::result_large_err)]
+    pub fn accept_offer_as(
+        &self,
+        share: String,
+        from: String,
+        wanted: Pair,
+        lang: wasl_proto::Lang,
+    ) -> Result<Pair, PairRuleError> {
         let _rt = self.rt.enter();
-        let from = wasl_net::DeviceId::parse(&from).map_err(other)?;
-        let store = self.engine.engine.store().clone();
-        let pair = store
-            .lock()
-            .get_pair(&pair_id)?
-            .ok_or_else(|| WaslError::NotFound {
-                detail: format!("No pair {pair_id}"),
-            })?;
-        // The route changes in the same transaction as the share and the offer: a failure leaves
-        // nothing half accepted (review of #28).
-        let route = (pair.route == wasl_core::Route::Drive).then(|| {
-            if pair.drive_folder_id.is_some() {
-                wasl_core::Route::DriveAndDevices
-            } else {
-                wasl_core::Route::Devices
-            }
-        });
-        self.devices
-            .accept_offer(&pair_id, &share, from, route)
-            .map_err(other)?;
-        Ok(())
+        let (share, from) = offer_ids(&share, &from).map_err(failed)?;
+        let accepted = right_away(self.engine.pairs.accept_offer(
+            &self.engine.engine,
+            &self.devices,
+            share,
+            from,
+            wanted,
+        ))
+        .map_err(failed)?
+        .map_err(|e| pair_rule_err(e, lang));
+        self.engine.touched();
+        accepted
     }
 
-    /// Syncs a pair with the connected devices (its Drive part runs through `WaslEngine::sync`).
+    /// Accepts `from`'s offer of `share` for the pair `pair_id`, which the app made first. Kept for
+    /// apps that don't call [`WaslDevices::accept_offer_as`] yet; the rules are the same.
+    pub fn accept_offer(&self, pair_id: String, share: String, from: String) -> Result<(), WaslError> {
+        let _rt = self.rt.enter();
+        let (share, from) = offer_ids(&share, &from)?;
+        if self.engine.engine.store().lock().get_pair(&pair_id)?.is_none() {
+            return Err(WaslError::NotFound {
+                detail: format!("No pair {pair_id}"),
+            });
+        }
+        let joined = self
+            .engine
+            .pairs
+            .join_offer(&self.engine.engine, &self.devices, share, from, &pair_id)
+            .map(|_| ())
+            .map_err(pair_err);
+        self.engine.touched();
+        joined
+    }
+
+    /// Syncs a pair with the connected devices only, because the person asked, and looks for the
+    /// devices that are away. Only for the person's own "Sync now": it goes on whatever the folder's
+    /// conditions say. Anything else calls [`WaslDevices::sync_pair_as`].
     pub async fn sync_pair(&self, pair_id: String) -> Result<RunOutcome, WaslError> {
+        self.sync_pair_as(pair_id, wasl_engine::Trigger::Manual).await
+    }
+
+    /// Syncs a pair with the connected devices only, and says what started it: after
+    /// [`DeviceEvents::pair_changed`], a change here or a device that appeared it is
+    /// `Trigger::Instant`, and by the folder's interval `Trigger::Schedule`. Those wait for the
+    /// folder's conditions (only on Wi-Fi, charging): the outcome is then skipped, with its
+    /// `blocker`. So does one of a paused folder. `WaslEngine::run_pair` runs the pair's whole route.
+    pub async fn sync_pair_as(
+        &self,
+        pair_id: String,
+        trigger: wasl_engine::Trigger,
+    ) -> Result<RunOutcome, WaslError> {
         let pair = self
             .engine
             .engine
@@ -463,7 +583,11 @@ impl WaslDevices {
             .ok_or_else(|| WaslError::NotFound {
                 detail: format!("No pair {pair_id}"),
             })?;
-        Ok(self.devices.sync_pair(&pair, wasl_engine::Trigger::Manual).await)
+        Ok(self
+            .engine
+            .pairs
+            .run_devices_part(&self.devices, &pair, trigger)
+            .await)
     }
 
     /// Stops taking part (named apart from Kotlin's `close`, which frees the object): closes the endpoint, discovery and the background work.
@@ -477,4 +601,37 @@ impl WaslDevices {
         self.engine.set_devices(None);
         self.engine.poke_status();
     }
+}
+
+fn offer_ids(share: &str, from: &str) -> Result<(wasl_net::ShareId, wasl_net::DeviceId), WaslError> {
+    Ok((
+        wasl_net::ShareId::from_hex(share.trim()).ok_or_else(|| other("Not a share code"))?,
+        wasl_net::DeviceId::parse(from).map_err(other)?,
+    ))
+}
+
+/// The code to share a pair as: `code` when given, else the one it has, else a new one. Refused when
+/// it is no code or another pair here uses it. And the pair.
+fn share_to_use(
+    s: &wasl_store::Store,
+    pair_id: &str,
+    code: Option<String>,
+) -> Result<(wasl_net::ShareId, wasl_store::Pair), WaslError> {
+    let pair = s.get_pair(pair_id)?.ok_or_else(|| WaslError::NotFound {
+        detail: format!("No pair {pair_id}"),
+    })?;
+    let existing = s.share_id(pair_id)?;
+    let share = match (code, existing) {
+        (Some(c), _) => wasl_net::ShareId::from_hex(c.trim()).ok_or_else(|| other("Not a share code"))?,
+        (None, Some(old)) => {
+            wasl_net::ShareId::from_hex(&old).ok_or_else(|| other("This pair's share code is damaged"))?
+        }
+        (None, None) => wasl_net::ShareId::random(),
+    };
+    if let Some(other_pair) = s.pair_for_share(&share.to_hex())?
+        && other_pair != pair_id
+    {
+        return Err(other("Another pair on this phone already uses that share code."));
+    }
+    Ok((share, pair))
 }

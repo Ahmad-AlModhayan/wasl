@@ -102,7 +102,7 @@ pub(crate) enum Opening {
 }
 
 /// The token: 32 random bytes, base64.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Token(Vec<u8>);
 
 impl std::fmt::Debug for Token {

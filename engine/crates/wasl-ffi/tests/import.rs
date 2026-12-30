@@ -90,6 +90,7 @@ fn run(id: &str, status: RunStatus, started: i64) -> ImportedRun {
             error_kind: None,
             started_at: started,
             ended_at: (status != RunStatus::Running).then_some(started + 1000),
+            words: None,
         },
         events: vec![RunEvent {
             at: started + 10,
@@ -99,6 +100,9 @@ fn run(id: &str, status: RunStatus, started: i64) -> ImportedRun {
             message: "Uploaded".into(),
             detail: None,
             bytes: 3,
+            words: None,
+            from_device: None,
+            moved_from: None,
         }],
     }
 }
@@ -115,6 +119,8 @@ fn conflict(id: &str, resolved: bool) -> ConflictRecord {
         message: "Changed on both sides".into(),
         resolved,
         resolved_at: None,
+        between_devices: false,
+        other_device: None,
     }
 }
 
@@ -232,20 +238,52 @@ async fn an_imported_bin_file_restores_to_its_folder() {
     std::fs::create_dir_all(&root).unwrap();
     let e = engine(dir.path());
     e.create_pair(pair(&root)).unwrap();
-    let exported = dir.path().join("x");
-    std::fs::write(&exported, "older").unwrap();
-    e.import_bin_entry(
-        bin("t1", BinSide::Local, "dir/old.txt"),
-        Some(exported.to_string_lossy().into_owned()),
-    )
-    .unwrap();
+    // The second has a name of the greatest length a disk takes.
+    for (id, key) in [
+        ("t1", "dir/old.txt".to_owned()),
+        ("t2", format!("dir/{}.txt", "a".repeat(251))),
+    ] {
+        let exported = dir.path().join("x");
+        std::fs::write(&exported, "older").unwrap();
+        e.import_bin_entry(
+            bin(id, BinSide::Local, &key),
+            Some(exported.to_string_lossy().into_owned()),
+        )
+        .unwrap();
 
-    let r = e.restore_bin_entries(vec!["t1".into()]).await.unwrap();
-    assert_eq!(1, r.restored.len(), "{:?}", r.failed);
-    assert_eq!(
-        "older",
-        std::fs::read_to_string(root.join("dir/old.txt")).unwrap()
-    );
+        let r = e.restore_bin_entries(vec![id.into()]).await.unwrap();
+        assert_eq!(1, r.restored.len(), "{:?}", r.failed);
+        assert_eq!("older", std::fs::read_to_string(root.join(&key)).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn the_bin_empties_only_of_what_was_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Notes");
+    std::fs::create_dir_all(&root).unwrap();
+    let e = engine(dir.path());
+    e.create_pair(pair(&root)).unwrap();
+    for id in ["t1", "t2"] {
+        let exported = dir.path().join("x");
+        std::fs::write(&exported, "older").unwrap();
+        let from = Some(exported.to_string_lossy().into_owned());
+        e.import_bin_entry(bin(id, BinSide::Local, &format!("{id}.txt")), from)
+            .unwrap();
+    }
+    let ids: Vec<String> = e
+        .bin_entries(None)
+        .unwrap()
+        .into_iter()
+        .map(|b| b.entry.id)
+        .collect();
+    // One is new since, whether the count gives it away or not.
+    for shown in [vec![ids[0].clone()], vec![ids[0].clone(), "gone".into()]] {
+        assert_eq!(None, e.empty_bin_shown(shown).await.unwrap());
+        assert_eq!(2, e.bin_entries(None).unwrap().len());
+    }
+    assert_eq!(Some(2), e.empty_bin_shown(ids).await.unwrap());
+    assert!(e.bin_entries(None).unwrap().is_empty());
 }
 
 #[test]

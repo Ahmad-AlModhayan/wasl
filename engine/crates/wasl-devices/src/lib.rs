@@ -8,19 +8,24 @@
 #[cfg(feature = "ffi")]
 uniffi::setup_scaffolding!();
 
+mod addresses;
 pub mod board;
 pub mod devices;
+mod dial_log;
+mod discovery;
 pub mod pairing;
 pub mod reach;
+mod rounds;
 pub mod status;
 
 pub use board::BoardTiming;
 pub use devices::{
-    ConnectError, DeviceConfig, Devices, MAX_OFFERS_KEPT, MAX_OFFERS_PER_DEVICE, NO_LONGER_OFFERED, NO_PEER,
-    NOT_IN_GROUP, NOT_SHARED, OpenFolder, clean_name,
+    ConnectError, DEFAULT_PORT, DeviceConfig, Devices, MAX_OFFERS_KEPT, MAX_OFFERS_PER_DEVICE, NAME_SETTING,
+    NO_LONGER_OFFERED, NO_PEER, NOT_IN_GROUP, NOT_SHARED, OpenFolder, clean_name,
 };
-pub use pairing::Pairing;
+pub use pairing::{NotInvited, Pairing};
 pub use reach::{DriveRendezvous, ReachPolicy, ReachTiming};
 pub use status::{
-    DeviceInfo, DevicesInfo, LinkPath, OfferInfo, OfferStatus, PairSharing, PairingStage, PairingStatus,
+    DeviceInfo, DeviceKind, DevicePort, DevicesInfo, LinkPath, OfferInfo, OfferStatus, PairSharing,
+    PairingStage, PairingStatus,
 };

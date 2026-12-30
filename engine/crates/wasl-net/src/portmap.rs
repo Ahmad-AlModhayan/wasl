@@ -128,6 +128,7 @@ pub fn pcp_map_request(
     out[42..44].copy_from_slice(&suggested.to_be_bytes());
     // No preferred external address: the all-zero address of the client's family.
     let any = match client {
+        // every address: what a request says; nothing is opened.
         IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     };
@@ -233,6 +234,7 @@ pub fn decode_natpmp(bytes: &[u8]) -> Result<NatPmpResponse, PortmapError> {
                 return Ok(NatPmpResponse::External {
                     result,
                     epoch,
+                    // every address: what a request says; nothing is opened.
                     ip: Ipv4Addr::UNSPECIFIED,
                 });
             }
@@ -374,12 +376,7 @@ async fn request(
 }
 
 async fn connect(gateway: SocketAddr) -> Result<UdpSocket, PortmapError> {
-    let any: SocketAddr = if gateway.is_ipv4() {
-        (Ipv4Addr::UNSPECIFIED, 0).into()
-    } else {
-        (Ipv6Addr::UNSPECIFIED, 0).into()
-    };
-    let socket = UdpSocket::bind(any).await?;
+    let socket = UdpSocket::bind(crate::nets::from_any_port(gateway.ip())).await?;
     // Connected: the OS drops datagrams from any other address, and local_addr() is the address
     // the gateway sees.
     socket.connect(gateway).await?;
@@ -664,9 +661,12 @@ mod tests {
         (addr, seen)
     }
 
-    fn quick() -> PortmapConfig {
+    /// For a gateway that answers. The first wait is long, so that a busy computer which holds an
+    /// answer back doesn't get the request sent (and counted) twice. An answer is taken as soon
+    /// as it arrives, and the tests of silence have their own short waits.
+    fn answered() -> PortmapConfig {
         PortmapConfig {
-            rto: Duration::from_millis(50),
+            rto: Duration::from_secs(5),
             sends: 3,
             ..PortmapConfig::default()
         }
@@ -675,14 +675,14 @@ mod tests {
     #[tokio::test]
     async fn pcp_map_renew_unmap() {
         let (gateway, seen) = fake_gateway(true, None).await;
-        let m = map_udp(gateway, 4433, &quick()).await.unwrap();
+        let m = map_udp(gateway, 4433, &answered()).await.unwrap();
         assert_eq!(m.protocol, Protocol::Pcp);
         assert_eq!(m.external, "198.51.100.7:40000".parse().unwrap());
         assert_eq!(m.lifetime, Duration::from_secs(600));
         assert!(m.renew_at() < m.expires_at());
-        let renewed = renew(&m, &quick()).await.unwrap();
+        let renewed = renew(&m, &answered()).await.unwrap();
         assert_eq!(renewed.external, m.external);
-        unmap(&m, &quick()).await.unwrap();
+        unmap(&m, &answered()).await.unwrap();
         let seen = seen.lock().unwrap();
         assert_eq!(seen.pcp.len(), 3);
         assert!(seen.natpmp.is_empty());
@@ -695,10 +695,10 @@ mod tests {
     #[tokio::test]
     async fn natpmp_only_gateway_falls_back() {
         let (gateway, seen) = fake_gateway(false, None).await;
-        let m = map_udp(gateway, 4433, &quick()).await.unwrap();
+        let m = map_udp(gateway, 4433, &answered()).await.unwrap();
         assert_eq!(m.protocol, Protocol::NatPmp);
         assert_eq!(m.external, "198.51.100.7:40000".parse().unwrap());
-        unmap(&m, &quick()).await.unwrap();
+        unmap(&m, &answered()).await.unwrap();
         let seen = seen.lock().unwrap();
         assert_eq!(seen.pcp.len(), 1, "one PCP try, answered with version 0");
         assert_eq!(seen.natpmp.len(), 3, "external address, map, delete");
@@ -709,7 +709,7 @@ mod tests {
     async fn a_refusal_is_reported() {
         let (gateway, _) = fake_gateway(true, Some(2)).await;
         assert!(matches!(
-            map_udp(gateway, 4433, &quick()).await,
+            map_udp(gateway, 4433, &answered()).await,
             Err(PortmapError::Refused(2))
         ));
     }

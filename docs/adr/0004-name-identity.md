@@ -8,7 +8,7 @@ The engine compared names as exact strings, but the places a pair lives do not a
 name is:
 
 - Windows (NTFS), macOS (APFS) and Android's shared storage fold case: `Foo.txt` and `foo.txt` are
-  one file there. APFS also folds Unicode normalisation: `أحمد` written with U+0623 (NFC) or with
+  one file there. APFS also folds Unicode normalisation: `أخبار` written with U+0623 (NFC) or with
   U+0627 U+0654 (NFD, as macOS and HFS+ often hand names over) is one file.
 - Drive and Linux fold neither, so both spellings can sit side by side.
 - The Drive listing already folded case when it looked for duplicates, but nothing else did, and
@@ -42,7 +42,10 @@ holds at most one item per name key in a folder.
    case-sensitive device. Every key with that name, and everything under it, stays out of the
    plan on both sides and is named in the run's notes until one of them is renamed. Nothing is
    merged, binned or trashed (SRS FR-C7). Two items with exactly the same name in one Drive folder
-   keep the older rule: the newest syncs, the others are reported.
+   keep the older rule: the newest syncs, the others are reported. The exception is a folder with a
+   synced file that isn't in the listed one, in a pair that deletes: the file may be in the folder
+   left out, so the name waits like a clash until one of the two is renamed or gone. A synced file
+   moved into a waiting name, on either side, waits with it.
 3. **A rename made on the device stays a rename**: the old name synced and gone here, the new name
    only here. When Drive's copy is as synced, or gone, it syncs as an upload of the new name and
    the removal of the old one, like any rename made on the device; other devices then follow it by
@@ -64,11 +67,25 @@ for now) never renames in place; the device keeps its spelling under Drive's key
 - Lower casing is Unicode's default lower case, not the exact tables of NTFS or APFS. The rare
   names those tables fold differently (some Turkish, Greek and Georgian letters) may still meet as
   two names on one device.
-- Device-to-device sync applies the rule in every pull (`wasl-engine::devices`, #173): a file
-  the peer renamed to another spelling of the same name in one folder is renamed in place here;
-  a name held twice (on this device, in what the peer sent, or one spelling on each side that
+- Device-to-device sync applies the rule in every pull (`wasl-engine::devices`, #173): a file or
+  folder the peer renamed to another spelling of the same name in one folder is renamed in place
+  here, with everything in it. What was changed or made in it here moves along as a new version
+  under the new name; if the peer has another content there, that is an ordinary conflict, so one
+  of the two stays as a conflict copy. The peer's version does not say whether it only renamed the
+  file, so the copy can be the file as it was before the edit. The device that made the rename
+  waits for the other one to follow and reports no clash meanwhile. If something in the folder
+  cannot be moved yet (it changed since the scan, or is open), the whole folder waits for the next
+  pull. Names already changed inside it are changed back. What a rename moves is noted down first, so
+  after a stop none of it is taken for a file made here. A file the peer also moved out of the folder is copied to its new place and deleted from the
+  old one in the same pull. If that pull is cut off in between, or the new place is taken, the file
+  stays at the old place too, on every device: when it is not certain that somebody deleted a text,
+  a rename is a copy. A folder that cannot tell whether two spellings are one item reports the two names instead,
+  and its files stay. A device on a version before this rule reports a clash on what was changed in
+  the folder, and the device that renamed waits, until one of the names is changed or both are
+  updated. A folder on one device and a file of
+  that name in another spelling on the other are no rename: if the folder still holds something of its own,
+  both names are reported. A name held twice (on this device, in what the peer sent, or one spelling on each side that
   is not such a rename) is a clash, and every key with that name, and everything under it, stays
-  out of the pull and is named in the run's message until one is renamed. A folder renamed that
-  way still waits (#190).
+  out of the pull and is named in the run's message until one is renamed.
 - Reversing this means a migration: baselines written under Drive's spelling with a different
   local name would need to be re-read.

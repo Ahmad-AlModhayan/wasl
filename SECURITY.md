@@ -29,6 +29,15 @@ fork and publish them with the advisory.
 | Earlier releases | no |
 | `main` | fixes land here first |
 
+## Known limits
+
+- **Windows PCs with more than one user.** The `wasl` command and the app reach `wasld` over a named pipe that only
+  you and Windows itself (SYSTEM) can open. Windows lets any user of the PC create a pipe under a name nobody uses yet,
+  and the name can be worked out. Another user who does that before your `wasld` starts keeps it from starting. They
+  cannot read your files or give Wasl orders: both ends of the pipe first prove that they know a token only you can
+  read. `wasld` then stops with a message that names the pipe. Close the other program or sign that user out, and start
+  `wasld` again.
+
 ## What is and is not a secret in this repository
 
 The repository holds no signing keys, refresh tokens or service accounts. The Google OAuth client for the desktop

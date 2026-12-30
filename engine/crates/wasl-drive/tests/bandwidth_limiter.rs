@@ -1,7 +1,7 @@
 //! Port of `BandwidthLimiterTest.kt`. Transfers ask the limiter for up to 256 KB at a time. A limit
 //! below that (a restored backup can carry any value) must slow transfers down, never stop them.
 //!
-//! Each test uses its own limiter instead of the global one, so tests cannot interfere. The async
+//! Each test uses its own limiter, so tests cannot interfere. The async
 //! tests run on paused tokio time; the blocking variant necessarily sleeps for real (about 1 s).
 
 use std::sync::mpsc;
@@ -69,4 +69,39 @@ async fn unlimited_never_waits() {
         limiter.acquire(CHUNK).await;
     }
     assert_eq!(Duration::ZERO, start.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_rate_reaches_those_already_waiting() {
+    let limiter = BandwidthLimiter::new();
+    limiter.set_bytes_per_second(1024);
+    let l = limiter.clone();
+    let waiting = tokio::spawn(async move { l.acquire(10 << 20).await });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!waiting.is_finished(), "10 MB at 1 KB/s takes hours");
+    limiter.set_bytes_per_second(0);
+    timeout(Duration::from_secs(1), waiting)
+        .await
+        .expect("the limit was lifted")
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_large_request_is_not_passed_over_by_small_ones() {
+    let limiter = BandwidthLimiter::new();
+    limiter.set_bytes_per_second(512 * 1024);
+    let l = limiter.clone();
+    let small = tokio::spawn(async move {
+        loop {
+            l.acquire(16 * 1024).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Taking turns, 1 MB gets about half of the rate: 4 seconds.
+    let took = Instant::now();
+    timeout(Duration::from_secs(30), limiter.acquire(1 << 20))
+        .await
+        .expect("the large request is served");
+    small.abort();
+    assert!(took.elapsed() >= Duration::from_secs(1), "{:?}", took.elapsed());
 }

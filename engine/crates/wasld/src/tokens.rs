@@ -13,7 +13,13 @@ use wasl_store::SharedStore;
 
 /// Where refresh tokens are kept. The keychain in the app, a map in tests.
 pub trait Secrets: Send + Sync {
+    /// The secret; `None` also when the store can't be read this time.
     fn get(&self, account: &str) -> Option<String>;
+    /// [`Secrets::get`] that tells the two apart: `Ok(None)` when there is no usable entry, an
+    /// error when the store failed and a later read may work.
+    fn read(&self, account: &str) -> Result<Option<String>, String> {
+        Ok(self.get(account))
+    }
     fn set(&self, account: &str, secret: &str) -> Result<(), String>;
     fn remove(&self, account: &str);
 }
@@ -31,12 +37,24 @@ impl Keychain {
     }
 }
 
+/// What a read of the keychain came to. The service failing or being locked passes; an entry that
+/// is missing or damaged doesn't.
+fn told_apart(read: keyring::Result<String>) -> Result<Option<String>, String> {
+    match read {
+        Ok(secret) => Ok(Some(secret)),
+        Err(e @ (keyring::Error::PlatformFailure(_) | keyring::Error::NoStorageAccess(_))) => {
+            Err(e.to_string())
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 impl Secrets for Keychain {
     fn get(&self, account: &str) -> Option<String> {
-        keyring::Entry::new(&self.service, account)
-            .ok()?
-            .get_password()
-            .ok()
+        self.read(account).ok().flatten()
+    }
+    fn read(&self, account: &str) -> Result<Option<String>, String> {
+        told_apart(keyring::Entry::new(&self.service, account).and_then(|e| e.get_password()))
     }
     fn set(&self, account: &str, secret: &str) -> Result<(), String> {
         keyring::Entry::new(&self.service, account)
@@ -76,6 +94,9 @@ impl HomeSecrets {
 impl Secrets for HomeSecrets {
     fn get(&self, account: &str) -> Option<String> {
         self.inner.get(&self.key(account))
+    }
+    fn read(&self, account: &str) -> Result<Option<String>, String> {
+        self.inner.read(&self.key(account))
     }
     fn set(&self, account: &str, secret: &str) -> Result<(), String> {
         self.inner.set(&self.key(account), secret)
@@ -175,6 +196,8 @@ pub struct DesktopTokens {
     cache: tokio::sync::Mutex<HashMap<String, Cached>>,
     /// Per account: refreshes Google failed on its side in a row, and when the first of them was.
     unavailable: Mutex<HashMap<String, (u32, Instant)>>,
+    /// The same for reads of the keychain that failed.
+    keychain_failed: Mutex<HashMap<String, (u32, Instant)>>,
 }
 
 /// Google-side refresh failures in a row before the account asks to be signed in again: about
@@ -182,6 +205,9 @@ pub struct DesktopTokens {
 const UNAVAILABLE_TRIES: u32 = 18;
 /// How long Google-side refresh failures may last before the account asks to be signed in again.
 const UNAVAILABLE_FOR: Duration = Duration::from_secs(3600);
+/// How long the keychain fails at least, in as many tries as [`UNAVAILABLE_TRIES`], before the account
+/// asks to be signed in again: many transfers that try at the same moment are one failure (#68).
+const KEYCHAIN_FAILS_FOR: Duration = Duration::from_secs(120);
 /// The account's problem once Google's failures last (#52).
 const KEEPS_FAILING: &str =
     "Google's sign-in service keeps failing for this account. Sign in to this Google account again.";
@@ -198,6 +224,7 @@ impl DesktopTokens {
             http: token_client(),
             cache: tokio::sync::Mutex::new(HashMap::new()),
             unavailable: Mutex::new(HashMap::new()),
+            keychain_failed: Mutex::new(HashMap::new()),
         }
     }
 
@@ -239,6 +266,30 @@ impl DesktopTokens {
     fn unavailable_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (u32, Instant)>> {
         self.unavailable.lock().unwrap_or_else(|p| p.into_inner())
     }
+
+    fn keychain_failed_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (u32, Instant)>> {
+        self.keychain_failed.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The saved sign-in. `None`: there is none to use, or the keychain has kept failing for so long
+    /// that signing in again is worth asking for. A failure before that is a passing error.
+    fn saved_sign_in(&self, account: &str) -> Result<Option<String>, DriveError> {
+        match self.secrets.read(account) {
+            Ok(saved) => {
+                self.keychain_failed_lock().remove(account);
+                Ok(saved)
+            }
+            Err(why) => {
+                let mut seen = self.keychain_failed_lock();
+                let (tries, since) = seen.entry(account.into()).or_insert((0, Instant::now()));
+                *tries += 1;
+                if *tries >= UNAVAILABLE_TRIES && since.elapsed() >= KEYCHAIN_FAILS_FOR {
+                    return Ok(None);
+                }
+                Err(DriveError::KeychainUnavailable(why))
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -249,9 +300,9 @@ impl TokenProvider for DesktopTokens {
         {
             return Ok(c.token.clone());
         }
-        let Some(refresh) = self.secrets.get(account) else {
+        let Some(refresh) = self.saved_sign_in(account)? else {
             // Nothing saved on this device to refresh from (the keychain entry is gone, or the
-            // keychain won't give it up): typed, so the words say so and not "Google refused".
+            // keychain keeps failing): typed, so the words say so and not "Google refused".
             let msg = "Sign in to this Google account again.".to_owned();
             let _ = self
                 .store
@@ -332,13 +383,31 @@ fn token_client() -> reqwest::Client {
 
 /// Keychain entry holding the device key's seed (hex).
 const KEY_ACCOUNT: &str = "device-key";
+/// How often a failing keychain is asked for the device key, and the pause in between: about a second.
+const KEY_READS: u32 = 5;
+const KEY_READ_PAUSE: Duration = Duration::from_millis(250);
 
 /// The device key's seed in the OS keychain.
 pub struct KeychainKeyStore(pub Arc<dyn Secrets>);
 
 impl wasl_net::KeyStore for KeychainKeyStore {
     fn load(&self) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, wasl_net::IdentityError> {
-        let Some(hex) = self.0.get(KEY_ACCOUNT).map(zeroize::Zeroizing::new) else {
+        // "No key" makes a new one, and the other devices know this one by the old: a keychain that
+        // fails is asked again for a moment, and then it is an error.
+        let mut tries = 0;
+        let stored = loop {
+            tries += 1;
+            match self.0.read(KEY_ACCOUNT) {
+                Ok(stored) => break stored,
+                Err(_) if tries < KEY_READS => std::thread::sleep(KEY_READ_PAUSE),
+                Err(why) => {
+                    return Err(wasl_net::IdentityError::KeyStore(format!(
+                        "The system keychain couldn't be read: {why}"
+                    )));
+                }
+            }
+        };
+        let Some(hex) = stored.map(zeroize::Zeroizing::new) else {
             return Ok(None);
         };
         let mut seed = zeroize::Zeroizing::new([0u8; 32]);
@@ -497,6 +566,123 @@ mod tests {
         assert_eq!("fresh", t.access_token(ME).await.unwrap());
         assert_eq!(None, t.store.lock().account_sign_in_cause(ME).unwrap());
         assert_eq!(None, t.store.lock().account_auth_error(ME).unwrap());
+    }
+
+    /// A keychain whose reads fail `failing` times before they work again.
+    #[derive(Default)]
+    struct Failing {
+        inner: MemorySecrets,
+        failing: std::sync::atomic::AtomicU32,
+        saved: std::sync::atomic::AtomicU32,
+    }
+
+    impl Secrets for Failing {
+        fn get(&self, account: &str) -> Option<String> {
+            self.read(account).ok().flatten()
+        }
+        fn read(&self, account: &str) -> Result<Option<String>, String> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let left = self.failing.load(SeqCst);
+            if left > 0 {
+                self.failing.store(left - 1, SeqCst);
+                return Err("the keychain service is restarting".into());
+            }
+            Ok(self.inner.get(account))
+        }
+        fn set(&self, account: &str, secret: &str) -> Result<(), String> {
+            self.saved.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.set(account, secret)
+        }
+        fn remove(&self, account: &str) {
+            self.inner.remove(account)
+        }
+    }
+
+    /// #68: a keychain that fails this time is not one without the sign-in. It is tried again like
+    /// any passing cause, and only asks for a sign-in when it keeps failing.
+    #[tokio::test]
+    async fn a_failing_keychain_is_tried_again_and_asks_for_a_sign_in_only_when_it_keeps_failing() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"access_token":"fresh","expires_in":3600}"#,
+                "application/json",
+            ))
+            .mount(&server)
+            .await;
+        let (mut t, _) = tokens(format!("{}/token", server.uri()));
+        let keychain = Arc::new(Failing::default());
+        // Through the data folder's own share of the keychain, as the service reads it.
+        t.secrets = Arc::new(HomeSecrets::new(keychain.clone(), Some("home-1".into())));
+        t.secrets.set(ME, "refresh-1").unwrap();
+        t.store
+            .lock()
+            .upsert_drive_account(&wasl_drive::AccountState::new(ME))
+            .unwrap();
+        let fail = |n| keychain.failing.store(n, std::sync::atomic::Ordering::SeqCst);
+
+        // One short of too many, twice: a read that works in between starts the count over.
+        for _ in 0..2 {
+            fail(UNAVAILABLE_TRIES - 1);
+            for _ in 1..UNAVAILABLE_TRIES {
+                let e = t.access_token(ME).await.unwrap_err();
+                assert!(e.is_transient(), "{e:?}");
+                assert_eq!(None, t.store.lock().account_sign_in_cause(ME).unwrap());
+                assert_eq!(None, t.store.lock().account_auth_error(ME).unwrap());
+            }
+            assert_eq!("fresh", t.access_token(ME).await.unwrap());
+            t.invalidate(ME).await;
+        }
+
+        // Many transfers that try at the same moment are not a keychain that keeps failing.
+        fail(3 * UNAVAILABLE_TRIES + 1);
+        for _ in 0..3 * UNAVAILABLE_TRIES {
+            let e = t.access_token(ME).await.unwrap_err();
+            assert!(e.is_transient(), "{e:?}");
+        }
+        assert_eq!(None, t.store.lock().account_sign_in_cause(ME).unwrap());
+        t.keychain_failed_lock().get_mut(ME).unwrap().1 = Instant::now()
+            .checked_sub(KEYCHAIN_FAILS_FOR)
+            .expect("the machine has been on for two minutes");
+        let last = t.access_token(ME).await.unwrap_err();
+        assert!(!last.is_transient(), "{last:?}");
+        assert_eq!(
+            Some(SignInCause::Unreadable),
+            t.store.lock().account_sign_in_cause(ME).unwrap()
+        );
+        // The saved sign-in is still there: once it can be read, nothing is asked any more.
+        assert_eq!("fresh", t.access_token(ME).await.unwrap());
+        assert_eq!(None, t.store.lock().account_sign_in_cause(ME).unwrap());
+    }
+
+    /// The device key is made anew only where there is none: a keychain that fails this time must
+    /// not cost the device the key its other devices know it by.
+    #[test]
+    fn a_failing_keychain_does_not_replace_the_device_key() {
+        let keychain = Arc::new(Failing::default());
+        let store = KeychainKeyStore(keychain.clone());
+        let id = wasl_net::DeviceKey::load_or_create(&store).unwrap().id();
+        let fail = |n| keychain.failing.store(n, std::sync::atomic::Ordering::SeqCst);
+
+        fail(2);
+        assert_eq!(id, wasl_net::DeviceKey::load_or_create(&store).unwrap().id());
+        fail(1000);
+        assert!(wasl_net::DeviceKey::load_or_create(&store).is_err());
+        fail(0);
+        assert_eq!(id, wasl_net::DeviceKey::load_or_create(&store).unwrap().id());
+        assert_eq!(1, keychain.saved.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// Which of the keychain's errors pass: only those of the service itself.
+    #[test]
+    fn no_entry_and_a_keychain_that_fails_are_told_apart() {
+        use keyring::Error as E;
+        assert_eq!(Ok(Some("s".to_owned())), told_apart(Ok("s".into())));
+        assert_eq!(Ok(None), told_apart(Err(E::NoEntry)));
+        assert_eq!(Ok(None), told_apart(Err(E::BadEncoding(vec![0xff]))));
+        assert!(told_apart(Err(E::PlatformFailure("busy".into()))).is_err());
+        assert!(told_apart(Err(E::NoStorageAccess("locked".into()))).is_err());
     }
 
     /// #52: when Google keeps failing (about three syncs in a row), the account asks to be signed in

@@ -270,6 +270,7 @@ mod tests {
             devices: None,
             view_backend: None,
             view_refresh: Duration::from_secs(300),
+            user_folders: Some(Vec::new()),
         })
         .unwrap()
     }

@@ -76,8 +76,8 @@ pub fn fix_words(fix: Fix, lang: Lang) -> &'static str {
             "حرّر بعض المساحة من إعدادات التخزين في هذا الجهاز.",
         ),
         Fix::OpenDriveStorage => (
-            "Free some space in your Google Drive.",
-            "حرّر بعض المساحة في Google Drive.",
+            "Free some space in your Google Drive, then sync again.",
+            "حرّر بعض المساحة في Google Drive، ثم زامِن مجددًا.",
         ),
         Fix::OpenToRename => (
             "Rename the file, then sync again. Wasl never renames your files.",
@@ -147,7 +147,23 @@ mod tests {
             message: message.into(),
             detail: None,
             bytes: 0,
+            words: None,
+            from_device: None,
+            moved_from: None,
         }
+    }
+
+    #[test]
+    fn an_event_of_an_older_service_has_no_device_and_no_old_place() {
+        let old =
+            r#"{"at":1,"level":"Info","action":"ADDED","key":"a","message":"m","detail":null,"bytes":0}"#;
+        let e: RunEvent = serde_json::from_str(old).unwrap();
+        assert_eq!((None, None), (e.from_device.clone(), e.moved_from.clone()));
+        let said = serde_json::to_string(&e).unwrap();
+        assert!(
+            !said.contains("from_device") && !said.contains("moved_from"),
+            "{said}"
+        );
     }
 
     fn events() -> Vec<RunEvent> {

@@ -3,12 +3,22 @@
 
 use crate::auth::{self, ClientProof, DaemonProof, Opening, Token, Welcome};
 use crate::paths::Paths;
-use crate::proto::{Event, Frame, RemoteError, Request, VersionRange};
-use crate::transport::{self, BoxStream, Listener};
+use crate::proto::{DAEMON_BEHIND, ErrorKind, Event, Frame, RemoteError, Request, VersionRange};
+use crate::transport::{self, BoxStream, Listener, Unread};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast};
+use wasl_proto::words::Lang;
+
+tokio::task_local! {
+    static REQUEST_LANG: Option<Lang>;
+}
+
+/// The language the request being handled asked its answer's words in.
+pub fn request_lang() -> Option<Lang> {
+    REQUEST_LANG.try_with(|l| *l).ok().flatten()
+}
 
 /// Answers requests. `Subscribe` is handled by the server itself.
 #[async_trait::async_trait]
@@ -28,19 +38,40 @@ pub struct Server<H: Handler> {
     unproven: Arc<Semaphore>,
 }
 
-/// How many connections may be in the handshake at once. Any local process can open the pipe;
-/// without a cap, one that opens thousands and never speaks holds a task and a buffer for each
-/// until the handshake timeout (security review 2026-10). This user's own clients finish the
-/// handshake in milliseconds, so they rarely need more than one or two.
+/// How many connections may be in the handshake at once. A program of this user can open the pipe
+/// without the token; without a cap, one that opens thousands and never speaks holds a task and a
+/// buffer for each until the handshake timeout (security review 2026-10). This user's own clients
+/// finish the handshake in milliseconds, so they rarely need more than one or two.
 pub const MAX_UNPROVEN: usize = 16;
 
 /// How long a client may take to finish the handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl<H: Handler> Server<H> {
-    /// Binds the socket and writes a fresh token. Fails if this user's daemon already runs.
+    /// Binds the socket and writes a fresh token. Fails if this user's daemon already runs. On
+    /// Windows the pipe has Windows' default access rule: `wasld` uses `Server::bind_with`.
     pub fn bind(paths: &Paths, handler: Arc<H>, version: impl Into<String>) -> io::Result<Server<H>> {
-        let listener = Listener::bind(paths).map_err(|e| in_use(paths, e))?;
+        Self::on(Listener::bind(paths), paths, handler, version)
+    }
+
+    /// [`Server::bind`] with every instance of the pipe made by `make`, under its access rule.
+    #[cfg(windows)]
+    pub fn bind_with(
+        paths: &Paths,
+        handler: Arc<H>,
+        version: impl Into<String>,
+        make: transport::MakePipe,
+    ) -> io::Result<Server<H>> {
+        Self::on(Listener::bind_with(paths, make), paths, handler, version)
+    }
+
+    fn on(
+        listener: io::Result<Listener>,
+        paths: &Paths,
+        handler: Arc<H>,
+        version: impl Into<String>,
+    ) -> io::Result<Server<H>> {
+        let listener = listener.map_err(|e| in_use(paths, e))?;
         let token = Token::create(&paths.token())?;
         let (events, _) = broadcast::channel(1024);
         Ok(Server {
@@ -140,8 +171,16 @@ async fn connection<H: Handler>(
     reader.set_limit(transport::MAX_LINE);
 
     let writer = Arc::new(Mutex::new(writer));
-    while let Some(frame) = reader.read::<Frame>().await? {
-        let Frame::Request { id, request } = frame else {
+    while let Some(frame) = reader.read_frame().await? {
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(Unread { id, request, lang }) => {
+                let err = unreadable(&request.op).worded(serde_json::from_value(lang).unwrap_or(None));
+                writer.lock().await.write(&Frame::Err { id, err }).await?;
+                continue;
+            }
+        };
+        let Frame::Request { id, request, lang } = frame else {
             continue;
         };
         if let Request::Subscribe { status_lang } = *request {
@@ -161,6 +200,20 @@ async fn connection<H: Handler>(
                                         status: Box::new(status.in_lang(lang)),
                                     }
                                 }
+                                (
+                                    Event::RunFinished {
+                                        pair_id,
+                                        outcome,
+                                        drive,
+                                        devices,
+                                    },
+                                    Some(lang),
+                                ) => Event::RunFinished {
+                                    pair_id,
+                                    outcome: outcome.in_lang(lang),
+                                    drive: drive.map(|o| o.in_lang(lang)),
+                                    devices: devices.map(|o| o.in_lang(lang)),
+                                },
                                 (event, _) => event,
                             };
                             if w.lock().await.write(&Frame::Event { event }).await.is_err() {
@@ -197,14 +250,33 @@ async fn connection<H: Handler>(
         let handler = handler.clone();
         let w = writer.clone();
         tokio::spawn(async move {
-            let frame = match handler.handle(*request).await {
+            let frame = match REQUEST_LANG.scope(lang, handler.handle(*request)).await {
                 Ok(ok) => Frame::Ok { id, ok },
-                Err(err) => Frame::Err { id, err },
+                Err(err) => Frame::Err {
+                    id,
+                    err: err.worded(lang),
+                },
             };
             let _ = w.lock().await.write(&frame).await;
         });
     }
     Ok(())
+}
+
+/// The answer to a request this daemon doesn't know, or one with a value it doesn't know: a newer
+/// client asked. What the request holds is never repeated (it can be a passphrase), only its name.
+fn unreadable(op: &str) -> RemoteError {
+    let op: String = op
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(40)
+        .collect();
+    RemoteError::refused(
+        ErrorKind::Unsupported,
+        DAEMON_BEHIND,
+        Default::default(),
+        format!("the running wasld can't read the request \"{op}\": it is older than the program that asked"),
+    )
 }
 
 /// Explains why the pipe could not be made. On Windows the name is per user and data folder, so
@@ -222,7 +294,9 @@ fn in_use(paths: &Paths, e: io::Error) -> io::Error {
             return io::Error::new(
                 io::ErrorKind::AddrInUse,
                 format!(
-                    "the pipe name {} is in use by another program, so wasld cannot listen",
+                    "the pipe name {} is in use by another program, or by another user of this \
+                     computer, so wasld cannot listen. Close that program or sign that user out, \
+                     then start wasld again",
                     paths.pipe_name()
                 ),
             );
@@ -253,11 +327,20 @@ fn owner_is_wasld(paths: &Paths) -> bool {
 fn probe(name: &str, token: &Token) -> io::Result<bool> {
     use crate::auth::Hello;
     use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+    /// The holder, who may be another user, learns who this is and cannot act as this user.
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+    let since = std::time::Instant::now();
     let pipe = loop {
-        match std::fs::OpenOptions::new().read(true).write(true).open(name) {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(name)
+        {
             Ok(p) => break p,
             // All instances busy: a live daemon makes a new one at once.
-            Err(e) if e.raw_os_error() == Some(231) => {
+            Err(e) if e.raw_os_error() == Some(231) && since.elapsed() < HANDSHAKE_TIMEOUT => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => return Err(e),

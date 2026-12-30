@@ -38,10 +38,30 @@ pub enum EngineError {
     /// recognise it by its words (#60); `pair` is the pair's name.
     #[error("{}", wasl_proto::words::english("pair.syncing", &wasl_proto::words::Values::default().folder(pair)))]
     PairSyncing { pair: String },
+    /// Another of the person's devices didn't answer, or the connection to it broke: a passing cause.
+    #[error("{0}")]
+    DeviceUnreached(String),
     #[error("cancelled")]
     Cancelled,
+    /// A refusal the catalogue words. A `wait.*` key is something to wait for, a `refused.*` key
+    /// stays until the person changes something.
+    #[error("{}", wasl_proto::words::english(key, values))]
+    Said {
+        key: &'static str,
+        values: Box<wasl_proto::words::Values>,
+    },
     #[error("{0}")]
     Other(String),
+}
+
+impl EngineError {
+    /// A refusal worded by the catalogue entry `key`.
+    pub fn said(key: &'static str, values: wasl_proto::words::Values) -> EngineError {
+        EngineError::Said {
+            key,
+            values: Box::new(values),
+        }
+    }
 }
 
 pub type Result<T, E = EngineError> = std::result::Result<T, E>;
@@ -86,7 +106,10 @@ impl EngineError {
         match self {
             EngineError::Drive(d) => match d {
                 DriveError::Auth { .. } => ErrorKind::Auth,
-                DriveError::Network(_) => ErrorKind::Network,
+                // Without the sign-in Drive can't be reached just now, and nothing is wrong at Google.
+                DriveError::Network(_)
+                | DriveError::KeychainUnavailable(_)
+                | DriveError::VaultKeysUnavailable(_) => ErrorKind::Network,
                 DriveError::RateLimited { .. } => ErrorKind::RateLimit,
                 DriveError::StorageQuota(_) => ErrorKind::Quota,
                 DriveError::NotFound(_) => ErrorKind::NotFound,
@@ -106,9 +129,11 @@ impl EngineError {
             EngineError::NotFound(_) => ErrorKind::NotFound,
             EngineError::Integrity(_) => ErrorKind::Integrity,
             EngineError::Locked(_) => ErrorKind::Locked,
-            EngineError::Cancelled | EngineError::PairSyncing { .. } | EngineError::Other(_) => {
-                ErrorKind::Other
-            }
+            EngineError::DeviceUnreached(_) => ErrorKind::Network,
+            EngineError::Cancelled
+            | EngineError::PairSyncing { .. }
+            | EngineError::Said { .. }
+            | EngineError::Other(_) => ErrorKind::Other,
         }
     }
 

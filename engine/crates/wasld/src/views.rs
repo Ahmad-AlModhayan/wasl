@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wasl_engine::{Remote, view_tree};
 use wasl_ipc::{ErrorKind, LocalChange, LocalChangeKind, NewView, RemoteError, View, ViewState, ViewsInfo};
+use wasl_proto::words::Values;
 use wasl_store::SharedStore;
 use wasl_vfs::{BlockCache, Hydrator, Kept, KeptKind, ReadAhead, Source, Tree};
 
@@ -181,7 +182,8 @@ pub struct Views {
     /// Views that failed to mount, and when: tried again after `every` or when asked.
     failed: Mutex<HashMap<String, Instant>>,
     /// The kind of each view's last error (the store keeps only its message).
-    error_kinds: Mutex<HashMap<String, ErrorKind>>,
+    /// Each failing view's last failure, as this run of the service saw it.
+    failures: Mutex<HashMap<String, RemoteError>>,
     /// One mount, unmount or removal at a time.
     changing: tokio::sync::Mutex<()>,
     /// Views of locked vaults whose folders were cleared in this run ([`Backend::scrub`]).
@@ -200,12 +202,17 @@ fn now_ms() -> i64 {
 }
 
 fn err(kind: ErrorKind, message: impl Into<String>) -> RemoteError {
-    RemoteError {
-        kind,
-        message: message.into(),
-        needs_update: None,
-        pair_rule: None,
-    }
+    RemoteError::new(kind, message)
+}
+
+/// Why a view last failed, in the request's language. A failure kept from before the service started
+/// has its text alone, so it gets the entry for a cause Wasl can't name, with the text as details.
+fn last_failure(message: &str, seen: Option<&RemoteError>) -> wasl_proto::Rendered {
+    let failed = seen
+        .cloned()
+        .unwrap_or_else(|| RemoteError::new(ErrorKind::Other, message));
+    let worded = failed.worded(wasl_ipc::server::request_lang());
+    *worded.entry.expect("`worded` always sets the entry")
 }
 
 fn change_kind(k: KeptKind) -> LocalChangeKind {
@@ -239,7 +246,7 @@ impl Views {
             every,
             active: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
-            error_kinds: Mutex::new(HashMap::new()),
+            failures: Mutex::new(HashMap::new()),
             changing: tokio::sync::Mutex::new(()),
             scrubbed: Mutex::new(std::collections::HashSet::new()),
             changed,
@@ -255,7 +262,14 @@ impl Views {
             .lock()
             .view(id)
             .map_err(crate::daemon::store_err)?
-            .ok_or_else(|| err(ErrorKind::NotFound, format!("No view {id}")))
+            .ok_or_else(|| {
+                RemoteError::refused(
+                    ErrorKind::NotFound,
+                    "refused.no_view",
+                    Values::default(),
+                    format!("No view {id}"),
+                )
+            })
     }
 
     fn get(&self, id: &str) -> Option<Arc<Active>> {
@@ -271,7 +285,12 @@ impl Views {
     pub fn info(&self) -> Result<ViewsInfo, RemoteError> {
         let views = self.records()?;
         let active = lock(&self.active).clone();
-        let kinds = lock(&self.error_kinds).clone();
+        let failures = lock(&self.failures).clone();
+        let failure = |view: &View| {
+            view.last_error
+                .as_deref()
+                .map(|e| last_failure(e, failures.get(&view.id)))
+        };
         let states = views
             .into_iter()
             .map(|view| match active.get(&view.id) {
@@ -284,7 +303,11 @@ impl Views {
                         .fold((0, 0), |(n, b), f| (n + 1, b + f.size()));
                     let (cache_used, pinned_bytes) = a.hydrator.cache().usage();
                     ViewState {
-                        last_error_kind: view.last_error.as_ref().and(kinds.get(&view.id).copied()),
+                        last_error_kind: view
+                            .last_error
+                            .as_ref()
+                            .and(failures.get(&view.id).map(|e| e.kind)),
+                        last_error_words: failure(&view),
                         view,
                         mounted: true,
                         files,
@@ -308,7 +331,11 @@ impl Views {
                     }
                 }
                 None => ViewState {
-                    last_error_kind: view.last_error.as_ref().and(kinds.get(&view.id).copied()),
+                    last_error_kind: view
+                        .last_error
+                        .as_ref()
+                        .and(failures.get(&view.id).map(|e| e.kind)),
+                    last_error_words: failure(&view),
                     view,
                     mounted: false,
                     files: 0,
@@ -331,54 +358,103 @@ impl Views {
     pub async fn add(&self, new: NewView, pairs: &[wasl_store::Pair]) -> Result<View, RemoteError> {
         let invalid = |m: String| err(ErrorKind::Invalid, m);
         if !self.backend.supported() {
-            return Err(err(ErrorKind::Unsupported, UNSUPPORTED));
+            return Err(RemoteError::refused(
+                ErrorKind::Unsupported,
+                "refused.views_unsupported",
+                Values::default(),
+                UNSUPPORTED,
+            ));
         }
         let name = new.name.trim().to_owned();
         if name.is_empty() {
-            return Err(invalid("A view needs a name".into()));
+            return Err(RemoteError::refused(
+                ErrorKind::Invalid,
+                "refused.view_needs_name",
+                Values::default(),
+                "A view needs a name",
+            ));
         }
         if new.drive_folder_id.trim().is_empty() || new.account_id.trim().is_empty() {
-            return Err(invalid("Choose a Google account and a Drive folder".into()));
+            return Err(RemoteError::refused(
+                ErrorKind::Invalid,
+                "refused.view_needs_folder",
+                Values::default(),
+                "Choose a Google account and a Drive folder",
+            ));
         }
         let local = Path::new(&new.local_path);
         if !local.is_absolute() {
-            return Err(invalid(
-                "Choose the folder on this computer by its full path".into(),
+            return Err(RemoteError::refused(
+                ErrorKind::Invalid,
+                "refused.path_not_full",
+                Values::default().file(&new.local_path),
+                "Choose the folder on this computer by its full path",
             ));
         }
         let local = std::path::absolute(local).map_err(|e| invalid(e.to_string()))?;
         if local.parent().is_none() {
-            return Err(invalid("A view can't be a whole drive".into()));
+            return Err(RemoteError::refused(
+                ErrorKind::Invalid,
+                "refused.view_whole_drive",
+                Values::default(),
+                "A view can't be a whole drive",
+            ));
         }
         for p in pairs {
             if overlaps(&local, Path::new(&p.local_root)) {
-                return Err(invalid(format!(
-                    "{} is in or around the folder of the pair {}. A view needs a folder of its own.",
-                    local.display(),
-                    p.name
-                )));
+                return Err(RemoteError::refused(
+                    ErrorKind::Invalid,
+                    "refused.view_overlaps",
+                    Values::default()
+                        .folder(local.display().to_string())
+                        .other(&p.name),
+                    format!(
+                        "{} is in or around the folder of the pair {}. A view needs a folder of its own.",
+                        local.display(),
+                        p.name
+                    ),
+                ));
             }
         }
         for v in self.records()? {
             if overlaps(&local, Path::new(&v.local_path)) {
-                return Err(invalid(format!(
-                    "{} is in or around the folder of the view {}.",
-                    local.display(),
-                    v.name
-                )));
+                return Err(RemoteError::refused(
+                    ErrorKind::Invalid,
+                    "refused.view_overlaps",
+                    Values::default()
+                        .folder(local.display().to_string())
+                        .other(&v.name),
+                    format!(
+                        "{} is in or around the folder of the view {}.",
+                        local.display(),
+                        v.name
+                    ),
+                ));
             }
         }
         match std::fs::read_dir(&local) {
             Ok(mut entries) => {
                 if entries.next().is_some() {
-                    return Err(invalid(format!(
-                        "{} isn't empty. Choose a new or empty folder for the view.",
-                        local.display()
-                    )));
+                    return Err(RemoteError::refused(
+                        ErrorKind::Invalid,
+                        "refused.view_not_empty",
+                        Values::default().folder(local.display().to_string()),
+                        format!(
+                            "{} isn't empty. Choose a new or empty folder for the view.",
+                            local.display()
+                        ),
+                    ));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(invalid(format!("{}: {e}", local.display()))),
+            Err(e) => {
+                return Err(RemoteError::refused(
+                    ErrorKind::Invalid,
+                    "refused.view_folder_unusable",
+                    Values::default().folder(local.display().to_string()),
+                    format!("{}: {e}", local.display()),
+                ));
+            }
         }
         let view = View {
             id: new_id(),
@@ -420,11 +496,11 @@ impl Views {
         self.record(&view.id)
     }
 
-    fn note_kind(&self, id: &str, e: Option<&RemoteError>) {
-        let mut kinds = lock(&self.error_kinds);
+    fn note_failure(&self, id: &str, e: Option<&RemoteError>) {
+        let mut failures = lock(&self.failures);
         match e {
-            Some(e) => kinds.insert(id.to_owned(), e.kind),
-            None => kinds.remove(id),
+            Some(e) => failures.insert(id.to_owned(), e.clone()),
+            None => failures.remove(id),
         };
     }
 
@@ -432,7 +508,7 @@ impl Views {
     async fn start(&self, view: &View) -> Result<(), RemoteError> {
         let r = self.try_start(view).await;
         let error = r.as_ref().err().map(|e| e.message.clone());
-        self.note_kind(&view.id, r.as_ref().err());
+        self.note_failure(&view.id, r.as_ref().err());
         let _ = self
             .store
             .lock()
@@ -448,7 +524,12 @@ impl Views {
 
     async fn try_start(&self, view: &View) -> Result<(), RemoteError> {
         if !self.backend.supported() {
-            return Err(err(ErrorKind::Unsupported, UNSUPPORTED));
+            return Err(RemoteError::refused(
+                ErrorKind::Unsupported,
+                "refused.views_unsupported",
+                Values::default(),
+                UNSUPPORTED,
+            ));
         }
         let mut view = view.clone();
         let mut remote = match self.remotes.open(&view) {
@@ -456,8 +537,8 @@ impl Views {
             Err(e) => {
                 if e.kind == ErrorKind::Locked {
                     self.scrub(&view).await;
-                    if let Some(said) = self.set_aside_note(&view.id) {
-                        return Err(err(ErrorKind::Locked, said));
+                    if self.set_aside_note(&view.id).is_some() {
+                        return Err(self.locked_failure(&view.id));
                     }
                 }
                 return Err(e);
@@ -488,8 +569,14 @@ impl Views {
         }
         let tree = view_tree(&listing.entries);
         let view = &view;
-        let cache = BlockCache::open(self.cache_dir(&view.id), view.cache_limit)
-            .map_err(|e| err(ErrorKind::Other, format!("The view's cache can't be opened: {e}")))?;
+        let cache = BlockCache::open(self.cache_dir(&view.id), view.cache_limit).map_err(|e| {
+            RemoteError::refused(
+                ErrorKind::Other,
+                "refused.view_cache",
+                Values::default(),
+                format!("The view's cache can't be opened: {e}"),
+            )
+        })?;
         let hydrator = Arc::new(Hydrator::new(
             remote.source.clone(),
             Arc::new(cache),
@@ -547,6 +634,19 @@ impl Views {
         ))
     }
 
+    /// The failure of a view whose vault is locked, naming the files set aside when there are any.
+    fn locked_failure(&self, id: &str) -> RemoteError {
+        let (key, values, said) = match self.set_aside_note(id) {
+            Some(said) => (
+                "vault.locked_files_set_aside",
+                Values::default().other(self.aside_dir(id).display().to_string()),
+                said,
+            ),
+            None => ("vault.locked", Values::default(), VAULT_LOCKED.to_owned()),
+        };
+        RemoteError::refused(ErrorKind::Locked, key, values, said)
+    }
+
     fn scrubbed_mut(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
         lock(&self.scrubbed)
     }
@@ -581,6 +681,7 @@ impl Views {
             .await
             .is_ok();
         if let Some(said) = self.set_aside_note(&view.id) {
+            self.note_failure(&view.id, Some(&self.locked_failure(&view.id)));
             let _ = self
                 .store
                 .lock()
@@ -615,7 +716,12 @@ impl Views {
                     .lock()
                     .set_view_vault(&a.view.id, Some(&vault_id))
                     .map_err(crate::daemon::store_err)?;
-                return Err(err(ErrorKind::Locked, VAULT_LOCKED));
+                return Err(RemoteError::refused(
+                    ErrorKind::Locked,
+                    "vault.locked",
+                    Values::default(),
+                    VAULT_LOCKED,
+                ));
             }
             let tree = view_tree(&listing.entries);
             let found = a
@@ -632,7 +738,7 @@ impl Views {
         .await;
         a.live().refreshed = Instant::now();
         let error = r.as_ref().err().map(|e: &RemoteError| e.message.clone());
-        self.note_kind(&a.view.id, r.as_ref().err());
+        self.note_failure(&a.view.id, r.as_ref().err());
         let _ = self
             .store
             .lock()
@@ -709,7 +815,12 @@ impl Views {
             return self.refresh(&a).await;
         }
         if !view.enabled {
-            return Err(err(ErrorKind::Invalid, format!("{} is turned off", view.name)));
+            return Err(RemoteError::refused(
+                ErrorKind::Invalid,
+                "refused.view_off",
+                Values::default().folder(&view.name),
+                format!("{} is turned off", view.name),
+            ));
         }
         let _g = self.changing.lock().await;
         match self.get(id) {
@@ -787,7 +898,14 @@ impl Views {
 
     /// Pins or unpins a file (or every file of a folder) by its full path on this computer.
     pub async fn set_pinned(&self, path: &str, pinned: bool) -> Result<(), RemoteError> {
-        let path = std::path::absolute(path).map_err(|e| err(ErrorKind::Invalid, format!("{path}: {e}")))?;
+        let path = std::path::absolute(path).map_err(|e| {
+            RemoteError::refused(
+                ErrorKind::Invalid,
+                "refused.view_folder_unusable",
+                Values::default().folder(path),
+                format!("{path}: {e}"),
+            )
+        })?;
         let views = self.records()?;
         // On macOS the view's folder links to its File Provider domain's folder, where Finder
         // shows the files: a path there is found through the link.
@@ -803,14 +921,18 @@ impl Views {
                     .map(|rel| (v, rel))
             })
             .ok_or_else(|| {
-                err(
+                RemoteError::refused(
                     ErrorKind::NotFound,
+                    "refused.not_in_any_view",
+                    Values::default().file(path.display().to_string()),
                     format!("{} isn't in a view. See: wasl view list", path.display()),
                 )
             })?;
         let a = self.get(&view.id).ok_or_else(|| {
-            err(
+            RemoteError::refused(
                 ErrorKind::Invalid,
+                "refused.view_not_showing",
+                Values::default().folder(&view.name),
                 format!(
                     "{} isn't showing its files right now{}",
                     view.name,
@@ -823,8 +945,10 @@ impl Views {
         })?;
         let tree = a.live().tree.clone();
         if !rel.is_empty() && tree.get(&rel).is_none() {
-            return Err(err(
+            return Err(RemoteError::refused(
                 ErrorKind::NotFound,
+                "refused.not_in_view",
+                Values::default().file(&rel),
                 format!("{} isn't in {} on Drive", rel, view.name),
             ));
         }
@@ -857,11 +981,9 @@ impl Views {
             let _ = a.mount.close(Close::Lock, &tree).await;
             a.hydrator.cache().forget_unpinned();
             closed.insert(a.view.id.clone());
-            let locked = err(ErrorKind::Locked, VAULT_LOCKED);
-            self.note_kind(&a.view.id, Some(&locked));
-            let said = self
-                .set_aside_note(&a.view.id)
-                .unwrap_or_else(|| VAULT_LOCKED.to_owned());
+            let locked = self.locked_failure(&a.view.id);
+            self.note_failure(&a.view.id, Some(&locked));
+            let said = locked.message;
             let _ = self
                 .store
                 .lock()
