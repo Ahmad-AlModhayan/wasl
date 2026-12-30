@@ -212,3 +212,53 @@ async fn files_that_wait_for_an_answer_start_no_sync_after_sync() {
     assert!(runs() > before);
     assert_eq!(None, id());
 }
+
+/// A change waits for a device that is away when Sync now finds the folder gone. That is one failure: the
+/// waiting change starts no second run that can only fail again (#233).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_folder_fails_once_when_a_change_waits() {
+    let (a, b) = pair_up().await;
+    let timing = wasld::schedule::Timing {
+        settle: Duration::from_millis(500),
+        tick: Duration::from_millis(100),
+        ..Default::default()
+    };
+    alive(&a, timing);
+    let (ra, rb) = fresh_folder(&a, &b, "once", 79);
+    a.daemon.run("once", Trigger::Manual).await;
+    b.daemon.run("once", Trigger::Manual).await;
+    within("once on both", Duration::from_secs(30), || files_in(&rb) == 100)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    drop(b);
+    // Its run looks for a device, finds none and waits for a minute with the change.
+    std::fs::write(ra.join("new.mp3"), "new").unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let away = ra.with_file_name("unplugged");
+    std::fs::rename(&ra, &away).unwrap();
+    let asked = a.daemon.run("once", Trigger::Manual).await;
+    assert_eq!(RunStatus::Failed, asked.status, "{asked:?}");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let runs = a.daemon.store.lock().runs(Some("once"), 100).unwrap();
+    let failed: Vec<_> = runs.iter().filter(|r| r.status == RunStatus::Failed).collect();
+    assert_eq!(1, failed.len(), "{failed:?}");
+    // It is looked for all the same: once it is back it is no longer said to be gone.
+    std::fs::rename(&away, &ra).unwrap();
+    let kind = || {
+        a.daemon
+            .store
+            .lock()
+            .get_pair("once")
+            .unwrap()
+            .unwrap()
+            .status
+            .last_error_kind
+    };
+    within("it is back", Duration::from_secs(10), || {
+        kind() != Some(wasl_proto::ErrorKind::FolderMissing)
+    })
+    .await
+    .unwrap();
+}

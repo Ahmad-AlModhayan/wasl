@@ -282,7 +282,8 @@ pub async fn run(daemon: Arc<Daemon>, timing: Timing) {
                         p.id.clone(),
                         Held {
                             since: now,
-                            until: now,
+                            // Only a look ends this wait: a run before one has answered fails again.
+                            until: now + backoff(timing.skip_wait, u32::MAX),
                             failures: 0,
                             as_of: Standing::of(p, &no_sign_in),
                             folder: Folder::Gone,
